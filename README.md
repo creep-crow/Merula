@@ -11,7 +11,7 @@ Merula brings Windows spatial audio playback and speaker calibration into one mu
 
 - Check routing with pink noise, white noise or a sine wave. Lower the listening level first. Mute, invert polarity or temporarily solo a channel.
 - Set up to 16 parametric EQ bands per global or channel group. Import supported REW and Equalizer APO filter statements.
-- Apply multichannel FIR convolution on ASIO and AoIP outputs using 48 kHz impulse responses of up to 65,536 taps per channel.
+- Apply multichannel FIR convolution on ASIO, AoIP, and Binaural WASAPI outputs whenever LSAC is disabled, using 48 kHz impulse responses of up to 65,536 taps per channel.
 - Save and switch presets. Compatible DSP edits can be applied live. Changes to devices and layouts require a session restart.
 
 ## Builds and settings

@@ -8,8 +8,8 @@
 Follow the [build guide](build.md) and start `build/fsa-integration/bin/Merula.exe`. Open Configuration from the tray menu. The legacy NSP installer is for a different product. Use a separate directory and stop competing audio sessions before taking over a Windows endpoint.
 
 1. Check the Windows default playback device and spatial mode.
-2. For headphones, follow the [stereo setup](#headphones) below. For speakers, choose the ASIO driver and channel routing or set the AoIP interface, clock and receiver subscriptions. ROAR and LIRA on WASAPI require a distinct stereo endpoint and an LSAC matrix.
-3. Start a session at low volume. Check each output channel before importing EQ or applying convolution. Check the active revision after switching presets.
+2. In **First-run setup**, choose the output backend and device. For headphones, follow the [stereo setup](#headphones) below. For speakers, choose the ASIO driver and channel routing or set the AoIP interface, clock and receiver subscriptions. ROAR and LIRA on WASAPI require a distinct stereo endpoint and an LSAC matrix.
+3. Choose **Save output** and confirm the output backend and device. Start a session at low volume. Check each output channel before importing EQ or applying convolution. Check the active revision after switching presets.
 
 ## Headphones
 
@@ -97,7 +97,7 @@ The save button changes with the session and your edits.
 
 - **Apply Live** saves `playback.json` and submits compatible changes to the running session. These include common DSP, channel calibration and the live headphone controls above. Wait for confirmation and check the active revision.
 - **Save for Next Restart** appears when no session is active or when any change needs a restart. Start a new session after changing renderer, layout, routing, sample rate, capture, upmix, decoder or profile files.
-- After changing the output backend or AoIP settings, exit and reopen Merula before starting a session. After saving backend defaults, restart the corresponding backend service.
+- Settings that require a restart take effect on the next session start; only resident AoIP configuration or layout changes require restarting Merula (FSA) before starting a session. After saving backend defaults, restart the corresponding backend service.
 
 For a revision conflict, reload, reapply edits and save. Apply advanced JSON to
 the form before saving. Use Merula for start/stop, endpoint modes and emergency stop.
