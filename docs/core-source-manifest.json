@@ -1280,8 +1280,8 @@
       "path": "modules/binaural-renderer/src/brir_profile.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "b7ac82af1405df49df9a67bd3b42a131cd93990fbb5892359628ccb922ca200e",
-      "bytes": 19250
+      "sha256": "859bedffb72ad0aaf7d9a9c427ca28ca1d48d572fadd0a16fffdda03ad8ea559",
+      "bytes": 19261
     },
     {
       "path": "modules/binaural-renderer/src/brir_profile/decay.rs",

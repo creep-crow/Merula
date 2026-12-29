@@ -94,20 +94,21 @@ fn classify_provenance(provenance: &crate::sofa::Provenance) -> BrirCompensation
     .collect::<Vec<_>>()
     .join("; ")
     .to_ascii_lowercase();
-    let has_phrase = |haystack: &str, needle: &str| {
-        let words = |value: &str| {
-            value
-                .split(|ch: char| !ch.is_ascii_alphanumeric())
-                .filter(|word| !word.is_empty())
-                .collect::<Vec<_>>()
-        };
+    fn words(value: &str) -> Vec<&str> {
+        value
+            .split(|ch: char| !ch.is_ascii_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .collect()
+    }
+    fn has_phrase(haystack: &str, needle: &str) -> bool {
         let haystack = words(haystack);
         let needle = words(needle);
-        needle.len() <= haystack.len()
+        !needle.is_empty()
+            && needle.len() <= haystack.len()
             && haystack
                 .windows(needle.len())
                 .any(|window| window == needle.as_slice())
-    };
+    }
     let baked = [
         "headphone eq",
         "headphone compensation",
