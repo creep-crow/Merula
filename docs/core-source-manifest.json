@@ -14,8 +14,8 @@
       "path": ".github/workflows/lint.yml",
       "sourcePath": ".github/workflows/lint.yml",
       "origin": "public-maintained",
-      "bytes": 4494,
-      "sha256": "581cb27a64d9a5e023bc2bf318819b41a62bca1f5035fe661e395acf77118d41"
+      "bytes": 4541,
+      "sha256": "8ea483430d1a6298a160d8f5c292cebd97becb9d8a9dcae18c7a31e3c42bf748"
     },
     {
       "path": ".github/workflows/windows-build.yml",
@@ -1946,8 +1946,8 @@
       "path": "modules/browser-identity/agent.mjs",
       "sourcePath": "modules/browser-identity/agent.mjs",
       "sourceSha256": "c8f245bdc267cbf8eab9dfc582f2acb6d67f456c2ceb1203b2208bc8f37017ea",
-      "sha256": "5eb4987bc8961efd7b40a7b9589b0c3997b137dd739d1930639bcc39538a912a",
-      "bytes": 17754
+      "sha256": "75576a94c516b208d7ae32cd7ead72b5f876d5e806169c3f7925315427da2054",
+      "bytes": 22556
     },
     {
       "path": "modules/browser-identity/atomic-file.mjs",
@@ -1998,8 +1998,8 @@
       "path": "modules/browser-identity/extension/worker.js",
       "sourcePath": "modules/browser-identity/extension/worker.js",
       "sourceSha256": "4e4b250e90a049e8fbd789d918776c852ee9ec4c8db4b230eb0a49bd9ab8a4cf",
-      "sha256": "29f2aeb1c0c0728d3c6fb77ccd2b34dbc28a93f7dcdfaab29a5461e9123fba5e",
-      "bytes": 4307
+      "sha256": "f99c75a1a5467042ecda1047a5f081589a3baf62a19781055f366b2fb18403c2",
+      "bytes": 35515
     },
     {
       "path": "modules/browser-identity/media-internals-cache.mjs",
@@ -2021,6 +2021,13 @@
       "sourceSha256": "c335544687f4445773c878643d935ab5f9f7b73c81e99210a23b62ff8ad736b6",
       "sha256": "c335544687f4445773c878643d935ab5f9f7b73c81e99210a23b62ff8ad736b6",
       "bytes": 731
+    },
+    {
+      "path": "modules/browser-identity/worker-agent.test.mjs",
+      "sha256": "61ca71bd9e9e1dadf20ce1223578ebce6c40e3d712fac489e15a344022aebc70",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "bytes": 90845
     },
     {
       "path": "modules/croksor/Build.ps1",
@@ -6774,22 +6781,22 @@
       "path": "modules/visualization-frontend/configuration.css",
       "sourcePath": "modules/visualization-frontend/configuration.css",
       "sourceSha256": "eeca443b1f3b6cdebea74b469a4f0d83140e0ec7f2bacfc44c572b9486e4a579",
-      "sha256": "a5d363b1ee0f23bcc3a9df9b3327fd8832f8a5f1cc981bd4b61628ec05f81546",
-      "bytes": 27988
+      "sha256": "0962a63491023eb272d15ad5f401d95802e71c69524d91ee2c0e491a2b7fe0d2",
+      "bytes": 28625
     },
     {
       "path": "modules/visualization-frontend/configuration.html",
       "sourcePath": "modules/visualization-frontend/configuration.html",
       "sourceSha256": "d5e7eda51e6737fbb52919c5bec0daf76c4467eb6e7ff74f86b1126794548cf7",
-      "sha256": "b728134b276e470d463c76beff0501f3a1b528bf44ffe5c912d33b3ab2188b88",
-      "bytes": 18186
+      "sha256": "710f2eb3ccac49053bd11391adbcd24627851cda309bd8fed67a6892c7102f42",
+      "bytes": 18152
     },
     {
       "path": "modules/visualization-frontend/configuration.js",
       "sourcePath": "modules/visualization-frontend/configuration.js",
       "sourceSha256": "90a6948b7e941d4d10972d22d6b4ede5aa7ddd71da4dfdbf415fbc45c1a412f5",
-      "sha256": "532a1ae78baffa6f6324c9570835abc9a62c28649307c2668e90427b80d3dfc6",
-      "bytes": 286560
+      "sha256": "e3c5999e15bfbae85582c3ab82db05c52e487a38c73c5d6d24bec1011dc550ab",
+      "bytes": 286448
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -6844,8 +6851,8 @@
       "path": "modules/visualization-frontend/i18n-messages.js",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "5fbe7c254d9759fda8314792420dd6fbad458763cabd2994acf6614a80dd1699",
-      "bytes": 181025
+      "sha256": "7b44b761f6b89b29780782b9a268d0a4669d083d854a6821d86bff921258c838",
+      "bytes": 180743
     },
     {
       "path": "modules/visualization-frontend/i18n.js",
@@ -7092,8 +7099,8 @@
       "path": "modules/visualization-frontend/test-configuration-page.js",
       "sourcePath": "modules/visualization-frontend/test-configuration-page.js",
       "sourceSha256": "37b60370ecf58bfc3f9dfc5c7398ec3fdcfc925ec4ec272e1514cb19be83fdd6",
-      "sha256": "12565e706bb533da865f4966b7199ae6723b22f5c0a8bf9ccc36eb10ed75440d",
-      "bytes": 436226
+      "sha256": "4f34f8c694671a72b8ff64db829dbfbe982174236cba62cd7892acdc58246a2f",
+      "bytes": 437547
     },
     {
       "path": "modules/visualization-frontend/test-configuration.js",
@@ -7125,8 +7132,8 @@
       "path": "modules/visualization-frontend/test-i18n.js",
       "sourcePath": "modules/visualization-frontend/test-i18n.js",
       "sourceSha256": "c8ae59d59d07dc9114c71345686191331969165aca368a9e4dcf1a859a4d4370",
-      "sha256": "1dfe2e440374d892dc90b48421199e5a8506f116cb92a1bfbc80fd2a24664561",
-      "bytes": 23258
+      "sha256": "1a477fd9b40bb16a233ec48baeeea52cc2ea7f180595ca8a239be739514467a6",
+      "bytes": 23562
     },
     {
       "path": "modules/visualization-frontend/test-live-default-ui.js",
@@ -8149,8 +8156,8 @@
     },
     {
       "path": "tools/ci/Test-Candidate.ps1",
-      "bytes": 23582,
-      "sha256": "f2e7b087795d238f98556aed7d6b8b99f4c59d35d002225dab9a3413a952cdb7"
+      "bytes": 23629,
+      "sha256": "b88d07ff617981f80bb53bcd83fd99fa1eab0592181f69e379661fbe39b65226"
     },
     {
       "path": "tools/ci/Test-InstallLayoutStage.ps1",
