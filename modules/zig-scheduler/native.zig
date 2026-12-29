@@ -1121,6 +1121,10 @@ pub const Pipeline = struct {
         const read = try u.symbol(*const fn (?*anyopaque, *signal_levels.BinaspectSnapshot) callconv(.C) c_int, &self.lib, "nsp_pipeline_binaspect_read_v1");
         return read(self.handle, out);
     }
+    pub fn binaspectReadV2(self: *Pipeline, out: *signal_levels.BinaspectSnapshotV2) !c_int {
+        const read = try u.symbol(*const fn (?*anyopaque, *signal_levels.BinaspectSnapshotV2) callconv(.C) c_int, &self.lib, "nsp_pipeline_binaspect_read_v2");
+        return read(self.handle, out);
+    }
     pub fn initUnified(dll: []const u8, path: []const u8, scaled: bool, reference: f64, config: @import("desktop_playback.zig").Config) !Pipeline {
         return initOptionsBass(dll, path, 64, scaled, reference, null, (try config.preset()).code, config.recording.pcm, config.filterFile(), config.virtualBass(), true, config.wasapiUpmix, config.unifiedSlotProfile, null);
     }

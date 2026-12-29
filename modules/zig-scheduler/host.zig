@@ -292,7 +292,12 @@ const Bridge = struct {
             if (self.dspPipelines[0]) |sink| {
                 levels.query = sink.lib.lookup(signal_levels.Query, "nsp_pipeline_post_dsp_levels_v1");
                 levels.pipeline = sink.handle;
-                binaspect.query = sink.lib.lookup(signal_levels.BinaspectQuery, "nsp_pipeline_binaspect_read_v1");
+                // Prefer the extended v2 snapshot while retaining a clean v1
+                // fallback for older render bridges.
+                binaspect.query_v2 = sink.lib.lookup(signal_levels.BinaspectQueryV2, "nsp_pipeline_binaspect_read_v2");
+                if (binaspect.query_v2 == null) {
+                    binaspect.query = sink.lib.lookup(signal_levels.BinaspectQuery, "nsp_pipeline_binaspect_read_v1");
+                }
                 binaspect.pipeline = sink.handle;
             }
         }
@@ -1370,6 +1375,28 @@ fn runSession(args: []const []const u8, root: []const u8, starting: *?[]const u8
     var thread: ?std.Thread = null;
     defer stopBridgeAndPcm(&bridge, &thread, &pcm);
     if (bridge.startup_binaural) |params| {
+        // Binaspect is negotiated through the existing extension handshake.
+        // Require both capability bits before committing the opt-in tag, and
+        // keep the operation best-effort for pre-v3 render bridges.
+        const binaspect_payload = [_]u8{ 1, 0, 0, 0 };
+        const binaspect_entry = binaural.TlvEntry{
+            .tag = binaural.TlvTags.binaspect_enabled,
+            .len = binaspect_payload.len,
+            .payload = &binaspect_payload,
+        };
+        const binaspect_entries = [_]binaural.TlvEntry{binaspect_entry};
+        for (bridge.dspPipelines[0..bridge.dspPipelineCount]) |maybe_pipeline| {
+            if (maybe_pipeline) |*pipeline| {
+                const capabilities = pipeline.binauralCapabilities() catch 0;
+                if ((capabilities & ((@as(u32, 1) << 7) | (@as(u32, 1) << 9))) ==
+                    ((@as(u32, 1) << 7) | (@as(u32, 1) << 9)))
+                {
+                    if (pipeline.prepareBinauralExtension(&binaspect_entries)) |prepared| {
+                        pipeline.commitBinauralExtension(prepared) catch pipeline.discardBinauralExtension(prepared);
+                    } else |_| {}
+                }
+            }
+        }
         if (params.headTracking.enabled) {
             for (pipelines) |*pipeline| try bridge.tracking.attach(&pipeline.lib, pipeline.handle);
             // In unified mode PCM shares pipelines[0]. Only a separately

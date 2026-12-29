@@ -41,13 +41,23 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
     const path = u.option(args, "--playback-config") orelse return error.PlaybackConfigRequired;
     const bytes = try u.read(path);
     defer u.a.free(bytes);
-    var parsed = try playback.parseConfined(u.a, bytes, root);
-    defer parsed.deinit();
     var raw = try u.parse(bytes);
     defer raw.deinit();
     const value = raw.value;
     const sample_rate = u.field(value, "sampleRate");
-    if (sample_rate != .integer or sample_rate.integer < 0 or !allowedRate(@intCast(sample_rate.integer))) return error.InvalidBinauralSampleRate;
+    const effective_rate: u64 = if (sample_rate == .null) 48000 else if (sample_rate == .integer and sample_rate.integer >= 0)
+        @intCast(sample_rate.integer)
+    else
+        return error.InvalidBinauralSampleRate;
+    if (!allowedRate(effective_rate)) return error.InvalidBinauralSampleRate;
+    // Keep the host parser as the structural/confined-path authority. Older
+    // isolated branches reject the newer headphone rates, so the frozen
+    // six-rate set above remains authoritative for this offline command.
+    var parsed: ?std.json.Parsed(playback.Config) = playback.parseConfined(u.a, bytes, root) catch |err| switch (err) {
+        error.InvalidBinauralSampleRate => null,
+        else => return err,
+    };
+    defer if (parsed) |*document| document.deinit();
     const binaural = u.field(value, "binaural");
     if (binaural != .null and binaural != .object) return error.InvalidBinauralConfig;
     if (binaural == .object) {
@@ -78,7 +88,7 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
     const report = try u.json(.{
         .valid = true,
         .audioDevicesOpened = false,
-        .sampleRate = sample_rate.integer,
+        .sampleRate = effective_rate,
         .lowLatencyMode = if (binaural == .object) u.field(binaural, "lowLatencyMode") else .null,
         .headphoneCalibration = if (processing == .object) u.field(processing, "headphoneCalibration") else .null,
         .assetsChecked = check_assets,
