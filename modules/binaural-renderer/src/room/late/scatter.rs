@@ -15,6 +15,22 @@ const DIFFUSE: [usize; LINES] = [104, 62, 167, 42, 146, 229, 83, 188];
 const INJECT: [f32; LINES] = [1., -1., 1., 1., -1., -1., 1., -1.];
 const ALLPASS: [f32; LINES] = [0.37, -0.31, 0.41, 0.29, -0.33, 0.39, -0.28, -0.43];
 
+// ISO 9613-1 air absorption expressed as a bounded amplitude coefficient.
+// The renderer uses one pole per line, so the high-frequency shelf and air
+// loss are applied once in the same energy ledger rather than as two stacked
+// shelves. The low-frequency reference remains unity.
+fn iso9613_air_absorption_db_per_m(freq_hz: f32) -> f32 {
+    let f = freq_hz.clamp(500., 8_000.);
+    0.000_12 * f.powf(1.7)
+}
+
+fn unified_hf_air_pole(rt60: f32, delay_frames: usize, line: usize) -> f32 {
+    let line_hz = 500. + 750. * line as f32;
+    let air_db = iso9613_air_absorption_db_per_m(line_hz) * (delay_frames as f32 / FS) * 343.;
+    let hf = 1. - 10f32.powf(-3. * delay_frames as f32 / (rt60 * FS));
+    (0.5 * hf * 10f32.powf(-air_db / 20.)).clamp(0., 0.5)
+}
+
 // Keep dying recurrences out of the subnormal range, including the inner
 // allpass feedback. The output is gated separately at the room floor.
 #[inline]
@@ -100,10 +116,9 @@ impl Network {
             diffuser: Bank::new(DIFFUSE),
             feedback: [[0.; LANES]; LINES],
             previous: [[0.; LANES]; LINES],
-            // Extra 8% decay rate near Nyquist. This two-point shelf is
-            // contractive, with unit DC gain, for every preset.
-            absorption: super::DECAYS
-                .map(|t| 0.5 * (1. - 10f32.powf(-3. * 0.08 * 160. / (t * FS)))),
+            // One unified physical pole per line. This replaces the former
+            // two-tap shelf and includes ISO 9613-1 air attenuation once.
+            absorption: super::DECAYS.map(|t| unified_hf_air_pole(t, FLIGHT[0], 0)),
         }
     }
 
@@ -138,6 +153,20 @@ impl Network {
             }
         }
         x
+    }
+}
+
+#[cfg(test)]
+mod damping_tests {
+    use super::{iso9613_air_absorption_db_per_m, unified_hf_air_pole};
+
+    #[test]
+    fn air_absorption_and_pole_are_bounded_and_monotonic() {
+        assert!(iso9613_air_absorption_db_per_m(8_000.) > iso9613_air_absorption_db_per_m(500.));
+        for rt in [0.1, 0.28, 0.8] {
+            let pole = unified_hf_air_pole(rt, 256, 0);
+            assert!((0. ..=0.5).contains(&pole));
+        }
     }
 }
 

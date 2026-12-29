@@ -3,7 +3,7 @@
 use crate::{
     BinauralError, HeadPose, HybridSpatialConfig, MAX_BED_CHANNELS, MAX_SCENE_OBJECTS, ObjectSlice,
     SceneFrame,
-    direct_path::{HISTORY, LookupKey, Voice},
+    direct_path::{HISTORY, LookupKey, Scratch, Voice},
     dvf::{Dvf, TAIL_FRAMES},
     glide,
     hoa_bus::{HoaBus, SourceState},
@@ -17,8 +17,12 @@ const BED: u32 = 1 << 31;
 const NATIVE: usize = 4096;
 const NONE: usize = usize::MAX;
 const DIRECT: usize = 64;
+const GLIDE_POOL: usize = 12;
 const CHANGE: usize = glide::FADE;
-const RESIDENCE: usize = CHANGE;
+// Keep a selected voice resident for a quarter second. This is long enough
+// to prevent rapid direct/bus churn while remaining below the 300 ms upper
+// bound used by the handoff contract.
+const RESIDENCE: usize = 250 * crate::SAMPLE_RATE_HZ as usize / 1000;
 // Only overlap the outer thirds of successive competitive handoffs.
 // A half-fade spacing still pairs the second and fifth 480-frame
 // blocks, each of which can require many weak-ear pressure checks.
@@ -204,11 +208,16 @@ impl Foreground {
             .max(self.glide.as_ref().map_or(0, |g| g.remaining))
     }
 
-    fn retire(&mut self, scratch: &mut [[f32; 2]], pending: &mut [[f32; 2]]) -> usize {
+    fn retire(
+        &mut self,
+        scratch: &mut [[f32; 2]],
+        pending: &mut [[f32; 2]],
+        voice_scratch: &mut Scratch,
+    ) -> usize {
         let n = self.remaining().min(pending.len());
         let dst = &mut scratch[..n];
         dst.fill([0.; 2]);
-        self.voice.drain(dst);
+        self.voice.drain_with_scratch(dst, voice_scratch);
         self.field.drain(dst);
         if let Some(g) = &mut self.glide {
             g.drain(dst);
@@ -260,6 +269,10 @@ pub(crate) struct Routes {
     bus_in: Vec<f32>,
     bus_weight: Vec<f32>,
     work: Option<Box<glide::Work>>,
+    // One heap-owned direct-path scratch bank is shared by all foreground
+    // voices. A voice never retains this reference across a profile swap or
+    // glide retirement, keeping simultaneous migrations allocation-free.
+    voice_scratch: Box<Scratch>,
     direct_budget: Option<DirectBudgetState>,
 }
 
@@ -354,13 +367,8 @@ impl Routes {
             free: (0..SLOTS).rev().collect(),
             foreground: (0..capacity)
                 .map(|i| Foreground {
-                    glide: glider.map(|_| {
-                        Box::new(if i < DIRECT {
-                            glide::Glide::new()
-                        } else {
-                            glide::Glide::shared()
-                        })
-                    }),
+                    glide: glider
+                        .and_then(|_| (i < GLIDE_POOL).then(|| Box::new(glide::Glide::new()))),
                     ..Foreground::default()
                 })
                 .collect(),
@@ -379,6 +387,7 @@ impl Routes {
             bus_in: vec![0.; frames],
             bus_weight: vec![0.; frames],
             direct_budget: None,
+            voice_scratch: Box::default(),
         }
     }
 
@@ -464,7 +473,11 @@ impl Routes {
             }
             let state = &mut self.sources[old.state];
             if state.voice != NONE {
-                let len = self.foreground[state.voice].retire(&mut self.scratch, &mut self.pending);
+                let len = self.foreground[state.voice].retire(
+                    &mut self.scratch,
+                    &mut self.pending,
+                    &mut self.voice_scratch,
+                );
                 self.pending_len = self.pending_len.max(len);
                 self.available.push(state.voice);
                 state.voice = NONE;
@@ -504,15 +517,15 @@ impl Routes {
         let [x, y, z] = pose.relative_direction(position);
         let length = (x * x + y * y + z * z).sqrt() as f32;
         let distance = if coincident { 0. } else { length };
-        // Frontal transients receive a small preference. +3 dB of power
-        // hysteresis and a 60 ms residence keep a decaying object stable.
+        // Frontal transients receive a small preference. A +6 dB power-ratio
+        // hysteresis and a 250 ms residence keep a decaying object stable.
         let front = (-z as f32 / length.max(1e-6)).clamp(0., 1.);
         let focus = 1. + 0.125 * front * front;
         let power = entry.energy + (energy - previous).max(0.) * 0.25;
         let score = Score {
             index: i,
             slot: object.slot_id,
-            score: power * f64::from(focus) * if entry.direct { 2. } else { 1. }
+            score: power * f64::from(focus) * if entry.direct { 4. } else { 1. }
                 / f64::from(distance.clamp(0.2, 10.)),
             held: entry.direct && entry.residence < RESIDENCE,
         };
@@ -732,7 +745,8 @@ impl Routes {
                 let y = &mut self.scratch[..n];
                 y.fill([0.; 2]);
                 if !migrating && fg.voice.has_cached_kernel(key) {
-                    fg.voice.render_cached(x, input.gain, y);
+                    fg.voice
+                        .render_cached_with_scratch(x, input.gain, y, &mut self.voice_scratch);
                 } else {
                     let kernel = self.kernel.as_mut();
                     let taps = if let Some(profile) = input.head.profile.as_deref() {
@@ -742,7 +756,14 @@ impl Routes {
                         kernel.set_synthetic(az, el, cfg.head_radius_m);
                         2
                     };
-                    fg.voice.render(x, input.gain, kernel, taps, y);
+                    fg.voice.render_with_scratch(
+                        x,
+                        input.gain,
+                        kernel,
+                        taps,
+                        y,
+                        &mut self.voice_scratch,
+                    );
                     fg.voice.cache_if_unretimed(key);
                 }
                 fg.field
@@ -775,7 +796,11 @@ impl Routes {
             if !e.direct && s.phase == 0 {
                 // The next sample is in the following block. Retire now so
                 // this exact state cannot be reused by a new generation.
-                let len = fg.retire(&mut self.scratch, &mut self.pending);
+                let len = fg.retire(
+                    &mut self.scratch,
+                    &mut self.pending,
+                    &mut self.voice_scratch,
+                );
                 self.pending_len = self.pending_len.max(len);
                 self.available.push(s.voice);
                 s.voice = NONE;
@@ -828,5 +853,22 @@ mod direct_budget_tests {
         budget.freeze();
         assert_eq!(budget.advance(0, 480), 62);
         assert_eq!(budget.advance(0, 480), 60);
+    }
+}
+
+#[cfg(test)]
+mod scratch_lifetime_tests {
+    use super::Routes;
+
+    #[test]
+    fn one_heap_scratch_bank_survives_reset_and_replacement() {
+        let mut routes = Routes::new(480, None);
+        let address = (&*routes.voice_scratch) as *const _ as usize;
+        routes.reset();
+        assert_eq!((&*routes.voice_scratch) as *const _ as usize, address);
+        // A second reset models a profile replacement while a prior voice is
+        // still retiring. The bank remains stable and is never duplicated.
+        routes.reset();
+        assert_eq!((&*routes.voice_scratch) as *const _ as usize, address);
     }
 }

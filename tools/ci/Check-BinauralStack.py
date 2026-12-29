@@ -834,9 +834,16 @@ def check(symbols, records, rdata=None, *, require_phase2=False):
     # LLVM gives cross-unit helpers a numeric suffix. Compare their logical
     # names here only, keeping each address and its own frame in the graph.
     names = {i: logical_name(symbols[i].name) for i in frames}
+    # Tier symbols carry a method suffix (`add`, `execute`, `forward`, ...),
+    # so compare the stable type prefix instead of looking for an exact
+    # symbol-name match.  This keeps schedule selection deterministic for
+    # both outlined and inlined codegen.
     tier_sets = (
         CANONICAL_TIERS
-        if any(tier in names.values() for tier in CANONICAL_TIERS.values())
+        if any(
+            any(name.startswith(tier) for name in names.values())
+            for tier in CANONICAL_TIERS.values()
+        )
         else TIERS
     )
     ingests = [

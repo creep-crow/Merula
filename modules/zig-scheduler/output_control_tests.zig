@@ -514,6 +514,21 @@ test "ASIO auto prebuffer reserves native minimum plus one source block" {
     try expect(backend.state == .playing);
 }
 
+test "ASIO low-latency JIT opts out of the extra source-block reserve" {
+    const stream = try asio.Stream.create(std.testing.allocator);
+    defer stream.destroy();
+    try stream.configure(.{ .channels = 2 });
+    var leases = StereoLeases{};
+    var fake = FakeAsio{ .minimum_prime_frames = 256 };
+    var backend = try fake.initBackend(stream);
+    backend.limits.low_latency_jit = true;
+    backend.state = .waiting;
+    try leases.push(stream, 0, 120, false);
+    try backend.pump();
+    const snapshot = stream.snapshot();
+    try expectEqual(@as(u32, 256), snapshot.prebuffer_frames);
+}
+
 test "ASIO event service failure releases queued leases and never falls back to a second call" {
     const stream = try asio.Stream.create(std.testing.allocator);
     defer stream.destroy();

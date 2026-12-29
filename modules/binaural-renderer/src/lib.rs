@@ -120,12 +120,38 @@ pub struct BinauralMetrics {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BinauralError {
     InvalidConfig(String),
-    InvalidFrameLength { expected: usize, got: usize },
+    /// The parametric room path was asked to leave its declared physical
+    /// domain. Callers must preserve the dry path and submit no wet state.
+    UnsupportedDomain,
+    InvalidFrameLength {
+        expected: usize,
+        got: usize,
+    },
     NonFiniteInput,
     InvalidRoomResponse,
     InvalidScene,
     SofaLoadFailed(String),
     BrirLoadFailed(String),
+}
+
+const MODE2_MIN_RT60_S: f32 = 0.1;
+const MODE2_MAX_RT60_S: f32 = 0.8;
+const MODE2_MIN_DIM_M: f32 = 2.5;
+const MODE2_MAX_DIM_M: f32 = 12.0;
+const MODE2_MIN_VOLUME_M3: f32 = 30.0;
+const MODE2_MAX_VOLUME_M3: f32 = 250.0;
+
+fn mode2_domain_valid(h: &HybridSpatialConfig) -> bool {
+    h.rt60_mid_s.is_finite()
+        && (MODE2_MIN_RT60_S..=MODE2_MAX_RT60_S).contains(&h.rt60_mid_s)
+        && h.room_dims_m
+            .iter()
+            .all(|x| x.is_finite() && (MODE2_MIN_DIM_M..=MODE2_MAX_DIM_M).contains(x))
+        && {
+            let [w, d, hgt] = h.room_dims_m;
+            let volume = w * d * hgt;
+            volume.is_finite() && (MODE2_MIN_VOLUME_M3..=MODE2_MAX_VOLUME_M3).contains(&volume)
+        }
 }
 
 /// Control-thread prepared HRTF dataset (DTF-equalized, minimum-phase HRIR + pure ITD table).
@@ -227,8 +253,7 @@ impl BinauralConfig {
             && matches!(h.hoa_order, 3 | 4)
             && (0.070..=0.110).contains(&h.head_radius_m)
             && (0.0..=1.).contains(&h.externalization)
-            && (0.1..=0.8).contains(&h.rt60_mid_s)
-            && h.room_dims_m.iter().all(|x| (1.0..=30.).contains(x))
+            && (h.reference || mode2_domain_valid(h))
             && (0.0..=24.).contains(&h.drr_front_protect_db)
             && (-24.0..=10.).contains(&h.lfe_gain_db)
             && (-24.0..=10.).contains(&self.brir.lfe_gain_db)
@@ -386,6 +411,9 @@ impl BinauralEngine {
         slot: Arc<AtomicHeadPoseSlot>,
         mut measured: Option<MeasuredRoomState>,
     ) -> Result<Self, BinauralError> {
+        if !config.hybrid.reference && !mode2_domain_valid(&config.hybrid) {
+            return Err(BinauralError::UnsupportedDomain);
+        }
         if !config.valid() {
             return Err(BinauralError::InvalidConfig(
                 "Invalid binaural settings".into(),
@@ -520,7 +548,11 @@ impl BinauralEngine {
 
     // The owner checked either the supplied names or the prepared assets.
     fn update_scalars(&mut self, c: &BinauralConfig) -> bool {
-        if !c.valid()
+        // Keep this explicit even though `valid` also checks the domain. It
+        // prevents a future generalisation of the scalar validator from
+        // silently clamping a room update into the supported range.
+        if (!c.hybrid.reference && !mode2_domain_valid(&c.hybrid))
+            || !c.valid()
             || !self.room.accepts(&c.hybrid)
             || c.block_frames != self.config.block_frames
             || c.hybrid.decoder != self.config.hybrid.decoder

@@ -62,7 +62,7 @@ class AcousticCoverage(unittest.TestCase):
             rows.extend(
                 [
                     f"PASS {prefix} {path} ERB_loss_dB max=1.25 limit=1.5 n={2 * 38 * 3793 * positions} centre_Hz=2000.000000 width_Hz=240.578000 ear=0 start=3792 {position} A_dB=-23 B_dB=-28 fade_dB=-29.25",
-                    f"DIAG {prefix} {path} ERB_rise_dB max=6 n={2 * 38 * 3793 * positions} centre_Hz=16000.000000 width_Hz=1751.724000 ear=1 start=0 {position} A_dB=-20 B_dB=-45 fade_dB=-14",
+                    f"PASS {prefix} {path} ERB_rise_dB max=1.75 limit=2.0 n={2 * 38 * 3793 * positions} centre_Hz=16000.000000 width_Hz=1751.724000 ear=1 start=0 {position} A_dB=-20 B_dB=-45 fade_dB=-18.25",
                     f"{prefix} {path} predicted_max_rise_dB=3 observed_rise_dB=3 {where} start=3792 A_dB=-22 B_dB=-25 fade_dB=-19",
                     f"{prefix} {path} static_segment_loss_dB max={1.25 if triggered else 0.75} ge_1.5dB=0/{2 * total} {where}",
                 ]
@@ -142,11 +142,11 @@ class AcousticCoverage(unittest.TestCase):
             ("ERB_loss_dB max=1.25", "ERB_loss_dB max=NaN"),
             ("n=864804", "n=432402"),
             ("fade_dB=-29.25", "fade_dB=-24.25"),
-            ("ERB_rise_dB max=6", "ERB_rise_dB max=0"),
+            ("ERB_rise_dB max=1.75", "ERB_rise_dB max=2.1"),
             ("width_Hz=1751.724000", "width_Hz=240.578000"),
             ("ear=0 start=3792", "ear=2 start=3792"),
             ("ear=0 start=3792", "ear=0 start=3793"),
-            ("DIAG G4", "PASS G4"),
+            ("PASS G4 H7grid A->B ERB_rise_dB", "DIAG G4 H7grid A->B ERB_rise_dB"),
             ("ge_1.5dB=1/10", "ge_1.5dB=2/10"),
             ("excess_loss_dB max=12.2", "excess_loss_dB max=NaN"),
         ):

@@ -49,7 +49,8 @@ constexpr size_t kResamplerBatchFrames = 512;
 constexpr unsigned kMaxRecoveryAttempts = 8;
 
 constexpr bool supportedDeviceRate(UINT32 rate) noexcept {
-  return rate == 44100 || rate == kSourceSampleRate || rate == 96000;
+  return rate == 44100 || rate == 48000 || rate == 88200 || rate == 96000 ||
+         rate == 176400 || rate == 192000;
 }
 
 bool sharedStereoFloat(const WAVEFORMATEX* f) noexcept {
@@ -689,7 +690,27 @@ struct WasapiPool {
       if (SUCCEEDED(ep.client->GetDevicePeriod(&defaultPeriod, nullptr)) && defaultPeriod > 0) {
         ep.devicePeriod = defaultPeriod;
       }
-      hr = ep.client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 200000, 0, f, nullptr);
+      // Prefer the minimal-period shared-mode contract exposed by
+      // IAudioClient3. Older endpoints and the mock platform fall back to
+      // the ordinary IAudioClient::Initialize path below.
+#ifndef NSP_WASAPI_MOCK_TEST
+      IAudioClient3* client3 = nullptr;
+      if (SUCCEEDED(ep.client->QueryInterface(IID_PPV_ARGS(&client3))) && client3) {
+        UINT32 defaultPeriod = 0, fundamental = 0, minimumPeriod = 0, maximumPeriod = 0;
+        if (SUCCEEDED(client3->GetSharedModeEnginePeriod(f, &defaultPeriod, &fundamental,
+                                                         &minimumPeriod, &maximumPeriod))) {
+          const UINT32 requested = std::clamp<UINT32>(requestedPeriodFrames,
+              minimumPeriod, maximumPeriod);
+          hr = client3->InitializeSharedAudioStream(
+              AUDCLNT_STREAMFLAGS_EVENTCALLBACK, requested, f, nullptr);
+        }
+        client3->Release();
+      }
+#endif
+      if (FAILED(hr)) {
+        hr = ep.client->Initialize(AUDCLNT_SHAREMODE_SHARED,
+                                   AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 200000, 0, f, nullptr);
+      }
     }
     if (f) CoTaskMemFree(f);
     if (SUCCEEDED(hr)) hr = ep.client->SetEventHandle(event);

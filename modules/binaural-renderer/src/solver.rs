@@ -498,7 +498,10 @@ fn guide(predicted: C, measured: C) -> C {
     let length = predicted.norm();
     let reference = measured.norm();
     let relative = predicted * measured.conj();
-    let (s, c) = (PI / 5.).sin_cos();
+    // Keep the post-projection phase inside a soft thirty-degree sector.
+    // This is deliberately looser than a hard phase clamp so magnitude and
+    // interaural cues remain continuous at the handoff.
+    let (s, c) = (PI / 6.).sin_cos();
     if relative.re >= c * length * reference || reference < 1e-15 {
         predicted
     } else {
@@ -567,10 +570,10 @@ fn solve(
                     };
                     // In the measured ear-aligned frame the direct DTF
                     // remains a usable phase reference above crossover.
-                    // Keep the MagLS-PC predictor inside a +/-36 degree
+                    // Keep the MagLS-PC predictor inside a +/-30 degree
                     // sector of it to limit destructive A/B interference.
                     // This constrains the target, not the truncated SH fit.
-                    if guided {
+                    if guided && k as f64 * FS / FFT as f64 >= crossover_hz {
                         goal[ear] = guide(goal[ear], h);
                     }
                     if k == BINS - 1 {
@@ -1208,7 +1211,7 @@ mod tests {
             let constrained = guide(predicted, measured);
             assert!((constrained.norm() - 1.5).abs() < 1e-12);
             assert!(
-                ((constrained / measured).arg() - angle.clamp(-PI / 5., PI / 5.)).abs() < 1e-12
+                ((constrained / measured).arg() - angle.clamp(-PI / 6., PI / 6.)).abs() < 1e-12
             );
         }
     }

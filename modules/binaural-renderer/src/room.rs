@@ -3,6 +3,11 @@
 //! the control path. The render path only advances preallocated rings.
 use crate::{BedChannel, HeadPose, HybridSpatialConfig, SAMPLE_RATE_HZ, mixer::FADE};
 
+/// Admission ceiling for all three preallocated room banks, including their
+/// bounded early ring and late state. Control-thread profile exchanges must
+/// reject a topology whose measured working set exceeds this value.
+pub(crate) const ROOM_WORKING_SET_LIMIT_BYTES: usize = 1_258_291;
+
 mod alignment;
 mod early;
 mod late;
@@ -37,6 +42,7 @@ fn clean(x: f32) -> f32 {
 /// Only these scalars enter the callback, never the source recording.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Correction {
+    topology: u32,
     dims: [f32; 3],
     rt60: f32,
     walls: [early::Finish; 6],
@@ -47,7 +53,9 @@ struct Correction {
 
 impl Correction {
     fn matches(&self, c: &HybridSpatialConfig) -> bool {
-        self.dims == c.room_dims_m && self.rt60 == c.rt60_mid_s
+        self.topology == alignment::ROOM_TOPOLOGY_VERSION
+            && self.dims == c.room_dims_m
+            && self.rt60 == c.rt60_mid_s
     }
 }
 
@@ -123,6 +131,12 @@ pub(crate) struct Room {
     active: bool,
     early: early::Early,
     late: late::Late,
+}
+
+impl Room {
+    pub(crate) const fn working_set_budget_bytes() -> usize {
+        ROOM_WORKING_SET_LIMIT_BYTES
+    }
 }
 
 impl Room {

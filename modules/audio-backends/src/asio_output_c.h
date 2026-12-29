@@ -23,6 +23,7 @@ extern "C" {
  * Only available in ABI v1 DLLs exporting nsp_asio_get_device_frames.
  */
 #define NSP_ASIO_BINAURAL_RATE 4u
+#define NSP_ASIO_LOW_LATENCY_JIT 8u
 enum {
     NSP_ASIO_OK=0, NSP_ASIO_INVALID=-22, NSP_ASIO_STATE=-16,
     NSP_ASIO_DEVICE_ERROR=-5, NSP_ASIO_NO_MEMORY=-12, NSP_ASIO_RATE_UNSUPPORTED=-95
@@ -36,7 +37,7 @@ typedef struct nsp_asio_config {
     const int32_t* physical_channels; /* NULL selects 0..output_channels-1. */
     int32_t device_buffer_frames; /* 0 follows the driver's preference. */
     double device_sample_rate; /* 0 follows the existing device rate policy. */
-    uint32_t flags; /* NSP_ASIO_CLOCK_SYNC, NSP_ASIO_REOPEN_ON_RESET, NSP_ASIO_BINAURAL_RATE. */
+    uint32_t flags; /* ... plus NSP_ASIO_LOW_LATENCY_JIT for 120f pacing. */
 } nsp_asio_config;
 typedef struct nsp_asio_stats {
     uint32_t struct_size, abi_version;

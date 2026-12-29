@@ -8,13 +8,11 @@ measurements, or dataset hashes.
 
 External sources used by the optional benchmark runner are attributed here:
 
-- BRAS v3, Creative Commons Attribution-ShareAlike 4.0 International
-  (CC BY-SA 4.0). See the upstream release for its DOI and terms.
-- SRIRACHA, Creative Commons Attribution-ShareAlike 4.0 International
-  (CC BY-SA 4.0). See the upstream release for its DOI and terms.
-- OpenAirLib, Creative Commons Attribution 4.0 International (CC BY 4.0).
-  See the upstream release for its DOI and terms.
-- SADIE II, Apache License 2.0. See the upstream release for its DOI and terms.
+- BRAS v3, SPDX `CC-BY-SA-4.0`, DOI `10.14279/depositonce-6726.3`.
+- SRIRACHA, SPDX `CC-BY-SA-4.0`, DOI `10.14279/depositonce-23943`.
+- OpenAirLib, SPDX `CC-BY-4.0`, DOI
+  `10.15124/d0483441-24cb-4f34-9e48-8e651781cad3`.
+- SADIE II, SPDX `Apache-2.0`, York SADIE II database release.
 
 Users of the benchmark runner must obtain each source under its own license.
 No source audio is redistributed by this repository.

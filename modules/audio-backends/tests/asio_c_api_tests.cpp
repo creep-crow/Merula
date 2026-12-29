@@ -152,11 +152,21 @@ void TestBinauralRates(nsp_asio_config config) {
     config.flags = NSP_ASIO_BINAURAL_RATE | NSP_ASIO_REOPEN_ON_RESET;
     nsp_asio_handle h{};
     const int before = opens;
-    for (double rate : {0., 8000., 44100.5, 48000.01, 88200., 192000., 384000.}) {
+    for (double rate : {0., 8000., 44100.5, 48000.01, 384000.}) {
         config.device_sample_rate = rate;
         Expect(nsp_asio_open(&config, &h) == NSP_ASIO_INVALID && !h && opens == before,
                "Unsupported binaural rate reached the driver");
     }
+    for (double rate : {44100., 48000., 88200., 96000., 176400., 192000.}) {
+        config.device_sample_rate = rate;
+        driverRate = rate;
+        Expect(nsp_asio_open(&config, &h) == 0 && nsp_asio_start(h) == 0,
+               "Supported binaural rate failed to open");
+        Expect(ReadStats(h).device_sample_rate == rate, "Supported binaural rate was not adopted");
+        Expect(nsp_asio_stop(h) == 0 && nsp_asio_close(&h) == 0, "Supported binaural rate cleanup failed");
+    }
+    driverRate = 48000;
+    config.device_sample_rate = 48000;
     config.device_sample_rate = 48000;
     config.output_channels = 1;
     Expect(nsp_asio_open(&config, &h) == NSP_ASIO_INVALID && !h && opens == before,
@@ -179,7 +189,7 @@ void TestBinauralRates(nsp_asio_config config) {
     Expect(nsp_asio_get_device_frames(h, nullptr, &duration, &lookahead) == NSP_ASIO_INVALID &&
            nsp_asio_get_device_frames(h, &frames, nullptr, &lookahead) == NSP_ASIO_INVALID &&
            nsp_asio_get_device_frames(h, &frames, &duration, nullptr) == NSP_ASIO_INVALID, "Missing progress outputs accepted");
-    driverRate = 192000;
+    driverRate = 384000;
     current->callbacks.sampleRateDidChange(driverRate);
     Expect(nsp_asio_service(h) == NSP_ASIO_RATE_UNSUPPORTED, "Unsupported binaural reset silently accepted");
     const auto faulted = ReadStats(h);
@@ -201,7 +211,7 @@ void TestBinauralRates(nsp_asio_config config) {
 
 void TestStereoEof(nsp_asio_config config) {
     preferred = 128;
-    for (const uint64_t rate : {44100, 48000, 96000}) {
+    for (const uint64_t rate : {44100, 48000, 88200, 96000, 176400, 192000}) {
         config.device_sample_rate = double(rate);
         for (bool sync : {false, true}) {
             config.flags = NSP_ASIO_BINAURAL_RATE | (sync ? NSP_ASIO_CLOCK_SYNC : 0u);
@@ -375,7 +385,7 @@ void TestPacketPacedPrime(nsp_asio_config config) {
     constexpr uint64_t packetNs = 10'000'000;
     const std::vector<float> packet(2 * packetFrames, .125f);
     uint64_t starved = 0;
-    for (double rate : {44100., 48000., 96000.}) {
+    for (double rate : {44100., 48000., 88200., 96000., 176400., 192000.}) {
         for (long size : {64L, 128L}) {
             for (double drift : {0., -.001, .001}) {
                 config.device_sample_rate = rate;

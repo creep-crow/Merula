@@ -152,6 +152,7 @@ pub struct BrirRoom {
     late_filters: Nupols,
     planes: Vec<Vec<f32>>,
     late_output: Vec<[f32; 2]>,
+    late_hold: Vec<[f32; 2]>,
     routes: Routes,
     next: Routes,
     ramp: Vec<[f32; 2]>,
@@ -180,7 +181,9 @@ impl BrirRoom {
         let late_ir = partition_ir(&ir, false);
         let early_filters = Nupols::new_for_block(&early_ir, block_frames).map_err(invalid)?;
         let late_filters = Nupols::new_for_block(&late_ir, block_frames).map_err(invalid)?;
-        if onset > early_filters.tail_frames() || projection.last_onset > early_filters.tail_frames() {
+        if onset > early_filters.tail_frames()
+            || projection.last_onset > early_filters.tail_frames()
+        {
             return Err(invalid("BRIR onset after end of response"));
         }
         let trim = trim::measure(&mut projection, &ir)?;
@@ -191,6 +194,7 @@ impl BrirRoom {
             late_filters,
             planes,
             late_output: vec![[0.; 2]; block_frames],
+            late_hold: vec![[0.; 2]; block_frames],
             routes: Routes::new(),
             next: Routes::new(),
             ramp: vec![[0.; 2]; SLEW],
@@ -254,6 +258,7 @@ impl BrirRoom {
         self.early_filters.reset();
         self.late_filters.reset();
         self.late_output.fill([0.; 2]);
+        self.late_hold.fill([0.; 2]);
         self.routes.clear();
         self.next.clear();
         self.projection.reset();
@@ -338,9 +343,23 @@ impl BrirRoom {
         let late_ok = self
             .late_filters
             .process_planar(&self.planes, &mut self.late_output[..n]);
-        if !early_ok || !late_ok {
+        if !early_ok {
             self.reset();
             return false;
+        }
+        if !late_ok {
+            if self.late_mode == LateTailMode::Background {
+                self.late_overruns.fetch_add(1, Ordering::Relaxed);
+                for (dst, hold) in output.iter_mut().zip(&self.late_hold[..n]) {
+                    dst[0] += 0.5 * hold[0];
+                    dst[1] += 0.5 * hold[1];
+                }
+            } else {
+                self.reset();
+                return false;
+            }
+        } else {
+            self.late_hold[..n].copy_from_slice(&self.late_output[..n]);
         }
         for (dst, late) in output.iter_mut().zip(&self.late_output[..n]) {
             dst[0] += late[0];

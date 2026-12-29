@@ -9,13 +9,22 @@ use crate::{
 
 const WALLS: usize = 6;
 const FRAMES_PER_M: f64 = SAMPLE_RATE_HZ as f64 / 343.;
-// The excess distance of an image path is no greater than the distance
-// between the image and the source, at most two room widths. Include a
-// whole block, the all-pass decay and a warm history for retuning.
-const RING: usize = 16384;
-const MASK: usize = RING - 1;
+// Mode 2 has a declared physical domain.  For a first-order image the
+// largest excess flight in that domain is one room width.  The ring includes
+// the reference origin, the listener/head-radius margin, interpolation
+// warm-up, and the largest supported render block.  Keeping this derivation
+// next to the storage prevents a stale cursor constant from silently making
+// two generations alias.
+pub(super) const MAX_MODE2_DIM_M: f64 = 12.0;
+const MAX_FIRST_ORDER_FLIGHT: usize =
+    (MAX_MODE2_DIM_M * SAMPLE_RATE_HZ as f64 / 343.0).ceil() as usize;
+const MAX_BLOCK_FRAMES: usize = 480;
+pub(super) const EARLY_RING_FRAMES: usize = 4096;
+const RING: usize = EARLY_RING_FRAMES;
+const MASK: usize = EARLY_RING_FRAMES - 1;
 const WARM: usize = 128;
-const _: () = assert!(RING > 60 * 140 + 4096 + 2 * WARM + REFERENCE_DELAY);
+const _: () =
+    assert!(EARLY_RING_FRAMES > REFERENCE_DELAY + MAX_FIRST_ORDER_FLIGHT + MAX_BLOCK_FRAMES + WARM);
 // Split the common delay between the source-to-node and node-to-ear legs.
 // Even opposing extremes of the image and wall projections are causal at
 // the largest allowed head radius (15.4 frames from centre to one ear).
@@ -108,7 +117,12 @@ impl Ray {
         // The direct path already contains the programme's propagation.
         // Delay only the excess length. Distance loss uses the *full* path.
         let excess = (distance - self.direct).max(0.);
-        let level = WALL_LEVEL / distance;
+        // The source is normalized to a one metre reference distance.  This
+        // keeps reflection level independent of the arbitrary scene scale
+        // while retaining the physically meaningful direct-to-reflected
+        // distance ratio.  Clamp only the denominator for near-field safety.
+        let direct = self.direct.max(0.05);
+        let level = WALL_LEVEL * (direct / distance.max(0.05));
         let lateral = (dot(self.right, v) / distance).clamp(-1., 1.);
         let nominal = self.right[axis] * sign;
         let residual = lateral - nominal;
@@ -791,7 +805,10 @@ impl Early {
         self.pending = self.pending.saturating_sub(1);
         for input in &mut self.lines {
             // Retain all bed arrivals for the maximum width plus warmup.
-            input.beds.data[self.pos.wrapping_sub(8192) & MASK] = 0.;
+            // This used to be a second, hard-coded ring size.  Derive the
+            // cleanup cursor from the ring itself so every wrap proof remains
+            // valid when the bounded physical domain changes.
+            input.beds.data[self.pos.wrapping_sub(EARLY_RING_FRAMES / 2) & MASK] = 0.;
         }
         self.pos = (self.pos + 1) & MASK;
     }

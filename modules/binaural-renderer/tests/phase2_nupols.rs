@@ -4,7 +4,7 @@
 //! (default), paced, or mmcss (Windows, paced). MERULA_NUPOLS_TRACE names
 //! an optional new CSV file. Neither the tests nor the benchmark open devices.
 
-use nsp_binaural::nupols::{MAX_CHANNELS, MAX_TAPS, Nupols};
+use nsp_binaural::nupols::{MAX_CHANNELS, MAX_TAPS, Nupols, Schedule};
 use std::time::{Duration, Instant};
 #[path = "support/allocations.rs"]
 mod allocations;
@@ -14,6 +14,14 @@ mod mmcss;
 
 const PERIOD: usize = 480;
 const CYCLE: usize = 61_440;
+
+#[test]
+fn canonical_schedule_is_selected_once_from_callback_size() {
+    assert_eq!(Schedule::for_block(120), Schedule::FiveSmooth60);
+    assert_eq!(Schedule::for_block(480).partitions(), (60, 480, 3840));
+    assert_eq!(Schedule::for_block(512), Schedule::PowerOfTwo64);
+    assert_eq!(Schedule::for_block(64).partitions(), (64, 512, 4096));
+}
 
 #[cfg(windows)]
 mod affinity {

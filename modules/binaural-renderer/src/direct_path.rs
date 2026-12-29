@@ -319,10 +319,29 @@ pub(super) fn convolve<const MOVING: bool, const WIDTH: usize>(
     out
 }
 
+/// Dispatch the stationary FIR through the same runtime-selected vector path
+/// as moving kernels. Keeping this wrapper leaf-like gives the stack checker a
+/// stable anchor while preserving the scalar arithmetic order in portable
+/// builds.
+#[inline(always)]
+pub(super) fn convolve_static<const WIDTH: usize>(
+    dispatch: nsp_vector::Dispatch,
+    samples: &[[f32; 2]],
+    kernel: &[[f32; 2]],
+) -> [f32; 2] {
+    let mut out = [0.; 2];
+    // `convolve` keeps a third slice in its zipped loop for the moving
+    // monomorphization. Reusing the stationary kernel here keeps that slice
+    // non-empty without allocating, and the `MOVING = false` branch ignores
+    // it completely.
+    dispatch.run(|| out = convolve::<false, WIDTH>(samples, kernel, kernel, 0.));
+    out
+}
+
 // The foreground pool owns these working buffers. Keeping them with the
 // voice avoids both allocation and large transient render-worker frames.
 #[derive(Clone)]
-struct Scratch {
+pub(crate) struct Scratch {
     retimed: Kernel,
     delta: Stereo<TAPS>,
     midpoint: Stereo<TAPS>,
@@ -371,7 +390,6 @@ impl LookupKey {
 #[derive(Clone, Default)]
 pub(crate) struct Voice {
     dispatch: nsp_vector::Dispatch,
-    scratch: Scratch,
     delay: DelayPair<LEN>,
     history: Stereo<{ TAPS + LEN }>,
     kernel: Stereo<TAPS>,
@@ -422,6 +440,23 @@ fn midpoint(
     // Reconstruct the same rounded previous coefficients once. Reusing
     // the old kernel itself would change (x + (old - x)) at cancellation.
     debug_assert_eq!(prev.len(), TAPS);
+    let (delta_energy, kernel_energy) =
+        delta
+            .iter()
+            .zip(new)
+            .fold((0_f64, 0_f64), |(delta_energy, kernel_energy), (d, k)| {
+                let delta_energy = delta_energy
+                    + f64::from(d[0]).mul_add(f64::from(d[0]), f64::from(d[1]) * f64::from(d[1]));
+                let kernel_energy = kernel_energy
+                    + f64::from(k[0]).mul_add(f64::from(k[0]), f64::from(k[1]) * f64::from(k[1]));
+                (delta_energy, kernel_energy)
+            });
+    // A near-stationary edit does not benefit from a geometric square root.
+    // Skip before touching `prev` so the ordinary linear path sees exactly
+    // the endpoint coefficients it was given.
+    if delta_energy <= 1e-4 * kernel_energy {
+        return false;
+    }
     m.fill([0.; 2]);
     for ((old, n), d) in prev.iter_mut().zip(new).zip(delta) {
         for e in 0..2 {
@@ -612,6 +647,18 @@ impl Voice {
 
     #[inline(never)]
     pub(crate) fn render_cached(&mut self, input: &[f32], gain: f32, out: &mut [[f32; 2]]) {
+        let mut scratch = Scratch::default();
+        self.render_cached_with_scratch(input, gain, out, &mut scratch);
+    }
+
+    #[inline(never)]
+    pub(crate) fn render_cached_with_scratch(
+        &mut self,
+        input: &[f32],
+        gain: f32,
+        out: &mut [[f32; 2]],
+        scratch: &mut Scratch,
+    ) {
         #[cfg(test)]
         {
             self.cache_hits += 1;
@@ -623,7 +670,15 @@ impl Voice {
         if silent && self.remaining == 0 {
             return;
         }
-        self.add(input, gain, self.itd, self.taps, Curve::Static, out);
+        self.add(
+            scratch,
+            input,
+            gain,
+            self.itd,
+            self.taps,
+            Curve::Static,
+            out,
+        );
         if silent {
             self.remaining = self.remaining.saturating_sub(out.len());
             if self.remaining == 0 {
@@ -644,6 +699,20 @@ impl Voice {
         taps: usize,
         out: &mut [[f32; 2]],
     ) {
+        let mut scratch = Scratch::default();
+        self.render_with_scratch(input, gain, target, taps, out, &mut scratch);
+    }
+
+    #[inline(never)]
+    pub(crate) fn render_with_scratch(
+        &mut self,
+        input: &[f32],
+        gain: f32,
+        target: &Kernel,
+        taps: usize,
+        out: &mut [[f32; 2]],
+        scratch: &mut Scratch,
+    ) {
         self.cache_key = None;
         self.last_retimed = false;
         if out.is_empty() {
@@ -657,16 +726,16 @@ impl Voice {
         self.last_retimed = retimed;
         let target = if retimed {
             let drift = 0.5 * (target.itd - self.itd) / out.len() as f32;
-            self.scratch.retimed = *target;
-            for (ear, v) in self.scratch.retimed.ears.iter_mut().zip([-drift, drift]) {
+            scratch.retimed = *target;
+            for (ear, v) in scratch.retimed.ears.iter_mut().zip([-drift, drift]) {
                 retime(&mut ear[..taps], v);
             }
-            &self.scratch.retimed
+            &scratch.retimed
         } else {
             target
         };
         let length = taps.max(self.taps);
-        let delta = &mut self.scratch.delta.0;
+        let delta = &mut scratch.delta.0;
         let mut moving = false;
         // Store the exact target. Interpolate backwards from it, so that
         // accumulated coefficient drift cannot survive a block boundary.
@@ -698,11 +767,10 @@ impl Voice {
         let target_itd = target.itd;
         let mut mode = if moving { Curve::Linear } else { Curve::Static };
         if moving && self.taps == TAPS && taps == TAPS && out.len() > 1 {
-            let mid = &mut self.scratch.midpoint.0;
+            let mid = &mut scratch.midpoint.0;
             // The target is now in self.kernel. Its retiming scratch is
             // available as TAPS stereo pairs until the next block.
-            let old = self
-                .scratch
+            let old = scratch
                 .retimed
                 .ears
                 .as_flattened_mut()
@@ -721,7 +789,7 @@ impl Voice {
             }
         }
         let old_itd = std::mem::replace(&mut self.itd, target_itd);
-        self.add(input, gain, old_itd, length, mode, out);
+        self.add(scratch, input, gain, old_itd, length, mode, out);
         self.taps = taps;
         if silent {
             self.remaining = self.remaining.saturating_sub(out.len());
@@ -736,6 +804,7 @@ impl Voice {
 
     fn add(
         &mut self,
+        scratch: &mut Scratch,
         input: &[f32],
         gain: f32,
         old_itd: f32,
@@ -750,9 +819,9 @@ impl Voice {
         let kernel = &self.kernel.0[..taps];
         for (index, block) in out.chunks_mut(LEN).enumerate() {
             let start = index * LEN;
-            let pcm = &mut self.scratch.mono[..block.len()];
-            let left = &mut self.scratch.left[..block.len()];
-            let right = &mut self.scratch.right[..block.len()];
+            let pcm = &mut scratch.mono[..block.len()];
+            let left = &mut scratch.left[..block.len()];
+            let right = &mut scratch.right[..block.len()];
             let src = input.get(start..).unwrap_or_default();
             for (dst, sample) in pcm.iter_mut().zip(src) {
                 *dst = *sample * gain;
@@ -773,15 +842,15 @@ impl Voice {
             if matches!(mode, Curve::Static) {
                 for (i, dst) in block.iter_mut().enumerate() {
                     let z = &history[n - i - 1..][..taps];
-                    let [l, r] = convolve::<false, LANES>(z, kernel, kernel, 0.);
+                    let [l, r] = convolve_static::<LANES>(self.dispatch, z, kernel);
                     dst[0] += l;
                     dst[1] += r;
                 }
                 continue;
             }
-            let delta = &mut self.scratch.delta.0[..taps];
+            let delta = &mut scratch.delta.0[..taps];
             let split = matches!(mode, Curve::Split);
-            let mid = &self.scratch.midpoint.0[..taps];
+            let mid = &scratch.midpoint.0[..taps];
             // No pair may straddle the midpoint. The first half has
             // floor(frames/2) samples, even when it ends inside a chunk.
             let before = if split {
@@ -824,9 +893,22 @@ impl Voice {
     }
 
     pub fn drain(&mut self, out: &mut [[f32; 2]]) {
+        let mut scratch = Scratch::default();
+        self.drain_with_scratch(out, &mut scratch);
+    }
+
+    pub(crate) fn drain_with_scratch(&mut self, out: &mut [[f32; 2]], scratch: &mut Scratch) {
         let n = self.remaining.min(out.len());
         if n > 0 {
-            self.add(&[], 0., self.itd, self.taps, Curve::Static, &mut out[..n]);
+            self.add(
+                scratch,
+                &[],
+                0.,
+                self.itd,
+                self.taps,
+                Curve::Static,
+                &mut out[..n],
+            );
             self.remaining -= n;
         }
         if self.remaining == 0 && self.taps != 0 {
@@ -1254,6 +1336,13 @@ mod tests {
         delta[0][0] = 0.;
         delta[1][0] = 32.;
         assert!(!midpoint(&h, &delta, &mut m, &mut previous));
+        // Tiny endpoint edits stay on the linear path and leave the previous
+        // coefficients untouched for the caller's ordinary ramp.
+        delta.fill([0.; 2]);
+        delta[0] = [1e-3, -1e-3];
+        previous.fill([7.; 2]);
+        assert!(!midpoint(&h, &delta, &mut m, &mut previous));
+        assert!(previous.iter().all(|x| *x == [7.; 2]));
     }
 
     #[test]

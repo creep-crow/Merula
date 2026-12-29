@@ -10,7 +10,7 @@ use crate::{
     hoa_bus::{OrderPair, PREPARED_RADIUS, encode},
     sofa::Profile,
 };
-use realfft::num_complex::Complex64 as C;
+use realfft::num_complex::{Complex32, Complex64 as C};
 use std::{
     f64::consts::{PI, TAU},
     sync::Arc,
@@ -25,6 +25,10 @@ const STEP: f64 = TAU / 1024.;
 const CENTRE: f64 = REFERENCE_DELAY as f64;
 const RADII: [f32; 3] = [0.070, PREPARED_RADIUS, 0.110];
 type Spectrum = [C; BINS];
+// Vertex DTFs are immutable prepared data. Keeping these bins in f32 cuts
+// the shared correction point table in half while all fitting and projection
+// math continues in the existing f64 `Spectrum` domain.
+type PackedSpectrum = [Complex32; BINS];
 type Series = [f64; FEATURES];
 type Modes = [f32; MODES];
 type Gains = [f32; MAG_RANK];
@@ -73,14 +77,15 @@ fn delay(mut x: Spectrum, samples: f64) -> Spectrum {
 
 struct Vertex {
     propagation: [f32; 3],
-    dtf: [Spectrum; 2],
+    dtf: [PackedSpectrum; 2],
     min_real: [f64; 2],
 }
 
 impl Vertex {
     fn target(&self, index: usize, ear: usize) -> Spectrum {
         let sign = if ear == 0 { -0.5 } else { 0.5 };
-        delay(self.dtf[ear], sign * f64::from(self.propagation[index]))
+        let spectrum = self.dtf[ear].map(|z| C::new(f64::from(z.re), f64::from(z.im)));
+        delay(spectrum, sign * f64::from(self.propagation[index]))
     }
 }
 
@@ -203,7 +208,10 @@ impl MagCorrection {
             c.dtf.as_flattened(),
         );
         for (k, v) in pair.as_flattened_mut().iter_mut().enumerate() {
-            *v = C::default() + a[k] * wa + b[k] * wb + c[k] * wc;
+            let av = C::new(f64::from(a[k].re), f64::from(a[k].im));
+            let bv = C::new(f64::from(b[k].re), f64::from(b[k].im));
+            let cv = C::new(f64::from(c[k].re), f64::from(c[k].im));
+            *v = av * wa + bv * wb + cv * wc;
         }
         // Evaluate the truncated field in the same head-relative direction
         // as the rotated bus. Interpolating the vertex ACNs is not equivalent.
@@ -795,10 +803,15 @@ pub(crate) fn prepare(
             let (az, el) = (y.atan2(x), z.atan2(x.hypot(y)));
             let h = p.kernel(az, el, PREPARED_RADIUS);
             let vertices = p.weights(az, el);
-            let dtf = h.ears.map(|ir| response(ir.into_iter(), direct));
-            let min_real = dtf
-                .each_ref()
-                .map(|side| side[4..].iter().map(|z| z.re).fold(f64::INFINITY, f64::min));
+            let dtf = h.ears.map(|ir| {
+                response(ir.into_iter(), direct).map(|z| Complex32::new(z.re as f32, z.im as f32))
+            });
+            let min_real = dtf.each_ref().map(|side| {
+                side[4..]
+                    .iter()
+                    .map(|z| f64::from(z.re))
+                    .fold(f64::INFINITY, f64::min)
+            });
             Vertex {
                 propagation: RADII.map(|radius| p.residual(vertices, radius)),
                 dtf,

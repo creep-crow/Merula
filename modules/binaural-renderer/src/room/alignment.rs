@@ -13,6 +13,11 @@ const WINDOWS: usize = EDGES.len() - 1;
 type Envelope = [f64; WINDOWS];
 type Result<T> = std::result::Result<T, BinauralError>;
 
+/// Version of the early/late topology used by prepared fits. A fit made
+/// against an older topology must never be silently reused after the room
+/// bus changes.
+pub(crate) const ROOM_TOPOLOGY_VERSION: u32 = 2;
+
 fn invalid(reason: &str) -> BinauralError {
     BinauralError::InvalidConfig(format!("Room alignment: {reason}"))
 }
@@ -59,7 +64,7 @@ impl RoomReference {
         let size = [w, h, d];
         for (i, width) in size.into_iter().enumerate() {
             let inside = f64::from(width) / 2. - 0.2;
-            if !(1.0..=30.).contains(&width)
+            if !(2.5..=12.).contains(&width)
                 || !self.source_xyz_m[i].is_finite()
                 || self.source_xyz_m[i].abs() > inside
                 || !self.listener_xyz_m[i].is_finite()
@@ -69,6 +74,10 @@ impl RoomReference {
                     "source and listener must be inside the room with 0.2 m clearance",
                 ));
             }
+        }
+        let volume = self.dimensions_m.iter().product::<f32>();
+        if !(30.0..=250.0).contains(&volume) {
+            return Err(invalid("room volume is outside the Mode 2 domain"));
         }
         if let Some(walls) = self.walls
             && walls
@@ -502,6 +511,11 @@ impl RoomAlignment {
             ));
         }
         let (mut best, distance) = model.fit(target);
+        if best.abs() >= 120 {
+            return Err(invalid(
+                "early trim reached the +/-6 dB fit limit and was rejected",
+            ));
+        }
         let mut times: Vec<_> = rows.iter().filter_map(|row| row.mixing).collect();
         times.sort_unstable();
         let measured_mixing_frame = times.get(times.len() / 2).copied();
@@ -519,6 +533,11 @@ impl RoomAlignment {
             } else {
                 let candidate = reference(room, &config, walls, &read);
                 let (gain, error) = candidate.fit(target);
+                if gain.abs() >= 120 {
+                    return Err(invalid(
+                        "measured mixing fit reached the +/-6 dB limit and was rejected",
+                    ));
+                }
                 // Demand at least a one-percent reduction in the norm to
                 // avoid switching the schedule on tiny numerical changes.
                 if error < 0.99 * 0.99 * distance {
@@ -546,6 +565,7 @@ impl RoomAlignment {
         );
         Ok(Self {
             correction: Correction {
+                topology: ROOM_TOPOLOGY_VERSION,
                 dims: room.dimensions_m,
                 rt60: rt60_s,
                 walls,

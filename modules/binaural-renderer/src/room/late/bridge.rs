@@ -97,19 +97,24 @@ impl Bridge {
                 continue;
             }
             let at = head - lag;
+            // Bridge taps follow the same exponential T60 ledger as the
+            // diffuse return. This prevents the short-room plateau inversion
+            // where a 100 ms bridge could become louder than its source.
+            let decay = 10f32.powf(-3. * lag as f32 / read.duration.max(1) as f32);
             let mut a = [0.; 2];
             if i != 0 {
                 for (ear, jitter) in a.iter_mut().zip(ray.jitter) {
                     if at >= jitter {
                         *ear = incident[(at - jitter) & (HISTORY - 1)][ray.line]
                             * ray.sign
-                            * read.scatter;
+                            * read.scatter
+                            * decay;
                     }
                 }
             }
             let b = if i < STEPS {
                 let value = &history[at & (HISTORY - 1)];
-                diffuse_pressure(value, read)
+                diffuse_pressure(value, read).map(|x| x * decay)
             } else {
                 [0.; 2]
             };

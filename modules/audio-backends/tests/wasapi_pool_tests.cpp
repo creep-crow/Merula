@@ -683,17 +683,15 @@ void testPeriodBoundsAndUnsupportedFormat() {
   expect(ok128 != nullptr, "periodFrames=128 should be accepted");
   nsp_wasapi_close(ok128);
 
-  // The original shared ABI still accepts 44.1 kHz and rejects 96 kHz.
-  cfg.reset();
-  cfg.sampleRate = 44100;
-  void* ok441 = nsp_wasapi_open(L"{mock-endpoint}");
-  expect(ok441 != nullptr, "44.1 kHz shared endpoint should be accepted");
-  nsp_wasapi_close(ok441);
-
-  cfg.reset();
-  cfg.sampleRate = 96000;
-  expect(nsp_wasapi_open(L"{mock-endpoint}") == nullptr, "96 kHz shared endpoint should be rejected");
-  expect(nsp_wasapi_last_open_error() == AUDCLNT_E_UNSUPPORTED_FORMAT, "Expected AUDCLNT_E_UNSUPPORTED_FORMAT");
+  // Shared mode accepts the complete source/device rate matrix. The source
+  // timeline remains 48 kHz and the pool accounts for SRC frames separately.
+  for (const UINT32 rate : {44100U, 48000U, 88200U, 96000U, 176400U, 192000U}) {
+    cfg.reset();
+    cfg.sampleRate = rate;
+    void* endpoint = nsp_wasapi_open(L"{mock-endpoint}");
+    expect(endpoint != nullptr, "supported shared endpoint rate should open: " + std::to_string(rate));
+    nsp_wasapi_close(endpoint);
+  }
   std::cout << "[Bounds & Formats] PASS\n";
 }
 
@@ -706,16 +704,18 @@ void testV3FormatsAndAlignment() {
   };
   cfg.reset();
   reject(1, 0, E_INVALIDARG);
-  reject(0, 88200, E_INVALIDARG);
+  reject(0, 32000, E_INVALIDARG);
   reject(1, 32000, E_INVALIDARG);
   reject(2, 48000, E_INVALIDARG);
   expect(!cfg.openCount.load(), "Invalid request activated a device");
-  reject(0, 44100, AUDCLNT_E_UNSUPPORTED_FORMAT);
-  reject(0, 96000, AUDCLNT_E_UNSUPPORTED_FORMAT);
-  reject(1, 96000, AUDCLNT_E_UNSUPPORTED_FORMAT);
-  expect(!cfg.initCount.load(), "A mismatched request silently changed rate or mode");
-  cfg.sampleRate = 88200;
-  reject(0, 0, AUDCLNT_E_UNSUPPORTED_FORMAT);
+  expect(!cfg.initCount.load(), "Invalid requests activated a device");
+  for (const UINT32 rate : {44100U, 48000U, 88200U, 96000U, 176400U, 192000U}) {
+    cfg.reset();
+    cfg.sampleRate = rate;
+    void* endpoint = nsp_wasapi_open_v3(L"mock", 0, 480, rate);
+    expect(endpoint != nullptr, "supported v3 rate should open: " + std::to_string(rate));
+    nsp_wasapi_close(endpoint);
+  }
   cfg.reset();
   cfg.formatError = AUDCLNT_E_DEVICE_INVALIDATED;
   reject(1, 48000, AUDCLNT_E_DEVICE_INVALIDATED);

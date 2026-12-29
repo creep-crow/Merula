@@ -7,7 +7,8 @@
 
 namespace spatial {
 inline constexpr bool IsBinauralAsioRate(double rate) noexcept {
-    return rate == 44100 || rate == 48000 || rate == 96000;
+    return rate == 44100 || rate == 48000 || rate == 88200 || rate == 96000 ||
+           rate == 176400 || rate == 192000;
 }
 
 // Device configuration only. Input is interleaved 48 kHz PCM; source indices
@@ -21,5 +22,6 @@ struct AsioDeviceConfig {
     double asioSampleRate{48000};
     bool reopenOnReset{true}; // C callers opt in explicitly.
     bool binauralRate{false}; // Require exact stereo rates on open and supported rates on reset.
+    bool lowLatencyJit{false}; // Explicit opt-in to 120/128-frame pacing.
 };
 }

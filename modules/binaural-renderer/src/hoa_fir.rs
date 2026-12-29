@@ -50,6 +50,16 @@ impl Spectrum {
     }
 
     fn add_product(&mut self, x: &Self, h: &Self) {
+        self.add_product_dispatch(x, h, nsp_vector::Dispatch::default());
+    }
+
+    #[inline(always)]
+    fn add_product_dispatch(&mut self, x: &Self, h: &Self, dispatch: nsp_vector::Dispatch) {
+        dispatch.run(|| self.add_product_scalar(x, h));
+    }
+
+    #[inline(always)]
+    fn add_product_scalar(&mut self, x: &Self, h: &Self) {
         self.nyquist += x.nyquist * h.nyquist;
         for k in 0..HOP {
             self.re[k] += x.re[k] * h.re[k] - x.im[k] * h.im[k];
@@ -121,6 +131,7 @@ impl Layout {
 /// Immutable coefficients and plans are prepared before entering the callback.
 #[derive(Clone)]
 pub(crate) struct StereoFir {
+    dispatch: nsp_vector::Dispatch,
     layout: Layout,
     taps: usize,
     head: Vec<Block>,
@@ -253,6 +264,7 @@ impl StereoFir {
             }
         }
         Ok(Self {
+            dispatch: nsp_vector::Dispatch::default(),
             layout,
             taps,
             head,
@@ -354,7 +366,7 @@ impl StereoFir {
                 let src = &self.inputs[offset..offset + channels];
                 let h = &self.head[offset..offset + channels];
                 for i in self.filled..end {
-                    add_bilateral(&mut self.pending[ear][i..i + HOP], src, h, i);
+                    add_bilateral(self.dispatch, &mut self.pending[ear][i..i + HOP], src, h, i);
                 }
             }
             return;
@@ -363,6 +375,7 @@ impl StereoFir {
         for lane in 0..2 {
             for i in self.filled..end {
                 add_shared(
+                    self.dispatch,
                     &mut self.pending[lane][i..i + HOP],
                     &self.head,
                     &self.layout.lanes,
@@ -425,7 +438,7 @@ impl StereoFir {
             // the same input rows in order, before any single-lane rows.
             for (lane, sum) in self.sums.iter_mut().enumerate() {
                 for (input, pair) in pairs.iter().zip(stereo.as_chunks::<2>().0) {
-                    sum.add_product(input, &pair[lane]);
+                    sum.add_product_dispatch(input, &pair[lane], self.dispatch);
                 }
             }
             for (((input, kernel), &lane), &live) in singles
@@ -435,7 +448,7 @@ impl StereoFir {
                 .zip(&active[2 * paired..])
             {
                 if live {
-                    self.sums[lane].add_product(input, kernel);
+                    self.sums[lane].add_product_dispatch(input, kernel, self.dispatch);
                 }
             }
         }
@@ -461,28 +474,37 @@ impl StereoFir {
 }
 
 #[inline(never)]
-fn add_bilateral(out: &mut [f32], src: &[Block], kernels: &[Block], i: usize) {
-    for chunk in out.as_chunks_mut::<HOP>().0 {
-        // Sum this emission before adding it to already scheduled arrivals.
-        // A strong tail otherwise rounds away small channel contributions
-        // once per row, on every sample of the hop.
-        let mut sum = [0.; HOP];
-        for (x, h) in src.iter().zip(kernels) {
-            let v = x[i];
+fn add_bilateral(
+    dispatch: nsp_vector::Dispatch,
+    out: &mut [f32],
+    src: &[Block],
+    kernels: &[Block],
+    i: usize,
+) {
+    dispatch.run(|| {
+        for chunk in out.as_chunks_mut::<HOP>().0 {
+            // Sum this emission before adding it to already scheduled arrivals.
+            // A strong tail otherwise rounds away small channel contributions
+            // once per row, on every sample of the hop.
+            let mut sum = [0.; HOP];
+            for (x, h) in src.iter().zip(kernels) {
+                let v = x[i];
+                for k in 0..HOP {
+                    sum[k] += v * h[k];
+                }
+            }
             for k in 0..HOP {
-                sum[k] += v * h[k];
+                chunk[k] += sum[k];
             }
         }
-        for k in 0..HOP {
-            chunk[k] += sum[k];
-        }
-    }
+    });
 }
 
 // Each output lane is independent. Hold its pending window in registers
 // while advancing the paired ACNs and remaining rows in source order.
 #[inline(never)]
 fn add_shared(
+    dispatch: nsp_vector::Dispatch,
     out: &mut [f32],
     head: &[Block],
     lanes: &[usize],
@@ -491,25 +513,27 @@ fn add_shared(
     singles: &[Block],
     i: usize,
 ) {
-    let (stereo, mono) = head.split_at(pairs.len() * 2);
-    for target in out.as_chunks_mut::<HOP>().0 {
-        let mut sum = *target;
-        for (src, h) in pairs.iter().zip(stereo.as_chunks::<2>().0) {
-            let v = src[i];
-            for k in 0..HOP {
-                sum[k] += v * h[lane][k];
-            }
-        }
-        for ((src, h), &id) in singles.iter().zip(mono).zip(lanes) {
-            if id == lane {
+    dispatch.run(|| {
+        let (stereo, mono) = head.split_at(pairs.len() * 2);
+        for target in out.as_chunks_mut::<HOP>().0 {
+            let mut sum = *target;
+            for (src, h) in pairs.iter().zip(stereo.as_chunks::<2>().0) {
                 let v = src[i];
                 for k in 0..HOP {
-                    sum[k] += v * h[k];
+                    sum[k] += v * h[lane][k];
                 }
             }
+            for ((src, h), &id) in singles.iter().zip(mono).zip(lanes) {
+                if id == lane {
+                    let v = src[i];
+                    for k in 0..HOP {
+                        sum[k] += v * h[k];
+                    }
+                }
+            }
+            *target = sum;
         }
-        *target = sum;
-    }
+    });
 }
 
 #[cfg(test)]

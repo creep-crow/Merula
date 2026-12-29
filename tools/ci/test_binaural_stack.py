@@ -54,6 +54,7 @@ def fixture(
     outlined_room=False,
     outlined_poll=False,
     inline_tiers=False,
+    tier_hops=(64, 512, 4096),
 ):
     # A tiny Windows x64 call graph with two mutually exclusive dispatches.
     # No Windows binaries or build tools are needed by Linux CI.
@@ -254,7 +255,7 @@ def fixture(
         # Keep the shapes independent of the checked tool's layout table.
         owner = stack.SLICE_VECTOR if inline_tiers else stack.PLANAR_VECTOR
         calls = [vector(owner)]
-        for hop in (64, 512, 4096):
+        for hop in tier_hops:
             tier = f"<nsp_binaural::nupols::Tier<{hop}>>::"
             forward = add(tier + "forward", (2 * hop, hop + 1))
             inverse = add(tier + "inverse", (hop + 1, 2 * hop))
@@ -1361,3 +1362,12 @@ class BinauralStackTests(unittest.TestCase):
     def test_realfft_symbols_are_traversed_as_first_party_leaves(self):
         self.assertTrue(stack.first_party("realfft::RealToComplex::process"))
         self.assertTrue(stack.first_party("rustfft::Fft::process"))
+
+    def test_canonical_nupols_tiers_are_checked_and_decoys_fail(self):
+        self.assertEqual(tuple(stack.CANONICAL_TIERS), (60, 480, 3840))
+        self.assertEqual(tuple(stack.TIERS), (64, 512, 4096))
+        symbols, records, rdata = fixture(phase2=True, tier_hops=(60, 480, 3840))
+        self.assertLess(self.run_gate(symbols, records, rdata), stack.LIMIT)
+        symbols, records, rdata = fixture(phase2=True, tier_hops=(60, 480, 4096))
+        with self.assertRaisesRegex(ValueError, "missing call|tier|realfft"):
+            self.run_gate(symbols, records, rdata)

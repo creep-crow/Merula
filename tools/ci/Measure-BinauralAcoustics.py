@@ -175,9 +175,7 @@ def check_erb(text, label, windows, step, *, positions=None):
     peaks = {}
     for path in (f"{label} A->B", f"{label} B->A"):
         loss, detail = metric(text, f"G4 {path} ERB_loss_dB", 1.5, count)
-        rise, top = one(
-            text, f"DIAG G4 {path} ERB_rise_dB ", rf"max=(\S+) n={count} (.+)"
-        )
+        rise, top = metric(text, f"G4 {path} ERB_rise_dB", 2.0, count)
         for witness, is_loss, reported in (
             (detail, True, loss),
             (top, False, number(rise)),
@@ -412,7 +410,7 @@ def check_replays(text, tag, positions, frequencies, intervals, *, raw=None):
         "replayed_pairs": pairs,
         "single_tone_ge_1_5_db": dict(zip(routes, exceeded, strict=True)),
     }
-    if tag in ("H7grid", "H7interpolated"):
+    if tag in ("H7grid", "H7interpolated", "pp2grid", "pp2interpolated"):
         result["erb_max_db"] = check_erb(
             text, tag, 3840 - 48 + 1, step, positions=positions
         )

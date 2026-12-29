@@ -217,7 +217,7 @@ struct AsioRenderer::Impl {
         }
         if (config.binauralRate && (config.sourceChannels != 2 || config.sourceChannelIndices.size() != 2 ||
                                     !IsBinauralAsioRate(config.asioSampleRate)))
-            throw std::invalid_argument("Binaural ASIO requires stereo at 44100, 48000 or 96000 Hz");
+            throw std::invalid_argument("Binaural ASIO requires stereo at a supported device rate");
         Impl* expected = nullptr;
         if (!instance.compare_exchange_strong(expected, this)) throw std::runtime_error("ASIO：当前进程已打开一个驱动。");
         try { Open(); } catch (...) { Close(); instance.store(nullptr); throw; }
@@ -303,8 +303,10 @@ struct AsioRenderer::Impl {
         // At high stereo rates, two or three short callbacks can elapse in
         // less than a millisecond. Reserve at least 8 ms of device frames,
         // rounded to whole callbacks. A reset can change both factors.
-        minimumPeriods = route.sourceChannels == 2 && rate > 48000.
-            ? static_cast<unsigned>(std::ceil(rate / (125. * bufferFrames))) : 0U;
+        minimumPeriods = route.lowLatencyJit
+            ? 1U
+            : (route.sourceChannels == 2 && rate > 48000.
+                ? static_cast<unsigned>(std::ceil(rate / (125. * bufferFrames))) : 0U);
         const std::size_t ringCapacity = batchFrames * std::max(4U, minimumPeriods);
         producerBatch.resize(ringCapacity * channels);
         producerPositions.resize(ringCapacity);
@@ -498,7 +500,10 @@ struct AsioRenderer::Impl {
         previousBeginNs=begin;
         SetEvent(wake.Get());
     }
-    unsigned SoftwarePeriods() const noexcept { return std::max(clockSync ? 3U : 2U, minimumPeriods); }
+    unsigned SoftwarePeriods() const noexcept {
+        if (config.lowLatencyJit) return std::max(1U, minimumPeriods);
+        return std::max(clockSync ? 3U : 2U, minimumPeriods);
+    }
     bool UsesSinc() const {
         return clockSync || std::abs(rate - 48000.0) > 0.1 || std::floor(SourceFrame()) != SourceFrame();
     }
@@ -795,7 +800,11 @@ std::uint64_t AsioRenderer::MinimumFramesAvailable(const InterleavedPcmQueue& qu
 std::uint32_t AsioRenderer::MaximumBufferFrames() const {
     const double maxStep = impl_->MaximumResampleStep(impl_->rate);
     const std::uint32_t lookahead = impl_->UsesSinc() ? HighQualitySinc::Radius(maxStep) + 2 : 0;
-    return static_cast<std::uint32_t>(std::ceil(impl_->bufferFrames * impl_->SoftwarePeriods() * maxStep)) + lookahead;
+    const auto reserve = impl_->config.lowLatencyJit
+        ? 0U
+        : static_cast<std::uint32_t>(
+            std::ceil(impl_->bufferFrames * impl_->SoftwarePeriods() * maxStep));
+    return reserve + lookahead;
 }
 double AsioRenderer::PeriodMilliseconds() const {return impl_->bufferFrames*1000.0/impl_->rate;}
 std::uint64_t AsioRenderer::RequiredWriteFrame() const {

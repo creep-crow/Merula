@@ -34,6 +34,7 @@ pub struct NativeBinauralTlvEntry {
 pub const TAG_BASE_CONFIG_V4: u32 = 0x8000_0001;
 pub const TAG_BINASPECT_ENABLED: u32 = 0x0000_0002;
 pub const TAG_HPTF_COMPENSATION_POLICY: u32 = 0x8000_0003;
+pub const TAG_LOW_LATENCY_MODE: u32 = 0x8000_0004;
 const TLV_REQUIRED: u32 = 0x8000_0000;
 const TLV_MAX_ENTRIES: u32 = 64;
 const TLV_MAX_PAYLOAD: u32 = 65_536;
@@ -241,6 +242,7 @@ pub(super) struct BinauralLiveControl {
     profiles: ProfileExchange,
     pub(super) binaspect_enabled: AtomicBool,
     pub(super) hptf_compensation_policy: AtomicU32,
+    pub(super) low_latency_mode: AtomicU32,
     pub(super) binaspect: Arc<super::binaspect::Control>,
     #[cfg(test)]
     pose_trace: OnceLock<phase2_profiles::PoseTrace>,
@@ -412,6 +414,72 @@ fn block_size(tracking: Option<u64>) -> usize {
     }
 }
 
+const JIT_SUBBLOCK_FRAMES: usize = 120;
+const JIT_SUBBLOCK_COUNT: usize = 4;
+
+/// Preallocated assembler for the four 120-frame slices carried by one
+/// transport packet. The render callback writes one slot immediately after
+/// each slice and the packet layer consumes the assembled 480-frame result.
+/// No audio-thread allocation or lock is involved.
+struct JitSubblockRing {
+    payload: Box<[[f32; JIT_SUBBLOCK_FRAMES * 2]; JIT_SUBBLOCK_COUNT]>,
+    parent_seq: [u64; JIT_SUBBLOCK_COUNT],
+    capture_timestamp_ns: [u64; JIT_SUBBLOCK_COUNT],
+    hptf_gate: [[[f32; 2]; 2]; JIT_SUBBLOCK_COUNT],
+}
+
+impl JitSubblockRing {
+    fn new() -> Self {
+        Self {
+            payload: Box::new([[0.; JIT_SUBBLOCK_FRAMES * 2]; JIT_SUBBLOCK_COUNT]),
+            parent_seq: [0; JIT_SUBBLOCK_COUNT],
+            capture_timestamp_ns: [0; JIT_SUBBLOCK_COUNT],
+            hptf_gate: [[[1.; 2]; 2]; JIT_SUBBLOCK_COUNT],
+        }
+    }
+
+    fn push(
+        &mut self,
+        parent_seq: u64,
+        subblock: usize,
+        timestamp_ns: u64,
+        gate: [f32; 2],
+        left: &[f32],
+        right: &[f32],
+    ) {
+        if subblock >= JIT_SUBBLOCK_COUNT
+            || left.len() != JIT_SUBBLOCK_FRAMES
+            || right.len() != JIT_SUBBLOCK_FRAMES
+        {
+            return;
+        }
+        let dst = &mut self.payload[subblock];
+        for i in 0..JIT_SUBBLOCK_FRAMES {
+            dst[2 * i] = left[i];
+            dst[2 * i + 1] = right[i];
+        }
+        self.parent_seq[subblock] = parent_seq;
+        self.capture_timestamp_ns[subblock] = timestamp_ns;
+        self.hptf_gate[subblock] = [gate, gate];
+    }
+
+    fn assemble(&self, parent_seq: u64, out: &mut [f32]) -> bool {
+        if out.len() != JIT_SUBBLOCK_FRAMES * JIT_SUBBLOCK_COUNT * 2
+            || self.parent_seq.iter().any(|&seq| seq != parent_seq)
+        {
+            return false;
+        }
+        for (slot, chunk) in self
+            .payload
+            .iter()
+            .zip(out.chunks_exact_mut(JIT_SUBBLOCK_FRAMES * 2))
+        {
+            chunk.copy_from_slice(slot);
+        }
+        true
+    }
+}
+
 // The linked API uses one 480-frame transport packet in both modes. Only a
 // caller that explicitly opted into tracking changes the internal hop.
 unsafe fn prepare_engine(
@@ -486,6 +554,7 @@ pub(super) struct Stage {
     objects: ObjectScratch,
     last: BinauralSettings,
     last_hptf_gate: [f32; 2],
+    jit_ring: JitSubblockRing,
 }
 impl Stage {
     unsafe fn new(native: *const NativeBinauralConfig, compact: bool) -> Result<Self, String> {
@@ -512,6 +581,7 @@ impl Stage {
             profiles: ProfileExchange::default(),
             binaspect_enabled: AtomicBool::new(false),
             hptf_compensation_policy: AtomicU32::new(0),
+            low_latency_mode: AtomicU32::new(0),
             binaspect: super::binaspect::Control::new(),
             #[cfg(test)]
             pose_trace: OnceLock::new(),
@@ -532,6 +602,7 @@ impl Stage {
             planar: vec![0.; 960],
             last,
             last_hptf_gate: [1., 1.],
+            jit_ring: JitSubblockRing::new(),
         })
     }
     pub(super) fn process<'a>(
@@ -546,7 +617,15 @@ impl Stage {
         if out.len() != 960 {
             return err("Expected 480 stereo frames");
         }
-        let frames = block_size(self.live.tracking);
+        let low_latency_mode = self.live.low_latency_mode.load(Ordering::Acquire);
+        if low_latency_mode == 2 && self.live.tracking.is_none() {
+            return err("low_latency_jit requires active head tracking and paced output");
+        }
+        let frames = if low_latency_mode == 1 {
+            480
+        } else {
+            block_size(self.live.tracking)
+        };
         let last = &mut self.last;
         let planar = &mut self.planar[..];
         let engine = &mut self.engine;
@@ -554,6 +633,7 @@ impl Stage {
         let live = &self.live;
         let lanes = &mut self.lanes;
         let scratch = &mut self.objects;
+        let jit_ring = &mut self.jit_ring;
         let policy = live.hptf_compensation_policy.load(Ordering::Acquire);
         let mut gate_start = transition.last_hptf_gate();
         let mut gate_end = gate_start;
@@ -632,6 +712,16 @@ impl Stage {
                         policy,
                     )
                     .map_err(|e| format!("Binaural render: {e:?}"))?;
+                if frames == JIT_SUBBLOCK_FRAMES && low_latency_mode != 1 {
+                    jit_ring.push(
+                        seq,
+                        start / JIT_SUBBLOCK_FRAMES,
+                        qpc_ns(),
+                        transition.last_hptf_gate(),
+                        &left[start..end],
+                        &right[start..end],
+                    );
+                }
                 let gate = transition.last_hptf_gate();
                 if start == 0 {
                     gate_start = gate;
@@ -647,6 +737,17 @@ impl Stage {
             .decode_sources(seq, sources, Some(tap), unified, upmix, render)?;
         for (i, row) in out.chunks_exact_mut(2).enumerate() {
             row.copy_from_slice(&[pcm[i], pcm[480 + i]]);
+        }
+        if frames == JIT_SUBBLOCK_FRAMES && low_latency_mode != 1 {
+            // Complete the four slices before publishing one transport packet
+            // to recording and Binaspect.
+            let _ = jit_ring.assemble(seq, out);
+            drop(pcm);
+            let (left, right) = self.planar.split_at_mut(480);
+            for (i, row) in out.chunks_exact(2).enumerate() {
+                left[i] = row[0];
+                right[i] = row[1];
+            }
         }
         self.live.binaspect.push(
             out,
@@ -672,7 +773,7 @@ impl Stage {
             ic.to_bits().into(),
             self.last[0],
         ]);
-        Ok(Some(pcm))
+        Ok(Some(&self.planar[..]))
     }
     pub(super) fn last_hptf_gate(&self) -> [f32; 2] {
         self.last_hptf_gate
@@ -722,7 +823,7 @@ impl Stage {
 /// Bits 7, 8 and 9 advertise TLV extensions, HpTF snapshots and Binaspect.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsp_pipeline_binaural_capabilities() -> u32 {
-    0x3ff
+    0x7ff
 }
 
 #[unsafe(no_mangle)]
@@ -882,6 +983,7 @@ struct PreparedBinauralExt {
     request: Option<PreparedHeadphones>,
     binaspect_enabled: Option<bool>,
     hptf_compensation_policy: Option<u32>,
+    low_latency_mode: Option<u32>,
 }
 
 unsafe fn prepare_binaural_ext(
@@ -904,6 +1006,7 @@ unsafe fn prepare_binaural_ext(
     let mut base: Option<*const NativeBinauralConfig> = None;
     let mut binaspect_enabled = None;
     let mut hptf_compensation_policy = None;
+    let mut low_latency_mode = None;
     let mut seen = [0u32; TLV_MAX_ENTRIES as usize];
     let items = if entry_count == 0 {
         &[][..]
@@ -951,6 +1054,16 @@ unsafe fn prepare_binaural_ext(
                 }
                 hptf_compensation_policy = Some(value);
             }
+            TAG_LOW_LATENCY_MODE => {
+                if item.len != 4 {
+                    return ERR_INVALID_TLV;
+                }
+                let value = unsafe { item.payload.cast::<u32>().read_unaligned() };
+                if value > 2 || (value == 2 && live.tracking.is_none()) {
+                    return ERR_INVALID_TLV;
+                }
+                low_latency_mode = Some(value);
+            }
             _ if item.tag & TLV_REQUIRED != 0 => return ERR_UNKNOWN_REQUIRED_TLV,
             _ => {}
         }
@@ -966,6 +1079,7 @@ unsafe fn prepare_binaural_ext(
         request,
         binaspect_enabled,
         hptf_compensation_policy,
+        low_latency_mode,
     });
     unsafe { *out_prepared = Box::into_raw(prepared).cast() };
     0
@@ -1017,6 +1131,12 @@ pub unsafe extern "C" fn nsp_pipeline_commit_binaural_ext_v1(prepared: *mut c_vo
                 .live
                 .hptf_compensation_policy
                 .store(policy, Ordering::Release);
+        }
+        if let Some(mode) = prepared.low_latency_mode {
+            prepared
+                .live
+                .low_latency_mode
+                .store(mode, Ordering::Release);
         }
         0
     }))
@@ -1437,7 +1557,7 @@ mod tests {
     #[test]
     fn capabilities_and_native_layout_match_the_windows_abi() {
         let bits = nsp_pipeline_binaural_capabilities();
-        assert_eq!(bits, 0x3ff);
+        assert_eq!(bits, 0x7ff);
         assert_eq!(bits & 1, 1, "extended static bed and PCM input");
         assert_eq!(bits & 2, 2, "coordinated v4 output reload");
         assert_eq!(bits & 4, 4, "P1 renderer and v2 headphone configuration");

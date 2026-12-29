@@ -23,6 +23,7 @@ const BATCH: usize = 4;
 /// Private order used by the isolated early-reflection bus.  This does not
 /// change the public `HybridSpatialConfig::hoa_order` contract.
 pub(crate) const EARLY_SH_ORDER: u8 = 2;
+pub(crate) const EARLY_SH_FALLBACK_ORDER: u8 = 3;
 const EARLY_SH_PLANES: usize = 9;
 /// The room-domain bound is 12 m.  A 4,096-frame power-of-two ring covers the
 /// longest first-order image flight, the 1 ms reference delay and interpolation
@@ -1387,7 +1388,8 @@ impl EarlyShBus {
             frame.copy_from_slice(&self.ring[index]);
             self.ring[index] = [0.; EARLY_SH_PLANES];
         }
-        self.rotation.process(&mut self.planes, self.frames, &self.pose);
+        self.rotation
+            .process(&mut self.planes, self.frames, &self.pose);
         for (i, frame) in self.planes.chunks_exact(EARLY_SH_PLANES).enumerate() {
             // `[W, Y, Z, X]` is the world basis used by the room send.  Keep
             // front protection in world space by applying it before this
@@ -1395,7 +1397,10 @@ impl EarlyShBus {
             let w = frame[0];
             let front = frame[1];
             let side = frame[3];
-            out[i] = [w + 0.707_106_77 * (front + side), w + 0.707_106_77 * (front - side)];
+            out[i] = [
+                w + 0.707_106_77 * (front + side),
+                w + 0.707_106_77 * (front - side),
+            ];
         }
         self.planes.fill(0.);
         self.cursor = (self.cursor + self.frames) & EARLY_SH_RING_MASK;
@@ -1403,15 +1408,12 @@ impl EarlyShBus {
     }
 
     pub(crate) fn tail_frames(&self) -> usize {
-        if self.active {
-            EARLY_SH_RING_FRAMES
-        } else {
-            0
-        }
+        if self.active { EARLY_SH_RING_FRAMES } else { 0 }
     }
 }
 
 const _: () = assert!(EARLY_SH_RING_FRAMES.is_power_of_two());
+const _: () = assert!(EARLY_SH_ORDER == 2 && EARLY_SH_FALLBACK_ORDER == 3);
 
 #[cfg(test)]
 mod tests {
@@ -2168,7 +2170,12 @@ mod tests {
     fn early_sh_bus_keeps_reference_delay_and_clears_consumed_slots() {
         let mut bus = EarlyShBus::new(120);
         bus.begin(&HeadPose::default());
-        bus.push_foa(crate::direct_path::REFERENCE_DELAY, [1., 0., 0., 0.], &[1.], 1.);
+        bus.push_foa(
+            crate::direct_path::REFERENCE_DELAY,
+            [1., 0., 0., 0.],
+            &[1.],
+            1.,
+        );
         let mut out = [[0.; 2]; 120];
         bus.finish(&mut out);
         assert!(out[crate::direct_path::REFERENCE_DELAY][0] > 0.9);

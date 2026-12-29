@@ -24,6 +24,9 @@ pub const Backend = struct {
         buffer_frames: i32 = 0,
         sample_rate: f64 = 48000,
         binaural: bool = false,
+        // Explicit opt-in for 120/128-frame packet pacing. The legacy
+        // reserve and 256/480-frame path remain the default.
+        low_latency_jit: bool = false,
         clock_sync: bool = true,
         reopen_on_reset: bool = true,
         stream: ?*Stream = null,
@@ -103,13 +106,16 @@ pub const Backend = struct {
         if (config.reopen_on_reset) flags |= c.NSP_ASIO_REOPEN_ON_RESET;
         if (config.binaural) {
             if (config.source_channels != 2 or config.output_channels != 2) return error.BinauralRequiresStereo;
-            if (config.sample_rate != 44100 and config.sample_rate != 48000 and config.sample_rate != 96000)
+            if (config.sample_rate != 44100 and config.sample_rate != 48000 and
+                config.sample_rate != 88200 and config.sample_rate != 96000 and
+                config.sample_rate != 176400 and config.sample_rate != 192000)
                 return error.InvalidBinauralSampleRate;
             // ABI v1 DLLs without the additive counter export cannot enforce
             // the binaural clock policy across a driver reset.
             if (!supports_binaural) return error.AsioBinauralAbiRequired;
             flags |= c.NSP_ASIO_BINAURAL_RATE;
         }
+        if (config.low_latency_jit) flags |= c.NSP_ASIO_LOW_LATENCY_JIT;
         return flags;
     }
     pub fn open(self: *Backend, config: Config) !void {
@@ -233,8 +239,9 @@ pub const Backend = struct {
         // Waiting and held callbacks cannot free queue space. A driver reset
         // may change the minimum, so reject an unreachable target explicitly.
         if (!self.device_eof and stats.minimum_prime_frames > source_high_water) return error.AsioPrebufferTooLarge;
+        const reserve = if (self.limits.low_latency_jit) @as(u32, 0) else Stream.frames;
         const prebuffer = if (self.limits.prebuffer_frames == 0)
-            @min(stats.minimum_prime_frames +| Stream.frames, source_high_water)
+            @min(stats.minimum_prime_frames +| reserve, source_high_water)
         else
             @max(stats.minimum_prime_frames, self.limits.prebuffer_frames);
         const ready = stats.buffered_source_frames >= prebuffer or self.device_eof;
