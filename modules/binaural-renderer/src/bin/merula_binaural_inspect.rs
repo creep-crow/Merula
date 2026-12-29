@@ -36,7 +36,8 @@ fn arg_value(args: &[String], name: &str) -> Option<String> {
 }
 fn arg_values(args: &[String], name: &str) -> Vec<String> {
     args.windows(2)
-        .filter_map(|pair| (pair[0] == name).then(|| pair[1].clone()))
+        .filter(|pair| pair[0] == name)
+        .map(|pair| pair[1].clone())
         .collect()
 }
 

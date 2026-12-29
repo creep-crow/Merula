@@ -1259,8 +1259,8 @@
       "path": "modules/binaural-renderer/src/bin/merula_binaural_inspect.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "852e55406a5b04f30c33735c1663ea75bcfcec027e017c3c33d4c00a259e464c",
-      "bytes": 6278
+      "sha256": "e73adc50ddf483e50c83e1664ef25d85c700feaea6739de284140dadc009def3",
+      "bytes": 6284
     },
     {
       "path": "modules/binaural-renderer/src/brir.rs",
