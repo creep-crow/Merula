@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
+// Modified by the Merula project, 2026-12-28. See MODIFICATIONS.md.
 #pragma once
 
 #include <array>
@@ -16,6 +16,8 @@
 #include <bcrypt.h>
 #endif
 
+#include "../../common/win32_path_acl_guard.h"
+
 namespace mft_guard {
 
 inline bool is_ascii_alpha(wchar_t c) {
@@ -27,7 +29,7 @@ inline wchar_t ascii_upper(wchar_t c) {
 }
 
 inline wchar_t ascii_lower(wchar_t c) {
-  return (c >= L'A' && c <= L'Z') ? static_cast<wchar_t>(c - L'A' + L'a') : c;
+  return merula_win32_ascii_lower_w(c);
 }
 
 inline bool iequals_ascii(const std::wstring &a, const std::wstring &b) {
@@ -53,8 +55,7 @@ inline bool starts_with_iequals(const std::wstring &text,
 
 /// Returns true iff `path` begins with a Windows drive-letter root (`X:\` or `X:/`).
 inline bool is_windows_drive_absolute(const std::wstring &path) {
-  return path.size() >= 3 && is_ascii_alpha(path[0]) && path[1] == L':' &&
-         (path[2] == L'\\' || path[2] == L'/');
+  return merula_win32_is_drive_absolute_n_w(path.data(), path.size()) != 0;
 }
 
 /// Validates that `path` is a safe local Windows drive-letter absolute path:
@@ -63,31 +64,8 @@ inline bool is_windows_drive_absolute(const std::wstring &path) {
 /// - no `.` or `..` traversal segments
 /// - no Alternate Data Streams (`:` after index 1)
 inline bool validate_safe_drive_path(const std::wstring &path) {
-  if (path.size() < 3 || path.size() > 1024)
-    return false;
-  if (path.find(L'\0') != std::wstring::npos)
-    return false;
-  if (!is_windows_drive_absolute(path))
-    return false;
-  if (path.find(L':', 2) != std::wstring::npos)
-    return false;
-
-  size_t i = 2;
-  while (i < path.size()) {
-    while (i < path.size() && (path[i] == L'\\' || path[i] == L'/'))
-      ++i;
-    if (i >= path.size())
-      break;
-    size_t start = i;
-    while (i < path.size() && path[i] != L'\\' && path[i] != L'/')
-      ++i;
-    size_t len = i - start;
-    if ((len == 1 && path[start] == L'.') ||
-        (len == 2 && path[start] == L'.' && path[start + 1] == L'.')) {
-      return false;
-    }
-  }
-  return true;
+  return merula_win32_is_safe_drive_path_n_w(path.data(), path.size(),
+                                             MERULA_PATH_FLAG_NONE) != 0;
 }
 
 /// Normalizes a safe Windows drive-letter absolute path to `X:\a\b\c` form.
@@ -137,18 +115,13 @@ inline bool is_within_root_lexical(const std::wstring &canonical_root,
 /// Strips `\\?\` prefix returned by `GetFinalPathNameByHandleW` and rejects `\\?\UNC\`.
 inline bool strip_extended_prefix(const std::wstring &final_path,
                                   std::wstring &out) {
-  if (starts_with_iequals(final_path, L"\\\\?\\UNC\\"))
+  const wchar_t *src = nullptr;
+  size_t len = 0;
+  if (!merula_win32_strip_extended_prefix_n_w(final_path.data(),
+                                              final_path.size(), &src, &len)) {
     return false;
-  if (starts_with_iequals(final_path, L"\\\\?\\")) {
-    std::wstring stripped = final_path.substr(4);
-    if (!is_windows_drive_absolute(stripped))
-      return false;
-    out = std::move(stripped);
-    return true;
   }
-  if (!is_windows_drive_absolute(final_path))
-    return false;
-  out = final_path;
+  out = std::wstring(src, len);
   return true;
 }
 
@@ -205,65 +178,15 @@ struct ScopedHandle {
 };
 
 inline bool is_process_elevated() {
-  HANDLE raw_token = nullptr;
-  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw_token) ||
-      !raw_token) {
-    return true; // Fail closed when elevation state cannot be determined.
-  }
-  ScopedHandle token(raw_token);
-  TOKEN_ELEVATION elevation{};
-  DWORD size = 0;
-  if (!GetTokenInformation(token.value, TokenElevation, &elevation,
-                           sizeof(elevation), &size)) {
-    return true;
-  }
-  return elevation.TokenIsElevated != 0;
+  return merula_win32_process_is_elevated() != 0;
 }
 
 inline bool is_trusted_admin_or_system_sid(PSID sid) {
-  if (!sid || !IsValidSid(sid))
-    return false;
-
-  BYTE admin_sid[SECURITY_MAX_SID_SIZE]{};
-  DWORD admin_size = sizeof(admin_sid);
-  if (CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, admin_sid,
-                         &admin_size) &&
-      EqualSid(sid, admin_sid)) {
-    return true;
-  }
-
-  BYTE system_sid[SECURITY_MAX_SID_SIZE]{};
-  DWORD system_size = sizeof(system_sid);
-  if (CreateWellKnownSid(WinLocalSystemSid, nullptr, system_sid,
-                         &system_size) &&
-      EqualSid(sid, system_sid)) {
-    return true;
-  }
-
-  // NT SERVICE\TrustedInstaller
-  // (S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464)
-  SID_IDENTIFIER_AUTHORITY nt_authority = SECURITY_NT_AUTHORITY;
-  PSID ti_sid = nullptr;
-  if (AllocateAndInitializeSid(&nt_authority, 6, 80, 956008885u, 3418522649u,
-                               1831038044u, 1853292631u, 2271478464u, 0, 0,
-                               &ti_sid) &&
-      ti_sid) {
-    const bool match = EqualSid(sid, ti_sid) != FALSE;
-    FreeSid(ti_sid);
-    if (match)
-      return true;
-  }
-  return false;
+  return merula_win32_is_trusted_admin_or_system_sid(sid) != 0;
 }
 
 inline bool is_creator_owner_sid(PSID sid) {
-  if (!sid || !IsValidSid(sid))
-    return false;
-  BYTE creator_sid[SECURITY_MAX_SID_SIZE]{};
-  DWORD creator_size = sizeof(creator_sid);
-  return CreateWellKnownSid(WinCreatorOwnerSid, nullptr, creator_sid,
-                            &creator_size) &&
-         EqualSid(sid, creator_sid);
+  return merula_win32_is_creator_owner_sid(sid) != 0;
 }
 
 inline bool is_not_reparse_point(const std::wstring &path) {
@@ -400,26 +323,25 @@ struct AclVerificationPolicy {
   bool require_staging_rx = false;
 };
 
-inline bool verify_handle_acl_with_policy(HANDLE handle, bool is_dir,
-                                          const AclVerificationPolicy &policy) {
-  HandleSecurityInfo sec_info;
-  if (!inspect_handle_security(handle, is_dir, sec_info))
+inline bool verify_security_descriptor_acl_with_policy(
+    PSECURITY_DESCRIPTOR sd, PSID owner_sid, PACL dacl, bool is_dir,
+    const AclVerificationPolicy &policy) {
+  if (!sd)
     return false;
 
   if (policy.require_trusted_owner &&
-      (!sec_info.owner_sid ||
-       !is_trusted_admin_or_system_sid(sec_info.owner_sid))) {
+      (!owner_sid || !is_trusted_admin_or_system_sid(owner_sid))) {
     return false;
   }
 
   // A NULL DACL grants Everyone full access.
-  if (!sec_info.dacl)
+  if (!dacl)
     return false;
 
   if (policy.require_dacl_protected_on_dir) {
     SECURITY_DESCRIPTOR_CONTROL control = 0;
     DWORD rev = 0;
-    if (!GetSecurityDescriptorControl(sec_info.sd, &control, &rev))
+    if (!GetSecurityDescriptorControl(sd, &control, &rev))
       return false;
     if (is_dir && (control & SE_DACL_PROTECTED) == 0)
       return false;
@@ -440,15 +362,11 @@ inline bool verify_handle_acl_with_policy(HANDLE handle, bool is_dir,
   }
 
   ACL_SIZE_INFORMATION acl_info{};
-  if (!GetAclInformation(sec_info.dacl, &acl_info, sizeof(acl_info),
+  if (!GetAclInformation(dacl, &acl_info, sizeof(acl_info),
                          AclSizeInformation)) {
     return false;
   }
 
-  constexpr DWORD kWriteMask = FILE_WRITE_DATA | FILE_APPEND_DATA |
-                               FILE_WRITE_EA | FILE_DELETE_CHILD |
-                               FILE_WRITE_ATTRIBUTES | DELETE | WRITE_DAC |
-                               WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
   constexpr DWORD kReadExecBits = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
 
   bool has_users_rx = false;
@@ -456,66 +374,72 @@ inline bool verify_handle_acl_with_policy(HANDLE handle, bool is_dir,
 
   for (DWORD i = 0; i < acl_info.AceCount; ++i) {
     LPVOID ace_ptr = nullptr;
-    if (!GetAce(sec_info.dacl, i, &ace_ptr) || !ace_ptr)
+    if (!GetAce(dacl, i, &ace_ptr) || !ace_ptr)
       return false;
-    const auto *header = static_cast<const ACE_HEADER *>(ace_ptr);
-    if (header->AceType == ACCESS_DENIED_ACE_TYPE) {
-      if (policy.require_staging_rx) {
-        const auto *denied = static_cast<const ACCESS_DENIED_ACE *>(ace_ptr);
-        if ((header->AceFlags & INHERIT_ONLY_ACE) == 0 &&
-            (denied->Mask &
-             (kReadExecBits | GENERIC_READ | GENERIC_EXECUTE | GENERIC_ALL)) !=
-                0) {
-          PSID sid_ptr = const_cast<PSID>(
-              reinterpret_cast<const void *>(&denied->SidStart));
-          if (EqualSid(sid_ptr, users_sid) ||
-              EqualSid(sid_ptr, app_pkg_sid.value) ||
-              EqualSid(sid_ptr, world_sid)) {
-            return false;
-          }
-        }
+
+    merula_win32_parsed_ace_t parsed{};
+    const merula_win32_ace_kind_t kind =
+        merula_win32_parse_dacl_ace(ace_ptr, &parsed);
+    if (kind == MERULA_WIN32_ACE_INVALID)
+      return false;
+
+    if (kind == MERULA_WIN32_ACE_NON_GRANTING) {
+      if (parsed.ace_type == ACCESS_DENIED_ACE_TYPE &&
+          policy.require_staging_rx &&
+          (parsed.ace_flags & INHERIT_ONLY_ACE) == 0 &&
+          (parsed.mask &
+           (kReadExecBits | GENERIC_READ | GENERIC_EXECUTE | GENERIC_ALL)) !=
+              0 &&
+          parsed.sid && IsValidSid(parsed.sid) &&
+          (EqualSid(parsed.sid, users_sid) ||
+           EqualSid(parsed.sid, app_pkg_sid.value) ||
+           EqualSid(parsed.sid, world_sid))) {
+        return false;
       }
       continue;
     }
-    if (header->AceType != ACCESS_ALLOWED_ACE_TYPE)
-      continue;
-    const auto *allowed = static_cast<const ACCESS_ALLOWED_ACE *>(ace_ptr);
-    PSID sid_ptr =
-        const_cast<PSID>(reinterpret_cast<const void *>(&allowed->SidStart));
 
-    if ((allowed->Mask & kWriteMask) != 0) {
+    if ((parsed.mask & MERULA_WIN32_DACL_WRITE_MASK) != 0) {
       if (policy.reject_non_admin_write &&
-          !is_trusted_admin_or_system_sid(sid_ptr)) {
-        const bool exempt_creator_owner =
-            policy.exempt_dir_creator_owner_inherit_only && is_dir &&
-            (header->AceFlags & INHERIT_ONLY_ACE) != 0 &&
-            is_creator_owner_sid(sid_ptr);
-        if (!exempt_creator_owner)
-          return false;
+          merula_win32_allow_ace_has_untrusted_write(
+              &parsed, is_dir ? 1 : 0,
+              policy.exempt_dir_creator_owner_inherit_only ? 1 : 0)) {
+        return false;
       }
-      if (policy.require_staging_rx &&
-          (EqualSid(sid_ptr, users_sid) ||
-           EqualSid(sid_ptr, app_pkg_sid.value))) {
+      if (policy.require_staging_rx && parsed.sid && IsValidSid(parsed.sid) &&
+          (EqualSid(parsed.sid, users_sid) ||
+           EqualSid(parsed.sid, app_pkg_sid.value))) {
         return false;
       }
     }
 
     if (policy.require_staging_rx &&
-        (header->AceFlags & INHERIT_ONLY_ACE) == 0) {
+        parsed.ace_type == ACCESS_ALLOWED_ACE_TYPE &&
+        (parsed.ace_flags & INHERIT_ONLY_ACE) == 0 && parsed.sid &&
+        IsValidSid(parsed.sid)) {
       const bool grants_rx =
-          (allowed->Mask & kReadExecBits) == kReadExecBits ||
-          (allowed->Mask & (GENERIC_READ | GENERIC_EXECUTE)) ==
+          (parsed.mask & kReadExecBits) == kReadExecBits ||
+          (parsed.mask & (GENERIC_READ | GENERIC_EXECUTE)) ==
               (GENERIC_READ | GENERIC_EXECUTE);
       if (grants_rx) {
-        if (EqualSid(sid_ptr, users_sid))
+        if (EqualSid(parsed.sid, users_sid))
           has_users_rx = true;
-        if (EqualSid(sid_ptr, app_pkg_sid.value))
+        if (EqualSid(parsed.sid, app_pkg_sid.value))
           has_app_pkg_rx = true;
       }
     }
   }
 
   return !policy.require_staging_rx || (has_users_rx && has_app_pkg_rx);
+}
+
+inline bool verify_handle_acl_with_policy(HANDLE handle, bool is_dir,
+                                          const AclVerificationPolicy &policy) {
+  HandleSecurityInfo sec_info;
+  if (!inspect_handle_security(handle, is_dir, sec_info))
+    return false;
+  return verify_security_descriptor_acl_with_policy(
+      sec_info.sd, sec_info.owner_sid, sec_info.dacl, is_dir, policy);
 }
 
 } // namespace detail

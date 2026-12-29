@@ -1785,6 +1785,13 @@
       "bytes": 731
     },
     {
+      "path": "modules/common/win32_path_acl_guard.h",
+      "sha256": "8514ecaba69e0d6b540735a536c9b0f3ec7e86555d62cf52ebde502647c7b655",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "bytes": 10496
+    },
+    {
       "path": "modules/croksor/Build.ps1",
       "sourcePath": "modules/croksor/Build.ps1",
       "sourceSha256": "50f645608edf3624f381c08d98eb4acead31fa870e330e1ca2ce769e84a90d7e",
@@ -2746,9 +2753,9 @@
     {
       "path": "modules/fsa-integration/native/nsp_path_guard.h",
       "origin": "public-maintained",
-      "sha256": "69cb48d4b7aa7b525ea154bb10da9e7366671096074e9af164c876f345b57411",
+      "sha256": "9c47a4ec6a4a82e1d0fd11ccca725e8f4f7ab7751ae8856f1419245e79009964",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 12458
+      "bytes": 6954
     },
     {
       "path": "modules/fsa-integration/native/nsp_playback.h",
@@ -5504,8 +5511,8 @@
       "path": "modules/media-foundation/src/mft_path_guard.h",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "eeeb6910d7dabc43535fdc75476e4b37fb1543eb5b1534ef0fbbf191cee65d92",
-      "bytes": 43495
+      "sha256": "8dfd6fc99ac684598c3bcd88ced1323f678c3b658674f4b5de7ee1223b4a88f9",
+      "bytes": 40858
     },
     {
       "path": "modules/media-foundation/src/mixer_test.cpp",
@@ -5598,8 +5605,8 @@
     },
     {
       "path": "modules/media-foundation/src/staging_security_test.cpp",
-      "bytes": 40198,
-      "sha256": "145408d6e2b550760da8d24997e1966686b640714eda7da8cdc1b4f9547e662b"
+      "bytes": 51112,
+      "sha256": "c50cf4a3fb30789a49d5262854233327b3c1f08dea544d57fa0a06e2cd595989"
     },
     {
       "path": "modules/media-foundation/src/test_host.cpp",

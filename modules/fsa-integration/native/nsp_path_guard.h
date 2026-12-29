@@ -1,22 +1,18 @@
-// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
+// Modified by the Merula project, 2026-12-28. See MODIFICATIONS.md.
 /* Canonical path and Windows Administrator ACL verification for external helpers. */
 #ifndef NSP_PATH_GUARD_H
 #define NSP_PATH_GUARD_H
 #include <stddef.h>
 #include <wchar.h>
+#include "../../common/win32_path_acl_guard.h"
 
 static inline wchar_t nsp_ascii_lower_w(wchar_t ch) {
-    return (ch >= L'A' && ch <= L'Z') ? (wchar_t)(ch + (L'a' - L'A')) : ch;
+    return merula_win32_ascii_lower_w(ch);
 }
 
 static inline int nsp_starts_with_ci_w(const wchar_t *str, const wchar_t *prefix) {
     if (!str || !prefix) return 0;
-    while (*prefix) {
-        if (nsp_ascii_lower_w(*str) != nsp_ascii_lower_w(*prefix)) return 0;
-        str++;
-        prefix++;
-    }
-    return 1;
+    return merula_win32_starts_with_ci_n_w(str, wcslen(str), prefix, wcslen(prefix));
 }
 
 /* Validates that `path` is a safe local Windows drive-letter absolute path:
@@ -26,41 +22,20 @@ static inline int nsp_starts_with_ci_w(const wchar_t *str, const wchar_t *prefix
  * - no `.` or `..` traversal segments */
 static inline int nsp_is_safe_drive_path_w(const wchar_t *path) {
     if (!path) return 0;
-    size_t len = wcslen(path);
-    if (len < 3 || len > 1024) return 0;
-    wchar_t drive = path[0];
-    if (!((drive >= L'A' && drive <= L'Z') || (drive >= L'a' && drive <= L'z'))) return 0;
-    if (path[1] != L':' || (path[2] != L'\\' && path[2] != L'/')) return 0;
-    for (size_t i = 0; i < len; i++) {
-        if (path[i] == L'"') return 0;
-        if (i >= 2 && path[i] == L':') return 0;
-    }
-    const wchar_t *p = path + 2;
-    while (*p) {
-        while (*p == L'\\' || *p == L'/') p++;
-        if (!*p) break;
-        const wchar_t *start = p;
-        while (*p && *p != L'\\' && *p != L'/') p++;
-        size_t seg_len = (size_t)(p - start);
-        if ((seg_len == 1 && start[0] == L'.') ||
-            (seg_len == 2 && start[0] == L'.' && start[1] == L'.')) {
-            return 0;
-        }
-    }
-    return 1;
+    return merula_win32_is_safe_drive_path_n_w(path, wcslen(path), MERULA_PATH_FLAG_REJECT_QUOTES);
 }
 
 /* Strips `\\?\` from a `GetFinalPathNameByHandleW` result, rejects `\\?\UNC\`,
  * validates safe drive-letter absolute form, and copies into `out`. */
 static inline int nsp_strip_extended_prefix_w(const wchar_t *final_path, wchar_t *out, size_t out_cap) {
     if (!final_path || !out || out_cap < 4) return 0;
-    if (nsp_starts_with_ci_w(final_path, L"\\\\?\\UNC\\")) return 0;
-    const wchar_t *src = final_path;
-    if (wcsncmp(src, L"\\\\?\\", 4) == 0) src += 4;
-    if (!nsp_is_safe_drive_path_w(src)) return 0;
-    size_t len = wcslen(src);
+    const wchar_t *src = NULL;
+    size_t len = 0;
+    if (!merula_win32_strip_extended_prefix_n_w(final_path, wcslen(final_path), &src, &len)) return 0;
+    if (!merula_win32_is_safe_drive_path_n_w(src, len, MERULA_PATH_FLAG_REJECT_QUOTES)) return 0;
     if (len + 1 > out_cap) return 0;
-    wmemcpy(out, src, len + 1);
+    wmemcpy(out, src, len);
+    out[len] = L'\0';
     return 1;
 }
 
@@ -69,54 +44,15 @@ static inline int nsp_strip_extended_prefix_w(const wchar_t *final_path, wchar_t
 #include <aclapi.h>
 
 static inline int nsp_process_is_elevated(void) {
-    HANDLE token = NULL;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) || !token)
-        return 1; /* Fail closed when elevation state cannot be determined. */
-    TOKEN_ELEVATION elevation = {0};
-    DWORD size = 0;
-    BOOL ok = GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size);
-    CloseHandle(token);
-    if (!ok) return 1;
-    return elevation.TokenIsElevated != 0;
+    return merula_win32_process_is_elevated();
 }
 
 static inline int nsp_is_trusted_admin_or_system_sid(PSID sid) {
-    if (!sid || !IsValidSid(sid)) return 0;
-    BYTE admin_sid[SECURITY_MAX_SID_SIZE];
-    DWORD admin_size = sizeof(admin_sid);
-    if (CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, admin_sid, &admin_size) &&
-        EqualSid(sid, admin_sid)) {
-        return 1;
-    }
-    BYTE system_sid[SECURITY_MAX_SID_SIZE];
-    DWORD system_size = sizeof(system_sid);
-    if (CreateWellKnownSid(WinLocalSystemSid, NULL, system_sid, &system_size) &&
-        EqualSid(sid, system_sid)) {
-        return 1;
-    }
-    /* NT SERVICE\TrustedInstaller (S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464) */
-    SID_IDENTIFIER_AUTHORITY nt_authority = SECURITY_NT_AUTHORITY;
-    PSID ti_sid = NULL;
-    if (AllocateAndInitializeSid(
-            &nt_authority, 6, 80,
-            956008885u, 3418522649u, 1831038044u, 1853292631u, 2271478464u,
-            0, 0, &ti_sid) && ti_sid) {
-        int match = EqualSid(sid, ti_sid) != 0;
-        FreeSid(ti_sid);
-        if (match) return 1;
-    }
-    return 0;
+    return merula_win32_is_trusted_admin_or_system_sid(sid);
 }
 
 static inline int nsp_is_creator_owner_sid(PSID sid) {
-    if (!sid || !IsValidSid(sid)) return 0;
-    BYTE creator_sid[SECURITY_MAX_SID_SIZE];
-    DWORD creator_size = sizeof(creator_sid);
-    if (CreateWellKnownSid(WinCreatorOwnerSid, NULL, creator_sid, &creator_size) &&
-        EqualSid(sid, creator_sid)) {
-        return 1;
-    }
-    return 0;
+    return merula_win32_is_creator_owner_sid(sid);
 }
 
 static inline HANDLE nsp_open_non_reparse_w(const wchar_t *path, int is_dir) {
@@ -178,18 +114,6 @@ static inline int nsp_verify_handle_acl(HANDLE handle, int is_dir) {
         ACL_SIZE_INFORMATION acl_info = {0};
         if (!GetAclInformation(dacl, &acl_info, sizeof(acl_info), AclSizeInformation)) break;
 
-        const DWORD write_mask =
-            FILE_WRITE_DATA |
-            FILE_APPEND_DATA |
-            FILE_WRITE_EA |
-            FILE_DELETE_CHILD |
-            FILE_WRITE_ATTRIBUTES |
-            DELETE |
-            WRITE_DAC |
-            WRITE_OWNER |
-            GENERIC_WRITE |
-            GENERIC_ALL;
-
         int ace_ok = 1;
         for (DWORD i = 0; i < acl_info.AceCount; i++) {
             LPVOID ace_ptr = NULL;
@@ -197,67 +121,17 @@ static inline int nsp_verify_handle_acl(HANDLE handle, int is_dir) {
                 ace_ok = 0;
                 break;
             }
-            const ACE_HEADER *hdr = (const ACE_HEADER *)ace_ptr;
-            DWORD mask = 0;
-            PSID sid_ptr = NULL;
-            if (hdr->AceType == ACCESS_ALLOWED_ACE_TYPE ||
-                hdr->AceType == ACCESS_ALLOWED_CALLBACK_ACE_TYPE) {
-                if (hdr->AceSize < sizeof(ACCESS_ALLOWED_ACE)) {
-                    ace_ok = 0;
-                    break;
-                }
-                const ACCESS_ALLOWED_ACE *allowed = (const ACCESS_ALLOWED_ACE *)ace_ptr;
-                mask = allowed->Mask;
-                sid_ptr = (PSID)(void *)&allowed->SidStart;
-            } else if (hdr->AceType == ACCESS_ALLOWED_OBJECT_ACE_TYPE ||
-                       hdr->AceType == ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE) {
-                typedef struct {
-                    ACE_HEADER Header;
-                    DWORD Mask;
-                    DWORD Flags;
-                } nsp_object_ace_prefix_t;
-                if (hdr->AceSize < sizeof(nsp_object_ace_prefix_t)) {
-                    ace_ok = 0;
-                    break;
-                }
-                const nsp_object_ace_prefix_t *obj = (const nsp_object_ace_prefix_t *)ace_ptr;
-                mask = obj->Mask;
-                size_t sid_offset = sizeof(nsp_object_ace_prefix_t);
-                if ((obj->Flags & ACE_OBJECT_TYPE_PRESENT) != 0) sid_offset += 16;
-                if ((obj->Flags & ACE_INHERITED_OBJECT_TYPE_PRESENT) != 0) sid_offset += 16;
-                if (hdr->AceSize < sid_offset + 8) {
-                    ace_ok = 0;
-                    break;
-                }
-                sid_ptr = (PSID)(void *)((const BYTE *)ace_ptr + sid_offset);
-            } else if (hdr->AceType == ACCESS_DENIED_ACE_TYPE ||
-                       hdr->AceType == ACCESS_DENIED_OBJECT_ACE_TYPE ||
-                       hdr->AceType == ACCESS_DENIED_CALLBACK_ACE_TYPE ||
-                       hdr->AceType == ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE ||
-                       hdr->AceType == SYSTEM_AUDIT_ACE_TYPE ||
-                       hdr->AceType == SYSTEM_ALARM_ACE_TYPE ||
-                       hdr->AceType == SYSTEM_AUDIT_OBJECT_ACE_TYPE ||
-                       hdr->AceType == SYSTEM_ALARM_OBJECT_ACE_TYPE ||
-                       hdr->AceType == SYSTEM_AUDIT_CALLBACK_ACE_TYPE ||
-                       hdr->AceType == SYSTEM_ALARM_CALLBACK_ACE_TYPE ||
-                       hdr->AceType == SYSTEM_AUDIT_CALLBACK_OBJECT_ACE_TYPE ||
-                       hdr->AceType == SYSTEM_ALARM_CALLBACK_OBJECT_ACE_TYPE ||
-                       hdr->AceType == SYSTEM_MANDATORY_LABEL_ACE_TYPE ||
-                       hdr->AceType == 0x12 /* SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE */ ||
-                       hdr->AceType == 0x13 /* SYSTEM_SCOPED_POLICY_ID_ACE_TYPE */ ||
-                       hdr->AceType == 0x14 /* SYSTEM_PROCESS_TRUST_LABEL_ACE_TYPE */ ||
-                       hdr->AceType == 0x15 /* SYSTEM_ACCESS_FILTER_ACE_TYPE */) {
-                continue;
-            } else {
+            merula_win32_parsed_ace_t parsed;
+            merula_win32_ace_kind_t kind = merula_win32_parse_dacl_ace(ace_ptr, &parsed);
+            if (kind == MERULA_WIN32_ACE_INVALID) {
                 ace_ok = 0;
                 break;
             }
-            if ((mask & write_mask) == 0) continue;
-            if (nsp_is_trusted_admin_or_system_sid(sid_ptr)) continue;
-            if (is_dir && (hdr->AceFlags & INHERIT_ONLY_ACE) && nsp_is_creator_owner_sid(sid_ptr))
-                continue;
-            ace_ok = 0;
-            break;
+            if (kind == MERULA_WIN32_ACE_NON_GRANTING) continue;
+            if (merula_win32_allow_ace_has_untrusted_write(&parsed, is_dir, 1)) {
+                ace_ok = 0;
+                break;
+            }
         }
         trusted = ace_ok;
     } while (0);

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
+// Modified by the Merula project, 2026-12-28. See MODIFICATIONS.md.
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -32,6 +32,10 @@ static void test_lexical_path_confinement() {
       L"C:/ProgramData/Merula/MftRuntime/v1/../../evil.dll"));
   assert(!mft_guard::validate_safe_drive_path(
       L"C:\\ProgramData\\Merula\\MftRuntime\\NspDolbyMft.dll:stream"));
+  std::wstring embedded_nul(L"C:\\ProgramData\\Merula\\MftRuntime\\a");
+  embedded_nul.push_back(L'\0');
+  embedded_nul.append(L"NspDolbyMft.dll");
+  assert(!mft_guard::validate_safe_drive_path(embedded_nul));
 
   std::wstring canonical;
   assert(mft_guard::canonicalize_lexical(
@@ -390,6 +394,187 @@ static void test_scheduler_parent_acl() {
   LocalFree(user);
 }
 
+static std::vector<BYTE> make_standard_allow_ace(BYTE ace_type, DWORD mask,
+                                                 PSID sid) {
+  const DWORD sid_len = GetLengthSid(sid);
+  const WORD ace_size = static_cast<WORD>(
+      (offsetof(ACCESS_ALLOWED_ACE, SidStart) + sid_len + 3u) & ~3u);
+  std::vector<BYTE> buf(ace_size, 0);
+  auto *ace = reinterpret_cast<ACCESS_ALLOWED_ACE *>(buf.data());
+  ace->Header.AceType = ace_type;
+  ace->Header.AceFlags = 0;
+  ace->Header.AceSize = ace_size;
+  ace->Mask = mask;
+  std::memcpy(&ace->SidStart, sid, sid_len);
+  return buf;
+}
+
+static std::vector<BYTE> make_object_allow_ace(BYTE ace_type, DWORD mask,
+                                               DWORD obj_flags, PSID sid) {
+  const DWORD sid_len = GetLengthSid(sid);
+  size_t sid_offset = sizeof(merula_win32_object_ace_prefix_t);
+  if ((obj_flags & ACE_OBJECT_TYPE_PRESENT) != 0)
+    sid_offset += 16;
+  if ((obj_flags & ACE_INHERITED_OBJECT_TYPE_PRESENT) != 0)
+    sid_offset += 16;
+  const WORD ace_size = static_cast<WORD>((sid_offset + sid_len + 3u) & ~3u);
+  std::vector<BYTE> buf(ace_size, 0);
+  auto *obj = reinterpret_cast<merula_win32_object_ace_prefix_t *>(buf.data());
+  obj->Header.AceType = ace_type;
+  obj->Header.AceFlags = 0;
+  obj->Header.AceSize = ace_size;
+  obj->Mask = mask;
+  obj->Flags = obj_flags;
+  std::memcpy(buf.data() + sid_offset, sid, sid_len);
+  return buf;
+}
+
+static void test_fail_closed_ace_parsing() {
+  BYTE admin_sid[SECURITY_MAX_SID_SIZE]{};
+  DWORD admin_size = sizeof(admin_sid);
+  BYTE system_sid[SECURITY_MAX_SID_SIZE]{};
+  DWORD system_size = sizeof(system_sid);
+  BYTE users_sid[SECURITY_MAX_SID_SIZE]{};
+  DWORD users_size = sizeof(users_sid);
+  mft_guard::detail::AllApplicationPackagesSid app_pkg_sid;
+  check_bool("ace_test_init_sids",
+             CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, admin_sid,
+                                &admin_size) &&
+                 CreateWellKnownSid(WinLocalSystemSid, nullptr, system_sid,
+                                    &system_size) &&
+                 CreateWellKnownSid(WinBuiltinUsersSid, nullptr, users_sid,
+                                    &users_size) &&
+                 app_pkg_sid.init(),
+             __LINE__);
+
+  mft_guard::detail::AclVerificationPolicy handle_policy{};
+  handle_policy.require_trusted_owner = true;
+  handle_policy.reject_non_admin_write = true;
+  handle_policy.exempt_dir_creator_owner_inherit_only = true;
+  handle_policy.require_dacl_protected_on_dir = false;
+  handle_policy.require_staging_rx = false;
+
+  mft_guard::detail::AclVerificationPolicy staging_policy{};
+  staging_policy.require_trusted_owner = true;
+  staging_policy.reject_non_admin_write = true;
+  staging_policy.exempt_dir_creator_owner_inherit_only = false;
+  staging_policy.require_dacl_protected_on_dir = true;
+  staging_policy.require_staging_rx = true;
+
+  auto eval_with_extra_ace = [&](const char *name,
+                                 const std::vector<BYTE> *extra_ace,
+                                 bool expected) {
+    std::vector<std::vector<BYTE>> aces;
+    aces.push_back(make_standard_allow_ace(ACCESS_ALLOWED_ACE_TYPE,
+                                           FILE_ALL_ACCESS, system_sid));
+    aces.push_back(make_standard_allow_ace(ACCESS_ALLOWED_ACE_TYPE,
+                                           FILE_ALL_ACCESS, admin_sid));
+    aces.push_back(make_standard_allow_ace(
+        ACCESS_ALLOWED_ACE_TYPE, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+        users_sid));
+    aces.push_back(make_standard_allow_ace(
+        ACCESS_ALLOWED_ACE_TYPE, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+        app_pkg_sid.value));
+    if (extra_ace)
+      aces.push_back(*extra_ace);
+
+    size_t total_size = sizeof(ACL);
+    for (const auto &a : aces)
+      total_size += a.size();
+    total_size = (total_size + 3u) & ~3u;
+
+    std::vector<BYTE> acl_buf(total_size, 0);
+    auto *dacl = reinterpret_cast<PACL>(acl_buf.data());
+    dacl->AclRevision = ACL_REVISION_DS;
+    dacl->AclSize = static_cast<WORD>(total_size);
+    dacl->AceCount = static_cast<WORD>(aces.size());
+    size_t offset = sizeof(ACL);
+    for (const auto &a : aces) {
+      std::memcpy(acl_buf.data() + offset, a.data(), a.size());
+      offset += a.size();
+    }
+
+    SECURITY_DESCRIPTOR sd{};
+    check_bool("ace_test_init_sd",
+               InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION) &&
+                   SetSecurityDescriptorOwner(&sd, admin_sid, FALSE) &&
+                   SetSecurityDescriptorDacl(&sd, TRUE, dacl, FALSE) &&
+                   SetSecurityDescriptorControl(&sd, SE_DACL_PROTECTED,
+                                                SE_DACL_PROTECTED),
+               __LINE__);
+
+    const bool handle_res =
+        mft_guard::detail::verify_security_descriptor_acl_with_policy(
+            &sd, admin_sid, dacl, false, handle_policy);
+    const bool staging_res =
+        mft_guard::detail::verify_security_descriptor_acl_with_policy(
+            &sd, admin_sid, dacl, false, staging_policy);
+    check_bool(name, handle_res == expected && staging_res == expected,
+               __LINE__);
+  };
+
+  // Baseline clean DACL passes both handle and staging policies.
+  eval_with_extra_ace("ace_baseline_clean", nullptr, true);
+
+  // Callback allow ACE granting write to BUILTIN\Users must be rejected.
+  auto cb_users_write = make_standard_allow_ace(
+      ACCESS_ALLOWED_CALLBACK_ACE_TYPE, FILE_WRITE_DATA, users_sid);
+  eval_with_extra_ace("ace_reject_callback_allow_users_write", &cb_users_write,
+                      false);
+
+  // Callback allow ACE granting write to BUILTIN\Administrators stays allowed.
+  auto cb_admin_write = make_standard_allow_ace(
+      ACCESS_ALLOWED_CALLBACK_ACE_TYPE, FILE_WRITE_DATA, admin_sid);
+  eval_with_extra_ace("ace_allow_callback_allow_admin_write", &cb_admin_write,
+                      true);
+
+  // Object allow ACEs (0, 1, and 2 GUIDs) granting write to Users must fail.
+  auto obj_no_guid = make_object_allow_ace(ACCESS_ALLOWED_OBJECT_ACE_TYPE,
+                                           FILE_WRITE_DATA, 0, users_sid);
+  eval_with_extra_ace("ace_reject_object_allow_0guid_users_write", &obj_no_guid,
+                      false);
+
+  auto obj_1_guid = make_object_allow_ace(ACCESS_ALLOWED_OBJECT_ACE_TYPE,
+                                          FILE_WRITE_DATA,
+                                          ACE_OBJECT_TYPE_PRESENT, users_sid);
+  eval_with_extra_ace("ace_reject_object_allow_1guid_users_write", &obj_1_guid,
+                      false);
+
+  auto obj_2_guids = make_object_allow_ace(
+      ACCESS_ALLOWED_OBJECT_ACE_TYPE, FILE_WRITE_DATA,
+      ACE_OBJECT_TYPE_PRESENT | ACE_INHERITED_OBJECT_TYPE_PRESENT, users_sid);
+  eval_with_extra_ace("ace_reject_object_allow_2guid_users_write", &obj_2_guids,
+                      false);
+
+  // Callback-object allow ACE granting write to Users must fail.
+  auto cb_obj_write = make_object_allow_ace(
+      ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE, FILE_WRITE_DATA,
+      ACE_OBJECT_TYPE_PRESENT, users_sid);
+  eval_with_extra_ace("ace_reject_callback_object_allow_users_write",
+                      &cb_obj_write, false);
+
+  // Unknown ACE type must fail closed.
+  std::vector<BYTE> unknown_ace(16, 0);
+  auto *unknown_hdr = reinterpret_cast<ACE_HEADER *>(unknown_ace.data());
+  unknown_hdr->AceType = 0x7F;
+  unknown_hdr->AceFlags = 0;
+  unknown_hdr->AceSize = 16;
+  eval_with_extra_ace("ace_reject_unknown_type", &unknown_ace, false);
+
+  // Truncated allow ACE (AceSize < sizeof(ACCESS_ALLOWED_ACE)) must fail closed.
+  std::vector<BYTE> truncated_ace(8, 0);
+  auto *trunc_hdr = reinterpret_cast<ACE_HEADER *>(truncated_ace.data());
+  trunc_hdr->AceType = ACCESS_ALLOWED_ACE_TYPE;
+  trunc_hdr->AceFlags = 0;
+  trunc_hdr->AceSize = 8;
+  eval_with_extra_ace("ace_reject_truncated_allow", &truncated_ace, false);
+
+  // Known non-granting ACE type (SYSTEM_MANDATORY_LABEL_ACE_TYPE) is skipped.
+  auto label_ace = make_standard_allow_ace(SYSTEM_MANDATORY_LABEL_ACE_TYPE, 1u,
+                                           users_sid);
+  eval_with_extra_ace("ace_skip_known_non_granting", &label_ace, true);
+}
+
 static std::wstring scheduler_parent_sddl(const std::wstring &dir) {
   constexpr auto fields = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
   PSECURITY_DESCRIPTOR sd = nullptr;
@@ -676,6 +861,58 @@ static void test_windows_staging_acl_reparse_and_hash() {
       check_bool("verify_handle_acl_file_type_mismatch",
                  !mft_guard::verify_handle_acl(file_h.value, true), __LINE__);
 
+      // End-to-end NTFS handle test: an ACCESS_ALLOWED_CALLBACK_ACE_TYPE
+      // granting write to BUILTIN\Users must be rejected by both
+      // verify_handle_acl and verify_protected_staging_policy.
+      {
+        const std::wstring cb_path = staged_dir + L"\\callback-ace-probe.ini";
+        check_bool("cb_probe_create",
+                   mft_guard::create_protected_staging_file(cb_path, true),
+                   __LINE__);
+        mft_guard::ScopedHandle cb_h(CreateFileW(
+            cb_path.c_str(), READ_CONTROL | FILE_READ_ATTRIBUTES | WRITE_DAC,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            nullptr));
+        check_bool("cb_probe_open", cb_h.valid(), __LINE__);
+        check_bool("cb_probe_baseline_handle_ok",
+                   mft_guard::verify_handle_acl(cb_h.value, false), __LINE__);
+        check_bool("cb_probe_baseline_policy_ok",
+                   mft_guard::verify_protected_staging_policy(cb_path, false,
+                                                              true),
+                   __LINE__);
+
+        PSECURITY_DESCRIPTOR cb_sd = parse_descriptor(
+            L"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;BU)(A;;FRFX;;;S-1-15-2-1)"
+            L"(XA;;FW;;;BU;(Member_of {SID(BU)}))");
+        PACL cb_dacl = nullptr;
+        BOOL cb_present = FALSE;
+        BOOL cb_defaulted = FALSE;
+        check_bool("cb_probe_extract_dacl",
+                   GetSecurityDescriptorDacl(cb_sd, &cb_present, &cb_dacl,
+                                             &cb_defaulted) &&
+                       cb_present && cb_dacl,
+                   __LINE__);
+        check_bool(
+            "cb_probe_apply_dacl",
+            SetSecurityInfo(cb_h.value, SE_FILE_OBJECT,
+                            DACL_SECURITY_INFORMATION |
+                                PROTECTED_DACL_SECURITY_INFORMATION,
+                            nullptr, nullptr, cb_dacl,
+                            nullptr) == ERROR_SUCCESS,
+            __LINE__);
+        LocalFree(cb_sd);
+
+        check_bool("cb_probe_reject_handle_acl",
+                   !mft_guard::verify_handle_acl(cb_h.value, false), __LINE__);
+        check_bool("cb_probe_reject_staging_policy",
+                   !mft_guard::verify_protected_staging_policy(cb_path, false,
+                                                               true),
+                   __LINE__);
+        cb_h.reset();
+        DeleteFileW(cb_path.c_str());
+      }
+
       // Adding CREATOR OWNER (OI)(CI)(IO)F on a directory remains allowed by
       // verify_handle_acl (explicit INHERIT_ONLY_ACE exemption) while
       // verify_protected_staging_policy rejects it under strict staging rules.
@@ -947,6 +1184,7 @@ int main(int argc, char **argv) {
   test_lexical_path_confinement();
 #ifdef _WIN32
   test_scheduler_parent_acl();
+  test_fail_closed_ace_parsing();
   if (argc == 2 && std::strcmp(argv[1], "--parent-only") == 0) {
     std::printf("staging_security_test: scheduler parent PASS\n");
     return 0;
