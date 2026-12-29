@@ -1775,10 +1775,10 @@
     },
     {
       "path": "modules/binaural-renderer/tests/filters.rs",
-      "sha256": "a853275f04bdd43318c16b136bdc6d9a538112c7b6ea4ffe8c79e9997b9dcce2",
+      "sha256": "ce638fa059493b2d57ffce6ebbb2b9df8e6071d36af670d214528140a12d78dc",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 19234
+      "bytes": 19240
     },
     {
       "path": "modules/binaural-renderer/tests/mode_alignment.rs",
