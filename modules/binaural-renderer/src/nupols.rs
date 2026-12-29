@@ -194,7 +194,7 @@ impl Nupols {
             // Apply the spatial buses' working gain once. Track both the
             // active frames for exact drains and the active FFT planes.
             let mut active = 0_u64;
-            let mut live = 0_u32;
+            let mut live = 0_u64;
             for (c, (plane, x)) in self.planes.iter_mut().zip(inputs).enumerate() {
                 let mut mask = 0_u64;
                 for (i, &v) in x.as_ref()[start..start + n].iter().enumerate() {
@@ -203,7 +203,7 @@ impl Nupols {
                     mask |= u64::from(normal) << i;
                 }
                 active |= mask;
-                live |= u32::from(mask != 0) << c;
+                live |= u64::from(mask != 0) << c;
             }
             self.dispatch.run(|| {
                 // Sum in sample order, then speaker order. A different split
@@ -290,8 +290,8 @@ struct Tier<const B: usize> {
     parts: usize,
     write: usize,
     // Channel masks for the three capture slots and their spectral history.
-    live: [u32; 3],
-    masks: Vec<u32>,
+    live: [u64; 3],
+    masks: Vec<u64>,
     pos: usize,
     newest: usize,
     valid: usize,
@@ -485,7 +485,7 @@ impl<const B: usize> Tier<B> {
         }
     }
 
-    fn add(&mut self, inputs: &[[f32; HEAD]], live: u32, out: &mut [[f32; 2]]) -> bool {
+    fn add(&mut self, inputs: &[[f32; HEAD]], live: u64, out: &mut [[f32; 2]]) -> bool {
         let end = self.pos + out.len();
         self.live[self.write] |= live;
         let offset = self.write * B + self.pos;
@@ -530,7 +530,7 @@ impl<const B: usize> Tier<B> {
         while j < end {
             match self.jobs[j] {
                 Work::Forward(channel) => {
-                    if self.masks[self.newest] & (1 << channel) != 0 && !self.forward(channel) {
+                    if self.masks[self.newest] & (1_u64 << channel) != 0 && !self.forward(channel) {
                         return false;
                     }
                     j += 1;
@@ -563,7 +563,7 @@ impl<const B: usize> Tier<B> {
                             if index >= parts {
                                 index -= parts;
                             }
-                            if masks[index] & (1 << channel) == 0 {
+                            if masks[index] & (1_u64 << channel) == 0 {
                                 continue;
                             }
                             let x = &row.history[index * Self::WIDTH..(index + 1) * Self::WIDTH];
