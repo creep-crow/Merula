@@ -68,6 +68,7 @@ fn inspect(root: []const u8, home: []const u8, output: []const u8, operation: []
     try u.debugPrivilege();
     var hook = try n.Hook.init(root, home, pid, 0, created, false);
     defer {
+        hook.deinit();
         u.remove(hook.path);
         a.free(hook.path);
     }
