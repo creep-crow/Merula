@@ -1760,8 +1760,8 @@
       "path": "modules/browser-identity/extension/worker.js",
       "sourcePath": "modules/browser-identity/extension/worker.js",
       "sourceSha256": "4e4b250e90a049e8fbd789d918776c852ee9ec4c8db4b230eb0a49bd9ab8a4cf",
-      "sha256": "e0914415b0f993a06c9bccfb98d91bc5517dd9400d556ca22458ef90571beb13",
-      "bytes": 31102
+      "sha256": "f99c75a1a5467042ecda1047a5f081589a3baf62a19781055f366b2fb18403c2",
+      "bytes": 35515
     },
     {
       "path": "modules/browser-identity/media-internals-cache.mjs",
@@ -1786,10 +1786,10 @@
     },
     {
       "path": "modules/browser-identity/worker-agent.test.mjs",
-      "sha256": "a1df1747e80b92ec0c8a64934797387e130a9f888490468ba8b4cf790d6438d0",
+      "sha256": "61ca71bd9e9e1dadf20ce1223578ebce6c40e3d712fac489e15a344022aebc70",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 77165
+      "bytes": 90845
     },
     {
       "path": "modules/croksor/Build.ps1",

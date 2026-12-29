@@ -136,7 +136,7 @@ function createFakeClock() {
   };
 }
 
-function createWorkerHarness(tabCount, {sharedRendererTabs = false, hooks = {}} = {}) {
+function createWorkerHarness(tabCount, {sharedRendererTabs = false, hooks = {}, mockDate = false} = {}) {
   const clock = createFakeClock();
   const listeners = {
     onBeforeNavigate: [],
@@ -314,7 +314,7 @@ function createWorkerHarness(tabCount, {sharedRendererTabs = false, hooks = {}} 
     },
   };
 
-  const ctx = vm.createContext({
+  const ctxGlobals = {
     chrome,
     WebSocket: FakeWebSocket,
     setTimeout: clock.setTimeout,
@@ -325,7 +325,19 @@ function createWorkerHarness(tabCount, {sharedRendererTabs = false, hooks = {}} 
     console: {debug() {}, error() {}, log() {}},
     URL,
     URLSearchParams,
-  });
+  };
+  if (mockDate) {
+    class FakeDate extends Date {
+      constructor(...args) {
+        super(...(args.length === 0 ? [clock.now()] : args));
+      }
+      static now() {
+        return clock.now();
+      }
+    }
+    ctxGlobals.Date = FakeDate;
+  }
+  const ctx = vm.createContext(ctxGlobals);
 
   vm.runInContext(workerSource, ctx, {filename: 'worker.js'});
 
@@ -1883,4 +1895,340 @@ test('agent directly invalidates >512 tab snapshot, suppresses resync loop on su
   agent.sendJson({version: 1, instance: 'inst-1', seq: 10, blockedTabs: [], tabs: tabs512});
   assert.equal(agent.peer.snapshotValid, true);
   assert.equal(collectOwners(new Set([agent.peer]), targetIds, now).get(5000)?.size, 1);
+});
+
+for (const schedule of [
+  {name: '0.5-3.5s', minMs: 500, maxMs: 3500, seed: 0x13579bdf, minNavs: 120},
+  {name: '1.25-4.75s', minMs: 1250, maxMs: 4750, seed: 0x2468ace1, minNavs: 85},
+]) {
+  test(`two-tab 5-minute offline publication test (${schedule.name} tab-2 subframe navigations) writes zero empty record lists for stable tab 1`, async () => {
+    let rng = schedule.seed >>> 0;
+    const nextRand = () => {
+      rng = (Math.imul(1664525, rng) + 1013904223) >>> 0;
+      return rng / 0x100000000;
+    };
+    const delayMs = (clock, ms, fn) =>
+      new Promise(resolve => {
+        clock.setTimeout(() => resolve(fn()), ms);
+      });
+
+    let worker;
+    worker = createWorkerHarness(2, {
+      mockDate: true,
+      hooks: {
+        tabsQuery: defaultImpl => delayMs(worker.clock, 6, defaultImpl),
+        tabsGet: (_tabId, defaultImpl) => delayMs(worker.clock, 5, defaultImpl),
+        getTargets: defaultImpl => delayMs(worker.clock, 7, defaultImpl),
+        windowsGetAll: defaultImpl => delayMs(worker.clock, 5, defaultImpl),
+        getAllFrames: (_tabId, defaultImpl) => delayMs(worker.clock, 10, defaultImpl),
+      },
+    });
+
+    // Tab 1 keeps the same renderer (5000) throughout the entire 5-minute run.
+    worker.frames.set(1, [
+      {frameId: 0, parentFrameId: -1, documentId: 'doc-1-stable', processId: 5000, documentLifecycle: 'active'},
+    ]);
+    // Tab 2 has a stable main frame and a subframe (frameId: 201) that navigates repeatedly.
+    worker.frames.set(2, [
+      {frameId: 0, parentFrameId: -1, documentId: 'doc-2-main', processId: 6000, documentLifecycle: 'active'},
+      {frameId: 201, parentFrameId: 0, documentId: 'subdoc-2-0', processId: 6001, documentLifecycle: 'active'},
+    ]);
+
+    const targetIds = new Set([...worker.targets.values()].map(t => t.id));
+    const ctrl1 = '1'.repeat(32);
+    const components = [{component_type: 1, render_process_id: 5000, controllerId: ctrl1}];
+    const retiredControllers = new Map();
+
+    // Simulate agent.mjs's actual published record list (currentRecords + invalidate + 100ms check).
+    let lastNative = {links: [{controller: ctrl1, hostPid: 100, sourcePid: 5000}]};
+    let lastNativeAt = worker.clock.now();
+    let lastPublishedKey = null;
+    const publishedHistory = [];
+    let emptyWrites = 0;
+
+    function computePublishedRecords() {
+      const nowMs = worker.clock.now();
+      if (!lastNative || nowMs - lastNativeAt > 500) return [];
+      const owned = selectLogicalOwners(
+        components,
+        collectOwners(new Set([agent.peer]), targetIds, nowMs),
+        retiredControllers,
+      );
+      const records = [];
+      for (const link of lastNative.links) {
+        const owner = owned.get(link.controller);
+        if (!owner) continue;
+        records.push({tabId: owner.tabId, documentId: owner.documentId, controller: link.controller});
+      }
+      return records;
+    }
+
+    function recordPublish(source) {
+      const records = computePublishedRecords();
+      const key = JSON.stringify(records);
+      if (key !== lastPublishedKey) {
+        lastPublishedKey = key;
+        publishedHistory.push({at: worker.clock.now(), source, count: records.length, tabIds: records.map(r => r.tabId)});
+        if (records.length === 0) emptyWrites++;
+      }
+      return records;
+    }
+
+    const peer = {
+      latest: null,
+      seen: 0,
+      seq: 0,
+      instance: null,
+      routeKey: undefined,
+      snapshotValid: false,
+      snapshotSeq: 0,
+      overCap: false,
+      overCapSeq: 0,
+    };
+    const agent = {
+      peer,
+      state: {invalidatedAll: 0, invalidatedTabs: [], publishes: 0, routeChanges: 0},
+    };
+    const consume = createPeerConsumer({
+      peer,
+      socket: {
+        write(buf) {
+          const ws = worker.sockets[worker.sockets.length - 1];
+          for (const text of decodeServerTextFrames(buf)) ws.receive(text);
+        },
+        end() {},
+        destroy() {},
+      },
+      onInvalidateTab(tabId) {
+        agent.state.invalidatedTabs.push(tabId);
+        if (peer.latest) {
+          peer.latest.blockedTabs = [...new Set([...(peer.latest.blockedTabs || []), tabId])];
+        }
+        lastNative = null;
+        lastNativeAt = 0;
+        recordPublish('invalidateTab');
+      },
+      onInvalidateAll() {
+        agent.state.invalidatedAll++;
+        lastNative = null;
+        lastNativeAt = 0;
+        recordPublish('invalidateAll');
+      },
+      onRouteChange() {
+        agent.state.routeChanges++;
+      },
+      onPublish() {
+        agent.state.publishes++;
+        recordPublish('onPublish');
+      },
+      now: worker.clock.now,
+    });
+    worker.onSend(raw => consume(encodeMaskedFrame(raw)));
+
+    await worker.connectAndInitialSync();
+    await worker.clock.advance(50);
+    lastNativeAt = worker.clock.now();
+    const initialRecords = recordPublish('initial');
+    assert.deepEqual(
+      initialRecords.map(r => r.tabId),
+      [1],
+      'initial published record list must contain tab 1',
+    );
+    assert.equal(emptyWrites, 0);
+
+    // Run 5 simulated minutes (300,000 ms) with normal 100 ms publication checks,
+    // native lease refresh every 150 ms (when bound), and random tab-2 subframe navigations.
+    const startMs = worker.clock.now();
+    const endMs = startMs + 300_000;
+    let nextNavAt = startMs + schedule.minMs;
+    let navCount = 0;
+    let navsNearKeepalive = 0;
+
+    // Schedule native binding heartbeat (150ms, matching agent.mjs cycle) & 100ms publication check.
+    const cycleTimer = worker.clock.setInterval(() => {
+      const owned = selectLogicalOwners(
+        components,
+        collectOwners(new Set([agent.peer]), targetIds, worker.clock.now()),
+        retiredControllers,
+      );
+      if (owned.size > 0) {
+        lastNative = {links: [{controller: ctrl1, hostPid: 100, sourcePid: 5000}]};
+        lastNativeAt = worker.clock.now();
+      }
+    }, 150);
+
+    let checkTicks = 0;
+    let emptyCheckTicks = 0;
+    const pubCheckTimer = worker.clock.setInterval(() => {
+      checkTicks++;
+      const records = recordPublish('100ms-check');
+      if (records.length === 0) emptyCheckTicks++;
+    }, 100);
+
+    while (nextNavAt < endMs) {
+      const delta = nextNavAt - worker.clock.now();
+      if (delta > 0) await worker.clock.advance(delta);
+
+      navCount++;
+      const modKeepalive = (worker.clock.now() - startMs) % 1000;
+      if (modKeepalive >= 925 || modKeepalive <= 25) {
+        navsNearKeepalive++;
+      }
+
+      // Subframe navigation lifecycle in tab 2: onBeforeNavigate -> onCommitted -> onCompleted
+      for (const fn of worker.listeners.onBeforeNavigate) {
+        fn({tabId: 2, frameId: 201, url: `https://sub.example.test/nav-${navCount}`});
+      }
+      await worker.clock.advance(5);
+      worker.frames.set(2, [
+        {frameId: 0, parentFrameId: -1, documentId: 'doc-2-main', processId: 6000, documentLifecycle: 'active'},
+        {
+          frameId: 201,
+          parentFrameId: 0,
+          documentId: `subdoc-2-${navCount}`,
+          processId: 6001 + (navCount % 4),
+          documentLifecycle: 'active',
+        },
+      ]);
+      for (const fn of worker.listeners.onCommitted) {
+        fn({tabId: 2, frameId: 201, url: `https://sub.example.test/nav-${navCount}`});
+      }
+      await worker.clock.advance(10);
+      for (const fn of worker.listeners.onCompleted) {
+        fn({tabId: 2, frameId: 201, url: `https://sub.example.test/nav-${navCount}`});
+      }
+
+      const gap = Math.round(schedule.minMs + nextRand() * (schedule.maxMs - schedule.minMs));
+      nextNavAt = worker.clock.now() + gap;
+    }
+
+    if (worker.clock.now() < endMs) {
+      await worker.clock.advance(endMs - worker.clock.now());
+    }
+    await worker.clock.advance(150);
+
+    worker.clock.clearInterval(cycleTimer);
+    worker.clock.clearInterval(pubCheckTimer);
+
+    assert.ok(navCount >= schedule.minNavs, `expected at least ${schedule.minNavs} navigations, got ${navCount}`);
+    assert.ok(navsNearKeepalive >= 1, `expected at least 1 navigation near a keepalive boundary, got ${navsNearKeepalive}`);
+    assert.ok(checkTicks >= 2900, `expected ~3000 100ms publication checks, got ${checkTicks}`);
+    assert.equal(agent.state.invalidatedAll, 0, 'unrelated tab-2 subframe navigation must never emit invalidateAll');
+    assert.equal(emptyWrites, 0, `expected 0 empty published record lists, got ${emptyWrites}: ${JSON.stringify(publishedHistory.filter(h => h.count === 0))}`);
+    assert.equal(emptyCheckTicks, 0, `expected 0 empty 100ms publication checks, got ${emptyCheckTicks}`);
+    assert.equal(agent.peer.snapshotValid, true);
+    const finalTab2 = agent.peer.latest.tabs.find(t => t.tabId === 2);
+    assert.equal(finalTab2.frames.find(f => f.frameId === 201)?.documentId, `subdoc-2-${navCount}`);
+  });
+}
+
+test('bounded keepalive deferral expires cleanly and does not renew uncertain ownership beyond its deadline', async () => {
+  let hangTab2 = false;
+  let resolveHung = null;
+  const worker = createWorkerHarness(2, {
+    mockDate: true,
+    hooks: {
+      async getAllFrames(tabId, defaultImpl) {
+        if (tabId === 2 && hangTab2) {
+          return new Promise(resolve => {
+            resolveHung = () => resolve(defaultImpl());
+          });
+        }
+        return defaultImpl();
+      },
+    },
+  });
+  worker.frames.set(1, [
+    {frameId: 0, parentFrameId: -1, documentId: 'doc-1-stable', processId: 5000, documentLifecycle: 'active'},
+  ]);
+  worker.frames.set(2, [
+    {frameId: 0, parentFrameId: -1, documentId: 'doc-2-main', processId: 6000, documentLifecycle: 'active'},
+    {frameId: 201, parentFrameId: 0, documentId: 'subdoc-2-v1', processId: 6001, documentLifecycle: 'active'},
+  ]);
+
+  const agent = createAgentPeerHarness(worker.clock.now);
+  worker.onSend(raw => agent.sendRaw(raw));
+  const targetIds = new Set([...worker.targets.values()].map(t => t.id));
+
+  await worker.connectAndInitialSync();
+  assert.equal(agent.peer.snapshotValid, true);
+  assert.equal(collectOwners(new Set([agent.peer]), targetIds, worker.clock.now()).get(5000)?.size, 1);
+
+  // Advance to 950ms (50ms before the 1000ms keepalive), then hang tab 2's subframe refresh.
+  await worker.clock.advance(950);
+  hangTab2 = true;
+  for (const fn of worker.listeners.onCommitted) {
+    fn({tabId: 2, frameId: 201});
+  }
+
+  // At 1000ms (keepalive tick) + 50ms: expedited refresh is in flight within bounded deferral (300ms from 950ms).
+  await worker.clock.advance(100);
+  assert.equal(agent.peer.snapshotValid, true, 'bounded deferral keeps stable ownership during short in-flight window');
+  assert.equal(collectOwners(new Set([agent.peer]), targetIds, worker.clock.now()).get(5000)?.size, 1);
+
+  // Advance past the 300ms uncertainty deadline (to t=1300ms, well before 3000ms lease expiry):
+  // deferred keepalive MUST expire and invalidate uncertain ownership.
+  await worker.clock.advance(250);
+  assert.equal(agent.peer.snapshotValid, false, 'uncertain ownership must invalidate once bounded deferral deadline expires');
+  assert.equal(agent.peer.latest, null);
+  assert.equal(collectOwners(new Set([agent.peer]), targetIds, worker.clock.now()).size, 0);
+
+  // Unblock discovery and advance past retry backoff -> ownership recovers cleanly.
+  hangTab2 = false;
+  if (resolveHung) resolveHung();
+  await worker.clock.advance(2000);
+  assert.equal(agent.peer.snapshotValid, true);
+  assert.equal(collectOwners(new Set([agent.peer]), targetIds, worker.clock.now()).get(5000)?.size, 1);
+});
+
+test('confirmed discovery failure during an expedited keepalive refresh invalidates immediately', async () => {
+  let failTab2Once = false;
+  let worker;
+  worker = createWorkerHarness(2, {
+    mockDate: true,
+    hooks: {
+      getAllFrames(tabId, defaultImpl) {
+        return new Promise((resolve, reject) => {
+          worker.clock.setTimeout(() => {
+            if (tabId === 2 && failTab2Once) {
+              failTab2Once = false;
+              reject(new Error('confirmed frame read failure'));
+              return;
+            }
+            resolve(defaultImpl());
+          }, 10);
+        });
+      },
+    },
+  });
+  worker.frames.set(1, [
+    {frameId: 0, parentFrameId: -1, documentId: 'doc-1-stable', processId: 5000, documentLifecycle: 'active'},
+  ]);
+  worker.frames.set(2, [
+    {frameId: 0, parentFrameId: -1, documentId: 'doc-2-main', processId: 6000, documentLifecycle: 'active'},
+    {frameId: 201, parentFrameId: 0, documentId: 'subdoc-2-v1', processId: 6001, documentLifecycle: 'active'},
+  ]);
+
+  const agent = createAgentPeerHarness(worker.clock.now);
+  worker.onSend(raw => agent.sendRaw(raw));
+
+  await worker.connectAndInitialSync();
+  await worker.clock.advance(50);
+  assert.equal(agent.peer.snapshotValid, true);
+
+  // Trigger subframe commit 50ms before keepalive with a confirmed 10ms failure.
+  await worker.clock.advance(900);
+  failTab2Once = true;
+  for (const fn of worker.listeners.onCommitted) {
+    fn({tabId: 2, frameId: 201});
+  }
+
+  // Keepalive at t=1000ms expedites refresh; failure at t=1010ms must invalidate IMMEDIATELY (not wait for 300ms deferral).
+  await worker.clock.advance(70);
+  assert.equal(agent.peer.snapshotValid, false, 'confirmed failure must invalidate immediately');
+  assert.equal(agent.state.invalidatedAll, 1);
+
+  // Retry after 250ms backoff recovers ownership cleanly.
+  await worker.clock.advance(300);
+  assert.equal(agent.peer.snapshotValid, true);
 });

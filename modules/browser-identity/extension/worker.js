@@ -23,6 +23,10 @@ let lastSnapshotPayload = null;
 let lastActivityAt = 0;
 let lastReconcileAt = 0;
 let keepaliveTicksSinceReconcile = 0;
+let uncertaintyStartedAt = null;
+let uncertaintyExpired = false;
+let uncertaintyDeadlineTimer = null;
+let keepaliveDeferred = false;
 let currentRemovedSet = null;
 
 const SNAPSHOT_DEBOUNCE_MS = 75;
@@ -32,6 +36,8 @@ const FRAME_RECONCILE_INTERVAL_MS = 15000;
 const FRAME_RECONCILE_TICKS = Math.ceil(FRAME_RECONCILE_INTERVAL_MS / KEEPALIVE_INTERVAL_MS);
 const DISCOVERY_TIMEOUT_MS = 1500;
 const SNAPSHOT_EXPIRY_MS = 3000;
+const UNCERTAIN_DEFER_MS = 300;
+const LEASE_SAFETY_MARGIN_MS = 500;
 const MAX_UNVERIFIED_OWNERSHIP_MS = FRAME_RECONCILE_INTERVAL_MS + SNAPSHOT_EXPIRY_MS;
 const MAX_UNVERIFIED_RECONCILE_TICKS = Math.ceil(MAX_UNVERIFIED_OWNERSHIP_MS / KEEPALIVE_INTERVAL_MS);
 const MAX_SNAPSHOT_TABS = 512;
@@ -170,8 +176,81 @@ function sendInvalidateTab(tabId) {
   }
 }
 
+function clearUncertaintyDeadlineTimer() {
+  if (uncertaintyDeadlineTimer !== null) {
+    clearTimeout(uncertaintyDeadlineTimer);
+    uncertaintyDeadlineTimer = null;
+  }
+}
+
+function resetUncertaintyTracking() {
+  clearUncertaintyDeadlineTimer();
+  uncertaintyStartedAt = null;
+  uncertaintyExpired = false;
+  keepaliveDeferred = false;
+}
+
+function onUncertaintyDeadlineExpired() {
+  uncertaintyDeadlineTimer = null;
+  uncertaintyExpired = true;
+  if (keepaliveDeferred && socket?.readyState === WebSocket.OPEN) {
+    keepaliveDeferred = false;
+    invalidateSnapshotState(false);
+    lastActivityAt = Date.now();
+    socket.send(JSON.stringify({version: 1, instance, seq: ++seq, heartbeat: true, snapshotValid: false}));
+  }
+}
+
+function markOwnershipUncertain(nowMs = Date.now()) {
+  if (uncertaintyStartedAt === null) {
+    uncertaintyStartedAt = nowMs;
+    uncertaintyExpired = false;
+  }
+  if (!uncertaintyExpired && uncertaintyDeadlineTimer === null) {
+    let delayMs = UNCERTAIN_DEFER_MS;
+    if (lastActivityAt > 0) {
+      const leaseRemaining = (SNAPSHOT_EXPIRY_MS - LEASE_SAFETY_MARGIN_MS) - (nowMs - lastActivityAt);
+      if (leaseRemaining <= 0) {
+        uncertaintyExpired = true;
+        return;
+      }
+      delayMs = Math.min(delayMs, leaseRemaining);
+    }
+    uncertaintyDeadlineTimer = setTimeout(onUncertaintyDeadlineExpired, Math.max(1, delayMs));
+  }
+}
+
+function getKeepaliveDeferBudgetMs(nowMs = Date.now()) {
+  if (!snapshotValid || retryTimer !== null || overTabCap || tabCache.size > MAX_SNAPSHOT_TABS) {
+    return 0;
+  }
+  if (isUnverifiedOwnershipExpired(nowMs) || uncertaintyExpired) {
+    return 0;
+  }
+  if (uncertaintyStartedAt === null) {
+    markOwnershipUncertain(nowMs);
+    if (uncertaintyExpired) return 0;
+  }
+  const uncertainRemaining = UNCERTAIN_DEFER_MS - (nowMs - uncertaintyStartedAt);
+  if (uncertainRemaining <= 0) return 0;
+  if (lastActivityAt > 0) {
+    const leaseRemaining = (SNAPSHOT_EXPIRY_MS - LEASE_SAFETY_MARGIN_MS) - (nowMs - lastActivityAt);
+    if (leaseRemaining <= 0) return 0;
+    return Math.min(uncertainRemaining, leaseRemaining);
+  }
+  return uncertainRemaining;
+}
+
+function armDeferredKeepalive(budgetMs) {
+  keepaliveDeferred = true;
+  if (uncertaintyDeadlineTimer === null && !uncertaintyExpired) {
+    uncertaintyDeadlineTimer = setTimeout(onUncertaintyDeadlineExpired, Math.max(1, budgetMs));
+  }
+}
+
 function invalidateSnapshotState(sendMessage = true) {
   const wasValid = snapshotValid;
+  resetUncertaintyTracking();
   snapshotValid = false;
   lastValidSnapshotSeq = 0;
   lastSnapshotPayload = null;
@@ -245,15 +324,16 @@ function sendKeepalive() {
   if (socket?.readyState !== WebSocket.OPEN) return;
   const nowMs = Date.now();
   const expired = lastActivityAt > 0 && nowMs - lastActivityAt > SNAPSHOT_EXPIRY_MS;
-  lastActivityAt = nowMs;
   if (overTabCap && tabCache.size > MAX_SNAPSHOT_TABS) {
     invalidateSnapshotState(false);
+    lastActivityAt = nowMs;
     socket.send(JSON.stringify({version: 1, instance, seq: ++seq, heartbeat: true, snapshotValid: false, overCap: true}));
     return;
   }
   if (expired) {
     invalidateSnapshotState(false);
     needsFullRefresh = true;
+    lastActivityAt = nowMs;
     socket.send(JSON.stringify({version: 1, instance, seq: ++seq, heartbeat: true, snapshotValid: false}));
     snapshot('expired');
     return;
@@ -261,15 +341,35 @@ function sendKeepalive() {
   keepaliveTicksSinceReconcile++;
   const reconcileDue = isReconcileDue(nowMs);
   const unverifiedExpired = isUnverifiedOwnershipExpired(nowMs);
+  if (!unverifiedExpired && !keepaliveDeferred && isOwnershipUncertain()) {
+    const deferBudgetMs = getKeepaliveDeferBudgetMs(nowMs);
+    if (deferBudgetMs > 0) {
+      if (reconcileDue && (inFlightRunId === 0 || !inFlightIsFull)) {
+        needsFullRefresh = true;
+      }
+      armDeferredKeepalive(deferBudgetMs);
+      if (inFlightRunId === 0 && retryTimer === null) {
+        const nextReason = pendingReason || (reconcileDue ? 'reconcile' : 'keepalive-flush');
+        clearScheduledSnapshot();
+        snapshot(nextReason);
+      } else if (inFlightRunId !== 0 && reconcileDue && !inFlightIsFull) {
+        if (pendingReason === null) pendingReason = 'reconcile';
+        pendingIsBoundsOnly = false;
+      }
+      return;
+    }
+  }
   if (unverifiedExpired || isOwnershipUncertain()) {
     invalidateSnapshotState(false);
   }
   const payload = {version: 1, instance, seq: ++seq, heartbeat: true, snapshotValid};
   if (snapshotValid) payload.snapshotSeq = lastValidSnapshotSeq;
+  lastActivityAt = nowMs;
   socket.send(JSON.stringify(payload));
   if (reconcileDue) {
     if (inFlightRunId === 0 || !inFlightIsFull) {
       needsFullRefresh = true;
+      markOwnershipUncertain(nowMs);
     }
     if (unverifiedExpired && inFlightRunId === 0 && retryTimer === null) {
       clearScheduledSnapshot();
@@ -706,14 +806,23 @@ async function snapshot(reason) {
     }
 
     if (!hasCompleteSnapshotState()) {
-      invalidateSnapshotState();
-      if (pendingReason === null && debounceTimer === null) {
-        pendingReason = 'stale-refresh';
-        pendingIsBoundsOnly = false;
+      if (snapshotValid && getKeepaliveDeferBudgetMs(Date.now()) > 0) {
+        if (pendingReason === null) {
+          pendingReason = 'stale-refresh';
+          pendingIsBoundsOnly = false;
+        }
+      } else {
+        invalidateSnapshotState();
+        if (pendingReason === null && debounceTimer === null) {
+          pendingReason = 'stale-refresh';
+          pendingIsBoundsOnly = false;
+        }
       }
       return;
     }
 
+    const wasKeepaliveDeferred = keepaliveDeferred;
+    resetUncertaintyTracking();
     retryAttempt = 0;
     if (doFull) {
       lastReconcileAt = Date.now();
@@ -722,7 +831,22 @@ async function snapshot(reason) {
     const blockedTabs = [...blocked].sort((a, b) => a - b);
     const rows = buildRows();
     const payloadKey = JSON.stringify({blockedTabs, tabs: rows});
-    if (snapshotValid && payloadKey === lastSnapshotPayload) return;
+    if (snapshotValid && payloadKey === lastSnapshotPayload) {
+      if (wasKeepaliveDeferred) {
+        lastActivityAt = Date.now();
+        socket.send(
+          JSON.stringify({
+            version: 1,
+            instance,
+            seq: ++seq,
+            heartbeat: true,
+            snapshotValid: true,
+            snapshotSeq: lastValidSnapshotSeq,
+          }),
+        );
+      }
+      return;
+    }
     lastSnapshotPayload = payloadKey;
     const nextSeq = ++seq;
     snapshotValid = true;
@@ -749,11 +873,12 @@ async function snapshot(reason) {
       inFlightRunId = 0;
       inFlightIsFull = false;
       inFlightDiscovery = false;
-      if (pendingReason !== null && debounceTimer === null && retryTimer === null && socket?.readyState === WebSocket.OPEN) {
-        const nextReason = pendingReason;
-        pendingReason = null;
-        pendingIsBoundsOnly = false;
-        snapshot(nextReason);
+      if (pendingReason !== null && retryTimer === null && socket?.readyState === WebSocket.OPEN) {
+        if (debounceTimer === null || keepaliveDeferred) {
+          const nextReason = pendingReason;
+          clearScheduledSnapshot();
+          snapshot(nextReason);
+        }
       }
     }
   }
@@ -800,6 +925,7 @@ function invalidate(details) {
   if (details.tabId !== undefined) {
     bumpTabGeneration(details.tabId);
     dirtyTabs.add(details.tabId);
+    markOwnershipUncertain();
   }
   if (details.frameId === 0) {
     blocked.add(details.tabId);
@@ -815,6 +941,7 @@ function committed(details) {
     dirtyTabs.add(details.tabId);
   }
   needsTargetRefresh = true;
+  markOwnershipUncertain();
   scheduleSnapshot('committed');
 }
 
@@ -835,6 +962,7 @@ async function connect() {
     currentRemovedSet = null;
     clearScheduledSnapshot();
     clearRetryTimer();
+    resetUncertaintyTracking();
     retryAttempt = 0;
     needsFullRefresh = true;
     needsTargetRefresh = false;
@@ -870,6 +998,7 @@ async function connect() {
     currentRemovedSet = null;
     clearScheduledSnapshot();
     clearRetryTimer();
+    resetUncertaintyTracking();
     retryAttempt = 0;
     needsTargetRefresh = false;
     overTabCap = false;
@@ -894,6 +1023,7 @@ chrome.webNavigation.onErrorOccurred.addListener(d => {
     dirtyTabs.add(d.tabId);
   }
   needsTargetRefresh = true;
+  markOwnershipUncertain();
   scheduleSnapshot('navigation-error');
 });
 chrome.webNavigation.onCompleted.addListener(d => {
@@ -902,6 +1032,7 @@ chrome.webNavigation.onCompleted.addListener(d => {
     dirtyTabs.add(d.tabId);
   }
   needsTargetRefresh = true;
+  markOwnershipUncertain();
   scheduleSnapshot('completed');
 });
 chrome.webNavigation.onTabReplaced.addListener(d => {
@@ -919,6 +1050,7 @@ chrome.webNavigation.onTabReplaced.addListener(d => {
     overTabCap = false;
   }
   needsFullRefresh = true;
+  markOwnershipUncertain();
   scheduleSnapshot('replaced');
 });
 chrome.tabs.onRemoved.addListener(id => {
@@ -974,6 +1106,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   }
   dirtyTabs.add(tabId);
   needsTargetRefresh = true;
+  markOwnershipUncertain();
   scheduleSnapshot('updated');
 });
 chrome.tabs.onAttached.addListener((tabId, attachInfo) => {
@@ -982,10 +1115,12 @@ chrome.tabs.onAttached.addListener((tabId, attachInfo) => {
     cached.windowId = attachInfo.newWindowId;
   }
   needsTargetRefresh = true;
+  markOwnershipUncertain();
   scheduleSnapshot('attached');
 });
 chrome.tabs.onDetached.addListener(() => {
   needsTargetRefresh = true;
+  markOwnershipUncertain();
   scheduleSnapshot('detached');
 });
 chrome.windows.onBoundsChanged.addListener(win => {
