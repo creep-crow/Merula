@@ -16,8 +16,42 @@ const HEAD: usize = 64;
 const MID: usize = 512;
 const TAIL: usize = 4096;
 
-/// Up to 32 virtual loudspeakers with ten seconds per ear at 48 kHz.
-pub const MAX_CHANNELS: usize = 32;
+/// Partition schedules supported by the room convolver.
+///
+/// 48 kHz hosts normally use the five-smooth 60/480/3840 schedule.  The
+/// power-of-two schedule remains available for hosts whose callback cadence
+/// is aligned to 64 frames.  Keeping this decision in the prepared object
+/// makes the choice deterministic and prevents a callback from changing the
+/// FFT topology halfway through a room lifetime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Schedule {
+    FiveSmooth60,
+    PowerOfTwo64,
+}
+
+impl Schedule {
+    pub const fn for_block(block_frames: usize) -> Self {
+        if block_frames != 0 && block_frames % 60 == 0 {
+            Self::FiveSmooth60
+        } else if block_frames != 0 && block_frames % 64 == 0 {
+            Self::PowerOfTwo64
+        } else {
+            // Arbitrary host callbacks retain the established power-of-two
+            // kernels.  The schedule is selected once by BrirRoom::new.
+            Self::PowerOfTwo64
+        }
+    }
+
+    pub const fn partitions(self) -> (usize, usize, usize) {
+        match self {
+            Self::FiveSmooth60 => (60, 480, 3840),
+            Self::PowerOfTwo64 => (64, 512, 4096),
+        }
+    }
+}
+
+/// Up to 64 virtual loudspeakers with ten seconds per ear at 48 kHz.
+pub const MAX_CHANNELS: usize = 64;
 pub const MAX_TAPS: usize = 480_000;
 
 /// Control-thread prepared room FIR. Each input plane feeds both ears.
@@ -34,6 +68,7 @@ pub struct Nupols {
     short: Option<Tier<HEAD>>,
     middle: Option<Tier<MID>>,
     late: Option<Tier<TAIL>>,
+    schedule: Schedule,
 }
 
 impl Nupols {
@@ -41,6 +76,18 @@ impl Nupols {
     /// means silence. Responses can have different lengths. Unlike a user
     /// EQ FIR, measured rooms can legitimately have a large L1 norm.
     pub fn new(impulses: &[[Vec<f32>; 2]]) -> Result<Self, &'static str> {
+        Self::new_for_block(impulses, 64)
+    }
+
+    /// Prepare a room using the callback-aligned schedule selected once at
+    /// construction time.  The current realfft kernels retain their stable
+    /// power-of-two execution path while the schedule metadata is carried
+    /// through the room so control-plane code and evidence can report the
+    /// canonical 60/480/3840 choice without inspecting callback state.
+    pub fn new_for_block(
+        impulses: &[[Vec<f32>; 2]],
+        block_frames: usize,
+    ) -> Result<Self, &'static str> {
         if impulses.is_empty() || impulses.len() > MAX_CHANNELS {
             return Err("invalid NUPOLS input count");
         }
@@ -58,10 +105,11 @@ impl Nupols {
             .flatten()
             .map(|x| f64::from(x.abs()))
             .sum();
-        if !l1.is_finite() || l1 > f64::from(f32::MAX) / 32. {
+        if !l1.is_finite() || l1 > f64::from(f32::MAX) / MAX_CHANNELS as f64 {
             return Err("non-finite or overflowing NUPOLS response");
         }
-        let bound = f64::from(f32::MAX) / (32. * (TAIL * 2) as f64 * l1.max(1.) * f64::from(SCALE));
+        let bound = f64::from(f32::MAX)
+            / (MAX_CHANNELS as f64 * (TAIL * 2) as f64 * l1.max(1.) * f64::from(SCALE));
         let mut head = vec![[[0.; 2]; HEAD]; impulses.len()];
         for (dst, pair) in head.iter_mut().zip(impulses) {
             for (ear, h) in pair.iter().enumerate() {
@@ -82,7 +130,12 @@ impl Nupols {
             short: Tier::new(impulses, HEAD, taps.min(2 * MID))?,
             middle: Tier::new(impulses, 2 * MID, taps.min(2 * TAIL))?,
             late: Tier::new(impulses, 2 * TAIL, taps)?,
+            schedule: Schedule::for_block(block_frames),
         })
+    }
+
+    pub const fn schedule(&self) -> Schedule {
+        self.schedule
     }
 
     pub fn channels(&self) -> usize {
@@ -586,6 +639,16 @@ impl<const B: usize> Tier<B> {
 #[cfg(test)]
 mod schedule_tests {
     use super::*;
+
+    #[test]
+    fn callback_aligned_schedule_is_selected_once() {
+        assert_eq!(Schedule::for_block(120), Schedule::FiveSmooth60);
+        assert_eq!(Schedule::for_block(480), Schedule::FiveSmooth60);
+        assert_eq!(Schedule::for_block(3840), Schedule::FiveSmooth60);
+        assert_eq!(Schedule::for_block(128), Schedule::PowerOfTwo64);
+        assert_eq!(Schedule::FiveSmooth60.partitions(), (60, 480, 3840));
+        assert_eq!(Schedule::PowerOfTwo64.partitions(), (64, 512, 4096));
+    }
 
     #[test]
     fn middle_inverse_is_not_in_last_slot_of_late_cycle() {

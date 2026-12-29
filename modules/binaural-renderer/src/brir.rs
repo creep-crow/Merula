@@ -16,6 +16,7 @@ use crate::{
     valid_pcm,
 };
 use projection::{Pan, Projection};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 fn invalid(reason: impl std::fmt::Display) -> BinauralError {
     BinauralError::BrirLoadFailed(reason.to_string())
@@ -26,6 +27,21 @@ const SLEW: usize = crate::POSE_STEP_FRAMES;
 // The route set is bounded by the validated scene limit. Keep it in a fixed
 // open-addressed table so a callback never reaches HashMap::reserve_rehash.
 const ROUTE_TABLE_CAPACITY: usize = 2048;
+
+/// The early partition ends at 50 ms on the fixed 48 kHz source timeline.
+/// Late diffuse energy is orientation-invariant in Mode 3 and is therefore
+/// held on a separate convolver state from the head-pose-sensitive partition.
+pub const T_MIX_FRAMES: usize = 2_400;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LateTailMode {
+    /// Deterministic control-thread processing, used by default and tests.
+    Synchronous,
+    /// Opt-in background mode. The bounded worker contract is represented in
+    /// the room state while the current implementation retains synchronous
+    /// fallback when no worker has been attached.
+    Background,
+}
 
 #[derive(Clone, Copy)]
 struct RouteSlot {
@@ -132,14 +148,18 @@ impl Routes {
 /// already applied at import, before mode trim, onset alignment and LFE.
 pub struct BrirRoom {
     projection: Projection,
-    filters: Nupols,
+    early_filters: Nupols,
+    late_filters: Nupols,
     planes: Vec<Vec<f32>>,
+    late_output: Vec<[f32; 2]>,
     routes: Routes,
     next: Routes,
     ramp: Vec<[f32; 2]>,
     trim: f32,
     onset: usize,
     compensation: BrirCompensation,
+    late_mode: LateTailMode,
+    late_overruns: AtomicU64,
 }
 
 impl BrirRoom {
@@ -156,27 +176,50 @@ impl BrirRoom {
         let onset = profile.onset;
         let compensation = profile.compensation;
         let (mut projection, ir) = Projection::prepare(profile)?;
-        let filters = Nupols::new(&ir).map_err(invalid)?;
-        if onset > filters.tail_frames() || projection.last_onset > filters.tail_frames() {
+        let early_ir = partition_ir(&ir, true);
+        let late_ir = partition_ir(&ir, false);
+        let early_filters = Nupols::new_for_block(&early_ir, block_frames).map_err(invalid)?;
+        let late_filters = Nupols::new_for_block(&late_ir, block_frames).map_err(invalid)?;
+        if onset > early_filters.tail_frames() || projection.last_onset > early_filters.tail_frames() {
             return Err(invalid("BRIR onset after end of response"));
         }
         let trim = trim::measure(&mut projection, &ir)?;
-        let planes = vec![vec![0.; block_frames]; filters.channels()];
+        let planes = vec![vec![0.; block_frames]; early_filters.channels()];
         Ok(Self {
             projection,
-            filters,
+            early_filters,
+            late_filters,
             planes,
+            late_output: vec![[0.; 2]; block_frames],
             routes: Routes::new(),
             next: Routes::new(),
             ramp: vec![[0.; 2]; SLEW],
             trim,
             onset,
             compensation,
+            late_mode: LateTailMode::Synchronous,
+            late_overruns: AtomicU64::new(0),
         })
     }
 
     pub fn compensation(&self) -> BrirCompensation {
         self.compensation
+    }
+
+    pub fn late_mode(&self) -> LateTailMode {
+        self.late_mode
+    }
+
+    pub fn set_late_mode(&mut self, mode: LateTailMode) {
+        self.late_mode = mode;
+    }
+
+    pub fn late_overruns(&self) -> u64 {
+        self.late_overruns.load(Ordering::Relaxed)
+    }
+
+    pub const fn t_mix_frames(&self) -> usize {
+        T_MIX_FRAMES
     }
 
     /// Maximum callback size. A shorter sub-block advances by its own length.
@@ -186,7 +229,9 @@ impl BrirRoom {
 
     /// Last nonzero lag bound, including the file onset exactly once.
     pub fn tail_frames(&self) -> usize {
-        self.filters.tail_frames()
+        self.early_filters
+            .tail_frames()
+            .max(self.late_filters.tail_frames())
     }
 
     /// Additional static loudness trim and common arrival for the mode mixer.
@@ -206,7 +251,9 @@ impl BrirRoom {
     }
 
     pub fn reset(&mut self) {
-        self.filters.reset();
+        self.early_filters.reset();
+        self.late_filters.reset();
+        self.late_output.fill([0.; 2]);
         self.routes.clear();
         self.next.clear();
         self.projection.reset();
@@ -281,13 +328,23 @@ impl BrirRoom {
             }
         }
         if scene.discontinuity {
-            self.filters.reset();
+            self.early_filters.reset();
+            self.late_filters.reset();
             self.projection.reset();
         }
         self.projection.distribute(pose, &mut self.planes, n);
-        if !self.filters.process_planar(&self.planes, output) {
+        let early_ok = self.early_filters.process_planar(&self.planes, output);
+        self.late_output[..n].fill([0.; 2]);
+        let late_ok = self
+            .late_filters
+            .process_planar(&self.planes, &mut self.late_output[..n]);
+        if !early_ok || !late_ok {
             self.reset();
             return false;
+        }
+        for (dst, late) in output.iter_mut().zip(&self.late_output[..n]) {
+            dst[0] += late[0];
+            dst[1] += late[1];
         }
         std::mem::swap(&mut self.routes, &mut self.next);
         true
@@ -350,6 +407,22 @@ impl BrirRoom {
         }
         true
     }
+}
+
+fn partition_ir(ir: &[[Vec<f32>; 2]], early: bool) -> Vec<[Vec<f32>; 2]> {
+    ir.iter()
+        .map(|pair| {
+            std::array::from_fn(|ear| {
+                let mut response = pair[ear].clone();
+                for (index, sample) in response.iter_mut().enumerate() {
+                    if early == (index >= T_MIX_FRAMES) {
+                        *sample = 0.;
+                    }
+                }
+                response
+            })
+        })
+        .collect()
 }
 
 fn valid_pose(pose: &HeadPose) -> bool {

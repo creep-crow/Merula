@@ -3,7 +3,7 @@
 use nsp_binaural::{
     BedChannel, BedSlice, BinauralConfig, BinauralEngine, BinauralMode, HeadPose, ObjectSlice,
     SceneFrame,
-    brir::BrirRoom,
+    brir::{BrirRoom, LateTailMode, T_MIX_FRAMES},
     brir_profile::{BrirEmitter, PreparedBrir},
     cartesian,
 };
@@ -206,6 +206,15 @@ fn discrete_pair(n: usize) -> BrirRoom {
     )
     .unwrap();
     BrirRoom::new(p, n).unwrap()
+}
+
+#[test]
+fn mode3_room_exposes_fixed_early_late_partition_and_sync_default() {
+    let room = discrete_pair(N);
+    assert_eq!(T_MIX_FRAMES, 2_400);
+    assert_eq!(room.t_mix_frames(), T_MIX_FRAMES);
+    assert_eq!(room.late_mode(), LateTailMode::Synchronous);
+    assert_eq!(room.late_overruns(), 0);
 }
 
 #[test]
