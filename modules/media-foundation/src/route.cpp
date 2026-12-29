@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
+// Modified by the Merula project, 2026-12-28. See MODIFICATIONS.md.
 #include "../../../work/minhook/include/MinHook.h"
 #include "decoder.h"
+#include "route_watch.h"
 #include <cwctype>
 #include <initializer_list>
 static IClassFactory *factory = nullptr;
@@ -11,27 +12,32 @@ static bool registered = false, created = false, hooked = false,
             ownsEngine = false;
 static volatile LONG callbacks = 0, running = 0;
 static HANDLE watcher = nullptr;
+static HANDLE stopEvent = nullptr;
+static wchar_t cachedImage[32768]{};
+static wchar_t cachedConfig[32768]{};
+static wchar_t cachedStageDir[32768]{};
+static RouteProcessKind cachedKind = RouteProcessKind::None;
+static bool pathsCached = false;
 static SRWLOCK control = SRWLOCK_INIT;
 using EnumFn = HRESULT(WINAPI *)(GUID, UINT32, const MFT_REGISTER_TYPE_INFO *,
                                  const MFT_REGISTER_TYPE_INFO *,
                                  IMFActivate ***, UINT32 *);
 static EnumFn enumerateOriginal = nullptr;
 #include "session_clock_route.h"
+static void cacheProcessPaths() {
+  if (pathsCached)
+    return;
+  cachedImage[0] = 0;
+  GetModuleFileNameW(nullptr, cachedImage, 32768);
+  route_watch_lowercase(cachedImage);
+  cachedKind = classify_route_process(cachedImage);
+  cachedConfig[0] = 0;
+  sibling(cachedConfig, L"merula-mft.ini");
+  route_watch_parent_dir(cachedConfig, cachedStageDir, 32768);
+  pathsCached = true;
+}
 static bool matchesProcess() {
-  wchar_t image[32768];
-  GetModuleFileNameW(nullptr, image, 32768);
-  for (auto *p = image; *p; p++)
-    *p = towlower(*p);
-  wchar_t config[32768];
-  sibling(config, L"merula-mft.ini");
-  if (!GetPrivateProfileIntW(L"routing", L"enabled", 0, config))
-    return false;
-  return (wcsstr(image, L"\\windowsapps\\appleinc.applemusicwin_") &&
-          wcsstr(image, L"\\amplibraryagent.exe") &&
-          GetPrivateProfileIntW(L"routing", L"appleMusic", 0, config)) ||
-         (wcsstr(image, L"\\windowsapps\\microsoft.zunevideo_") &&
-          wcsstr(image, L"\\video.ui.exe") &&
-          GetPrivateProfileIntW(L"routing", L"filmsTV", 0, config));
+  return route_watch_config_allows(cachedKind, cachedConfig);
 }
 static HRESULT WINAPI enumerate(GUID category, UINT32 flags,
                                 const MFT_REGISTER_TYPE_INFO *input,
@@ -120,19 +126,18 @@ static HRESULT stopInternal() {
       mft = nullptr;
     }
   }
-  running = 0;
+  InterlockedExchange(&running, 0);
+  if (stopEvent)
+    SetEvent(stopEvent);
   ReleaseSRWLockExclusive(&control);
   return hr;
 }
 static DWORD WINAPI watch(LPVOID) {
   HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-  while (running) {
-    Sleep(500);
-    if (!matchesProcess()) {
-      if (SUCCEEDED(stopInternal()))
-        break;
-    }
-  }
+  run_route_watch_loop(
+      stopEvent, cachedStageDir, &running,
+      []() { return matchesProcess(); },
+      []() { return SUCCEEDED(stopInternal()); });
   if (SUCCEEDED(co))
     CoUninitialize();
   return 0;
@@ -145,6 +150,10 @@ extern "C" __declspec(dllexport) DWORD WINAPI NspRouteStopThread(LPVOID) {
     CloseHandle(watcher);
     watcher = nullptr;
   }
+  if (stopEvent) {
+    CloseHandle(stopEvent);
+    stopEvent = nullptr;
+  }
   return hr;
 }
 extern "C" __declspec(dllexport) DWORD WINAPI NspRouteStatusThread(LPVOID) {
@@ -152,12 +161,24 @@ extern "C" __declspec(dllexport) DWORD WINAPI NspRouteStatusThread(LPVOID) {
          (mft ? 8 : 0);
 }
 extern "C" __declspec(dllexport) DWORD WINAPI NspRouteStartThread(LPVOID) {
-  if (!matchesProcess())
-    return E_ACCESSDENIED;
   AcquireSRWLockExclusive(&control);
+  cacheProcessPaths();
+  if (!matchesProcess()) {
+    ReleaseSRWLockExclusive(&control);
+    return E_ACCESSDENIED;
+  }
   if (running || created || registered) {
     ReleaseSRWLockExclusive(&control);
     return S_FALSE;
+  }
+  if (watcher) {
+    WaitForSingleObject(watcher, 3000);
+    CloseHandle(watcher);
+    watcher = nullptr;
+  }
+  if (stopEvent) {
+    CloseHandle(stopEvent);
+    stopEvent = nullptr;
   }
   HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
   if (FAILED(co)) {
@@ -188,20 +209,17 @@ extern "C" __declspec(dllexport) DWORD WINAPI NspRouteStartThread(LPVOID) {
         in, 2, out);
     registered = SUCCEEDED(hr);
   }
-  wchar_t config[32768];
-  sibling(config, L"merula-mft.ini");
   bool useHook =
-      GetPrivateProfileIntW(L"routing", L"hookEnumeration", 0, config) != 0;
-  wchar_t image[32768];
-  GetModuleFileNameW(nullptr, image, 32768);
-  auto *leaf = wcsrchr(image, 92);
-  bool films = leaf && _wcsicmp(leaf + 1, L"Video.UI.exe") == 0;
+      GetPrivateProfileIntW(L"routing", L"hookEnumeration", 0, cachedConfig) !=
+      0;
+  bool films = cachedKind == RouteProcessKind::FilmsTV;
   if (useHook)
     useHook = GetPrivateProfileIntW(L"routing",
                                     films ? L"hookFilmsTV" : L"hookAppleMusic",
-                                    films ? 0 : 1, config) != 0;
+                                    films ? 0 : 1, cachedConfig) != 0;
   bool useClock =
-      GetPrivateProfileIntW(L"routing", L"bindSessionClock", 0, config) != 0;
+      GetPrivateProfileIntW(L"routing", L"bindSessionClock", 0, cachedConfig) !=
+      0;
   // CLSID registration retains a stable identity for targeted candidate
   // ordering.
   if (SUCCEEDED(hr) && (useHook || useClock)) {
@@ -228,15 +246,29 @@ extern "C" __declspec(dllexport) DWORD WINAPI NspRouteStartThread(LPVOID) {
   if (SUCCEEDED(hr) && useClock)
     hr = startClockRouting();
   if (SUCCEEDED(hr)) {
-    running = 1;
-    watcher = CreateThread(nullptr, 0, watch, nullptr, 0, nullptr);
-    if (!watcher)
+    stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!stopEvent) {
       hr = HRESULT_FROM_WIN32(GetLastError());
+    } else {
+      InterlockedExchange(&running, 1);
+      watcher = CreateThread(nullptr, 0, watch, nullptr, 0, nullptr);
+      if (!watcher) {
+        InterlockedExchange(&running, 0);
+        CloseHandle(stopEvent);
+        stopEvent = nullptr;
+        hr = HRESULT_FROM_WIN32(GetLastError());
+      }
+    }
   }
   CoUninitialize();
   ReleaseSRWLockExclusive(&control);
-  if (FAILED(hr))
+  if (FAILED(hr)) {
     stopInternal();
+    if (!watcher && stopEvent) {
+      CloseHandle(stopEvent);
+      stopEvent = nullptr;
+    }
+  }
   return hr;
 }
 BOOL WINAPI DllMain(HINSTANCE h, DWORD why, LPVOID) {

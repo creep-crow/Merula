@@ -66,5 +66,9 @@ try {
   if($LASTEXITCODE){throw 'Staging security regression host build failed'}
   & "$out/NspStagingSecurityTest.exe"
   if($LASTEXITCODE){throw 'Staging security regression tests failed'}
+  & "$llvm/clang++.exe" -std=c++20 -O2 @warningFlags -static-libstdc++ -static-libgcc modules/media-foundation/src/route_watch_test.cpp -o "$out/NspRouteWatchTest.exe"
+  if($LASTEXITCODE){throw 'Route watch regression host build failed'}
+  & "$out/NspRouteWatchTest.exe"
+  if($LASTEXITCODE){throw 'Route watch regression tests failed'}
  }
 } finally { Pop-Location }

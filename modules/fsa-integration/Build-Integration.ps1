@@ -60,6 +60,10 @@ if($LASTEXITCODE){throw 'Menu visibility regression failed'}
 if($LASTEXITCODE){throw 'Capture layout state test build failed'}
 & "$bin/capture-profile-test.exe"
 if($LASTEXITCODE){throw 'Capture layout state tests failed'}
+& $clang @flags "$src/films_tv_test.c" -o "$bin/films-tv-test.exe"
+if($LASTEXITCODE){throw 'Media Foundation supervision test build failed'}
+& "$bin/films-tv-test.exe"
+if($LASTEXITCODE){throw 'Media Foundation supervision tests failed'}
 & $clang @flags "$src/web_host_test.c" -ladvapi32 -luser32 -o "$bin/web-host-test.exe"
 if($LASTEXITCODE){throw 'Web host contract build failed'}
 & "$bin/web-host-test.exe"

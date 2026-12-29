@@ -2466,11 +2466,11 @@
       "path": "modules/fsa-integration/Build-Integration.ps1",
       "sourcePath": "modules/fsa-integration/Build-Integration.ps1",
       "sourceSha256": "30bf81e24dcea3eabcf8fb9f80e91ea809f2f5073342aef285afdb44b8fbeebe",
-      "sha256": "13e4c54ae881e432ccd8eaa51a8ca6441bc4532f91e3b141fe43563666a0249c",
+      "sha256": "ff9d27cb9f19cbc1b600b6bd64a790771d3f9f64cc106fe9069a711d4b01f525",
       "adaptations": [
         "Omit private enumeration builder and local installation default"
       ],
-      "bytes": 9456
+      "bytes": 9693
     },
     {
       "path": "modules/fsa-integration/Configure-Scheduler.ps1",
@@ -2610,15 +2610,22 @@
       "path": "modules/fsa-integration/native/films_tv.h",
       "sourcePath": "modules/fsa-integration/native/films_tv.h",
       "sourceSha256": "937cbcfe19a01ca675f22724dada170d94e5832b94b17fdc9e7d9a68f8134b6f",
-      "sha256": "54a357b53748283b46a9368b44a0ea5fe06f6a27522ca778e2aa184cff592de0",
-      "bytes": 2147
+      "sha256": "736fe7b35ec8056287849f348072726a9faeb0109e71917e3e575916095cff7c",
+      "bytes": 8643
+    },
+    {
+      "path": "modules/fsa-integration/native/films_tv_test.c",
+      "sha256": "6090e384e7403346afdae0d1a4fa8a90c31824955eb7d1221e66790b9a7c178a",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "bytes": 3180
     },
     {
       "path": "modules/fsa-integration/native/final_spatial_audio.c",
       "sourcePath": "modules/fsa-integration/native/final_spatial_audio.c",
       "sourceSha256": "afff628bbcbe9acde307122fe25e3da4d4a39a8ee2af65ed3b55f4c836d0d86f",
-      "sha256": "dfe78d157660e6d1c8c8499ee12dc9eb1440bf5dad335547f59236ffdcfff008",
-      "bytes": 88265
+      "sha256": "f3c68fdd29fd740b481eae4e8a352b2cf0ccb58554325e18aca18764f2606255",
+      "bytes": 88343
     },
     {
       "path": "modules/fsa-integration/native/final_spatial_audio.manifest",
@@ -4866,8 +4873,8 @@
     },
     {
       "path": "modules/media-foundation/Build.ps1",
-      "bytes": 5239,
-      "sha256": "be694afe036bb7f68966575aad9a156aa998770ab32c6249da79c1f8e8128a6d"
+      "bytes": 5575,
+      "sha256": "785eac3807276b5d22631ec0c5cfb1034a5ed2ceef723edc0a9b75f099fc0bd7"
     },
     {
       "path": "modules/media-foundation/LICENSING.md",
@@ -5492,8 +5499,8 @@
     },
     {
       "path": "modules/media-foundation/src/films_tv_persistent.h",
-      "bytes": 16415,
-      "sha256": "2d2c34907fe851126342400ec57dd58f5bf38f2a6d101b825650e84eb02465cf"
+      "bytes": 18164,
+      "sha256": "1ae838593040c734358e614523d3c01087170daf1d3dd0770d27f361465b4626"
     },
     {
       "path": "modules/media-foundation/src/mft.cpp",
@@ -5504,8 +5511,8 @@
       "path": "modules/media-foundation/src/mft_path_guard.h",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "eeeb6910d7dabc43535fdc75476e4b37fb1543eb5b1534ef0fbbf191cee65d92",
-      "bytes": 43495
+      "sha256": "d1a1476c2b04d13cfac58f958b8c486027365b2c4f4514ac4c8bfcaf271a82a9",
+      "bytes": 43923
     },
     {
       "path": "modules/media-foundation/src/mixer_test.cpp",
@@ -5546,13 +5553,27 @@
       "path": "modules/media-foundation/src/route.cpp",
       "sourcePath": "modules/media-foundation/src/route.cpp",
       "sourceSha256": "00aee85385a8d66d35a04628b435f4df1f3172bd189a604a0b926e200ef58c43",
-      "sha256": "19f5e05317a23127f524b258bd3adac84048e628004e2c1b65339bc841223a93",
-      "bytes": 8614
+      "sha256": "d4b36b8184c3baa868f461f7d17713bc9e43bab7dc3be30e49ceb99537652b01",
+      "bytes": 9349
     },
     {
       "path": "modules/media-foundation/src/route_control.cpp",
-      "bytes": 7315,
-      "sha256": "58e594ceb2f88cd69e0776077039f55282db6844647e4c46f55fbc9fec23d2a9"
+      "bytes": 8824,
+      "sha256": "bcdb7d4e611b1c344ffc8e3cf3c25d6a71f1a0717211c23e5e5ab83203d4b7a8"
+    },
+    {
+      "path": "modules/media-foundation/src/route_watch.h",
+      "sha256": "eddd3002b66b423bf55a3ad2369ea18c59fe114b8de67610570503fe18e0e8d3",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "bytes": 4213
+    },
+    {
+      "path": "modules/media-foundation/src/route_watch_test.cpp",
+      "sha256": "d2a3360c7966b0af7d22cba676c3db71ab9773690a37bb15fb8e6a4696cc0300",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "bytes": 5077
     },
     {
       "path": "modules/media-foundation/src/session_clock_route.h",
@@ -5598,8 +5619,8 @@
     },
     {
       "path": "modules/media-foundation/src/staging_security_test.cpp",
-      "bytes": 40198,
-      "sha256": "145408d6e2b550760da8d24997e1966686b640714eda7da8cdc1b4f9547e662b"
+      "bytes": 43968,
+      "sha256": "d25e5706e2ce56dda8dd5ae6a2afe295f2bf27f75db004e5dea51e1b2d186d82"
     },
     {
       "path": "modules/media-foundation/src/test_host.cpp",
@@ -6204,8 +6225,8 @@
       "path": "modules/telemetry/service.py",
       "sourcePath": "modules/telemetry/service.py",
       "sourceSha256": "85083c17a84ea87e851aa02ba69eb29b9f4fc034e80a8fd5c31922d1c1ba731e",
-      "sha256": "02f8f8f15fd6a90566d053b426bdc669197c7ac4e1633c70e6b6d673dbaafded",
-      "bytes": 53072
+      "sha256": "6a6f1754c8db12f109fe69fe8725a5ac3c9b01169d9c0a1f1ba8c448483de60b",
+      "bytes": 53500
     },
     {
       "path": "modules/telemetry/soundscape.py",
@@ -6246,11 +6267,11 @@
       "path": "modules/telemetry/test_service.py",
       "sourcePath": "modules/telemetry/test_service.py",
       "sourceSha256": "543468ba0dbb02eda94868aade94d8288ed68681c051d82f8d5ff7bb691e5d21",
-      "sha256": "577f66761c8827ce380332935c91e68ec8e27b8b978af4d2299e55d4770d68f1",
+      "sha256": "34b08b8df913d6bc6474590075f5bcd36d53f771c91e58a8ed606142d7c5859e",
       "adaptations": [
         "Point telemetry integration test at the current product bridge output"
       ],
-      "bytes": 117423
+      "bytes": 119349
     },
     {
       "path": "modules/telemetry/test_soundscape.py",
@@ -7152,8 +7173,8 @@
       "path": "modules/zig-scheduler/backend.zig",
       "sourcePath": "modules/zig-scheduler/backend.zig",
       "sourceSha256": "f1bdce7f54ec0f9fa9bb3dd06e7d0b109caf5192a04a833059e59b8de06003a6",
-      "sha256": "c03f8cbc4950b017b02b8f9597a031ae4bf0f5ea4d49d621da6437a57f75c3ba",
-      "bytes": 278600
+      "sha256": "579049139c0c6da5c0658f62bc337309d8faa6ade727602eff8db15e63f9871c",
+      "bytes": 278658
     },
     {
       "path": "modules/zig-scheduler/binaural.zig",

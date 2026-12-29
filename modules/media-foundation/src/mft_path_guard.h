@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
+// Modified by the Merula project, 2026-12-28. See MODIFICATIONS.md.
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -990,6 +991,11 @@ inline bool copy_file_with_protected_acl(const std::wstring &src_path,
       });
 }
 
+inline std::atomic<size_t> &sha256_file_read_counter() {
+  static std::atomic<size_t> counter{0};
+  return counter;
+}
+
 inline bool sha256_file(const std::wstring &path,
                         std::array<uint8_t, 32> &out_digest) {
   BCRYPT_ALG_HANDLE alg = nullptr;
@@ -1019,6 +1025,7 @@ inline bool sha256_file(const std::wstring &path,
                                 nullptr));
   if (!file.valid())
     return false;
+  sha256_file_read_counter().fetch_add(1, std::memory_order_relaxed);
 
   BYTE buf[65536];
   DWORD read_bytes = 0;
@@ -1035,15 +1042,23 @@ inline bool sha256_file(const std::wstring &path,
       hash, out_digest.data(), static_cast<ULONG>(out_digest.size()), 0));
 }
 
+inline bool verify_file_sha256_digest(
+    const std::wstring &staged_path,
+    const std::array<uint8_t, 32> &expected_digest) {
+  std::array<uint8_t, 32> dst_digest{};
+  if (!sha256_file(staged_path, dst_digest)) {
+    return false;
+  }
+  return std::memcmp(expected_digest.data(), dst_digest.data(), 32) == 0;
+}
+
 inline bool verify_file_sha256_match(const std::wstring &source_path,
                                      const std::wstring &staged_path) {
   std::array<uint8_t, 32> src_digest{};
-  std::array<uint8_t, 32> dst_digest{};
-  if (!sha256_file(source_path, src_digest) ||
-      !sha256_file(staged_path, dst_digest)) {
+  if (!sha256_file(source_path, src_digest)) {
     return false;
   }
-  return std::memcmp(src_digest.data(), dst_digest.data(), 32) == 0;
+  return verify_file_sha256_digest(staged_path, src_digest);
 }
 
 inline bool get_env_dir(const wchar_t *name, std::wstring &out_canonical) {

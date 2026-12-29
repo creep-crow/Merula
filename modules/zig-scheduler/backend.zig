@@ -1348,8 +1348,9 @@ const InputHealth = struct {
             return now < modified or now - modified > @as(i128, seconds) * std.time.ns_per_s;
         }
 
-        // Expire by writer time even if the probe itself stalls. FSA refreshes
-        // every 30 seconds, while host observations arrive once a second.
+        // Expire by writer time even if the probe itself stalls. The MFT watcher
+        // refreshes mft-status.json on a 15-second heartbeat while active, and
+        // host observations arrive once a second.
         fn current(self: Sample, now: i128) InputHealth {
             var health = self.health;
             if (expired(now, self.media_time, 45)) health.mediaFoundation = .{ .enabled = true, .state = .stale };

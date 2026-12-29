@@ -267,6 +267,46 @@ class SignalReportTests(unittest.TestCase):
             self.assertIsNone(hidden["mediaFoundation"])
             self.assertIsNone(hidden["output"]["stats"])
 
+    def test_mft_status_freshness_disabled_persists_and_active_expires(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory) / "ProgramData" / "Merula" / "Runtime"
+            observed = home / "sessions" / ("b" * 32) / "observed"
+            observed.mkdir(parents=True)
+            reports = telemetry_service._SignalReports()
+            reports.accept(_route())
+            reports.accept(_level())
+            status_file = home / "mft-status.json"
+
+            # Disabled state stays valid past 5 minutes idle without watcher heartbeat.
+            status_file.write_text('{"enabled":false,"state":"disabled"}')
+            five_min_ago = time.time() - 360
+            os.utime(status_file, (five_min_ago, five_min_ago))
+            disabled_view = signal_path(observed, reports)
+            self.assertEqual(
+                disabled_view["mediaFoundation"],
+                {"enabled": False, "state": "disabled"},
+            )
+
+            # Future timestamps remain rejected even for disabled state.
+            future = time.time() + 60
+            os.utime(status_file, (future, future))
+            self.assertIsNone(signal_path(observed, reports)["mediaFoundation"])
+
+            # Active watch-ready state stays valid when refreshed within 45s and expires past 45s.
+            status_file.write_text(
+                '{"enabled":true,"state":"watch-ready","exitCode":0}'
+            )
+            fresh = time.time() - 15
+            os.utime(status_file, (fresh, fresh))
+            active_view = signal_path(observed, reports)
+            self.assertEqual(
+                active_view["mediaFoundation"],
+                {"enabled": True, "state": "watch-ready", "exitCode": 0},
+            )
+            stale = time.time() - 60
+            os.utime(status_file, (stale, stale))
+            self.assertIsNone(signal_path(observed, reports)["mediaFoundation"])
+
 
 class SignalPathTests(unittest.TestCase):
     def test_stereo_signal_path_http_uses_active_backend_and_metrics(self):

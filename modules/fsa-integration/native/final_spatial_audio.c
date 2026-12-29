@@ -805,6 +805,8 @@ static unsigned __stdcall worker(void *unused) {
                 check_capabilities(p);capability_due=GetTickCount64()+30000;
                 pipeline_first=1;pipeline_due=0;
                 InterlockedExchange(&pipeline_requested,3);
+                films_tv_request_reconcile();
+                SetEvent(wake);
             }
         }
         if(InterlockedExchange(&edid_requested,0)){

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
+// Modified by the Merula project, 2026-12-28. See MODIFICATIONS.md.
 // Explicit, allowlisted Win32 loader. No executable allocation or protection changes.
 #include <windows.h>
 #include <tlhelp32.h>
@@ -9,6 +9,40 @@
 #include <cwctype>
 #include <map>
 #include "films_tv_persistent.h"
+static constexpr ULONGLONG kStatusHeartbeatIntervalMs = 15000;
+static inline void touch_mft_status_heartbeat() {
+  const bool elevated = mft_guard::is_process_elevated();
+  std::wstring base;
+  if (elevated) {
+    if (!mft_guard::trusted_staging_vendor_root(base))
+      return;
+    base += L"\\Runtime\\mft-status.json";
+  } else {
+    if (!mft_guard::get_env_dir(L"LOCALAPPDATA", base))
+      return;
+    base += L"\\Merula\\mft-status.json";
+  }
+  const DWORD access = elevated
+                           ? (READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+                           : (FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES);
+  mft_guard::ScopedHandle file(CreateFileW(
+      base.c_str(), access,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+      nullptr));
+  if (!file.valid())
+    return;
+  BY_HANDLE_FILE_INFORMATION info{};
+  if (!GetFileInformationByHandle(file.value, &info) ||
+      (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0 ||
+      info.nNumberOfLinks != 1)
+    return;
+  if (elevated && !mft_guard::verify_handle_acl(file.value, false))
+    return;
+  FILETIME now{};
+  GetSystemTimeAsFileTime(&now);
+  SetFileTime(file.value, nullptr, nullptr, &now);
+}
 int nsp_route_watch_main(int,wchar_t**);
 int wmain(int argc,wchar_t** argv){
  if(argc==2&&!wcscmp(argv[1],L"ensure"))return ensure_films_tv();
@@ -33,4 +67,4 @@ static uintptr_t module(DWORD pid,const wchar_t* path,bool full){HANDLE s=Create
 static bool call(HANDLE h,uintptr_t address,void* arg,DWORD& result){HANDLE t=CreateRemoteThread(h,nullptr,0,(LPTHREAD_START_ROUTINE)address,arg,0,nullptr);if(!t)return false;DWORD wait=WaitForSingleObject(t,6000);bool ok=wait==WAIT_OBJECT_0&&GetExitCodeThread(t,&result);CloseHandle(t);return ok;}
 static uintptr_t kernel(DWORD pid,HANDLE process,const char* name){auto p=GetProcAddress(GetModuleHandleW(L"kernel32.dll"),name);HMODULE owner=nullptr;if(!p||!GetModuleHandleExW(6,(LPCWSTR)p,&owner))return 0;wchar_t path[32768];GetModuleFileNameW(owner,path,32768);uintptr_t base=module(pid,path,true);BYTE original[24];SIZE_T n=0;uintptr_t address=base+(uintptr_t)p-(uintptr_t)owner;if(!base||!ReadProcessMemory(process,(void*)address,original,24,&n)||n!=24||memcmp(original,(void*)p,24))return 0;return address;}
 static DWORD apply(Target target,const std::wstring& dll,const std::wstring& config,bool start){std::wstring verified_dll;if(!mft_guard::verify_route_dll_path(dll,verified_dll))return ERROR_ACCESS_DENIED;HANDLE process=OpenProcess(PROCESS_QUERY_INFORMATION|PROCESS_CREATE_THREAD|PROCESS_VM_OPERATION|PROCESS_VM_WRITE|PROCESS_VM_READ,FALSE,target.pid);if(!process)return GetLastError();DWORD error=0;do{if(creation(process)!=target.created||!allowed(image(process),config)){error=ERROR_INVALID_OWNER;break;}DWORD protection=0;auto getInfo=reinterpret_cast<BOOL(WINAPI*)(HANDLE,int,void*,DWORD)>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"),"GetProcessInformation"));if(!getInfo||!getInfo(process,7,&protection,sizeof(protection))||protection!=0xfffffffe){error=ERROR_ACCESS_DENIED;break;}uintptr_t remote=module(target.pid,verified_dll.c_str(),true);DWORD result=0;if(!remote&&start){uintptr_t load=kernel(target.pid,process,"LoadLibraryW");if(!load){error=ERROR_INVALID_ADDRESS;break;}SIZE_T size=(verified_dll.size()+1)*2;void* data=VirtualAllocEx(process,nullptr,size,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE);if(!data){error=GetLastError();break;}SIZE_T written=0;if(!WriteProcessMemory(process,data,verified_dll.c_str(),size,&written)||written!=size){VirtualFreeEx(process,data,0,MEM_RELEASE);error=ERROR_WRITE_FAULT;break;}if(!call(process,load,data,result)){error=WAIT_TIMEOUT;break;}VirtualFreeEx(process,data,0,MEM_RELEASE);remote=module(target.pid,verified_dll.c_str(),true);}if(!remote){error=ERROR_MOD_NOT_FOUND;break;}HMODULE local=LoadLibraryExW(verified_dll.c_str(),nullptr,DONT_RESOLVE_DLL_REFERENCES);if(!local){error=GetLastError();break;}auto fn=GetProcAddress(local,start?"NspRouteStartThread":"NspRouteStopThread");if(!fn||!call(process,remote+(uintptr_t)fn-(uintptr_t)local,nullptr,result))error=WAIT_TIMEOUT;else error=result;if(error==0||error==1){auto statusFn=GetProcAddress(local,"NspRouteStatusThread");DWORD state=0;if(statusFn&&call(process,remote+(uintptr_t)statusFn-(uintptr_t)local,nullptr,state)){printf("{\"pid\":%lu,\"routeStatus\":%lu}\n",target.pid,state);fflush(stdout);}}FreeLibrary(local);}while(false);CloseHandle(process);return error;}
-int wmain(int argc,wchar_t** argv){if(argc!=3){fprintf(stderr,"usage: MerulaMftRouteControl watch|stop CONFIG.ini\n");return 2;}wchar_t absolute[32768];if(!GetFullPathNameW(argv[2],32768,absolute,nullptr))return 2;std::wstring config=absolute;auto slash=config.find_last_of(L"\\/");if(slash==config.npos)return 2;std::wstring dll=config.substr(0,slash+1)+L"NspMftRoute.dll";std::wstring verified_dll;if(!mft_guard::verify_route_dll_path(dll,verified_dll))return 5;dll=verified_dll;bool watch=!wcscmp(argv[1],L"watch"),stop=!wcscmp(argv[1],L"stop");if(!watch&&!stop)return 2;SetConsoleCtrlHandler(signal,TRUE);std::vector<Target> attached;std::map<std::pair<DWORD,ULONGLONG>,ULONGLONG> attempted;do{HANDLE snapshot=CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0);PROCESSENTRY32W p{};p.dwSize=sizeof(p);if(snapshot==INVALID_HANDLE_VALUE)return 3;BOOL ok=Process32FirstW(snapshot,&p);while(ok){if(!_wcsicmp(p.szExeFile,L"AMPLibraryAgent.exe")||!_wcsicmp(p.szExeFile,L"Video.UI.exe")){HANDLE h=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,p.th32ProcessID);if(h){Target t{p.th32ProcessID,creation(h)};bool match=t.created&&allowed(image(h),config);CloseHandle(h);bool seen=false;for(auto& old:attached)seen|=old.pid==t.pid&&old.created==t.created;auto key=std::make_pair(t.pid,t.created);bool cooled=!attempted.count(key)||GetTickCount64()-attempted[key]>=10000;if(match&&!seen&&cooled&&(stop||GetPrivateProfileIntW(L"routing",L"enabled",0,config.c_str()))){attempted[key]=GetTickCount64();DWORD result=apply(t,dll,config,!stop);printf("{\"pid\":%lu,\"start\":%s,\"result\":%lu}\n",t.pid,stop?"false":"true",result);fflush(stdout);if(result==0||result==1)attached.push_back(t);}}}ok=Process32NextW(snapshot,&p);}CloseHandle(snapshot);if(stop)break;if(!GetPrivateProfileIntW(L"routing",L"enabled",0,config.c_str()))break;Sleep(1000);}while(!finish);if(watch){for(auto& t:attached){DWORD result=apply(t,dll,config,false);printf("{\"pid\":%lu,\"stopResult\":%lu}\n",t.pid,result);}}return 0;}
+int wmain(int argc,wchar_t** argv){if(argc!=3){fprintf(stderr,"usage: MerulaMftRouteControl watch|stop CONFIG.ini\n");return 2;}wchar_t absolute[32768];if(!GetFullPathNameW(argv[2],32768,absolute,nullptr))return 2;std::wstring config=absolute;auto slash=config.find_last_of(L"\\/");if(slash==config.npos)return 2;std::wstring dll=config.substr(0,slash+1)+L"NspMftRoute.dll";std::wstring verified_dll;if(!mft_guard::verify_route_dll_path(dll,verified_dll))return 5;dll=verified_dll;bool watch=!wcscmp(argv[1],L"watch"),stop=!wcscmp(argv[1],L"stop");if(!watch&&!stop)return 2;SetConsoleCtrlHandler(signal,TRUE);std::vector<Target> attached;std::map<std::pair<DWORD,ULONGLONG>,ULONGLONG> attempted;ULONGLONG last_heartbeat=GetTickCount64();do{HANDLE snapshot=CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0);PROCESSENTRY32W p{};p.dwSize=sizeof(p);if(snapshot==INVALID_HANDLE_VALUE)return 3;BOOL ok=Process32FirstW(snapshot,&p);while(ok){if(!_wcsicmp(p.szExeFile,L"AMPLibraryAgent.exe")||!_wcsicmp(p.szExeFile,L"Video.UI.exe")){HANDLE h=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,p.th32ProcessID);if(h){Target t{p.th32ProcessID,creation(h)};bool match=t.created&&allowed(image(h),config);CloseHandle(h);bool seen=false;for(auto& old:attached)seen|=old.pid==t.pid&&old.created==t.created;auto key=std::make_pair(t.pid,t.created);bool cooled=!attempted.count(key)||GetTickCount64()-attempted[key]>=10000;if(match&&!seen&&cooled&&(stop||GetPrivateProfileIntW(L"routing",L"enabled",0,config.c_str()))){attempted[key]=GetTickCount64();DWORD result=apply(t,dll,config,!stop);printf("{\"pid\":%lu,\"start\":%s,\"result\":%lu}\n",t.pid,stop?"false":"true",result);fflush(stdout);if(result==0||result==1)attached.push_back(t);}}}ok=Process32NextW(snapshot,&p);}CloseHandle(snapshot);if(stop)break;if(!GetPrivateProfileIntW(L"routing",L"enabled",0,config.c_str()))break;ULONGLONG now=GetTickCount64();if(now-last_heartbeat>=kStatusHeartbeatIntervalMs){touch_mft_status_heartbeat();last_heartbeat=now;}Sleep(1000);}while(!finish);if(watch){for(auto& t:attached){DWORD result=apply(t,dll,config,false);printf("{\"pid\":%lu,\"stopResult\":%lu}\n",t.pid,result);}}return 0;}

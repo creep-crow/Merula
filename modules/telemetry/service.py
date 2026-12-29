@@ -682,14 +682,17 @@ def signal_path(directory, reports=None):
         value = float(raw)
         return value if math.isfinite(value) else None
 
-    def read(name, max_age=3, *, root=directory):
+    def read(name, max_age=3, *, root=directory, allow_stale=None):
         if root is None:
             return None
         try:
             with (root / name).open("rb") as stream:
                 stat = os.fstat(stream.fileno())
                 age = time.time_ns() - stat.st_mtime_ns
-                if not 0 <= age <= max_age * 1_000_000_000:
+                if age < 0:
+                    return None
+                stale = age > max_age * 1_000_000_000
+                if stale and allow_stale is None:
                     return None
                 data = stream.read(32769)
             if len(data) <= 32768:
@@ -700,6 +703,8 @@ def signal_path(directory, reports=None):
                     object_pairs_hook=_unique_keys,
                 )
                 if isinstance(value, dict):
+                    if stale and not allow_stale(value):
+                        return None
                     return value
         except (OSError, ValueError, RecursionError):
             return None
@@ -776,7 +781,14 @@ def signal_path(directory, reports=None):
         and directory.parent.parent.name.lower() == "sessions"
     ):
         mft = _measurements(
-            read("mft-status.json", 45, root=directory.parent.parent.parent),
+            read(
+                "mft-status.json",
+                45,
+                root=directory.parent.parent.parent,
+                allow_stale=lambda value: (
+                    value.get("enabled") is False and value.get("state") == "disabled"
+                ),
+            ),
             "enabled state exitCode",
             labels={
                 "state": (

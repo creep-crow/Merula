@@ -941,6 +941,88 @@ static void test_windows_protected_log_open() {
   remove_tree_best_effort(base);
 }
 
+static void test_single_pass_staging_and_ini_diff_benchmark() {
+  wchar_t temp_root[32768]{};
+  const DWORD n = GetTempPathW(32768, temp_root);
+  check_bool("bench_temp_path", n > 0 && n < 32768, __LINE__);
+
+  const std::wstring base = std::wstring(temp_root) +
+                            L"merula-staging-bench-" +
+                            std::to_wstring(GetCurrentProcessId());
+  remove_tree_best_effort(base);
+  const std::wstring src_dir = base + L"\\src";
+  const std::wstring stage_root = base + L"\\stage";
+  check_bool("bench_mkdir_base", CreateDirectoryW(base.c_str(), nullptr) != 0,
+             __LINE__);
+  check_bool("bench_mkdir_src", CreateDirectoryW(src_dir.c_str(), nullptr) != 0,
+             __LINE__);
+
+  const wchar_t *names[5] = {L"NspDolbyMft.dll", L"nsp_mf_decoder.dll",
+                             L"libunwind.dll", L"NspMftRoute.dll",
+                             L"MerulaMftRouteControl.exe"};
+  for (size_t i = 0; i < 5; ++i) {
+    check_bool("bench_write_src",
+               write_text_file(src_dir + L"\\" + names[i],
+                               "merula-binary-payload-" + std::to_string(i)),
+               __LINE__);
+  }
+
+  const bool elevated = mft_guard::is_process_elevated();
+  std::wstring staged_dir;
+  std::vector<std::array<uint8_t, 32>> digests;
+
+  // Post-fix cold staging: 5 source reads + 5 staged reads = 10 total (vs 17 baseline).
+  mft_guard::sha256_file_read_counter().store(0, std::memory_order_relaxed);
+  check_stage_rc("bench_stage_5_binaries",
+                 stage_and_verify_binaries(src_dir, stage_root, names, 5,
+                                           elevated, staged_dir, &digests),
+                 0, __LINE__);
+  const size_t post_fix_reads =
+      mft_guard::sha256_file_read_counter().load(std::memory_order_relaxed);
+  check_bool("bench_digests_populated", digests.size() == 5, __LINE__);
+  check_bool("bench_zero_redundant_source_reads", post_fix_reads == 10,
+             __LINE__);
+
+  // Verify diff-checked INI writes: 12 writes on initial creation, 0 on steady-state match,
+  // and 1 when a single key changes.
+  const std::wstring ini_path = staged_dir + L"\\merula-mft.ini";
+  const auto apply_all = [&](const wchar_t *endpoint) {
+    size_t writes = 0;
+    const auto w = [&](const wchar_t *sec, const wchar_t *key,
+                       const wchar_t *val) {
+      check_bool("bench_write_ini",
+                 write_ini_if_changed(sec, key, val, ini_path.c_str(), &writes),
+                 __LINE__);
+    };
+    w(L"testing", L"pcmPreview", L"0");
+    w(L"diagnostics", L"trace", L"0");
+    w(L"spatial", L"enabled", L"1");
+    w(L"spatial", L"asynchronous", L"1");
+    w(L"spatial", L"endpoint", endpoint);
+    w(L"routing", L"enabled", L"1");
+    w(L"routing", L"filmsTV", L"1");
+    w(L"routing", L"appleMusic", L"1");
+    w(L"routing", L"hookEnumeration", L"1");
+    w(L"routing", L"hookAppleMusic", L"1");
+    w(L"routing", L"hookFilmsTV", L"0");
+    w(L"routing", L"bindSessionClock", L"1");
+    return writes;
+  };
+  const size_t initial_writes = apply_all(L"{0.0.0.00000000}.{ep-1}");
+  const size_t steady_writes = apply_all(L"{0.0.0.00000000}.{ep-1}");
+  const size_t endpoint_change_writes = apply_all(L"{0.0.0.00000000}.{ep-2}");
+  check_bool("bench_initial_ini_writes_12", initial_writes == 12, __LINE__);
+  check_bool("bench_steady_ini_writes_0", steady_writes == 0, __LINE__);
+  check_bool("bench_endpoint_change_ini_writes_1", endpoint_change_writes == 1,
+             __LINE__);
+
+  std::printf(
+      "staging_benchmark: baseline_reads=17 post_fix_reads=%zu "
+      "initial_ini_writes=%zu steady_ini_writes=%zu\n",
+      post_fix_reads, initial_writes, steady_writes);
+  remove_tree_best_effort(base);
+}
+
 #endif // _WIN32
 
 int main(int argc, char **argv) {
@@ -954,6 +1036,7 @@ int main(int argc, char **argv) {
   test_registered_mft_classification();
   test_windows_staging_acl_reparse_and_hash();
   test_windows_protected_log_open();
+  test_single_pass_staging_and_ini_diff_benchmark();
 #else
   (void)argc;
   (void)argv;

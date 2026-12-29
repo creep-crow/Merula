@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
+// Modified by the Merula project, 2026-12-28. See MODIFICATIONS.md.
 #pragma once
 #include <mfapi.h>
 #include <mferror.h>
@@ -18,20 +18,64 @@ static constexpr wchar_t kMftClassKey[] =
 static constexpr wchar_t kMftInprocKey[] =
     L"SOFTWARE\\Classes\\CLSID\\{173E4427-2284-4AF4-8930-CEEF38EF8425}\\InprocServer32";
 
-static bool file_hash(BCRYPT_HASH_HANDLE hash, const std::wstring &path) {
+static inline bool hash_file_dual(BCRYPT_ALG_HANDLE alg,
+                                  BCRYPT_HASH_HANDLE combined_hash,
+                                  const std::wstring &path,
+                                  std::array<uint8_t, 32> &out_file_digest) {
+  BCRYPT_HASH_HANDLE file_hash = nullptr;
+  if (!BCRYPT_SUCCESS(
+          BCryptCreateHash(alg, &file_hash, nullptr, 0, nullptr, 0, 0))) {
+    return false;
+  }
+  struct HashGuard {
+    BCRYPT_HASH_HANDLE &h;
+    ~HashGuard() {
+      if (h)
+        BCryptDestroyHash(h);
+    }
+  } guard{file_hash};
+
   mft_guard::ScopedHandle file(CreateFileW(path.c_str(), GENERIC_READ,
                                            FILE_SHARE_READ, nullptr,
                                            OPEN_EXISTING, 0, nullptr));
   if (!file.valid())
     return false;
+  mft_guard::sha256_file_read_counter().fetch_add(1, std::memory_order_relaxed);
   BYTE bytes[65536];
   DWORD n = 0;
   do {
     if (!ReadFile(file.value, bytes, sizeof(bytes), &n, nullptr))
       return false;
-    if (n && !BCRYPT_SUCCESS(BCryptHashData(hash, bytes, n, 0)))
-      return false;
+    if (n) {
+      if (!BCRYPT_SUCCESS(BCryptHashData(combined_hash, bytes, n, 0)))
+        return false;
+      if (!BCRYPT_SUCCESS(BCryptHashData(file_hash, bytes, n, 0)))
+        return false;
+    }
   } while (n);
+  return BCRYPT_SUCCESS(BCryptFinishHash(
+      file_hash, out_file_digest.data(),
+      static_cast<ULONG>(out_file_digest.size()), 0));
+}
+
+static inline bool write_ini_if_changed(const wchar_t *section,
+                                        const wchar_t *key,
+                                        const wchar_t *value,
+                                        const wchar_t *ini_path,
+                                        size_t *writes_performed = nullptr) {
+  static constexpr wchar_t kMissingSentinel[] = L"\x1F__MERULA_MISSING__\x1F";
+  const size_t value_len = value ? wcslen(value) : 0;
+  if (value && value_len < 2047) {
+    wchar_t current[2048]{};
+    GetPrivateProfileStringW(section, key, kMissingSentinel, current, 2048,
+                             ini_path);
+    if (wcscmp(current, value) == 0)
+      return true;
+  }
+  if (!WritePrivateProfileStringW(section, key, value, ini_path))
+    return false;
+  if (writes_performed)
+    ++(*writes_performed);
   return true;
 }
 
@@ -106,11 +150,11 @@ static HRESULT unregister_mft_direct() {
   return S_OK;
 }
 
-static int stage_and_verify_binaries(const std::wstring &source_dir,
-                                     const std::wstring &staging_root,
-                                     const wchar_t *const *names, size_t count,
-                                     bool enforce_acl,
-                                     std::wstring &out_stage_dir) {
+static inline int stage_and_verify_binaries(
+    const std::wstring &source_dir, const std::wstring &staging_root,
+    const wchar_t *const *names, size_t count, bool enforce_acl,
+    std::wstring &out_stage_dir,
+    std::vector<std::array<uint8_t, 32>> *out_source_digests = nullptr) {
   BCRYPT_ALG_HANDLE alg = nullptr;
   BCRYPT_HASH_HANDLE hash = nullptr;
   if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(
@@ -121,9 +165,11 @@ static int stage_and_verify_binaries(const std::wstring &source_dir,
     BCryptCloseAlgorithmProvider(alg, 0);
     return 22;
   }
+  std::vector<std::array<uint8_t, 32>> source_digests(count);
   bool valid = true;
   for (size_t i = 0; i < count; ++i)
-    valid = valid && file_hash(hash, source_dir + L"\\" + names[i]);
+    valid = valid && hash_file_dual(alg, hash, source_dir + L"\\" + names[i],
+                                    source_digests[i]);
   BYTE digest[32]{};
   valid = valid && BCRYPT_SUCCESS(BCryptFinishHash(
                        hash, digest, static_cast<ULONG>(sizeof(digest)), 0));
@@ -167,11 +213,14 @@ static int stage_and_verify_binaries(const std::wstring &source_dir,
     if (!mft_guard::verify_protected_staging_policy(verified_target, false,
                                                     enforce_acl))
       return 39;
-    if (!mft_guard::verify_file_sha256_match(src, verified_target))
+    if (!mft_guard::verify_file_sha256_digest(verified_target,
+                                              source_digests[i]))
       return 40;
   }
 
   out_stage_dir = std::move(verified_stage);
+  if (out_source_digests)
+    *out_source_digests = std::move(source_digests);
   return 0;
 }
 
@@ -205,8 +254,8 @@ static inline int disable_persistent_route() {
       const bool enforce_acl = mft_guard::is_process_elevated();
       if (mft_guard::verify_path_under_trusted_root(
               staging_root, config, false, enforce_acl, verified_config)) {
-        if (!WritePrivateProfileStringW(L"routing", L"enabled", L"0",
-                                        verified_config.c_str()))
+        if (!write_ini_if_changed(L"routing", L"enabled", L"0",
+                                  verified_config.c_str()))
           return 29;
         const auto mutex_name = route_mutex(verified_config);
         mft_guard::ScopedHandle watch(
@@ -248,8 +297,9 @@ static inline int ensure_films_tv() {
                             L"libunwind.dll", L"NspMftRoute.dll",
                             L"MerulaMftRouteControl.exe"};
   std::wstring stage;
-  const int stage_rc =
-      stage_and_verify_binaries(source, home, names, 5, enforce_acl, stage);
+  std::vector<std::array<uint8_t, 32>> source_digests;
+  const int stage_rc = stage_and_verify_binaries(
+      source, home, names, 5, enforce_acl, stage, &source_digests);
   if (stage_rc != 0)
     return stage_rc;
 
@@ -294,8 +344,7 @@ static inline int ensure_films_tv() {
   }
   const auto write = [&](const wchar_t *section, const wchar_t *key,
                          const wchar_t *value) {
-    return WritePrivateProfileStringW(section, key, value,
-                                      verified_config.c_str()) != FALSE;
+    return write_ini_if_changed(section, key, value, verified_config.c_str());
   };
   const bool valid =
       write(L"testing", L"pcmPreview", L"0") &&
@@ -337,9 +386,7 @@ static inline int ensure_films_tv() {
   std::wstring verified_target;
   const std::wstring target = stage + L"\\NspDolbyMft.dll";
   if (!mft_guard::verify_path_under_trusted_root(home, target, false,
-                                                 enforce_acl, verified_target) ||
-      !mft_guard::verify_file_sha256_match(source + L"\\NspDolbyMft.dll",
-                                           verified_target)) {
+                                                 enforce_acl, verified_target)) {
     CoUninitialize();
     return 40;
   }
@@ -402,8 +449,8 @@ static inline int ensure_films_tv() {
   const std::wstring exe = stage + L"\\MerulaMftRouteControl.exe";
   if (!mft_guard::verify_path_under_trusted_root(home, exe, false, enforce_acl,
                                                  verified_exe) ||
-      !mft_guard::verify_file_sha256_match(
-          source + L"\\MerulaMftRouteControl.exe", verified_exe))
+      source_digests.size() < 5 ||
+      !mft_guard::verify_file_sha256_digest(verified_exe, source_digests[4]))
     return 40;
 
   // Store runtime log in an Administrator-protected log directory under
