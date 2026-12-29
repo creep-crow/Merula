@@ -528,7 +528,7 @@ fn run_worker(shared: Arc<Shared>) {
                         let freq = k as f64 * 48_000.0 / ANALYSIS_SIZE as f64;
                         let phase = f64::from(c.arg());
                         let delay_us = phase / (std::f64::consts::TAU * freq) * 1_000_000.0;
-                        let bin = ((delay_us.clamp(-880.0, 880.0) + 880.0) / 4.4)
+                        let bin = (((delay_us.clamp(-880.0, 880.0) + 880.0) / 1_760.0) * 399.0)
                             .round()
                             .clamp(0.0, 399.0) as usize;
                         itd_acc[bin] += mag;
@@ -679,6 +679,16 @@ mod tests {
         }
     }
 
+    fn feed_samples(control: &Control, samples: &[(f32, f32)], chunk_frames: usize) {
+        for chunk in samples.chunks(chunk_frames) {
+            let mut data = Vec::with_capacity(chunk.len() * 2);
+            for &(left, right) in chunk {
+                data.extend([left, right]);
+            }
+            control.push(&data, 0, 0, 0);
+        }
+    }
+
     fn wait_for_sequence(control: &Control, sequence: u64) -> NativeBinaspectSnapshotV2 {
         for _ in 0..300 {
             let snapshot = control.snapshot_v2();
@@ -737,20 +747,38 @@ mod tests {
         control.set_enabled(true);
         feed_chunks(&control, 9600, 480, 14);
         let snapshot = wait_for_sequence(&control, 1);
-        let delay_us = (peak_bin(&snapshot.itd_hist) as f64 - 200.0) * 4.4;
-        assert!(delay_us.abs() <= 4.4 * 2.0);
+        let delay_us = (peak_bin(&snapshot.itd_hist) as f64 / 399.0) * 1_760.0 - 880.0;
+        assert!((delay_us - (14.0 * 1_000_000.0 / 48_000.0)).abs() <= 4.5);
         assert!(snapshot.itd_spect_diff_q8.iter().any(|value| *value != 0));
+        let inverse = Control::new();
+        inverse.set_enabled(true);
+        feed_chunks(&inverse, 9600, 480, -14);
+        let inverse_snapshot = wait_for_sequence(&inverse, 1);
+        let inverse_delay = (peak_bin(&inverse_snapshot.itd_hist) as f64 / 399.0) * 1_760.0 - 880.0;
+        assert!((inverse_delay + (14.0 * 1_000_000.0 / 48_000.0)).abs() <= 4.5);
     }
 
     #[test]
     fn swapping_channels_mirrors_both_histograms() {
+        let samples = (0..9600)
+            .map(|frame| {
+                let left = (((frame.wrapping_mul(17) + 13) % 997) as f32 / 498.5) - 1.0;
+                let delayed = frame.saturating_sub(14);
+                let right_source = (((delayed.wrapping_mul(17) + 13) % 997) as f32 / 498.5) - 1.0;
+                (left, 0.7 * right_source)
+            })
+            .collect::<Vec<_>>();
         let first = Control::new();
         first.set_enabled(true);
-        feed_chunks(&first, 9600, 480, 14);
+        feed_samples(&first, &samples, 480);
         let a = wait_for_sequence(&first, 1);
         let second = Control::new();
         second.set_enabled(true);
-        feed_chunks(&second, 9600, 480, -14);
+        let swapped = samples
+            .iter()
+            .map(|&(left, right)| (right, left))
+            .collect::<Vec<_>>();
+        feed_samples(&second, &swapped, 480);
         let b = wait_for_sequence(&second, 1);
         for index in 0..400 {
             assert_eq!(a.itd_hist[index], b.itd_hist[399 - index]);

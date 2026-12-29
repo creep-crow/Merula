@@ -254,7 +254,7 @@ fn inspect(ctx: RequestContext, command: []const u8, body: []const u8) !?[]u8 {
             return null;
         };
         defer parsed.deinit();
-        const record = u.string(u.field(parsed.value, "record")) catch "";
+        const record = u.string(u.field(parsed.value, "type")) catch u.string(u.field(parsed.value, "record")) catch "";
         if (std.mem.eql(u8, record, "summary")) {
             summary = try u.a.dupe(u8, trimmed);
         } else {
@@ -277,6 +277,7 @@ fn inspect(ctx: RequestContext, command: []const u8, body: []const u8) !?[]u8 {
     defer u.a.free(root_json);
     const now = std.time.milliTimestamp();
     var output = std.ArrayList(u8).init(u.a);
+    errdefer output.deinit();
     try output.appendSlice("{\"id\":");
     try output.appendSlice(id_json);
     try output.appendSlice(",\"name\":");
@@ -496,12 +497,12 @@ test "SOFA scan identifiers are monotonic and owned" {
     const first = scanId();
     const second = scanId();
     try std.testing.expect(second > first);
-    try rememberScan(first, "complete", "[{\"record\":\"entry\"}]", "{\"record\":\"summary\"}");
+    try rememberScan(first, "complete", "[{\"type\":\"entry\"}]", "{\"type\":\"summary\"}");
     var id_buffer: [32]u8 = undefined;
     const id_text = try std.fmt.bufPrint(&id_buffer, "{d}", .{first});
     const state = knownScan(id_text) orelse unreachable;
     try std.testing.expectEqualStrings("complete", state.status);
-    try std.testing.expectEqualStrings("[{\"record\":\"entry\"}]", state.results);
+    try std.testing.expectEqualStrings("[{\"type\":\"entry\"}]", state.results);
 }
 
 test "SOFA route prefix matching stays exact" {
