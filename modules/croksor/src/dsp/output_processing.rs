@@ -9644,11 +9644,7 @@ impl Processor {
     /// clamped here so downstream callers can interpolate safely in the audio
     /// loop without additional validation.
     pub(crate) fn set_hptf_gate(&mut self, gate: [f32; 2]) {
-        let next = [gate[0].clamp(0.0, 1.0), gate[1].clamp(0.0, 1.0)];
-        if next == [0.0, 0.0] && self.hptf_gate != [0.0, 0.0] {
-            self.hptf_dirty = true;
-        }
-        self.hptf_gate = next;
+        self.hptf_gate = [gate[0].clamp(0.0, 1.0), gate[1].clamp(0.0, 1.0)];
     }
 
     /// Control thread only: attaches wait-free live convolution handoff handle.
@@ -9758,9 +9754,6 @@ impl Processor {
             || self.conv_xfade_left != 0
             || self.hptf_mix != self.target_hptf_mix
             || self.hptf_xfade_left != 0
-            || self.hptf_prev.is_some()
-            || self.hptf_pending_retire
-            || self.hptf_dirty
             || self.delay_xfade_left != 0
             || self.lookahead_xfade_left != 0
             || !self.eq.is_settled()
@@ -9905,7 +9898,7 @@ impl Processor {
                     live.retire(prev);
                 }
                 self.hptf_pending_retire = false;
-                self.hptf_dirty = true;
+                self.hptf_dirty = false;
             } else {
                 self.hptf_pending_retire = true;
             }
@@ -9923,7 +9916,7 @@ impl Processor {
             self.hptf_mix = 0.0;
             self.hptf_xfade_left = 0;
             self.hptf_pending_retire = false;
-            self.hptf_dirty = true;
+            self.hptf_dirty = false;
             if let Some(live) = self.hptf_live.as_ref() {
                 if let Some(old) = self.hptf_conv.take() {
                     live.retire(old);
@@ -10744,7 +10737,7 @@ impl Processor {
                     live.retire(old);
                 }
                 self.hptf_pending_retire = false;
-                self.hptf_dirty = true;
+                self.hptf_dirty = false;
             }
             return;
         }
@@ -10756,7 +10749,7 @@ impl Processor {
             // A gate-driven bypass must clear convolution history before the
             // gate opens again, otherwise stale pre-bypass FDL state can be
             // replayed at the first active sample.
-            self.hptf_dirty = true;
+            self.hptf_dirty = false;
             if self.hptf_mix == 0.0 && self.target_hptf_mix == 0.0 && self.hptf_pending_retire {
                 if let Some(live) = self.hptf_live.as_ref() {
                     if let Some(old) = self.hptf_conv.take() {
@@ -10785,9 +10778,12 @@ impl Processor {
             };
             (bank.process_sample(0, dry_l), bank.process_sample(1, dry_r))
         };
+        self.hptf_dirty = true;
         let wet_l = if wet_l.is_finite() { wet_l } else { 0.0 };
         let wet_r = if wet_r.is_finite() { wet_r } else { 0.0 };
-        let (wet_l, wet_r) = if let Some(prev) = self.hptf_prev.as_mut() {
+        let (wet_l, wet_r) = if self.hptf_xfade_left > 0
+            && let Some(prev) = self.hptf_prev.as_mut()
+        {
             let old_l = prev.process_sample(0, dry_l);
             let old_r = prev.process_sample(1, dry_r);
             let old_l = if old_l.is_finite() { old_l } else { 0.0 };
@@ -10827,7 +10823,7 @@ impl Processor {
                 }
             }
             self.hptf_pending_retire = false;
-            self.hptf_dirty = true;
+            self.hptf_dirty = false;
         }
     }
     fn process_unchecked(&mut self, samples: &mut [f32]) {
@@ -11118,7 +11114,7 @@ impl Processor {
                             live.retire(old);
                         }
                         self.hptf_pending_retire = false;
-                        self.hptf_dirty = true;
+                        self.hptf_dirty = false;
                     }
                 }
                 self.process_hptf_frame(
