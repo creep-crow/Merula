@@ -1259,8 +1259,8 @@
       "path": "modules/binaural-renderer/src/brir.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "b7848b0f614b75aa3789802fcba2dcf734ae52b426d4a9bd4f52edc2cdbc2fa1",
-      "bytes": 21343
+      "sha256": "dd8c412a70ecd3f1a9243b4fb3e8fcda69cf2c4aa4dcf9862a536d8e423d5169",
+      "bytes": 21304
     },
     {
       "path": "modules/binaural-renderer/src/brir/projection.rs",
@@ -1462,8 +1462,8 @@
       "path": "modules/binaural-renderer/src/nupols.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "be01fb94118e5803b4c3862e154c9878ba9b31d1927a14db6f762ba96013c33b",
-      "bytes": 26776
+      "sha256": "1b84c7ee881125134b265f9859de07219125c79272f852b2aa2e0b90fc163b01",
+      "bytes": 27018
     },
     {
       "path": "modules/binaural-renderer/src/pose.rs",

@@ -138,14 +138,14 @@ impl Nupols {
         let schedule = Schedule::for_block(block_frames);
         let tiers = match schedule {
             Schedule::FiveSmooth60 => Tiers::FiveSmooth {
-                short: Tier::<60>::new(impulses, 60, taps.min(960))?,
-                middle: Tier::<480>::new(impulses, 960, taps.min(7680))?,
-                late: Tier::<3840>::new(impulses, 7680, taps)?,
+                short: Tier::<60>::new(impulses, 60, taps.min(960), 60)?,
+                middle: Tier::<480>::new(impulses, 960, taps.min(7680), 60)?,
+                late: Tier::<3840>::new(impulses, 7680, taps, 60)?,
             },
             Schedule::PowerOfTwo64 => Tiers::PowerOfTwo {
-                short: Tier::<64>::new(impulses, 64, taps.min(1024))?,
-                middle: Tier::<512>::new(impulses, 1024, taps.min(8192))?,
-                late: Tier::<4096>::new(impulses, 8192, taps)?,
+                short: Tier::<64>::new(impulses, 64, taps.min(1024), 64)?,
+                middle: Tier::<512>::new(impulses, 1024, taps.min(8192), 64)?,
+                late: Tier::<4096>::new(impulses, 8192, taps, 64)?,
             },
         };
         Ok(Self {
@@ -157,9 +157,9 @@ impl Nupols {
             taps,
             input_limit: (bound as f32).to_bits(),
             dispatch: Dispatch::default(),
-            short: Tier::new(impulses, HEAD, taps.min(2 * MID))?,
-            middle: Tier::new(impulses, 2 * MID, taps.min(2 * TAIL))?,
-            late: Tier::new(impulses, 2 * TAIL, taps)?,
+            short: Tier::new(impulses, HEAD, taps.min(2 * MID), HEAD)?,
+            middle: Tier::new(impulses, 2 * MID, taps.min(2 * TAIL), HEAD)?,
+            late: Tier::new(impulses, 2 * TAIL, taps, HEAD)?,
             schedule,
             tiers,
         })
@@ -395,6 +395,7 @@ impl<const B: usize> Tier<B> {
         impulses: &[[Vec<f32>; 2]],
         start: usize,
         end: usize,
+        head: usize,
     ) -> Result<Option<Self>, &'static str> {
         if start >= end {
             return Ok(None);
@@ -460,24 +461,29 @@ impl<const B: usize> Tier<B> {
         // the middle tier one head earlier.  Products still precede the
         // inverse because the job order is unchanged, while slot 7 is an
         // intentionally empty deadline margin.
-        let stagger_middle_inverse = B == MID;
+        let total_slots = (B / head).max(1);
+        let stagger_middle_inverse = total_slots == 8;
         let schedule_slots = if stagger_middle_inverse {
-            (B / HEAD).saturating_sub(1)
+            total_slots - 1
         } else {
-            B / HEAD
+            total_slots
         };
         let total: usize = jobs
             .iter()
             .filter(|job| !stagger_middle_inverse || !matches!(job, Work::Inverse(_)))
             .map(weight)
             .sum();
-        let mut offsets = vec![0; B / HEAD + 1];
+        let mut offsets = vec![0; total_slots + 1];
         let mut units = 0;
         for job in &jobs {
             let slot = if stagger_middle_inverse && matches!(job, Work::Inverse(_)) {
                 schedule_slots.saturating_sub(1)
             } else {
-                units * schedule_slots / total
+                if total == 0 {
+                    0
+                } else {
+                    units * schedule_slots / total
+                }
             };
             offsets[slot + 1] += 1;
             if !stagger_middle_inverse || !matches!(job, Work::Inverse(_)) {
@@ -718,7 +724,9 @@ mod schedule_tests {
     #[test]
     fn middle_inverse_is_not_in_last_slot_of_late_cycle() {
         let ir = vec![[vec![0.125; 8193], vec![0.0625; 8193]]; 16];
-        let tier = Tier::<MID>::new(&ir, 2 * MID, 2 * TAIL).unwrap().unwrap();
+        let tier = Tier::<MID>::new(&ir, 2 * MID, 2 * TAIL, HEAD)
+            .unwrap()
+            .unwrap();
         let last_slot = MID / HEAD - 1;
         let jobs = &tier.jobs[tier.offsets[last_slot]..tier.offsets[last_slot + 1]];
         assert!(

@@ -147,7 +147,6 @@ impl LateSpscWorker {
         }
         slot.len.store(len, Ordering::Release);
         self.shared.head.store(head + 1, Ordering::Release);
-        self.shared.wake.notify_one();
         true
     }
 
