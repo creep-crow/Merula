@@ -181,7 +181,16 @@
                 <button type="button" id="firstRunBackendAoip" data-setup-backend="aoip" aria-pressed="false" data-i18n="config.setup.backendAoip">AoIP</button>
               </div>
               <select id="firstRunDevice" class="first-run-device" aria-label="输出设备" data-i18n-attr="aria-label:config.setup.deviceAria"></select>
-              <input id="firstRunAoipIp" class="first-run-aoip-ip" type="text" hidden autocomplete="off" aria-label="AoIP 网卡 IP" placeholder="网卡 IP（例如 192.168.1.10）" data-i18n-attr="aria-label:config.setup.aoipIpAria;placeholder:config.setup.aoipIpPlaceholder">
+              <div id="firstRunAoipFields" class="first-run-aoip-fields" hidden>
+                <div class="first-run-aoip-field">
+                  <label class="first-run-aoip-label" for="firstRunAoipIp" data-i18n="config.setup.aoipIpLabel">网卡 IP</label>
+                  <input id="firstRunAoipIp" class="first-run-aoip-ip" type="text" hidden autocomplete="off" aria-label="AoIP 网卡 IP" placeholder="网卡 IP（例如 192.168.1.10）" data-i18n-attr="aria-label:config.setup.aoipIpAria;placeholder:config.setup.aoipIpPlaceholder">
+                </div>
+                <div class="first-run-aoip-field">
+                  <label class="first-run-aoip-label" for="firstRunAoipMac" data-i18n="config.setup.aoipMacLabel">设备 MAC</label>
+                  <input id="firstRunAoipMac" class="first-run-aoip-mac" type="text" hidden autocomplete="off" aria-label="AoIP 设备 MAC" placeholder="例如 f0d7afd04b1d" data-i18n-attr="aria-label:config.setup.aoipMacAria;placeholder:config.setup.aoipMacPlaceholder">
+                </div>
+              </div>
               <button type="button" id="firstRunSave" class="btn-primary" data-i18n="config.setup.saveOutput">保存输出</button>
             </div>
           </li>

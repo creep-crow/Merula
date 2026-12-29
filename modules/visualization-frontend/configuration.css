@@ -711,7 +711,7 @@
   .first-run-controls {
     display: flex;
     flex-wrap: wrap;
-    align-items: center;
+    align-items: flex-end;
     gap: 8px;
     min-width: 0;
   }
@@ -739,14 +739,38 @@
     border-color: var(--accent);
     color: var(--text-on-active);
   }
-  .first-run-device, .first-run-aoip-ip {
+  .first-run-aoip-fields {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 8px;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .first-run-aoip-fields[hidden] { display: none; }
+  .first-run-aoip-field {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+    flex: 1 1 190px;
+    max-width: 100%;
+  }
+  .first-run-aoip-label {
+    font-size: var(--text-micro);
+    font-weight: 500;
+    color: var(--ink-secondary);
+    line-height: 1.2;
+  }
+  .first-run-device, .first-run-aoip-ip, .first-run-aoip-mac {
     min-width: 190px;
     max-width: 100%;
     min-height: var(--ctl-h);
     background-color: var(--bg-well);
   }
   .first-run-step[data-state="active"] .first-run-device,
-  .first-run-step[data-state="active"] .first-run-aoip-ip {
+  .first-run-step[data-state="active"] .first-run-aoip-ip,
+  .first-run-step[data-state="active"] .first-run-aoip-mac {
     border-color: var(--accent);
   }
   .first-run-jump {
@@ -789,6 +813,11 @@
     }
     .config-dock .choose-output .icon { width: 14px; height: 14px; }
     .config-dock .result-undo-btn { min-height: 24px; padding: 1px 8px; font-size: var(--text-micro); }
+    .first-run-controls { width: 100%; }
+    .first-run-device { flex: 1 1 100%; min-width: 0; width: 100%; }
+    .first-run-aoip-fields { flex: 1 1 100%; width: 100%; }
+    .first-run-aoip-field { flex: 1 1 100%; }
+    .first-run-aoip-ip, .first-run-aoip-mac { min-width: 0; width: 100%; box-sizing: border-box; }
   }
   @media (max-width: 480px) {
     .preset-bar-main { grid-template-columns: minmax(0, 1fr) auto; }

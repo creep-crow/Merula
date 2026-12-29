@@ -1486,17 +1486,28 @@ function renderFirstRunSetup(){
   item.btn.disabled=loading||presetBusy||writeBusy;
  }
  const deviceSelect=$('firstRunDevice');
+ const aoipFields=$('firstRunAoipFields');
  const aoipInput=$('firstRunAoipIp');
+ const aoipMacInput=$('firstRunAoipMac');
  if(backend==='aoip'){
   if(deviceSelect)deviceSelect.hidden=true;
+  if(aoipFields)aoipFields.hidden=false;
   if(aoipInput){
    aoipInput.hidden=false;
    const currentIp=String(findInput('aoip.interfaceIp')?.value??working?.aoip?.interfaceIp??'');
    if(aoipInput.value!==currentIp)aoipInput.value=currentIp;
    aoipInput.disabled=loading||presetBusy||writeBusy;
   }
+  if(aoipMacInput){
+   aoipMacInput.hidden=false;
+   const currentMac=String(findInput('aoip.mac')?.value??working?.aoip?.mac??'');
+   if(aoipMacInput.value!==currentMac)aoipMacInput.value=currentMac;
+   aoipMacInput.disabled=loading||presetBusy||writeBusy;
+  }
  }else{
+  if(aoipFields)aoipFields.hidden=true;
   if(aoipInput)aoipInput.hidden=true;
+  if(aoipMacInput)aoipMacInput.hidden=true;
   if(deviceSelect){
    deviceSelect.hidden=false;
    deviceSelect.disabled=loading||presetBusy||writeBusy;
@@ -1530,7 +1541,8 @@ function renderFirstRunSetup(){
  }
  // A disabled device selector cannot receive focus while the form is loading.
  if(!setupRedirectHandled&&hostConnected&&isSetupOutputRedirect()&&isSetupNeeded()&&!isSessionFaultedState(lastStatus)){
-  const target=backend==='aoip'?aoipInput:deviceSelect;
+  const aoipTarget=aoipInput&&aoipMacInput&&String(aoipInput.value??'').trim()&&!String(aoipMacInput.value??'').trim()?aoipMacInput:aoipInput;
+  const target=backend==='aoip'?aoipTarget:deviceSelect;
   if(target&&!target.disabled){
    setupRedirectHandled=true;
    scrollControlIntoView(target);
@@ -1580,6 +1592,15 @@ if(firstRunAoipIp)firstRunAoipIp.addEventListener('input',()=>{
  if(ipInput){
   ipInput.value=firstRunAoipIp.value;
   triggerControlEvent(ipInput,'input');
+ }
+ renderFirstRunSetup();
+});
+const firstRunAoipMac=$('firstRunAoipMac');
+if(firstRunAoipMac)firstRunAoipMac.addEventListener('input',()=>{
+ const macInput=findInput('aoip.mac');
+ if(macInput){
+  macInput.value=firstRunAoipMac.value;
+  triggerControlEvent(macInput,'input');
  }
  renderFirstRunSetup();
 });

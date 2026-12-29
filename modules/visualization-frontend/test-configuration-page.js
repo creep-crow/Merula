@@ -5554,17 +5554,36 @@ console.log('PASS configuration page lossless numeric repairError safe mode, Dup
   assert.doesNotMatch(el('sessionFormat').textContent,/kHz/,'A saved rate is not a device reading');
   assert.equal(el('statusDot').dataset.state,'idle','Saving the first output clears setup immediately');
 
-  // 3b. AoIP draft requires both non-empty interfaceIp and string mac.
+  // 3b. AoIP first-run wizard exposes labeled IP and MAC inputs directly (no need to expand Advanced Audio).
   el('firstRunBackendAoip').onclick();
+  assert.equal(el('firstRunDevice').hidden,true,'AoIP hides device selector');
+  assert.equal(el('firstRunAoipFields').hidden,false,'AoIP shows inline AoIP fields container');
+  assert.equal(el('firstRunAoipIp').hidden,false,'AoIP shows inline interfaceIp input');
+  assert.equal(el('firstRunAoipMac').hidden,false,'AoIP shows inline MAC input');
   el('firstRunAoipIp').value='192.168.1.10';
   el('firstRunAoipIp').listeners.input();
+  assert.equal(setupField('aoip.interfaceIp').value,'192.168.1.10','Inline AoIP IP syncs to aoip.interfaceIp');
   assert.equal(el('firstRunSave').disabled,true,'AoIP disables Save output while mac is missing');
-  setupField('aoip.mac').value='   ';
-  setupField('aoip.mac').listeners.input();
+  el('firstRunAoipMac').value='   ';
+  el('firstRunAoipMac').listeners.input();
+  assert.equal(setupField('aoip.mac').value,'   ','Inline AoIP MAC syncs whitespace draft to aoip.mac');
   assert.equal(el('firstRunSave').disabled,true,'AoIP disables Save output while mac is whitespace');
-  setupField('aoip.mac').value='f0d7afd04b1d';
-  setupField('aoip.mac').listeners.input();
+  el('firstRunAoipMac').value='f0d7afd04b1d';
+  el('firstRunAoipMac').listeners.input();
+  assert.equal(setupField('aoip.mac').value,'f0d7afd04b1d','Inline AoIP MAC syncs valid MAC to aoip.mac');
   assert.equal(el('firstRunSave').disabled,false,'AoIP enables Save output when interfaceIp and mac are set');
+  setupField('aoip.mac').value='aabbccddeeff';
+  setupField('aoip.mac').listeners.input();
+  assert.equal(el('firstRunAoipMac').value,'aabbccddeeff','Advanced aoip.mac edits sync back to inline wizard input');
+  await el('firstRunSave').onclick();
+  assert.equal(setupPuts.length,2,'Save output writes AoIP playback.json from wizard');
+  assert.equal(setupPuts[1].config.outputBackend,'aoip');
+  assert.equal(setupPuts[1].config.aoip.interfaceIp,'192.168.1.10');
+  assert.equal(setupPuts[1].config.aoip.mac,'aabbccddeeff');
+  el('firstRunBackendAsio').onclick();
+  assert.equal(el('firstRunAoipFields').hidden,true,'Switching away from AoIP hides AoIP fields container');
+  assert.equal(el('firstRunAoipIp').hidden,true,'Switching away from AoIP hides inline interfaceIp input');
+  assert.equal(el('firstRunAoipMac').hidden,true,'Switching away from AoIP hides inline MAC input');
 
   // 4. Jump to test opens calibration disclosure.
   el('firstRunJumpTest').onclick();
@@ -5591,6 +5610,7 @@ console.log('PASS configuration page lossless numeric repairError safe mode, Dup
    ['wasapi-empty',{renderer:'roar',outputBackend:'wasapi',wasapi:{},master:1}],
    ['aoip-no-mac',{renderer:'roar',outputBackend:'aoip',aoip:{interfaceIp:'192.168.1.10'},master:1}],
   ]){
+   focusedElement=null;
    setupStorage.clear();
    setupPlayback=incompleteCfg;
    await import('./configuration.js?first-run-incomplete-redirect-'+label);
@@ -5598,7 +5618,34 @@ console.log('PASS configuration page lossless numeric repairError safe mode, Dup
    assert.equal(el('firstRunRedirectNotice').hidden,false,`?setup=output shows redirect notice for existing file (${label})`);
    assert.equal(el('statusDot').dataset.state,'setup',`status dot shows setup needed (${label})`);
    assert.equal(el('firstRunSave').disabled,true,`Save output stays disabled for incomplete draft (${label})`);
+   if(label==='aoip-no-mac'){
+    assert.equal(el('firstRunAoipFields').hidden,false,'aoip-no-mac keeps AoIP fields visible');
+    assert.equal(el('firstRunAoipMac').hidden,false,'aoip-no-mac keeps inline MAC input visible');
+    assert.equal(focusedElement,el('firstRunAoipMac'),'?setup=output focuses inline MAC input when interfaceIp is set and mac is missing');
+   }
   }
+
+  // 6c. AoIP wizard markup, English/Chinese labels, and narrow-view responsive CSS rules.
+  const configHtml=readFileSync(new URL('./configuration.html',import.meta.url),'utf8');
+  const configCss=readFileSync(new URL('./configuration.css',import.meta.url),'utf8');
+  assert.match(configHtml,/<label[^>]+for="firstRunAoipIp"[^>]+data-i18n="config\.setup\.aoipIpLabel"/,'configuration.html labels firstRunAoipIp');
+  assert.match(configHtml,/<label[^>]+for="firstRunAoipMac"[^>]+data-i18n="config\.setup\.aoipMacLabel"/,'configuration.html labels firstRunAoipMac');
+  assert.match(configHtml,/<input[^>]+id="firstRunAoipMac"[^>]+data-i18n-attr="aria-label:config\.setup\.aoipMacAria;placeholder:config\.setup\.aoipMacPlaceholder"/,'configuration.html localizes firstRunAoipMac aria-label and placeholder');
+  assert.ok(configHtml.indexOf('id="firstRunAoipIp"')<configHtml.indexOf('id="firstRunAoipMac"')&&configHtml.indexOf('id="firstRunAoipMac"')<configHtml.indexOf('id="firstRunSave"'),'Tab order progresses interfaceIp -> mac -> Save output');
+  const narrowMedia=configCss.slice(configCss.indexOf('@media (max-width: 767px)'));
+  assert.match(narrowMedia,/\.first-run-aoip-fields\s*\{[^}]*width:\s*100%/,'narrow-view CSS expands .first-run-aoip-fields to full width');
+  assert.match(narrowMedia,/\.first-run-aoip-ip,\s*\.first-run-aoip-mac\s*\{[^}]*min-width:\s*0;[^}]*width:\s*100%/,'narrow-view CSS prevents AoIP input overflow');
+  for(const [lang,expected] of [
+   ['en',{ip:'Interface IP',mac:'Device MAC',macAria:'AoIP device MAC',macPh:'e.g. f0d7afd04b1d'}],
+   ['zh',{ip:'网卡 IP',mac:'设备 MAC',macAria:'AoIP 设备 MAC',macPh:'例如 f0d7afd04b1d'}],
+  ]){
+   setLanguage(lang);
+   assert.equal(t('config.setup.aoipIpLabel'),expected.ip,`aoipIpLabel matches in ${lang}`);
+   assert.equal(t('config.setup.aoipMacLabel'),expected.mac,`aoipMacLabel matches in ${lang}`);
+   assert.equal(t('config.setup.aoipMacAria'),expected.macAria,`aoipMacAria matches in ${lang}`);
+   assert.equal(t('config.setup.aoipMacPlaceholder'),expected.macPh,`aoipMacPlaceholder matches in ${lang}`);
+  }
+  setLanguage('en');
 
   // 7. An incomplete output can coexist with a startup fault. Keep recovery visible.
   setupExists=false;
