@@ -807,8 +807,8 @@
       "path": "modules/audio-backends/src/sinc_resampler.cpp",
       "sourcePath": "modules/audio-backends/src/sinc_resampler.cpp",
       "sourceSha256": "3b48875f8aefc28fac8d275e7a8237576184740e676e5b655b800dec9fc1c123",
-      "sha256": "998b360c9662179e63570333aa51c7c67f0f4e8cf739e0413f50c2f503d24c11",
-      "bytes": 52114
+      "sha256": "a7a9c89b776a4210789d4901ae03d51e709fe84eb18a5753dbb64da639b1df4d",
+      "bytes": 46801
     },
     {
       "path": "modules/audio-backends/src/sinc_resampler.h",
