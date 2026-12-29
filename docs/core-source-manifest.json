@@ -2488,8 +2488,8 @@
       "path": "modules/croksor/src/render/phase2_profiles.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "3ae0dced4c54084d9182958ca2dbb25ea1f88f16711e38d617cff21ef47ba6f6",
-      "bytes": 25070
+      "sha256": "13de609da39e94066debcde381581eb555ac510bd1d1fade4b3c380bdc099f33",
+      "bytes": 28062
     },
     {
       "path": "modules/croksor/src/render/phase2_realtime.rs",
@@ -2502,8 +2502,8 @@
       "path": "modules/croksor/src/render/profile_exchange.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "c1f0ec16833e89602d0c216e828fdacc7dded1c3a22b011abae694b7cc8ea5ce",
-      "bytes": 12345
+      "sha256": "3dbeda5cac13c2fb8fc5b03accdccd1dfa7cc0e22a7a93b0b12cb4230eef3a13",
+      "bytes": 15100
     },
     {
       "path": "modules/croksor/src/render/spatial_input.rs",

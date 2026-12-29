@@ -85,6 +85,14 @@ impl ProfileExchange {
         self.reclaim();
     }
 
+    // Only this renderer fills retirement slots. The control thread can
+    // only clear them, so after observing null no CAS retry is necessary.
+    fn retirement_slot(&self) -> Option<&AtomicPtr<Replacement>> {
+        self.retired
+            .iter()
+            .find(|slot| slot.load(Ordering::Acquire).is_null())
+    }
+
     fn reclaim(&self) {
         for slot in &self.retired {
             drop(Self::take(slot));
@@ -142,29 +150,61 @@ impl Transition {
             // must not start receiving samples belonging to a new scene.
             self.progress = FADE;
             self.warmup = 0;
-        } else if self.progress == 0
-            && !exchange.pending.load(Ordering::Acquire).is_null()
+        }
+        if self.progress == 0
             && let Some(audible) = &mut self.previous
         {
-            // No sample from the incoming bank has reached either ear.
-            // A newer replacement should start from the actual programme,
-            // even if the canceled bank has a multi-second room predelay.
+            // Reserve somewhere to return one engine before taking a third.
+            // The control thread may replace and free pending until take().
+            if exchange.pending.load(Ordering::Acquire).is_null() {
+                return;
+            }
+            let Some(slot) = exchange.retirement_slot() else {
+                return;
+            };
+            let Some(mut next) = ProfileExchange::take(&exchange.pending) else {
+                return;
+            };
+            // Reselecting the same room must not restart its predelay.
+            // Apply scalar ramps to the warming path before transferring
+            // its convolver into the newly prepared bank (possibly a new
+            // dormant head). Leave the audible bank and both clocks intact.
+            if last[0] == 2 && next.words[0] == 2 && self.room == next.room {
+                let mut cfg = super::config(next.words);
+                cfg.block_frames = self.scratch.len() / 2;
+                if engine.update(&cfg)
+                    && matches!(
+                        engine.retain_active(&mut next.engine, true),
+                        b::ActiveTransfer::UseNew
+                    )
+                {
+                    std::mem::swap(engine, &mut next.engine);
+                    *last = next.words;
+                    slot.store(Box::into_raw(next), Ordering::Release);
+                    return;
+                }
+            }
+            // A different target replaces the unheard bank. Start from the
+            // actual programme even if the canceled predelay spans seconds.
             std::mem::swap(engine, &mut audible.engine);
             std::mem::swap(&mut self.room, &mut audible.room);
             std::mem::swap(last, &mut audible.words);
+            let canceled = std::mem::replace(audible, next);
+            slot.store(Box::into_raw(canceled), Ordering::Release);
             self.progress = FADE;
             self.warmup = 0;
+        } else {
+            if self.fading() {
+                return;
+            }
+            if self.previous.is_some() {
+                self.retire(exchange);
+            }
+            if self.previous.is_some() || exchange.pending.load(Ordering::Acquire).is_null() {
+                return;
+            }
+            self.previous = ProfileExchange::take(&exchange.pending);
         }
-        if self.fading() {
-            return;
-        }
-        if self.previous.is_some() {
-            self.retire(exchange);
-        }
-        if self.previous.is_some() || exchange.pending.load(Ordering::Acquire).is_null() {
-            return;
-        }
-        self.previous = ProfileExchange::take(&exchange.pending);
         if let Some(next) = &mut self.previous {
             let same_room = self.room == next.room;
             std::mem::swap(&mut self.room, &mut next.room);
@@ -220,15 +260,10 @@ impl Transition {
     }
 
     fn retire(&mut self, exchange: &ProfileExchange) {
-        // Only this renderer fills retirement slots. The control thread can
-        // only clear them, so after observing null no CAS retry is necessary.
-        for slot in &exchange.retired {
-            if slot.load(Ordering::Acquire).is_null() {
-                if let Some(old) = self.previous.take() {
-                    slot.store(Box::into_raw(old), Ordering::Release);
-                }
-                break;
-            }
+        if let Some(slot) = exchange.retirement_slot()
+            && let Some(old) = self.previous.take()
+        {
+            slot.store(Box::into_raw(old), Ordering::Release);
         }
     }
 
@@ -357,4 +392,34 @@ fn phase2_profiles_full_retirement_slots_keep_ownership_until_control_reclaims()
     assert!(s.transition.previous.is_none());
     assert!(!exchange.retired[0].load(Ordering::Acquire).is_null());
     exchange.reclaim();
+}
+
+#[cfg(test)]
+#[test]
+fn phase2_profiles_cold_reselection_waits_for_a_retirement_slot() {
+    use super::phase2_profiles::{output, replace, stage};
+
+    let mut s = stage(false);
+    output(&mut s, 0);
+    s.live.publish_reload(replace(&s, -0.5, 2400));
+    output(&mut s, 1);
+    let old = s.last[BANK_ID];
+    s.live.publish_reload(replace(&s, -0.5, 2400));
+    let pending = s.live.profiles.pending.load(Ordering::Acquire);
+    assert!(!pending.is_null());
+    for slot in &s.live.profiles.retired {
+        let raw = Box::into_raw(replace(&s, 0.75, 0).bank.unwrap());
+        assert!(slot.swap(raw, Ordering::AcqRel).is_null());
+    }
+    // The pending pointer remains under control ownership until a return
+    // slot opens. Both live engines still receive the next packet.
+    output(&mut s, 2);
+    assert_eq!(s.live.profiles.pending.load(Ordering::Acquire), pending);
+    assert_eq!(s.last[BANK_ID], old);
+    assert_eq!(s.transition.warmup, 1440);
+    s.live.profiles.reclaim();
+    output(&mut s, 3);
+    assert!(s.live.profiles.pending.load(Ordering::Acquire).is_null());
+    assert_eq!(s.last[BANK_ID], s.live.profiles.committed());
+    assert_eq!(s.transition.warmup, 960);
 }

@@ -53,16 +53,19 @@ fn sample(i: usize) -> f32 {
 pub(super) fn output(stage: &mut Stage, seq: u64) -> Vec<f32> {
     let mut samples = vec![f32::NAN; 960];
     let mut tap = telemetry::Control::objects(false).producer();
+    let input = beds();
+    crate::unified_input::allocations::start();
     stage
         .process(
             seq,
-            &[(0, 2, &beds(), 0)],
+            &[(0, 2, &input, 0)],
             &mut tap,
             false,
             None,
             &mut samples,
         )
         .unwrap();
+    crate::unified_input::allocations::assert_none();
     samples
 }
 
@@ -396,6 +399,74 @@ fn reloading_the_same_head_without_a_room_keeps_the_mode_fade() {
                 let actual = output(&mut changing, seq);
                 assert_eq!(actual, output(&mut reference, seq));
                 assert!(!changing.transition.fading());
+            }
+        }
+    }
+}
+
+#[test]
+fn reselecting_a_warming_room_keeps_its_history_and_applies_new_controls() {
+    for tracking in [false, true] {
+        let mut changing = stage(tracking);
+        let mut reference = stage(tracking);
+        for s in [&mut changing, &mut reference] {
+            output(s, 0);
+            s.live.publish_reload(replace(s, -0.5, 2400));
+        }
+        for seq in 1..=10 {
+            // Reselect B after 1, 3 and 5 packets. Even when the last silent
+            // sample has just been rendered, B must keep its original onset.
+            if matches!(seq, 2 | 4 | 6) {
+                let edit = |cfg: &mut NativeBinauralConfig| {
+                    cfg.mode = 2;
+                    cfg.lfe_db = if seq == 6 { -6. } else { 0. };
+                    cfg.match_loudness = u32::from(seq >= 4);
+                };
+                let mut scalar = native();
+                edit(&mut scalar);
+                let update = unsafe { reference.live.prepare_reload(&scalar) }.unwrap();
+                reference.live.publish_reload(update);
+                let request = file("wav", &matrix(-0.5, 2400), |path| {
+                    let mut cfg = v3(REPLACE_PROFILES);
+                    cfg.base.base.brir = path;
+                    edit(&mut cfg.base.base);
+                    unsafe { changing.live.prepare_reload(cfg.ptr()) }.unwrap()
+                });
+                changing.live.publish_reload(request);
+            }
+            let actual = output(&mut changing, seq);
+            let expected = output(&mut reference, seq);
+            assert!(actual == expected, "tracking={tracking}, seq={seq}");
+            assert_eq!(changing.last[BANK_ID], changing.live.profiles.committed());
+            assert_eq!(changing.transition.fading(), seq < 7);
+        }
+    }
+}
+
+#[test]
+fn a_reselected_cold_room_can_still_be_canceled_or_replaced() {
+    for tracking in [false, true] {
+        for cancel in [true, false] {
+            let mut changing = stage(tracking);
+            let mut reference = stage(tracking);
+            for seq in 0..=12 {
+                if matches!(seq, 1 | 4) {
+                    changing.live.publish_reload(replace(&changing, -0.5, 2400));
+                }
+                if seq == 6 {
+                    if cancel {
+                        changing.live.publish_reload(replace(&changing, 0.5, 0));
+                    } else {
+                        for s in [&changing, &reference] {
+                            s.live.publish_reload(replace(s, 0.25, 1200));
+                        }
+                    }
+                }
+                assert_eq!(output(&mut changing, seq), output(&mut reference, seq));
+                assert_eq!(
+                    changing.transition.fading(),
+                    reference.transition.fading() || (1..6).contains(&seq)
+                );
             }
         }
     }
