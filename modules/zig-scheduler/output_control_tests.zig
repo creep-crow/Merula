@@ -498,7 +498,7 @@ test "ASIO event wait is bounded, uses one wait per live pump and stops at EOF" 
     try expect(fake.wait_calls == 3 and fake.service_calls == 2);
 }
 
-test "ASIO auto prebuffer uses native minimum without an extra source block" {
+test "ASIO auto prebuffer reserves native minimum plus one source block" {
     const stream = try asio.Stream.create(std.testing.allocator);
     defer stream.destroy();
     try stream.configure(.{ .channels = 2 });
@@ -507,9 +507,10 @@ test "ASIO auto prebuffer uses native minimum without an extra source block" {
     var backend = try fake.initBackend(stream);
     backend.state = .waiting;
     try leases.push(stream, 0, 480, false);
+    try leases.push(stream, 480, 480, false);
     try backend.pump();
     const snapshot = stream.snapshot();
-    try expectEqual(@as(u32, 256), snapshot.prebuffer_frames);
+    try expectEqual(@as(u32, 256 + 480), snapshot.prebuffer_frames);
     try expect(backend.state == .playing);
 }
 

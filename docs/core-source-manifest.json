@@ -981,8 +981,8 @@
       "path": "modules/audio-backends/tests/asio_c_api_tests.cpp",
       "sourcePath": "modules/audio-backends/tests/asio_c_api_tests.cpp",
       "sourceSha256": "579e849ba33a4864b206b1c2c21c68838a725e9579114cd3de90e4e629015696",
-      "sha256": "ee633d7207210084fdb743ff1c5180e9bed24c820dd2336d354490c4143fec51",
-      "bytes": 83637
+      "sha256": "b2287c19e67f5d61ed3f8253ce2f3449dfffd694b5fb7077565f40a8258855b7",
+      "bytes": 86565
     },
     {
       "path": "modules/audio-backends/tests/asio_c_header_test.c",
@@ -1476,8 +1476,8 @@
       "path": "modules/binaural-renderer/src/pose/timeline.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "d1af6f23f4ba1251dd45d4e8c82018b7a1edfdf3a49895a98c5ac82b4be733b6",
-      "bytes": 10214
+      "sha256": "44dd278c1a1db55632a4fb027b058d87259120961ad4ba95056a6562a0ac5904",
+      "bytes": 13051
     },
     {
       "path": "modules/binaural-renderer/src/profile_file.rs",
@@ -1833,8 +1833,8 @@
       "path": "modules/binaural-renderer/tests/phase2_brir_profile.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "5d76655895c7685d386cd142f1d5821876490aaa5f8971b3cb2ce4a8a1cb82d7",
-      "bytes": 17173
+      "sha256": "d5cd3d5b111b0215383652ab1c973ccb01c2bd63b8d41413caa81277d15c454e",
+      "bytes": 17454
     },
     {
       "path": "modules/binaural-renderer/tests/phase2_brir_scene.rs",
@@ -1882,8 +1882,8 @@
       "path": "modules/binaural-renderer/tests/phase2_pose.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "ee37ae60feb41663c6e459e382a8ce7e26be051ab9fbfc2a63cf7dcb27bf139d",
-      "bytes": 12706
+      "sha256": "a1c862707306fc215e9c7bfeb6d1d667df016bc142e3a2de30f5a3b22f31ed8d",
+      "bytes": 13339
     },
     {
       "path": "modules/binaural-renderer/tests/phase2_realtime.rs",
@@ -2591,10 +2591,10 @@
     },
     {
       "path": "modules/croksor/test_binaural_output.py",
-      "sha256": "a19bdc7ecd4c1ee3c6727250a1d6da7f7d9bb539080b8bdf4131d9e356aba34b",
+      "sha256": "8e9797e0aea5cd311121d2e70194d4079529cecc384739ca6cf145dca97c6d86",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 27948
+      "bytes": 28145
     },
     {
       "path": "modules/croksor/test_harness.py",
@@ -7481,8 +7481,8 @@
       "path": "modules/zig-scheduler/asio_control.zig",
       "sourcePath": "modules/zig-scheduler/asio_control.zig",
       "sourceSha256": "e9a82b53d1c379e663725f0d30c0f103b8213afad2e9d9b209515d9f7a4640cd",
-      "sha256": "c07a06ea08bfef8e1a5c0ebc2dc491db6cd49b1f2c7abaca19aaa516056656a0",
-      "bytes": 17099
+      "sha256": "c27972ffca06e38366f46566b864fd4226b4842d18132673cf9d1fb7ea6b0adc",
+      "bytes": 17172
     },
     {
       "path": "modules/zig-scheduler/backend.zig",
@@ -7663,8 +7663,8 @@
       "path": "modules/zig-scheduler/output_control_tests.zig",
       "sourcePath": "modules/zig-scheduler/output_control_tests.zig",
       "sourceSha256": "c0feba96a9a40c2497a2731b891c0cdcef0d1fd923d68922951fdb65231681fa",
-      "sha256": "4da56a88bc6ba58fc1d392b8daea5e4b3464e5e82e86f41572e240148340a3f2",
-      "bytes": 35370
+      "sha256": "2c6d178f9ff2da5c6f3b12ed84104863b843ec43022d58e710aac6014e7c5d89",
+      "bytes": 36066
     },
     {
       "path": "modules/zig-scheduler/output_layout.zig",

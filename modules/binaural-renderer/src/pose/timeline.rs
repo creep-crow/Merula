@@ -254,6 +254,17 @@ impl Velocity {
             // carry a two-sample velocity through it, which was the source of
             // the 15 ms sudden-stop overshoot.
             self.value = [0.; 3];
+        } else if self
+            .value
+            .iter()
+            .zip(measured)
+            .map(|(a, b)| a * b)
+            .sum::<f64>()
+            < 0.
+        {
+            // A sharp direction reversal resets velocity immediately so stale
+            // momentum cannot extrapolate in the wrong direction.
+            self.value = measured;
         } else {
             // Alpha-beta velocity update. The first valid report above seeds
             // the estimate exactly, and subsequent reports reject one-sample

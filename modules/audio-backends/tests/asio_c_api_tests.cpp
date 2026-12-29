@@ -385,14 +385,15 @@ void TestPacketPacedPrime(nsp_asio_config config) {
                 Expect(nsp_asio_open(&config, &h) == 0 && nsp_asio_start(h) == 0,
                        "Packet-paced ASIO setup failed");
                 const auto minimum = ReadStats(h).minimum_prime_frames;
-                Expect(minimum && minimum <= 2 * packetFrames, "ASIO prime stacked an extra source packet");
+                const auto prebuffer = minimum + packetFrames;
+                Expect(minimum && prebuffer <= 3 * packetFrames, "ASIO auto-prime exceeded bounded prebuffer");
                 uint64_t submitted = 0;
                 auto feed = [&] {
                     Expect(nsp_asio_submit(h, submitted, packet.data(), packetFrames) == 0,
                            "Packet-paced ASIO submission failed");
                     submitted += packetFrames;
                 };
-                while (submitted < minimum) feed();
+                while (submitted < prebuffer) feed();
                 Expect(nsp_asio_prime(h) == 0, "Packet-paced ASIO prime failed");
                 uint64_t nextPacket = packetNs;
                 const double deviceRate = rate * (1. + drift);

@@ -73,7 +73,15 @@ fn recenter_latches_the_pulsed_frame_before_the_reader_can_see_it() {
     assert_eq!(centered.pos_xyz_m, [0.; 3]);
     assert!(slot.publish(HeadPose::default()));
     assert!(slot.publish(current));
-    assert_eq!(timeline.sample(&slot, START + STEP, 0, 120), current);
+    // Clearing an active recenter anchor transitions smoothly over 25 ms
+    // (10 x 120 frames) rather than stepping discontinuously in one slice.
+    let first = timeline.sample(&slot, START + STEP, 0, 120);
+    assert_ne!(first, current);
+    let mut settled = first;
+    for _ in 1..10 {
+        settled = timeline.sample(&slot, START + STEP, 0, 120);
+    }
+    assert_eq!(settled, current);
 }
 
 #[test]
@@ -214,7 +222,15 @@ fn irregular_reports_never_amplify_a_jump_or_recenter() {
         ..yaw(90., now)
     }));
     assert!(slot.publish(yaw(90.1, now + STEP)));
-    check_yaw(timeline.sample(&slot, now + STEP, STEP, 120), 0.1);
+    let first = timeline.sample(&slot, now + STEP, STEP, 120);
+    assert!((0.1..91.0).contains(&bearing(first)));
+    assert_eq!(timeline.status().prediction_ns, 0);
+    let mut settled = first;
+    for _ in 1..10 {
+        settled = timeline.sample(&slot, now + STEP, STEP, 120);
+        assert_eq!(timeline.status().prediction_ns, 0);
+    }
+    check_yaw(settled, 0.1);
     assert_eq!(timeline.status().prediction_ns, 0);
 }
 

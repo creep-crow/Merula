@@ -380,7 +380,12 @@ fn lundeby_estimates_the_noise_floor_and_never_extends_decay() {
         let muted = prepare(Some(trim));
         let x = &muted.emitters[0].ir[0];
         assert_eq!(x[0], l[0]);
-        assert!(x[49..].iter().all(|&v| v == 0.));
+        assert_eq!(x[48], l[48]);
+        // Zero-second trim clamps at 1 sample (-60 dB/sample finite rolloff)
+        // instead of an infinite-slope brickwall cutoff.
+        assert!(x[49].abs() <= 2e-3 * l[49].abs());
+        assert!(x[50..].iter().all(|&v| v.abs() <= 2e-6));
+        assert!(x[64..].iter().all(|&v| v == 0.));
     }
 }
 

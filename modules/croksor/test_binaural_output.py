@@ -142,10 +142,10 @@ def burst_packet(block: int, start: int) -> bytes:
     return header + 2 * struct.pack("<480f", *samples)
 
 
-def moving_packets(count):
+def moving_packets(count, blocks=48):
     """Deterministic, independent probes. Rotate the loudest slots every 120 ms."""
     rng = random.Random(33058)
-    for block in range(48):
+    for block in range(blocks):
         headers, planes = [], []
         for slot in range(count):
             az = math.tau * slot / count + block * 0.072
@@ -566,8 +566,10 @@ class HeadphoneOutputTests(unittest.TestCase):
 
     def test_v2_decoder_and_order_affect_the_bus_but_leave_direct_objects_alone(self):
         count = 24
-        packets = list(moving_packets(count))
-        changes = {12: (0, 1), 24: (8, 1), 36: (16, 1), 40: (16, 0), 44: (16, 1)}
+        # Allow 12 blocks for the W1-1 rate-limited 24 -> 0 K ramp plus 6 blocks
+        # for the 60 ms A/B migration fade so the HOA bus clip is fully settled.
+        packets = list(moving_packets(count, blocks=60))
+        changes = {12: (0, 1), 34: (8, 1), 42: (16, 1), 48: (16, 0), 54: (16, 1)}
         direct, bus = [], []
         modes = ((1, 3), (1, 4), (0, 3), (0, 4))
         for decoder, order in modes:
@@ -596,18 +598,18 @@ class HeadphoneOutputTests(unittest.TestCase):
                         0,
                     )
                     self.assertEqual(metrics.mode, config.mode)
-                    if block in (10, 21, 32, 39, 47):
+                    if block in (10, 31, 39, 47, 58):
                         k = config.max_direct
                         self.assertEqual(
                             (metrics.direct, metrics.overflow), (k, count - k)
                         )
                     # The ABI flag describes mode fades, not individual migrations.
-                    if block in (40, 42, 44, 47):
-                        self.assertEqual(metrics.fading, int(block in (40, 44)))
+                    if block in (48, 50, 54, 58):
+                        self.assertEqual(metrics.fading, int(block in (48, 54)))
                 self.assertEqual(len(pcm), len(packets) * 2 * FRAMES)
-            # Exclude startup, the 60 ms migration and the shutdown drain.
+            # Exclude startup, the K-ramp + 60 ms migration and the shutdown drain.
             direct.append(pcm[4 * 2 * FRAMES : 11 * 2 * FRAMES])
-            bus.append(pcm[20 * 2 * FRAMES : 23 * 2 * FRAMES])
+            bus.append(pcm[30 * 2 * FRAMES : 33 * 2 * FRAMES])
 
         # Use G2's numerical residual to distinguish a connected selector from
         # roundoff. Perceptual quality is measured in the renderer tests.
