@@ -294,8 +294,11 @@ assert.equal(t('config.option.posModeDirection', {}, 'en'), 'Unit direction only
 assert.equal(t('config.option.posModeDirection', {}, 'zh'), '仅保留单位方向');
 assert.equal(t('config.unit.framesCompact', {}, 'en'), 'f');
 assert.equal(t('config.unit.framesCompact', {}, 'zh'), '帧');
+assert.equal(t('config.input.mediaFoundation', {}, 'en'), 'Media Foundation');
+assert.equal(t('config.input.mediaFoundation', {}, 'zh'), 'Media Foundation');
 const configJsSource = readFileSync(new URL('./configuration.js', import.meta.url), 'utf8');
 assert.ok(!configJsSource.includes('Inferno AoIP'), 'configuration.js must not hardcode Inferno AoIP');
+assert.ok(!configJsSource.includes("add('Media Foundation'"), 'configuration.js must localize Media Foundation via config.input.mediaFoundation');
 const calibrationCssSource = readFileSync(new URL('./calibration.css', import.meta.url), 'utf8');
 assert.ok(!calibrationCssSource.includes('[data-display-unit="Frames"]'), 'calibration.css must use locale-neutral data-unit-key instead of [data-display-unit="Frames"]');
 

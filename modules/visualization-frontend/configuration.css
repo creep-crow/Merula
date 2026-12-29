@@ -273,7 +273,14 @@
     font-size: var(--text-xs);
     color: var(--text-muted);
   }
-  .config-footer a { color: var(--ink-secondary); text-decoration: underline; }
+  .config-footer a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    padding-inline: 4px;
+    color: var(--ink-secondary);
+    text-decoration: underline;
+  }
   .config-path, .runtime-value, #rawConfig, .session-revision, .route-preview, .unit-readout {
     font-family: var(--font-mono);
     overflow-wrap: anywhere;
