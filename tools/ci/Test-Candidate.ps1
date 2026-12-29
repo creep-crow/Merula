@@ -380,7 +380,7 @@ try {
     & npm run test:offline
     if($LASTEXITCODE){throw 'Frontend offline contracts failed'}
    } finally { Pop-Location }
-   & node --test modules/browser-identity/atomic-file.test.mjs modules/browser-identity/media-internals-cache.test.mjs
+   & node --test modules/browser-identity/atomic-file.test.mjs modules/browser-identity/media-internals-cache.test.mjs modules/browser-identity/worker-agent.test.mjs
    if($LASTEXITCODE){throw 'Browser identity Node contract failed'}
   }
  }
