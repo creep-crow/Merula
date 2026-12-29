@@ -700,14 +700,17 @@ impl BinauralEngine {
             let step = (last - first) / pcm.len() as f32;
             // Preserve each source's direction, slot and generation for the
             // early reflections. Feed the diffuse field in world coordinates.
-            self.room.reflect(
-                (id, generation),
-                position,
-                bed,
-                pcm,
-                [first, step],
-                &self.pose,
-            );
+            let early_direct = bed.is_some() || self.routes.direct(id, generation);
+            if early_direct {
+                self.room.reflect(
+                    (id, generation),
+                    position,
+                    bed,
+                    pcm,
+                    [first, step],
+                    &self.pose,
+                );
+            }
             let [x, y, z] = position;
             let radius = angles[2];
             let basis = if radius == 0. {
@@ -723,7 +726,7 @@ impl BinauralEngine {
             // Only the selected direct objects and active beds enter the
             // isolated early bus. Overflow objects continue through the
             // diffuse FOA send below and never consume private early state.
-            if bed.is_some() || self.routes.direct(id, generation) {
+            if early_direct {
                 let flight = (radius.max(0.) * SAMPLE_RATE_HZ as f64 / 343.).ceil() as usize;
                 let delay = direct_path::REFERENCE_DELAY
                     .saturating_add(flight)
