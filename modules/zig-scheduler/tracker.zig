@@ -8,7 +8,7 @@ const Pose = binaural.HeadPose;
 const Config = binaural.HeadTracking;
 const Source = binaural.Tracker;
 const loopback = [4]u8{ 127, 0, 0, 1 };
-const stale_ns = 100 * std.time.ns_per_ms;
+const stale_ns = protocols.stale_ns;
 const recenter_lifetime_us = 500 * std.time.us_per_ms;
 
 // Match Croksor exactly, including its floor division and wide intermediate.

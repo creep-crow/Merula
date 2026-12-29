@@ -5,6 +5,9 @@ const std = @import("std");
 const c = @import("common.zig").c;
 const HeadPose = @import("binaural.zig").HeadPose;
 
+/// Use the session freshness limit for both pose reporting and CDC recovery.
+pub const stale_ns = 100 * std.time.ns_per_ms;
+
 /// Both devices use [w,x,y,z] in front/left/up. Merula stores the head-to-world
 /// rotation in right/front/up with scalar last. Keep the sign of equivalent
 /// quaternions so the rendering timeline can choose its own shortest arc.
@@ -108,8 +111,13 @@ pub const CcTrackDecoder = struct {
     remaining: u8 = 6,
     streaming: bool = false,
     last_us: u32 = 0,
+    // Anchor the startup window and then the last accepted QUAT in host
+    // time. Empty polls, corrupt packets and rejected clocks cannot renew it.
+    reference_ns: u64 = 0,
+    reacquiring: bool = false,
 
-    fn fresh(self: *CcTrackDecoder, ts_us: u32) bool {
+    fn fresh(self: *CcTrackDecoder, ts_us: u32, now_ns: u64) bool {
+        if (self.reference_ns == 0) self.reference_ns = now_ns;
         // Opening the port does not flush TinyUSB's transmit FIFO. Discard
         // six valid samples, then require a live ~2.5 ms step. A gap between
         // that backlog and a live sample starts a new candidate pair.
@@ -122,6 +130,9 @@ pub const CcTrackDecoder = struct {
         if (!self.streaming) {
             self.last_us = ts_us;
             if (delta < 1000 or delta > 5500) return false;
+            // A single queued burst can contain an entire old startup
+            // sequence. Require six minimum live intervals in QPC time too.
+            if (self.reacquiring and now_ns -| self.reference_ns < 6 * std.time.ns_per_ms) return false;
             self.streaming = true;
         } else {
             // RFC 1982-style half-range comparison. Dropped samples are fine.
@@ -129,6 +140,7 @@ pub const CcTrackDecoder = struct {
             if (delta == 0 or delta >= 0x8000_0000) return false;
             self.last_us = ts_us;
         }
+        self.reference_ns = now_ns;
         return true;
     }
 
@@ -163,7 +175,7 @@ pub const CcTrackDecoder = struct {
             stats.rejected +|= 1;
             return null;
         };
-        if (!self.fresh(std.mem.readInt(u32, payload[18..22], .little))) {
+        if (!self.fresh(std.mem.readInt(u32, payload[18..22], .little), timestamp_ns)) {
             stats.stale +|= 1;
             return null;
         }
@@ -173,6 +185,11 @@ pub const CcTrackDecoder = struct {
     /// Stream-oriented CDC decoder. A partial body survives read boundaries.
     /// If a batch contains multiple valid orientations, return only the newest.
     pub fn feed(self: *CcTrackDecoder, bytes: []const u8, timestamp_ns: u64, stats: *ProtocolStats) ?HeadPose {
+        // A reset or long suspend can leave the serial handle open while
+        // the MCU clock jumps outside the half-range. Restart the startup
+        // filter after a dropout and never complete a pre-gap partial frame.
+        if (self.reference_ns != 0 and timestamp_ns -| self.reference_ns > stale_ns)
+            self.* = .{ .reacquiring = true };
         var newest: ?HeadPose = null;
         for (bytes) |byte| {
             if (byte == 0) {
@@ -339,6 +356,48 @@ test "CCTrack discontinuous startup, batched 400 Hz frames and partial reads" {
     const got = decoder.feed(&batch, 4000, &stats).?;
     try expectEqual([4]f32{ -1, 0, 0, 0 }, got.quat_xyzw);
     try expectEqual(ProtocolStats{ .received = 11, .stale = 7 }, stats);
+}
+
+test "CCTrack reacquires after an MCU reset or a long host suspend on the same handle" {
+    const step = 2500 * std.time.ns_per_us;
+    const start = 10 * std.time.ns_per_s;
+    for ([_]u64{ 1, 2400 }) |gap_s| {
+        var reader = UsbReader{ .handle = null, .previous_state = undefined, .previous_timeouts = undefined };
+        for (0..7) |i| {
+            const frame = fixtureFrame(@intCast(300_000_000 + i * 2500), identity);
+            try expect((reader.consume(&frame, start + i * step) != null) == (i == 6));
+        }
+        const last = start + 6 * step;
+        const partial = fixtureFrame(300_017_500, .{ 0, 0, 0, -1 });
+        try expect(reader.consume(partial[0..28], last + step) == null);
+        for (3..150) |ms| try expect(reader.consume("", last + ms * std.time.ns_per_ms) == null);
+        const now = last + gap_s * std.time.ns_per_s;
+        try expect(reader.consume(partial[28..], now) == null);
+        const epoch: u32 = if (gap_s == 1) 0 else 2_700_015_000;
+        for (0..8) |i| {
+            const frame = fixtureFrame(epoch + @as(u32, @intCast(i * 2500)), identity);
+            try expect((reader.consume(&frame, now + i * step) != null) == (i >= 6));
+        }
+        try expectEqual(ProtocolStats{ .received = 15, .stale = 12 }, reader.stats);
+    }
+}
+
+test "CCTrack preserves the 100 ms boundary and ignores burst replay after a dropout" {
+    var decoder: CcTrackDecoder = .{};
+    var stats: ProtocolStats = .{};
+    const start = 10 * std.time.ns_per_s;
+    for (0..7) |i| _ = decoder.feed(&fixtureFrame(@intCast(2500 * i), identity), start + i * 2_500_000, &stats);
+    const last = start + 115 * std.time.ns_per_ms;
+    try expect(decoder.feed(&fixtureFrame(115_000, identity), last, &stats) != null);
+    for (1..101) |ms| try expect(decoder.feed(&fixtureFrame(2500, identity), last + ms * std.time.ns_per_ms, &stats) == null);
+    const now = last + 100 * std.time.ns_per_ms + 1;
+    var burst: [8 * 29]u8 = undefined;
+    for (0..8) |i| burst[i * 29 ..][0..29].* = fixtureFrame(@intCast(i * 2500), identity);
+    try expect(decoder.feed(&burst, now, &stats) == null);
+    try expect(decoder.feed(&fixtureFrame(20_000, identity), now + 1, &stats) == null);
+    try expect(decoder.feed(&fixtureFrame(22_500, identity), now + 6 * std.time.ns_per_ms, &stats) != null);
+    try expect(decoder.feed(&fixtureFrame(22_500, identity), now + 7 * std.time.ns_per_ms, &stats) == null);
+    try expect(decoder.feed(&fixtureFrame(20_000, identity), now + 8 * std.time.ns_per_ms, &stats) == null);
 }
 
 test "CCTrack invalid frames do not advance startup or desynchronize the stream" {

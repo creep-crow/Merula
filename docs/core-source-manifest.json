@@ -7832,8 +7832,8 @@
       "path": "modules/zig-scheduler/tracker.zig",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "d2420d5bd4216a77dfaa3f31452ffe8e180d8731086cca2e63715bdd15a73f3e",
-      "bytes": 30238
+      "sha256": "70d30f71b8db542e0207e7abb4f734a541f1dbcc5b0667b6ad78dc6efea8545d",
+      "bytes": 30232
     },
     {
       "path": "modules/zig-scheduler/tracker_bridge_tests.zig",
@@ -7853,8 +7853,8 @@
       "path": "modules/zig-scheduler/tracker_protocols.zig",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "fb8370f14871b125e2d9cd633c9ad6d88b2b86b7d3d54fbdf32779587d4bfe3c",
-      "bytes": 19992
+      "sha256": "c75c8fe1e095c24d202a02f7d5fdc275092405c1515afef6332bbd2a7297e41e",
+      "bytes": 23605
     },
     {
       "path": "modules/zig-scheduler/wasapi_control.zig",
