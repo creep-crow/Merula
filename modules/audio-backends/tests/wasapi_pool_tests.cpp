@@ -1817,14 +1817,17 @@ void testGapSilenceHeadroomPreservesUnreadAudio() {
     drainDone.store(true, std::memory_order_release);
   });
 
+  uint64_t produced = 0;
   const auto flushDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
   while (!drainDone.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < flushDeadline) {
     const std::string curStats = getStatsJson(ctx);
-    const uint64_t produced =
+    produced =
         parseJsonUint64(curStats, "unityBypassFrames") + parseJsonUint64(curStats, "sincResampledFrames");
     if (produced >= kExpectedTotalFrames) break;
     std::this_thread::yield();
   }
+  expect(produced >= kExpectedTotalFrames || drainDone.load(std::memory_order_acquire),
+         "Timed out waiting for drain lookahead flush in gap-silence headroom test");
 
   for (uint32_t drainStep = 0;
        drainStep < 32 && !drainDone.load(std::memory_order_acquire) &&
@@ -1832,15 +1835,44 @@ void testGapSilenceHeadroomPreservesUnreadAudio() {
        ++drainStep) {
     const uint64_t nextPeriod = cfg.simPeriodsCompleted.load(std::memory_order_acquire) + 1;
     const uint64_t nextRelease = cfg.releaseBufferCalls.load(std::memory_order_acquire) + 1;
+    const uint64_t prevWritten = cfg.totalWrittenFrames.load(std::memory_order_acquire);
     cfg.grantSimPeriods(1);
     const auto stepDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (!drainDone.load(std::memory_order_acquire) &&
            (cfg.simPeriodsCompleted.load(std::memory_order_acquire) < nextPeriod ||
-            cfg.releaseBufferCalls.load(std::memory_order_acquire) < nextRelease) &&
+            cfg.releaseBufferCalls.load(std::memory_order_acquire) < nextRelease ||
+            cfg.totalWrittenFrames.load(std::memory_order_acquire) <= prevWritten) &&
            std::chrono::steady_clock::now() < stepDeadline) {
       std::this_thread::yield();
     }
+    const bool periodCompleted =
+        cfg.simPeriodsCompleted.load(std::memory_order_acquire) >= nextPeriod &&
+        cfg.releaseBufferCalls.load(std::memory_order_acquire) >= nextRelease &&
+        cfg.totalWrittenFrames.load(std::memory_order_acquire) > prevWritten;
+    expect(drainDone.load(std::memory_order_acquire) || periodCompleted,
+           "Timed out waiting for simulated drain period in gap-silence headroom test");
+    if (drainDone.load(std::memory_order_acquire) ||
+        cfg.totalWrittenFrames.load(std::memory_order_acquire) >= kExpectedTotalFrames) {
+      break;
+    }
+    const uint64_t targetIdle = cfg.resamplerIdleSeq.load(std::memory_order_acquire) + 2;
+    while (!drainDone.load(std::memory_order_acquire) &&
+           cfg.resamplerIdleSeq.load(std::memory_order_acquire) < targetIdle &&
+           std::chrono::steady_clock::now() < stepDeadline) {
+      std::this_thread::yield();
+    }
+    expect(drainDone.load(std::memory_order_acquire) ||
+               cfg.resamplerIdleSeq.load(std::memory_order_acquire) >= targetIdle,
+           "Timed out waiting for resampler idle during drain in gap-silence headroom test");
   }
+
+  const auto drainSettleDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (!drainDone.load(std::memory_order_acquire) &&
+         std::chrono::steady_clock::now() < drainSettleDeadline) {
+    std::this_thread::yield();
+  }
+  expect(drainDone.load(std::memory_order_acquire),
+         "Timed out waiting for nsp_wasapi_drain to complete in gap-silence headroom test");
   drainThread.join();
 
   const std::string stats = getStatsJson(ctx);
