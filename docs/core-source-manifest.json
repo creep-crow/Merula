@@ -2617,7 +2617,7 @@
       "path": "modules/fsa-integration/native/final_spatial_audio.c",
       "sourcePath": "modules/fsa-integration/native/final_spatial_audio.c",
       "sourceSha256": "afff628bbcbe9acde307122fe25e3da4d4a39a8ee2af65ed3b55f4c836d0d86f",
-      "sha256": "f22c66555d2fd6ed6667469b9b9b46c03aa7a9a4a3b27b12e1756a07d0f06f84",
+      "sha256": "8e8394f06f975599f4a355757513c2758df04249c855d0822f0ec2d17399a635",
       "bytes": 90647
     },
     {
@@ -2733,7 +2733,7 @@
       "path": "modules/fsa-integration/native/nsp_exit_test.c",
       "sourcePath": "modules/fsa-integration/native/nsp_exit_test.c",
       "sourceSha256": "efd5a1a8aa2a4dc220c0f73f5e2cda2c309e7c7a4666a89cd8bde9d038fcfb29",
-      "sha256": "d70f4e2f11b55cb3053872c3c919bd946ee710ed45730d72633793f3ddf69956",
+      "sha256": "74babbf60a63f80255b27728cabc433f12b793e479fce8b69f7edd40f265db31",
       "bytes": 4621
     },
     {

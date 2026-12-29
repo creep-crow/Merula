@@ -2,11 +2,16 @@
 #define FSA_CONTROL_TEST
 #include "final_spatial_audio.c"
 #include <assert.h>
-static LONG fake_code=NSP_UNKNOWN,calls;
+static LONG fake_code=NSP_UNKNOWN,fake_status_code=NSP_UNKNOWN,calls,status_calls;
+static int fake_use_status_code;
 static wchar_t fake_last_action[32];
 static int fake_control(const wchar_t *action) {
-    assert(!wcscmp(action,L"shutdown") || !wcscmp(action,L"stop") || !wcscmp(action,L"emergency-stop"));
+    assert(!wcscmp(action,L"shutdown") || !wcscmp(action,L"stop") || !wcscmp(action,L"emergency-stop") || !wcscmp(action,L"status"));
     wcsncpy(fake_last_action,action,31);fake_last_action[31]=0;
+    if(!wcscmp(action,L"status")){
+        InterlockedIncrement(&status_calls);
+        return InterlockedCompareExchange(fake_use_status_code?&fake_status_code:&fake_code,0,0);
+    }
     InterlockedIncrement(&calls);
     return InterlockedCompareExchange(&fake_code,0,0);
 }
@@ -174,6 +179,178 @@ static void test_worker_init_failure_and_unobserved_session(WNDCLASSW *wc) {
         fsa_test_coinit=NULL;fsa_test_init_profiles=NULL;
         DestroyWindow(window);window=NULL;pump();
     }
+
+    /* 2b. Delayed Case 1: pending control handle from a timed-out stop is still running while the scheduler
+       is unavailable, WM_NSP_COMMAND(2/3) is queued, and the scheduler is restored before the old child exits.
+       Verify the queued request is preserved with zero launches while the old handle is alive, then dispatches
+       once after the old handle drains. */
+    for(int branch=0;branch<2;branch++)for(WPARAM stop_cmd=2;stop_cmd<=3;stop_cmd++){
+        assert(WritePrivateProfileStringW(L"NSP",L"ControlExecutable",missing_exe,ini));
+        assert(!nsp_configured());
+        ResetEvent(stop);ResetEvent(wake);
+        exit_requested=exit_verified=0;profile_degraded=0;
+        nsp_requested=0;nsp_starting=0;nsp_ui_locked=0;nsp_ui_command_lock=0;nsp_next_mode=-1;nsp_fault_state=0;
+        fake_use_status_code=0;fake_code=NSP_STOPPED;calls=0;status_calls=0;fake_last_action[0]=0;
+        nsp_clear_fault_category();
+        HANDLE pending_evt=CreateEventW(NULL,TRUE,FALSE,NULL);
+        assert(pending_evt!=NULL);
+        HANDLE dup_pending=NULL;
+        assert(DuplicateHandle(GetCurrentProcess(),pending_evt,GetCurrentProcess(),&dup_pending,SYNCHRONIZE,FALSE,0));
+        nsp_pending_control=dup_pending;
+
+        window=CreateWindowExW(0,wc->lpszClassName,L"InitFailPendingHandle",0,0,0,0,0,NULL,NULL,wc->hInstance,NULL);
+        assert(window);
+        SendMessageW(window,WM_NSP_COMMAND,stop_cmd,0);
+        assert(InterlockedCompareExchange(&nsp_requested,0,0)==(LONG)stop_cmd);
+        fsa_test_coinit=(branch==0)?fake_coinit_fail:NULL;
+        fsa_test_init_profiles=(branch==1)?fake_init_profiles_fail:NULL;
+        HANDLE wthread=(HANDLE)_beginthreadex(NULL,0,worker,NULL,0,NULL);
+        assert(wthread!=NULL);
+        ULONGLONG deadline=GetTickCount64()+3000;
+        while(!InterlockedCompareExchange(&nsp_fault_state,0,0) && GetTickCount64()<deadline){pump();Sleep(5);}
+        assert(InterlockedCompareExchange(&nsp_fault_state,0,0)==1);
+        assert(InterlockedCompareExchange(&nsp_requested,0,0)==(LONG)stop_cmd);
+        assert(InterlockedCompareExchange(&calls,0,0)==0);
+
+        /* Restore scheduler before the old child exits and advance five ticks: zero launches, request preserved. */
+        assert(WritePrivateProfileStringW(L"NSP",L"ControlExecutable",self_exe,ini));
+        assert(nsp_configured());
+        if(stop_cmd==3){
+            /* Lower-priority stop must not overwrite pending emergency-stop. */
+            SendMessageW(window,WM_NSP_COMMAND,2,0);
+        }
+        for(int tick=0;tick<5;tick++){
+            SetEvent(wake);
+            pump();
+            Sleep(15);
+        }
+        assert(InterlockedCompareExchange(&calls,0,0)==0);
+        assert(InterlockedCompareExchange(&status_calls,0,0)==0);
+        assert(InterlockedCompareExchange(&nsp_requested,0,0)==(LONG)stop_cmd);
+        assert(InterlockedCompareExchange(&nsp_ui_locked,0,0)==1);
+
+        /* Signal old handle and wake worker: queued stop/emergency-stop must now dispatch once and unlock. */
+        assert(SetEvent(pending_evt));
+        SetEvent(wake);
+        deadline=GetTickCount64()+3000;
+        while((!InterlockedCompareExchange(&calls,0,0) || InterlockedCompareExchange(&nsp_requested,0,0)!=0 || InterlockedCompareExchange(&nsp_ui_locked,0,0)!=0) && GetTickCount64()<deadline){
+            SetEvent(wake);
+            pump();
+            Sleep(10);
+        }
+        assert(InterlockedCompareExchange(&calls,0,0)==1);
+        assert(!wcscmp(fake_last_action,stop_cmd==3?L"emergency-stop":L"stop"));
+        assert(InterlockedCompareExchange(&nsp_requested,0,0)==0);
+        assert(InterlockedCompareExchange(&nsp_ui_locked,0,0)==0);
+        assert(nsp_pending_control==NULL);
+        assert(InterlockedCompareExchange(&exit_requested,0,0)==0);
+
+        SetEvent(stop);
+        assert(WaitForSingleObject(wthread,3000)==WAIT_OBJECT_0);
+        CloseHandle(wthread);
+        CloseHandle(pending_evt);
+        fsa_test_coinit=NULL;fsa_test_init_profiles=NULL;
+        DestroyWindow(window);window=NULL;pump();
+    }
+
+    /* 2c. Delayed Case 2: accepted stop/emergency-stop returns NSP_BUSY (11); degraded worker must
+       distinguish awaiting completion from undispatched requests, avoid re-launching stop, and poll
+       status until verified NSP_STOPPED (10) clears the UI lock. */
+    for(int branch=0;branch<2;branch++)for(WPARAM stop_cmd=2;stop_cmd<=3;stop_cmd++){
+        HANDLE sf2=CreateFileW(session_path,GENERIC_WRITE,0,NULL,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL);
+        assert(sf2!=INVALID_HANDLE_VALUE);
+        DWORD w2=0;
+        assert(WriteFile(sf2,"{\"state\":\"running\"}",19,&w2,NULL));
+        CloseHandle(sf2);
+        assert(nsp_session_marker_exists());
+        assert(WritePrivateProfileStringW(L"NSP",L"ControlExecutable",missing_exe,ini));
+        assert(!nsp_configured());
+        ResetEvent(stop);ResetEvent(wake);
+        exit_requested=exit_verified=0;profile_degraded=0;
+        nsp_requested=0;nsp_starting=0;nsp_ui_locked=0;nsp_ui_command_lock=0;nsp_next_mode=-1;nsp_fault_state=0;
+        fake_use_status_code=1;fake_code=NSP_BUSY;fake_status_code=NSP_BUSY;calls=0;status_calls=0;fake_last_action[0]=0;
+        nsp_clear_fault_category();
+
+        window=CreateWindowExW(0,wc->lpszClassName,L"InitFailBusyPoll",0,0,0,0,0,NULL,NULL,wc->hInstance,NULL);
+        assert(window);
+        SendMessageW(window,WM_NSP_COMMAND,stop_cmd,0);
+        fsa_test_coinit=(branch==0)?fake_coinit_fail:NULL;
+        fsa_test_init_profiles=(branch==1)?fake_init_profiles_fail:NULL;
+        HANDLE wthread=(HANDLE)_beginthreadex(NULL,0,worker,NULL,0,NULL);
+        assert(wthread!=NULL);
+        ULONGLONG deadline=GetTickCount64()+3000;
+        while(!InterlockedCompareExchange(&nsp_fault_state,0,0) && GetTickCount64()<deadline){pump();Sleep(5);}
+        assert(InterlockedCompareExchange(&nsp_fault_state,0,0)==1);
+        assert(InterlockedCompareExchange(&calls,0,0)==0);
+
+        /* Restore scheduler: stop/emergency-stop dispatches once and returns NSP_BUSY (11). */
+        assert(WritePrivateProfileStringW(L"NSP",L"ControlExecutable",self_exe,ini));
+        assert(nsp_configured());
+        SetEvent(wake);
+        deadline=GetTickCount64()+3000;
+        while((!InterlockedCompareExchange(&calls,0,0) || InterlockedCompareExchange(&nsp_requested,0,0)!=0 || InterlockedCompareExchange(&nsp_fault_state,0,0)!=0) && GetTickCount64()<deadline){
+            SetEvent(wake);
+            pump();
+            Sleep(10);
+        }
+        assert(InterlockedCompareExchange(&calls,0,0)==1);
+        assert(InterlockedCompareExchange(&nsp_requested,0,0)==0);
+        assert(InterlockedCompareExchange(&nsp_ui_locked,0,0)==1);
+        assert(InterlockedCompareExchange(&nsp_fault_state,0,0)==0);
+
+        /* While still busy, degraded loop polls status without re-launching stop. */
+        deadline=GetTickCount64()+3000;
+        while(!InterlockedCompareExchange(&status_calls,0,0) && GetTickCount64()<deadline){
+            SetEvent(wake);
+            pump();
+            Sleep(10);
+        }
+        assert(InterlockedCompareExchange(&status_calls,0,0)>=1);
+        assert(InterlockedCompareExchange(&calls,0,0)==1);
+        assert(InterlockedCompareExchange(&nsp_ui_locked,0,0)==1);
+
+        /* Remove session marker and report STOPPED (10) from status: lock must clear without re-launching stop. */
+        assert(DeleteFileW(session_path));
+        assert(!nsp_session_marker_exists());
+        InterlockedExchange(&fake_status_code,NSP_STOPPED);
+        SetEvent(wake);
+        deadline=GetTickCount64()+3000;
+        while(InterlockedCompareExchange(&nsp_ui_locked,0,0)!=0 && GetTickCount64()<deadline){
+            SetEvent(wake);
+            pump();
+            Sleep(10);
+        }
+        assert(InterlockedCompareExchange(&nsp_ui_locked,0,0)==0);
+        assert(InterlockedCompareExchange(&calls,0,0)==1);
+        assert(InterlockedCompareExchange(&status_calls,0,0)>=2);
+        assert(InterlockedCompareExchange(&nsp_requested,0,0)==0);
+        assert(InterlockedCompareExchange(&nsp_fault_state,0,0)==0);
+        assert(InterlockedCompareExchange(&exit_requested,0,0)==0);
+
+        /* Once verified stopped, further ticks must not keep polling status. */
+        LONG settled_status=InterlockedCompareExchange(&status_calls,0,0);
+        for(int tick=0;tick<3;tick++){
+            SetEvent(wake);
+            pump();
+            Sleep(15);
+        }
+        assert(InterlockedCompareExchange(&status_calls,0,0)==settled_status);
+        assert(InterlockedCompareExchange(&calls,0,0)==1);
+
+        SetEvent(stop);
+        assert(WaitForSingleObject(wthread,3000)==WAIT_OBJECT_0);
+        CloseHandle(wthread);
+        fsa_test_coinit=NULL;fsa_test_init_profiles=NULL;
+        DestroyWindow(window);window=NULL;pump();
+    }
+    fake_use_status_code=0;
+    /* Recreate session.json for test 3 below. */
+    sf=CreateFileW(session_path,GENERIC_WRITE,0,NULL,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL);
+    assert(sf!=INVALID_HANDLE_VALUE);
+    written=0;
+    assert(WriteFile(sf,"{\"state\":\"running\"}",19,&written,NULL));
+    CloseHandle(sf);
+    assert(nsp_session_marker_exists());
     assert(WritePrivateProfileStringW(L"NSP",L"ControlExecutable",missing_exe,ini));
 
     /* 3. Unobserved session.json marker: tray restarted with nsp_locked=0 and scheduler unavailable.
