@@ -279,6 +279,8 @@ try {
   New-Item -ItemType Directory -Force $asioOut | Out-Null
   & $Python tools/asio-output/Test-DeviceModule.py --compiler $clangxxExe --output $asioOut --host-abi
   if($LASTEXITCODE){throw 'Offline suite failed: Asio (tools/asio-output/Test-DeviceModule.py)'}
+  & $Python tools/asio-output/Test-ControlWorker.py
+  if($LASTEXITCODE){throw 'Offline suite failed: Asio (tools/asio-output/Test-ControlWorker.py)'}
  }
 
  if (Test-ShouldRun 'SpatialRenderer') {
@@ -371,8 +373,14 @@ try {
  }
 
  if (Test-ShouldRun 'Core') {
+  & $Python modules/croksor/Test-RecordingIsolation.py --bridge (Join-Path $root 'build/nsp-product/runtime/release/nsp_croksor.dll') --lira (Join-Path $root 'build/backend-relocation-20261022/lira/NSP.SpatialRenderer.dll') --report (Join-Path $root 'build/ci-logs/recording-isolation.json')
+  if($LASTEXITCODE){throw 'Live recording isolation contract failed'}
+  & $Python tools/spatial-renderer/Test-Load.py (Join-Path $root 'build/backend-relocation-20261022/lira')
+  if($LASTEXITCODE){throw 'Standalone spatial renderer load contract failed'}
   & $Python tools/capture-profile/test_extract.py
   if($LASTEXITCODE){throw 'Synthetic capture-profile extraction failed'}
+  & $Python tools/capture-profile/test_resolve.py
+  if($LASTEXITCODE){throw 'Capture-profile resolution contract failed'}
   if (-not $SkipCrossPlatform) {
    Push-Location modules/visualization-frontend
    try {
