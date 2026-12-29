@@ -749,7 +749,7 @@ const AsioReport = struct {
         const source_frames = status.received_frames + status.dsp_tail_frames;
         const lookahead = if (clock.rate != null) status.resampler_lookahead else null;
         const timing = if (final) |last| last.processing.timing() else null;
-        try u.writeJson(path, .{
+        const payload = .{
             .outputBackend = "asio",
             .outputLayout = self.device_layout,
             .outputChannels = channels,
@@ -820,7 +820,12 @@ const AsioReport = struct {
             .rebufferWaitNs = status.rebuffer_wait_ns,
             .errorDetail = if (final) |last| last.detail else null,
             .failure = if (status.failure) |err| @errorName(err) else null,
-        });
+        };
+        if (final != null) {
+            try u.writeJson(path, payload);
+        } else {
+            try u.writeJsonNoSync(path, payload);
+        }
     }
 };
 
@@ -1266,6 +1271,7 @@ fn runSession(args: []const []const u8, root: []const u8, starting: *?[]const u8
     const deadline = if (u.option(args, "--duration-ms")) |v| c.GetTickCount64() + try std.fmt.parseInt(u64, v, 10) else std.math.maxInt(u64);
     var nextCheck: u64 = 0;
     var reportedAoipFault: u32 = 0;
+    var asio_throttle = ReportThrottle(AsioReportKey, AsioReportKey.eql){};
     var wasapi_throttle = ReportThrottle(WasapiReportKey, WasapiReportKey.eql){};
     var pcm_throttle = ReportThrottle(u32, eqlU32){};
     while (c.GetTickCount64() < deadline and !u.exists(stopFile)) {
@@ -1298,7 +1304,12 @@ fn runSession(args: []const []const u8, root: []const u8, starting: *?[]const u8
         }
         if (audio) |session| {
             const status = session.stream.snapshot();
-            audio_report.?.write(asio_report, status, null) catch {};
+            const key = AsioReportKey.fromStatus(status);
+            if (asio_throttle.shouldReport(loop_now, key)) {
+                if (audio_report.?.write(asio_report, status, null)) |_| {
+                    asio_throttle.record(loop_now, key);
+                } else |_| {}
+            }
             if (status.failure != null) break;
         }
         if (wasapi) |*session| {
@@ -1524,6 +1535,31 @@ fn finalTelemetry(bridge: *Bridge) ![]u8 {
 
 const status_report_interval_ms: u64 = 1000;
 
+const AsioReportKey = struct {
+    state: output_stream.State,
+    failure: ?anyerror,
+    device_sample_rate: f64,
+    device_buffer_frames: u32,
+
+    fn fromStatus(status: output_stream.Status) AsioReportKey {
+        return .{
+            .state = status.state,
+            .failure = status.failure,
+            .device_sample_rate = status.device_sample_rate,
+            .device_buffer_frames = status.device_buffer_frames,
+        };
+    }
+
+    fn eql(lhs: AsioReportKey, rhs: AsioReportKey) bool {
+        const rate_eql = lhs.device_sample_rate == rhs.device_sample_rate or
+            (std.math.isNan(lhs.device_sample_rate) and std.math.isNan(rhs.device_sample_rate));
+        return lhs.state == rhs.state and
+            lhs.failure == rhs.failure and
+            rate_eql and
+            lhs.device_buffer_frames == rhs.device_buffer_frames;
+    }
+};
+
 const WasapiReportKey = struct {
     state: []const u8,
     attenuation: ?f64,
@@ -1556,14 +1592,26 @@ fn ReportThrottle(comptime Key: type, comptime eqlFn: fn (Key, Key) bool) type {
 }
 
 test "ReportThrottle reports on first tick, every 1000 ms steady-state, and immediately on key change" {
+    var asio_throttle = ReportThrottle(AsioReportKey, AsioReportKey.eql){};
     var wasapi_throttle = ReportThrottle(WasapiReportKey, WasapiReportKey.eql){};
     var pcm_throttle = ReportThrottle(u32, eqlU32){};
 
+    const asio_steady = AsioReportKey{
+        .state = .playing,
+        .failure = null,
+        .device_sample_rate = 48000,
+        .device_buffer_frames = 256,
+    };
     const steady = WasapiReportKey{ .state = "running", .attenuation = -6.0 };
+    var asio_writes: usize = 0;
     var wasapi_writes: usize = 0;
     var pcm_writes: usize = 0;
     var tick_ms: u64 = 10_000;
     for (0..100) |_| {
+        if (asio_throttle.shouldReport(tick_ms, asio_steady)) {
+            asio_throttle.record(tick_ms, asio_steady);
+            asio_writes += 1;
+        }
         if (wasapi_throttle.shouldReport(tick_ms, steady)) {
             wasapi_throttle.record(tick_ms, steady);
             wasapi_writes += 1;
@@ -1575,8 +1623,51 @@ test "ReportThrottle reports on first tick, every 1000 ms steady-state, and imme
         tick_ms += 100;
     }
     // Over 10 seconds (100 ticks at 100 ms), each reporter writes once per second (10 writes).
+    try std.testing.expectEqual(@as(usize, 10), asio_writes);
     try std.testing.expectEqual(@as(usize, 10), wasapi_writes);
     try std.testing.expectEqual(@as(usize, 10), pcm_writes);
+
+    // ASIO state, clock, and failure transitions flush immediately without waiting for 1000 ms.
+    const asio_rebuffer = AsioReportKey{
+        .state = .rebuffering,
+        .failure = null,
+        .device_sample_rate = 48000,
+        .device_buffer_frames = 256,
+    };
+    try std.testing.expect(asio_throttle.shouldReport(tick_ms, asio_rebuffer));
+    // Skipping record on a write error forces an immediate retry on the next 100 ms tick.
+    try std.testing.expect(asio_throttle.shouldReport(tick_ms + 100, asio_rebuffer));
+    asio_throttle.record(tick_ms + 100, asio_rebuffer);
+    try std.testing.expect(!asio_throttle.shouldReport(tick_ms + 200, asio_rebuffer));
+
+    const asio_rate_change = AsioReportKey{
+        .state = .rebuffering,
+        .failure = null,
+        .device_sample_rate = 96000,
+        .device_buffer_frames = 256,
+    };
+    try std.testing.expect(asio_throttle.shouldReport(tick_ms + 200, asio_rate_change));
+    asio_throttle.record(tick_ms + 200, asio_rate_change);
+    try std.testing.expect(!asio_throttle.shouldReport(tick_ms + 300, asio_rate_change));
+
+    const asio_buffer_change = AsioReportKey{
+        .state = .rebuffering,
+        .failure = null,
+        .device_sample_rate = 96000,
+        .device_buffer_frames = 512,
+    };
+    try std.testing.expect(asio_throttle.shouldReport(tick_ms + 300, asio_buffer_change));
+    asio_throttle.record(tick_ms + 300, asio_buffer_change);
+    try std.testing.expect(!asio_throttle.shouldReport(tick_ms + 400, asio_buffer_change));
+
+    const asio_failed = AsioReportKey{
+        .state = .rebuffering,
+        .failure = error.AsioOutputFailed,
+        .device_sample_rate = 96000,
+        .device_buffer_frames = 512,
+    };
+    try std.testing.expect(asio_throttle.shouldReport(tick_ms + 400, asio_failed));
+    asio_throttle.record(tick_ms + 400, asio_failed);
 
     // Hardware attenuation change flushes immediately without waiting for the 1000 ms timer.
     const louder = WasapiReportKey{ .state = "running", .attenuation = -3.0 };

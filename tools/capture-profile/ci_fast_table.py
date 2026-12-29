@@ -136,9 +136,8 @@ def main(argv=None):
                         addr["contained"],
                         prologue,
                     )
-                    capture = table["layouts"][lid]["capture"]
                     table["layouts"][lid]["pcm"] = resolve_pcm.pcm_section(
-                        publics, sections, pe, capture["entryRva"]
+                        publics, sections, pe
                     )
                     actions.append("added-layout")
             else:

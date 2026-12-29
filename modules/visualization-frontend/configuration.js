@@ -5977,7 +5977,7 @@ function scheduleBootstrapRetry(delay){
  },delay);
  if(typeof setInterval==='function'){
   bootstrapCountdownTimer=setInterval(()=>{
-   if(loaded||document.hidden||bootstrapInFlight){
+   if(typeof document==='undefined'||loaded||document.hidden||bootstrapInFlight){
     clearBootstrapCountdown();
     return;
    }
@@ -6050,7 +6050,7 @@ function schedulePoll(delay=2000){
   updateReconnectBannerUi();
   if(!document.hidden&&typeof setInterval==='function'){
    pollCountdownTimer=setInterval(()=>{
-    if(!loaded||hostConnected||document.hidden||pollInFlight){
+    if(typeof document==='undefined'||!loaded||hostConnected||document.hidden||pollInFlight){
      clearPollCountdown();
      return;
     }
