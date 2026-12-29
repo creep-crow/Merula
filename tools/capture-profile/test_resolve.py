@@ -86,7 +86,7 @@ def main():
             with open(cache, "rb") as fh:
                 data = fh.read()
             stream = pdb_symbols._msf_streams(data)
-            identity = pdb_symbols.pdb_identity(data, stream)
+            identity = pdb_symbols.pdb_identity(stream)
             if identity["guid"] == guid:
                 print(
                     f"OK   cached PDB GUID matches the image (image age {age:X}, PDB age {identity['age']:X})"

@@ -75,7 +75,7 @@ class Element {
 let focusedElement=null;
 const elements=new Map();
 const element=id=>{if(!elements.has(id))elements.set(id,new Element());return elements.get(id);};
-const prior={document:globalThis.document,window:globalThis.window,fetch:globalThis.fetch,setTimeout:globalThis.setTimeout,clearTimeout:globalThis.clearTimeout,localStorage:globalThis.localStorage};
+const prior={document:globalThis.document,window:globalThis.window,fetch:globalThis.fetch,setTimeout:globalThis.setTimeout,clearTimeout:globalThis.clearTimeout,setInterval:globalThis.setInterval,clearInterval:globalThis.clearInterval,localStorage:globalThis.localStorage};
 const storageMap=new Map();
 globalThis.localStorage={getItem:k=>storageMap.has(k)?storageMap.get(k):null,setItem:(k,v)=>storageMap.set(k,String(v)),removeItem:k=>storageMap.delete(k),clear:()=>storageMap.clear()};
 globalThis.document={getElementById:element,createElement:tag=>new Element(tag),hidden:false};
@@ -5496,7 +5496,7 @@ console.log('PASS configuration page First-Run Setup checklist, inline output se
 // Fault taxonomy localization, red status dot, and one-click recovery banner tests
 {
  const previousLanguage=getLanguage();
- const prior={document:globalThis.document,window:globalThis.window,fetch:globalThis.fetch,setTimeout:globalThis.setTimeout,clearTimeout:globalThis.clearTimeout,localStorage:globalThis.localStorage};
+ const prior={document:globalThis.document,window:globalThis.window,fetch:globalThis.fetch,setTimeout:globalThis.setTimeout,clearTimeout:globalThis.clearTimeout,setInterval:globalThis.setInterval,clearInterval:globalThis.clearInterval,localStorage:globalThis.localStorage};
  const localStore=new Map();
  const dom=new Map();
  const el=key=>{if(!dom.has(key))dom.set(key,new Element());return dom.get(key);};
@@ -5756,6 +5756,9 @@ console.log('PASS configuration page fault taxonomy localization, red status dot
  answerDialog=()=>true;
  globalThis.setTimeout=(fn,delay=0)=>{const id=++timerIdSeq;timers.push({id,fn,delay,cleared:false});return id;};
  globalThis.clearTimeout=id=>{const t=timers.find(item=>item.id===id);if(t)t.cleared=true;};
+ let reconnectIntervalSeq=0;
+ globalThis.setInterval=()=>++reconnectIntervalSeq;
+ globalThis.clearInterval=()=>{};
  const latestActiveTimer=()=>[...timers].reverse().find(t=>!t.cleared)??null;
  globalThis.fetch=async(url,options={})=>{
   if(!hostUp)throw new TypeError('Failed to fetch');
@@ -6142,8 +6145,11 @@ console.log('PASS context-aware save bar, inline structural guidance, Chinese re
   const seenRoutes=new Set();
   globalThis.document={getElementById:parEl,createElement:tag=>new Element(tag),hidden:false};
   globalThis.window={addEventListener(){}};
+  let parIntervalSeq=0;
   globalThis.setTimeout=()=>0;
   globalThis.clearTimeout=()=>{};
+  globalThis.setInterval=()=>++parIntervalSeq;
+  globalThis.clearInterval=()=>{};
   globalThis.fetch=async(url)=>{
    if(url==='/api/web/bootstrap')bootstrapCalls++;
    seenRoutes.add(url);
@@ -6184,16 +6190,20 @@ console.log('PASS context-aware save bar, inline structural guidance, Chinese re
    el('savePresetAs').setAttribute('aria-expanded','false');
    let scheduledPoll=false;
    const scheduledDelays=[];
+   const scheduledIntervals=[];
+   const clearedIntervals=[];
    globalThis.document={getElementById:el,createElement:tag=>new Element(tag),hidden:false};
    globalThis.window={addEventListener(){}};
    globalThis.setTimeout=(_fn,delay=0)=>{scheduledDelays.push(delay);if(delay===2000)scheduledPoll=true;return scheduledDelays.length;};
    globalThis.clearTimeout=()=>{};
+   globalThis.setInterval=(fn,delay=0)=>{const id=scheduledIntervals.length+1;scheduledIntervals.push({id,fn,delay});return id;};
+   globalThis.clearInterval=id=>{clearedIntervals.push(id);};
    globalThis.fetch=async(url)=>{
     if(url===failRoute)return failResponse();
     return makeStartupReply(url);
    };
    await import(new URL('./configuration.js',import.meta.url).href+`?parallel-fail-${tag}-${Date.now()}`);
-   return {el,scheduledPoll,scheduledDelays};
+   return {el,scheduledPoll,scheduledDelays,scheduledIntervals,clearedIntervals};
   };
 
   // endpoints failure -> empty fallback without aborting startup.
@@ -6220,8 +6230,11 @@ console.log('PASS context-aware save bar, inline structural guidance, Chinese re
    });
    globalThis.document={getElementById:el,createElement:tag=>new Element(tag),hidden:false};
    globalThis.window={addEventListener(){}};
+   let presetsIntervalSeq=0;
    globalThis.setTimeout=()=>0;
    globalThis.clearTimeout=()=>{};
+   globalThis.setInterval=()=>++presetsIntervalSeq;
+   globalThis.clearInterval=()=>{};
    globalThis.fetch=async(url)=>{
     if(url==='/api/web/presets')return {ok:false,status:500,headers:jsonHeaders,json:async()=>({error:'PresetsReadFailed'})};
     return makeStartupReply(url);
@@ -6239,19 +6252,39 @@ console.log('PASS context-aware save bar, inline structural guidance, Chinese re
   }
   // drivers failure -> triggers offline recovery without starting poll.
   {
-   const {el,scheduledPoll,scheduledDelays}=await runFailureCase('drivers','/api/web/drivers',()=>({ok:false,status:500,headers:jsonHeaders,json:async()=>({error:'DriversFailed'})}));
+   const {el,scheduledPoll,scheduledDelays,scheduledIntervals,clearedIntervals}=await runFailureCase('drivers','/api/web/drivers',()=>({ok:false,status:500,headers:jsonHeaders,json:async()=>({error:'DriversFailed'})}));
    assert.equal(el('statusDot').dataset.state,'offline','drivers failure triggers offline status');
    assert.ok(el('fields').querySelectorAll('button').some(b=>b.id==='retryBootstrap'),'drivers failure renders offline recovery');
    assert.equal(scheduledPoll,false,'drivers failure does not schedule polling');
    assert.ok(scheduledDelays.includes(1000),'drivers failure schedules cold-start backoff retry');
+   const countdown=scheduledIntervals.find(item=>item.delay===250);
+   assert.ok(countdown,'drivers failure captures 250ms countdown interval via mocked setInterval');
+   const savedDocument=globalThis.document;
+   try{
+    globalThis.document=undefined;
+    assert.doesNotThrow(()=>countdown.fn(),'drivers countdown callback tolerates torn-down document');
+    assert.ok(clearedIntervals.includes(countdown.id),'drivers countdown callback clears its interval when document is missing');
+   }finally{
+    globalThis.document=savedDocument;
+   }
   }
   // config/playback failure -> triggers offline recovery without starting poll.
   {
-   const {el,scheduledPoll,scheduledDelays}=await runFailureCase('config','/api/web/config/playback',()=>({ok:false,status:500,headers:jsonHeaders,json:async()=>({error:'ConfigReadFailed'})}));
+   const {el,scheduledPoll,scheduledDelays,scheduledIntervals,clearedIntervals}=await runFailureCase('config','/api/web/config/playback',()=>({ok:false,status:500,headers:jsonHeaders,json:async()=>({error:'ConfigReadFailed'})}));
    assert.equal(el('statusDot').dataset.state,'offline','config/playback failure triggers offline status');
    assert.ok(el('fields').querySelectorAll('button').some(b=>b.id==='retryBootstrap'),'config/playback failure renders offline recovery');
    assert.equal(scheduledPoll,false,'config/playback failure does not schedule polling');
    assert.ok(scheduledDelays.includes(1000),'config/playback failure schedules cold-start backoff retry');
+   const countdown=scheduledIntervals.find(item=>item.delay===250);
+   assert.ok(countdown,'config/playback failure captures 250ms countdown interval via mocked setInterval');
+   const savedDocument=globalThis.document;
+   try{
+    globalThis.document=undefined;
+    assert.doesNotThrow(()=>countdown.fn(),'config/playback countdown callback tolerates torn-down document');
+    assert.ok(clearedIntervals.includes(countdown.id),'config/playback countdown callback clears its interval when document is missing');
+   }finally{
+    globalThis.document=savedDocument;
+   }
   }
 
   console.log('PASS configuration page parallel startup (6 concurrent GETs verified via deferred gates) and per-route failure semantics');
@@ -6264,7 +6297,7 @@ console.log('PASS context-aware save bar, inline structural guidance, Chinese re
 // Plain-language validation errors, localized dropdowns, runtime summary, and locale-neutral frame unit key (en & zh).
 {
  const previousLanguage=getLanguage();
- const prior={document:globalThis.document,window:globalThis.window,fetch:globalThis.fetch,localStorage:globalThis.localStorage,setTimeout:globalThis.setTimeout,clearTimeout:globalThis.clearTimeout};
+ const prior={document:globalThis.document,window:globalThis.window,fetch:globalThis.fetch,localStorage:globalThis.localStorage,setTimeout:globalThis.setTimeout,clearTimeout:globalThis.clearTimeout,setInterval:globalThis.setInterval,clearInterval:globalThis.clearInterval};
  try{
   for(const locale of ['en','zh']){
    setLanguage(locale);
@@ -6275,8 +6308,11 @@ console.log('PASS context-aware save bar, inline structural guidance, Chinese re
    globalThis.localStorage={getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,String(v))};
    globalThis.document={getElementById:el,createElement:tag=>new Element(tag),hidden:false};
    globalThis.window={addEventListener(){}};
+   let plainIntervalSeq=0;
    globalThis.setTimeout=()=>0;
    globalThis.clearTimeout=()=>{};
+   globalThis.setInterval=()=>++plainIntervalSeq;
+   globalThis.clearInterval=()=>{};
    let nextError=null;
    const aoipPlayback={renderer:'roar',outputBackend:'aoip',outputLayout:'7.1.4',sampleRate:48000,bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',master:1,aoip:{interfaceIp:'192.168.1.10',masterIp:'',mac:'001122334455',name:'Merula',txLatencyUs:4000,framesPerPacket:32,prebufferFrames:960},positionMapping:{mode:'scaled',reference:1}};
    const backendCfg={version:1,spatialFormat:'DolbyAtmosForHomeTheater',fullTiming:false};

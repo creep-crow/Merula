@@ -159,6 +159,7 @@ fn blend_weights_scalar(
 }
 
 #[cfg(target_arch = "x86_64")]
+#[inline]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn blend_weights_avx2(
     row0: &[f32; SINC_TAPS],
@@ -789,6 +790,146 @@ fn accumulate_span_scalar(
     }
 }
 
+trait ResampleKernel {
+    type Acc;
+
+    fn zero_acc() -> Self::Acc;
+
+    /// # Safety
+    /// Caller must ensure any CPU target features required by `Self` are active.
+    unsafe fn blend_weights(
+        row0: &[f32; SINC_TAPS],
+        row1: &[f32; SINC_TAPS],
+        alpha: f32,
+        out: &mut [f32; SINC_TAPS],
+    );
+
+    /// # Safety
+    /// Caller must ensure any CPU target features required by `Self` are active.
+    unsafe fn accumulate_span(
+        data: &[f32],
+        channels: usize,
+        plan: &MappingPlan,
+        weights: &[f32],
+        tap: usize,
+        frame_count: usize,
+        acc: &mut Self::Acc,
+    );
+
+    /// # Safety
+    /// Caller must ensure any CPU target features required by `Self` are active.
+    unsafe fn finalize_acc(
+        plan: &MappingPlan,
+        channels: usize,
+        acc: &Self::Acc,
+    ) -> [f32; MAX_CHANNELS_PER_FLOW];
+}
+
+struct ScalarKernel;
+
+impl ResampleKernel for ScalarKernel {
+    type Acc = [f32; MAX_CHANNELS_PER_FLOW];
+
+    #[inline(always)]
+    fn zero_acc() -> Self::Acc {
+        [0.0f32; MAX_CHANNELS_PER_FLOW]
+    }
+
+    #[inline(always)]
+    unsafe fn blend_weights(
+        row0: &[f32; SINC_TAPS],
+        row1: &[f32; SINC_TAPS],
+        alpha: f32,
+        out: &mut [f32; SINC_TAPS],
+    ) {
+        blend_weights_scalar(row0, row1, alpha, out);
+    }
+
+    #[inline(always)]
+    unsafe fn accumulate_span(
+        data: &[f32],
+        channels: usize,
+        plan: &MappingPlan,
+        weights: &[f32],
+        _tap: usize,
+        frame_count: usize,
+        acc: &mut Self::Acc,
+    ) {
+        accumulate_span_scalar(data, channels, plan, weights, frame_count, acc);
+    }
+
+    #[inline(always)]
+    unsafe fn finalize_acc(
+        _plan: &MappingPlan,
+        _channels: usize,
+        acc: &Self::Acc,
+    ) -> [f32; MAX_CHANNELS_PER_FLOW] {
+        *acc
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+struct Avx2Kernel;
+
+#[cfg(target_arch = "x86_64")]
+impl ResampleKernel for Avx2Kernel {
+    type Acc = Avx2Acc;
+
+    #[inline(always)]
+    fn zero_acc() -> Self::Acc {
+        Avx2Acc::zero()
+    }
+
+    #[inline(always)]
+    unsafe fn blend_weights(
+        row0: &[f32; SINC_TAPS],
+        row1: &[f32; SINC_TAPS],
+        alpha: f32,
+        out: &mut [f32; SINC_TAPS],
+    ) {
+        // SAFETY: caller guarantees AVX2+FMA target features are active.
+        unsafe { blend_weights_avx2(row0, row1, alpha, out) }
+    }
+
+    #[inline(always)]
+    unsafe fn accumulate_span(
+        data: &[f32],
+        channels: usize,
+        plan: &MappingPlan,
+        weights: &[f32],
+        tap: usize,
+        frame_count: usize,
+        acc: &mut Self::Acc,
+    ) {
+        // SAFETY: caller guarantees AVX2+FMA target features are active.
+        unsafe { accumulate_span_avx2(data, channels, plan, weights, tap, frame_count, acc) }
+    }
+
+    #[inline(always)]
+    unsafe fn finalize_acc(
+        plan: &MappingPlan,
+        channels: usize,
+        acc: &Self::Acc,
+    ) -> [f32; MAX_CHANNELS_PER_FLOW] {
+        // SAFETY: caller guarantees AVX2+FMA target features are active.
+        unsafe { finalize_acc_avx2(plan, channels, acc) }
+    }
+}
+
+struct SpanRenderCtx<'a> {
+    oldest: u64,
+    history_start: u64,
+    table: &'a [[f32; SINC_TAPS]],
+    plan: &'a MappingPlan,
+    mapping_len: usize,
+    blended_weights: [f32; SINC_TAPS],
+    block_hint: usize,
+    payload: &'a mut [u8],
+    output: usize,
+    peak: f32,
+    clipped_samples: u32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)] // Stable error kinds for the optional first-error query.
 pub enum Error {
@@ -1313,13 +1454,21 @@ impl Source {
 
         let table = sinc_table();
         let plan = MappingPlan::new(mapping);
-        let mut output = 0;
-        let mut peak = 0.0_f32;
-        let mut clipped_samples = 0u32;
-        let mut block_hint = check_start_idx;
         let history_start = self.reclaimed_end.saturating_sub(self.reclaimed_len as u64);
         let mut remaining_valid = valid_frames;
-        let mut blended_weights = [0.0f32; SINC_TAPS];
+        let mut ctx = SpanRenderCtx {
+            oldest,
+            history_start,
+            table,
+            plan: &plan,
+            mapping_len: mapping.len(),
+            blended_weights: [0.0f32; SINC_TAPS],
+            block_hint: check_start_idx,
+            payload,
+            output: 0,
+            peak: 0.0_f32,
+            clipped_samples: 0u32,
+        };
         for &span in spans {
             if remaining_valid == 0 {
                 break;
@@ -1332,7 +1481,7 @@ impl Source {
                 let mut b_idx = self
                     .find_block_index(start_frame)
                     .ok_or(Error::SourceUnavailable)?;
-                block_hint = b_idx;
+                ctx.block_hint = b_idx;
                 let mut frame = start_frame;
                 while frame < span_end {
                     let stored = self.blocks.get(b_idx).ok_or(Error::SourceUnavailable)?;
@@ -1343,14 +1492,14 @@ impl Source {
                     let seg_frames = (span_end.min(stored.end) - frame) as usize;
                     let slice = &stored.block.data
                         [offset * self.channels..(offset + seg_frames) * self.channels];
-                    output = self.encode_s24_slice(
+                    ctx.output = self.encode_s24_slice(
                         slice,
                         mapping,
-                        &plan,
-                        payload,
-                        output,
-                        &mut peak,
-                        &mut clipped_samples,
+                        ctx.plan,
+                        ctx.payload,
+                        ctx.output,
+                        &mut ctx.peak,
+                        &mut ctx.clipped_samples,
                     );
                     frame += seg_frames as u64;
                     b_idx += 1;
@@ -1360,132 +1509,18 @@ impl Source {
             #[cfg(target_arch = "x86_64")]
             if use_avx2_fma {
                 // SAFETY: caller verified AVX2+FMA support via crate::has_avx2_fma().
-                output = unsafe {
-                    self.render_resampled_span_avx2(
-                        span,
-                        span_valid,
-                        oldest,
-                        history_start,
-                        table,
-                        &plan,
-                        mapping.len(),
-                        &mut blended_weights,
-                        &mut block_hint,
-                        payload,
-                        output,
-                        &mut peak,
-                        &mut clipped_samples,
-                    )?
-                };
+                unsafe {
+                    self.render_resampled_span_avx2(span, span_valid, &mut ctx)?;
+                }
                 continue;
             }
             let _ = use_avx2_fma;
-            for k in 0..span_valid {
-                let pos = span.base_pos + ((span.base_offset + k) as f64) * span.step;
-                let i = pos.floor() as u64;
-                let t = pos - (i as f64);
-
-                let phase_pos = t * (SINC_PHASES as f64);
-                let p_idx = phase_pos as usize;
-                let weights: &[f32; SINC_TAPS] = if p_idx >= SINC_PHASES {
-                    &table[SINC_PHASES]
-                } else {
-                    let a = phase_pos - (p_idx as f64);
-                    if a <= 1e-7 {
-                        &table[p_idx]
-                    } else if a >= 1.0 - 1e-7 {
-                        &table[p_idx + 1]
-                    } else {
-                        blend_weights_scalar(
-                            &table[p_idx],
-                            &table[p_idx + 1],
-                            a as f32,
-                            &mut blended_weights,
-                        );
-                        &blended_weights
-                    }
-                };
-
-                let mut acc = [0.0f32; MAX_CHANNELS_PER_FLOW];
-                let first_frame = i.saturating_sub((SINC_HALF_WIDTH - 1) as u64);
-                let mut tap = if i < (SINC_HALF_WIDTH - 1) as u64 {
-                    ((SINC_HALF_WIDTH - 1) as u64 - i) as usize
-                } else {
-                    0
-                };
-                let end_frame = i
-                    .saturating_add(SINC_HALF_WIDTH as u64 + 1)
-                    .min(self.next_frame);
-                let mut frame = first_frame;
-
-                if frame < oldest {
-                    let hist_limit = end_frame.min(oldest);
-                    if frame < history_start {
-                        let skip = (hist_limit.min(history_start) - frame) as usize;
-                        frame += skip as u64;
-                        tap += skip;
-                    }
-                    let avail_end = hist_limit.min(self.reclaimed_end);
-                    while frame < avail_end {
-                        let slot = (frame as usize) % SINC_HALF_WIDTH;
-                        let contiguous = ((avail_end - frame) as usize).min(SINC_HALF_WIDTH - slot);
-                        let data_start = slot * self.channels;
-                        let data_end = (slot + contiguous) * self.channels;
-                        accumulate_span_scalar(
-                            &self.reclaimed_history[data_start..data_end],
-                            self.channels,
-                            &plan,
-                            &weights[tap..tap + contiguous],
-                            contiguous,
-                            &mut acc,
-                        );
-                        frame += contiguous as u64;
-                        tap += contiguous;
-                    }
-                    if frame < hist_limit {
-                        let skip = (hist_limit - frame) as usize;
-                        frame += skip as u64;
-                        tap += skip;
-                    }
-                }
-
-                if block_hint >= self.blocks.len() || self.blocks[block_hint].first > frame {
-                    block_hint = self.find_block_index(frame).unwrap_or(0);
-                }
-                while block_hint < self.blocks.len() && self.blocks[block_hint].end <= frame {
-                    block_hint += 1;
-                }
-                let mut b_idx = block_hint;
-                while frame < end_frame {
-                    let stored = self.blocks.get(b_idx).ok_or(Error::SourceUnavailable)?;
-                    let offset = (frame - stored.first) as usize;
-                    let contiguous = (end_frame.min(stored.end) - frame) as usize;
-                    let data_start = offset * self.channels;
-                    let data_end = (offset + contiguous) * self.channels;
-                    accumulate_span_scalar(
-                        &stored.block.data[data_start..data_end],
-                        self.channels,
-                        &plan,
-                        &weights[tap..tap + contiguous],
-                        contiguous,
-                        &mut acc,
-                    );
-                    frame += contiguous as u64;
-                    tap += contiguous;
-                    b_idx += 1;
-                }
-
-                for &sample in acc.iter().take(mapping.len()) {
-                    payload[output..output + 3].copy_from_slice(&quantize_s24_tracked(
-                        sample,
-                        &mut peak,
-                        &mut clipped_samples,
-                    ));
-                    output += 3;
-                }
+            // SAFETY: ScalarKernel requires no target features.
+            unsafe {
+                self.render_resampled_span_with::<ScalarKernel>(span, span_valid, &mut ctx)?;
             }
         }
-        payload[output..bytes].fill(0);
+        ctx.payload[ctx.output..bytes].fill(0);
         let last_span = spans[spans.len() - 1];
         let next_pos = last_span.base_pos
             + ((last_span.base_offset + last_span.frames) as f64) * last_span.step;
@@ -1503,30 +1538,19 @@ impl Source {
             first: flow.cursor,
             end,
             payload_bytes: bytes,
-            peak,
-            clipped_samples,
+            peak: ctx.peak,
+            clipped_samples: ctx.clipped_samples,
         })
     }
 
-    #[cfg(target_arch = "x86_64")]
-    #[allow(clippy::too_many_arguments)]
-    #[target_feature(enable = "avx2,fma")]
-    unsafe fn render_resampled_span_avx2(
+    #[inline(always)]
+    unsafe fn render_resampled_span_with<K: ResampleKernel>(
         &self,
         span: ResampleSpan,
         span_valid: usize,
-        oldest: u64,
-        history_start: u64,
-        table: &[[f32; SINC_TAPS]],
-        plan: &MappingPlan,
-        mapping_len: usize,
-        blended_weights: &mut [f32; SINC_TAPS],
-        block_hint: &mut usize,
-        payload: &mut [u8],
-        mut output: usize,
-        peak: &mut f32,
-        clipped_samples: &mut u32,
-    ) -> Result<usize, Error> {
+        ctx: &mut SpanRenderCtx<'_>,
+    ) -> Result<(), Error> {
+        let mut output = ctx.output;
         for k in 0..span_valid {
             let pos = span.base_pos + ((span.base_offset + k) as f64) * span.step;
             let i = pos.floor() as u64;
@@ -1535,28 +1559,28 @@ impl Source {
             let phase_pos = t * (SINC_PHASES as f64);
             let p_idx = phase_pos as usize;
             let weights: &[f32; SINC_TAPS] = if p_idx >= SINC_PHASES {
-                &table[SINC_PHASES]
+                &ctx.table[SINC_PHASES]
             } else {
                 let a = phase_pos - (p_idx as f64);
                 if a <= 1e-7 {
-                    &table[p_idx]
+                    &ctx.table[p_idx]
                 } else if a >= 1.0 - 1e-7 {
-                    &table[p_idx + 1]
+                    &ctx.table[p_idx + 1]
                 } else {
-                    // SAFETY: inside target_feature(enable = "avx2,fma").
+                    // SAFETY: caller guarantees any CPU target features required by K are active.
                     unsafe {
-                        blend_weights_avx2(
-                            &table[p_idx],
-                            &table[p_idx + 1],
+                        K::blend_weights(
+                            &ctx.table[p_idx],
+                            &ctx.table[p_idx + 1],
                             a as f32,
-                            blended_weights,
+                            &mut ctx.blended_weights,
                         );
                     }
-                    &*blended_weights
+                    &ctx.blended_weights
                 }
             };
 
-            let mut acc = Avx2Acc::zero();
+            let mut acc = K::zero_acc();
             let first_frame = i.saturating_sub((SINC_HALF_WIDTH - 1) as u64);
             let mut tap = if i < (SINC_HALF_WIDTH - 1) as u64 {
                 ((SINC_HALF_WIDTH - 1) as u64 - i) as usize
@@ -1568,10 +1592,10 @@ impl Source {
                 .min(self.next_frame);
             let mut frame = first_frame;
 
-            if frame < oldest {
-                let hist_limit = end_frame.min(oldest);
-                if frame < history_start {
-                    let skip = (hist_limit.min(history_start) - frame) as usize;
+            if frame < ctx.oldest {
+                let hist_limit = end_frame.min(ctx.oldest);
+                if frame < ctx.history_start {
+                    let skip = (hist_limit.min(ctx.history_start) - frame) as usize;
                     frame += skip as u64;
                     tap += skip;
                 }
@@ -1581,12 +1605,12 @@ impl Source {
                     let contiguous = ((avail_end - frame) as usize).min(SINC_HALF_WIDTH - slot);
                     let data_start = slot * self.channels;
                     let data_end = (slot + contiguous) * self.channels;
-                    // SAFETY: inside target_feature(enable = "avx2,fma").
+                    // SAFETY: caller guarantees any CPU target features required by K are active.
                     unsafe {
-                        accumulate_span_avx2(
+                        K::accumulate_span(
                             &self.reclaimed_history[data_start..data_end],
                             self.channels,
-                            plan,
+                            ctx.plan,
                             &weights[tap..tap + contiguous],
                             tap,
                             contiguous,
@@ -1603,25 +1627,25 @@ impl Source {
                 }
             }
 
-            if *block_hint >= self.blocks.len() || self.blocks[*block_hint].first > frame {
-                *block_hint = self.find_block_index(frame).unwrap_or(0);
+            if ctx.block_hint >= self.blocks.len() || self.blocks[ctx.block_hint].first > frame {
+                ctx.block_hint = self.find_block_index(frame).unwrap_or(0);
             }
-            while *block_hint < self.blocks.len() && self.blocks[*block_hint].end <= frame {
-                *block_hint += 1;
+            while ctx.block_hint < self.blocks.len() && self.blocks[ctx.block_hint].end <= frame {
+                ctx.block_hint += 1;
             }
-            let mut b_idx = *block_hint;
+            let mut b_idx = ctx.block_hint;
             while frame < end_frame {
                 let stored = self.blocks.get(b_idx).ok_or(Error::SourceUnavailable)?;
                 let offset = (frame - stored.first) as usize;
                 let contiguous = (end_frame.min(stored.end) - frame) as usize;
                 let data_start = offset * self.channels;
                 let data_end = (offset + contiguous) * self.channels;
-                // SAFETY: inside target_feature(enable = "avx2,fma").
+                // SAFETY: caller guarantees any CPU target features required by K are active.
                 unsafe {
-                    accumulate_span_avx2(
+                    K::accumulate_span(
                         &stored.block.data[data_start..data_end],
                         self.channels,
-                        plan,
+                        ctx.plan,
                         &weights[tap..tap + contiguous],
                         tap,
                         contiguous,
@@ -1633,18 +1657,31 @@ impl Source {
                 b_idx += 1;
             }
 
-            // SAFETY: inside target_feature(enable = "avx2,fma").
-            let reduced = unsafe { finalize_acc_avx2(plan, self.channels, &acc) };
-            for &sample in reduced.iter().take(mapping_len) {
-                payload[output..output + 3].copy_from_slice(&quantize_s24_tracked(
+            // SAFETY: caller guarantees any CPU target features required by K are active.
+            let reduced = unsafe { K::finalize_acc(ctx.plan, self.channels, &acc) };
+            for &sample in reduced.iter().take(ctx.mapping_len) {
+                ctx.payload[output..output + 3].copy_from_slice(&quantize_s24_tracked(
                     sample,
-                    peak,
-                    clipped_samples,
+                    &mut ctx.peak,
+                    &mut ctx.clipped_samples,
                 ));
                 output += 3;
             }
         }
-        Ok(output)
+        ctx.output = output;
+        Ok(())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn render_resampled_span_avx2(
+        &self,
+        span: ResampleSpan,
+        span_valid: usize,
+        ctx: &mut SpanRenderCtx<'_>,
+    ) -> Result<(), Error> {
+        // SAFETY: inside target_feature(enable = "avx2,fma") and caller verified AVX2+FMA support.
+        unsafe { self.render_resampled_span_with::<Avx2Kernel>(span, span_valid, ctx) }
     }
 
     fn prepare(

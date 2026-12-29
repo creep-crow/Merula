@@ -1,6 +1,7 @@
-# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
+# Modified by the Merula project, 2026-12-28. See MODIFICATIONS.md.
 """Isolated Zig migration tests: never use the user's audiodg or live ports."""
 
+import contextlib
 import ctypes
 import json
 import importlib.util
@@ -18,6 +19,15 @@ import unittest
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+from _scheduler_test_support import (
+    FLAGS,
+    is_windows_elevated,
+    managed_serve_host,
+    run_icacls,
+    stage_trusted_install_subtree as _stage_trusted_install_subtree,
+    wait_for,
+)
+
 ROOT = Path(__file__).resolve().parents[2]
 INSTALL_ROOT = Path(os.environ.get("NSP_SCHEDULER_TEST_ROOT", ROOT))
 EXE = Path(
@@ -31,28 +41,12 @@ BRIDGE = Path(
         ROOT / "build/telemetry-objects/release/nsp_croksor.dll",
     )
 )
-FLAGS = {"creationflags": subprocess.CREATE_NO_WINDOW}
 
 
 def free_port():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return sock.getsockname()[1]
-
-
-def wait_for(predicate, process=None, timeout=15):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if process is not None and process.poll() is not None:
-            raise AssertionError(f"Process exited early: {process.returncode}")
-        try:
-            value = predicate()
-            if value:
-                return value
-        except (OSError, ValueError):
-            pass
-        time.sleep(0.03)
-    raise AssertionError("Timed out")
 
 
 _PREPARED_ELEVATED_HOMES = set()
@@ -120,42 +114,9 @@ def cli(home, *args, **kwargs):
     )
 
 
-def is_windows_elevated():
-    if os.name != "nt":
-        return False
-    try:
-        return bool(ctypes.windll.shell32.IsUserAnAdmin())
-    except (AttributeError, OSError):
-        return False
-
-
-def run_icacls(*args):
-    result = subprocess.run(
-        ["icacls.exe", *args],
-        capture_output=True,
-        text=True,
-        timeout=15,
-        **FLAGS,
-    )
-    if result.returncode != 0:
-        raise AssertionError(
-            f"icacls.exe {' '.join(args)} failed ({result.returncode}): "
-            f"{result.stderr or result.stdout}"
-        )
-
-
 def stage_trusted_install_subtree(path):
     """Match Invoke-InstallLayoutStage.ps1 owner and ACL inheritance on staged subtrees."""
-    if not is_windows_elevated():
-        return
-    resolved = Path(path).resolve()
-    install_root = INSTALL_ROOT.resolve()
-    if not resolved.is_relative_to(install_root) or resolved == install_root:
-        raise AssertionError(
-            f"Refusing to alter ACL outside staged install root: {resolved}"
-        )
-    run_icacls(str(resolved), "/setowner", "*S-1-5-32-544", "/T", "/Q")
-    run_icacls(str(resolved), "/reset", "/T", "/Q")
+    _stage_trusted_install_subtree(path, INSTALL_ROOT)
 
 
 class SchedulerTests(unittest.TestCase):
@@ -746,24 +707,13 @@ class SchedulerTests(unittest.TestCase):
                 )
             )
             report.write_text(original)
-            prepare_elevated_runtime_home(home)
-            host = subprocess.Popen(
-                [
-                    str(EXE),
-                    "serve",
-                    "--root",
-                    str(ROOT),
-                    "--home",
-                    temp,
-                    "--port",
-                    "0",
-                    "--python",
-                    sys.executable,
-                ],
-                **FLAGS,
-            )
-            try:
-                wait_for(lambda: (home / "runtime.json").exists(), host)
+            with managed_serve_host(
+                EXE,
+                ROOT,
+                home,
+                prepare_home=prepare_elevated_runtime_home,
+                teardown="terminate",
+            ):
                 self.assertEqual(cli(home, "status").returncode, 20)
                 absence = output / "endpoint-absence.json"
                 self.assertTrue(absence.is_file())
@@ -783,10 +733,6 @@ class SchedulerTests(unittest.TestCase):
                     json.loads((home / "session.json").read_text())["state"], "stopped"
                 )
                 self.assertEqual(report.read_text(), original)
-            finally:
-                if host.poll() is None:
-                    host.terminate()
-                    host.wait(timeout=5)
 
     def test_backend_waits_for_session_ready_event(self):
         with tempfile.TemporaryDirectory(
@@ -819,90 +765,70 @@ try {
             )
             stage_trusted_install_subtree(base)
             backend_stderr = home / "backend.stderr.log"
-            prepare_elevated_runtime_home(home)
-            with backend_stderr.open("wb") as stderr_file:
-                backend = subprocess.Popen(
-                    [
-                        str(EXE),
-                        "serve",
-                        "--root",
-                        temp,
-                        "--home",
-                        str(home),
-                        "--port",
-                        "0",
-                        "--telemetry-port",
-                        str(free_port()),
-                        "--python",
-                        sys.executable,
-                    ],
+            with (
+                backend_stderr.open("wb") as stderr_file,
+                managed_serve_host(
+                    EXE,
+                    base,
+                    home,
+                    telemetry_port=free_port(),
                     stderr=stderr_file,
-                    **FLAGS,
+                    prepare_home=prepare_elevated_runtime_home,
+                    pre_exit=lambda: cli(home, "request", "--action", "stop-session"),
+                    timeout_fallback="kill",
+                ) as (backend, runtime),
+            ):
+                request = Request(
+                    runtime["url"] + "/api/backend/start-session",
+                    data=json.dumps(
+                        dict(ownerPid=os.getpid(), endpoint="fixture")
+                    ).encode(),
+                    headers={"Authorization": "Bearer " + runtime["token"]},
                 )
                 try:
-                    runtime = wait_for(
-                        lambda: json.loads((home / "runtime.json").read_text()), backend
-                    )
-                    request = Request(
-                        runtime["url"] + "/api/backend/start-session",
-                        data=json.dumps(
-                            dict(ownerPid=os.getpid(), endpoint="fixture")
-                        ).encode(),
-                        headers={"Authorization": "Bearer " + runtime["token"]},
-                    )
+                    with urlopen(request, timeout=10) as response:
+                        started = json.load(response)
+                except HTTPError as error:
+                    with error:
+                        self.fail(error.read().decode())
+                output = Path(started["session"]["outputDirectory"]) / "observed"
+                wait_for(lambda: (output / "ready.txt").exists(), backend)
+
+                def state():
+                    return json.loads((home / "session.json").read_text())["state"]
+
+                def read_text_or_missing(path):
                     try:
-                        with urlopen(request, timeout=10) as response:
-                            started = json.load(response)
-                    except HTTPError as error:
-                        with error:
-                            self.fail(error.read().decode())
-                    output = Path(started["session"]["outputDirectory"]) / "observed"
-                    wait_for(lambda: (output / "ready.txt").exists(), backend)
+                        return path.read_bytes().decode(errors="replace")
+                    except OSError as exc:
+                        return f"<unreadable: {exc}>"
 
-                    def state():
-                        return json.loads((home / "session.json").read_text())["state"]
-
-                    def read_text_or_missing(path):
-                        try:
-                            return path.read_bytes().decode(errors="replace")
-                        except OSError as exc:
-                            return f"<unreadable: {exc}>"
-
-                    def failure_diagnostics():
-                        session_text = read_text_or_missing(home / "session.json")
-                        try:
-                            session_state = json.loads(session_text).get("state")
-                        except ValueError:
-                            session_state = "<invalid-json>"
-                        log = read_text_or_missing(output.parent.with_suffix(".log"))
-                        err = read_text_or_missing(backend_stderr)
-                        return (
-                            f"state={session_state}; session={session_text}; "
-                            f"orchestrator={log}; backend_stderr={err}"
-                        )
-
-                    self.assertEqual(state(), "starting")
-                    (output / "signal").touch()
+                def failure_diagnostics():
+                    session_text = read_text_or_missing(home / "session.json")
                     try:
-                        wait_for(lambda: state() == "running", backend)
-                    except AssertionError as error:
-                        self.fail(f"{error}; {failure_diagnostics()}")
-                    self.assertEqual(
-                        cli(home, "request", "--action", "stop-session").returncode, 0
+                        session_state = json.loads(session_text).get("state")
+                    except ValueError:
+                        session_state = "<invalid-json>"
+                    log = read_text_or_missing(output.parent.with_suffix(".log"))
+                    err = read_text_or_missing(backend_stderr)
+                    return (
+                        f"state={session_state}; session={session_text}; "
+                        f"orchestrator={log}; backend_stderr={err}"
                     )
-                    try:
-                        wait_for(lambda: state() == "stopped", backend)
-                    except AssertionError as error:
-                        self.fail(f"{error}; {failure_diagnostics()}")
-                finally:
-                    if backend.poll() is None:
-                        cli(home, "request", "--action", "stop-session")
-                        cli(home, "request", "--action", "exit")
-                        try:
-                            backend.wait(timeout=5)
-                        except subprocess.TimeoutExpired:
-                            backend.kill()
-                            backend.wait(timeout=5)
+
+                self.assertEqual(state(), "starting")
+                (output / "signal").touch()
+                try:
+                    wait_for(lambda: state() == "running", backend)
+                except AssertionError as error:
+                    self.fail(f"{error}; {failure_diagnostics()}")
+                self.assertEqual(
+                    cli(home, "request", "--action", "stop-session").returncode, 0
+                )
+                try:
+                    wait_for(lambda: state() == "stopped", backend)
+                except AssertionError as error:
+                    self.fail(f"{error}; {failure_diagnostics()}")
 
     def test_explicit_start_recovers_retired_fault_only_after_live_stop_proof(self):
         target = subprocess.Popen([sys.executable, "-c", "pass"], **FLAGS)
@@ -928,24 +854,20 @@ try {
             (output / "observed/hook-session.json").write_text(
                 json.dumps(dict(hookGeneration=2, pid=target.pid, created=1))
             )
-            prepare_elevated_runtime_home(home)
-            host = subprocess.Popen(
-                [
-                    str(EXE),
-                    "serve",
-                    "--root",
-                    str(ROOT),
-                    "--home",
-                    temp,
-                    "--port",
-                    "0",
-                    "--python",
-                    sys.executable,
-                ],
-                **FLAGS,
-            )
-            try:
-                wait_for(lambda: (home / "runtime.json").exists(), host)
+
+            def recover_before_exit():
+                (output / "endpoint.json").write_text(
+                    json.dumps(dict(restored=True, hookCompleted=True, hookExitCode=0))
+                )
+                cli(home, "request", "--action", "recover")
+
+            with managed_serve_host(
+                EXE,
+                ROOT,
+                home,
+                prepare_home=prepare_elevated_runtime_home,
+                pre_exit=recover_before_exit,
+            ):
                 # Owner zero intentionally rejects the new start before any
                 # audio work. The previous-session transition is still real.
                 result = cli(home, "start", "--owner-pid", "0", "--endpoint", "fixture")
@@ -962,45 +884,22 @@ try {
                 self.assertEqual(
                     json.loads(cli(home, "request").stdout)["sessionState"], "stopped"
                 )
-            finally:
-                (output / "endpoint.json").write_text(
-                    json.dumps(dict(restored=True, hookCompleted=True, hookExitCode=0))
-                )
-                cli(home, "request", "--action", "recover")
-                cli(home, "request", "--action", "exit")
-                host.wait(timeout=5)
 
     def test_shutdown_idle_manager_exits_through_native_control_adapter(self):
         with tempfile.TemporaryDirectory(
             dir=ROOT / "build", prefix="zig-idle-exit-"
         ) as temp:
             home = Path(temp)
-            prepare_elevated_runtime_home(home)
-            host = subprocess.Popen(
-                [
-                    str(EXE),
-                    "serve",
-                    "--root",
-                    str(ROOT),
-                    "--home",
-                    temp,
-                    "--port",
-                    "0",
-                    "--python",
-                    sys.executable,
-                ],
-                **FLAGS,
-            )
-            try:
-                wait_for(lambda: (home / "runtime.json").exists(), host)
+            with managed_serve_host(
+                EXE,
+                ROOT,
+                home,
+                prepare_home=prepare_elevated_runtime_home,
+            ) as (host, _):
                 result = cli(home, "shutdown")
                 self.assertEqual(result.returncode, 10, result.stdout + result.stderr)
                 self.assertEqual(host.wait(timeout=5), 0)
                 self.assertFalse((home / "runtime.json").exists())
-            finally:
-                if host.poll() is None:
-                    cli(home, "request", "--action", "exit")
-                    host.wait(timeout=5)
 
     def test_shutdown_fault_is_separate_from_live_hook_and_requires_teardown(self):
         # An owned process which has really exited supplies the target identity.
@@ -1042,65 +941,61 @@ try {
                         )
                     )
                 )
-                host = None
-                try:
-                    if reachable:
-                        prepare_elevated_runtime_home(home)
-                        host = subprocess.Popen(
-                            [
-                                str(EXE),
-                                "serve",
-                                "--root",
-                                str(ROOT),
-                                "--home",
-                                temp,
-                                "--port",
-                                "0",
-                                "--python",
-                                sys.executable,
-                            ],
-                            **FLAGS,
-                        )
-                        wait_for(lambda: (home / "runtime.json").exists(), host)
-                    # A live owner must not be mistaken for completed teardown.
-                    self.assertEqual(cli(home, "shutdown").returncode, 20)
-                    owner.terminate()
-                    owner.wait(timeout=5)
-                    (output / "endpoint.json").write_text(
-                        json.dumps(
-                            dict(restored=False, hookCompleted=True, hookExitCode=20)
-                        )
-                    )
-                    self.assertEqual(cli(home, "shutdown").returncode, 20)
-                    (output / "endpoint.json").write_text(
-                        json.dumps(
-                            dict(
-                                restored=True,
-                                hookCompleted=True,
-                                hookExitCode=20,
-                                error="Writer queue failed",
-                            )
-                        )
-                    )
-                    result = cli(home, "shutdown")
-                    self.assertEqual(
-                        result.returncode, 10, result.stdout + result.stderr
-                    )
-                    if host:
-                        self.assertEqual(host.wait(timeout=5), 0)
-                finally:
+
+                def stop_owner():
                     if owner.poll() is None:
                         owner.terminate()
                         owner.wait(timeout=5)
-                    if host and host.poll() is None:
-                        cli(home, "request", "--action", "recover")
-                        cli(home, "request", "--action", "exit")
+
+                host_cm = (
+                    managed_serve_host(
+                        EXE,
+                        ROOT,
+                        home,
+                        prepare_home=prepare_elevated_runtime_home,
+                        pre_exit=lambda: cli(home, "request", "--action", "recover"),
+                        timeout_fallback="terminate",
+                    )
+                    if reachable
+                    else contextlib.nullcontext((None, None))
+                )
+                try:
+                    with host_cm as (host, _):
                         try:
-                            host.wait(timeout=5)
-                        except subprocess.TimeoutExpired:
-                            # Only this test's own fixture, never a live host.
-                            host.terminate()
-                            host.wait(timeout=5)
+                            # A live owner must not be mistaken for completed teardown.
+                            self.assertEqual(cli(home, "shutdown").returncode, 20)
+                            owner.terminate()
+                            owner.wait(timeout=5)
+                            (output / "endpoint.json").write_text(
+                                json.dumps(
+                                    dict(
+                                        restored=False,
+                                        hookCompleted=True,
+                                        hookExitCode=20,
+                                    )
+                                )
+                            )
+                            self.assertEqual(cli(home, "shutdown").returncode, 20)
+                            (output / "endpoint.json").write_text(
+                                json.dumps(
+                                    dict(
+                                        restored=True,
+                                        hookCompleted=True,
+                                        hookExitCode=20,
+                                        error="Writer queue failed",
+                                    )
+                                )
+                            )
+                            result = cli(home, "shutdown")
+                            self.assertEqual(
+                                result.returncode, 10, result.stdout + result.stderr
+                            )
+                            if host:
+                                self.assertEqual(host.wait(timeout=5), 0)
+                        finally:
+                            stop_owner()
+                finally:
+                    stop_owner()
 
     def test_repeated_stop_after_fault_stays_responsive_without_false_recovery(self):
         with tempfile.TemporaryDirectory(
@@ -1120,24 +1015,12 @@ try {
                     )
                 )
             )
-            prepare_elevated_runtime_home(home)
-            host = subprocess.Popen(
-                [
-                    str(EXE),
-                    "serve",
-                    "--root",
-                    str(ROOT),
-                    "--home",
-                    temp,
-                    "--port",
-                    "0",
-                    "--python",
-                    sys.executable,
-                ],
-                **FLAGS,
-            )
-            try:
-                wait_for(lambda: (home / "runtime.json").exists(), host)
+            with managed_serve_host(
+                EXE,
+                ROOT,
+                home,
+                prepare_home=prepare_elevated_runtime_home,
+            ):
                 for _ in range(3):
                     for action in ("stop", "emergency-stop"):
                         result = cli(home, action)
@@ -1157,35 +1040,18 @@ try {
                 self.assertEqual(
                     cli(home, "request", "--action", "recover").returncode, 0
                 )
-            finally:
-                cli(home, "request", "--action", "exit")
-                host.wait(timeout=5)
 
     def test_idle_and_partial_http_connections_have_a_total_deadline(self):
         with tempfile.TemporaryDirectory(
             dir=ROOT / "build", prefix="zig-http-timeout-"
         ) as temp:
             home = Path(temp)
-            prepare_elevated_runtime_home(home)
-            host = subprocess.Popen(
-                [
-                    str(EXE),
-                    "serve",
-                    "--root",
-                    str(ROOT),
-                    "--home",
-                    temp,
-                    "--port",
-                    "0",
-                    "--python",
-                    sys.executable,
-                ],
-                **FLAGS,
-            )
-            try:
-                runtime = wait_for(
-                    lambda: json.loads((home / "runtime.json").read_text()), host
-                )
+            with managed_serve_host(
+                EXE,
+                ROOT,
+                home,
+                prepare_home=prepare_elevated_runtime_home,
+            ) as (_, runtime):
                 cases = [
                     b"",
                     b"GET / HTTP/1.1\r\nHost: localhost\r\n",
@@ -1216,9 +1082,6 @@ try {
                             with self.assertRaises(HTTPError) as error:
                                 urlopen(runtime["url"] + asset, timeout=2)
                             self.assertEqual(error.exception.code, 404)
-            finally:
-                cli(home, "request", "--action", "exit")
-                host.wait(timeout=5)
 
     def test_concurrent_backend_requests_and_stalled_telemetry_do_not_block(self):
         with tempfile.TemporaryDirectory(
@@ -1282,121 +1145,119 @@ try {
 
                 mock_thread = threading.Thread(target=mock_telemetry, daemon=True)
                 mock_thread.start()
-                prepare_elevated_runtime_home(home)
-                host = subprocess.Popen(
-                    [
-                        str(EXE),
-                        "serve",
-                        "--root",
-                        temp,
-                        "--home",
-                        str(home),
-                        "--port",
-                        "0",
-                        "--telemetry-port",
-                        str(stalled_port),
-                        "--python",
-                        sys.executable,
-                    ],
-                    **FLAGS,
-                )
                 try:
-                    runtime = wait_for(
-                        lambda: json.loads((home / "runtime.json").read_text()), host
-                    )
-                    # 1. Idle controller with a deliberately incomplete held HTTP connection.
-                    with socket.create_connection(
-                        ("127.0.0.1", runtime["port"]), timeout=2
-                    ) as held:
-                        held.sendall(
-                            b"GET /api/backend/status HTTP/1.1\r\nHost: 127.0.0.1\r\n"
-                        )
-                        time.sleep(0.05)
-                        for _ in range(5):
-                            started = time.monotonic()
-                            with urlopen(
-                                runtime["url"] + "/api/backend/status", timeout=2
-                            ) as reply:
-                                payload = json.load(reply)
-                            elapsed = time.monotonic() - started
-                            self.assertEqual(payload["sessionState"], "idle")
-                            self.assertEqual(payload["dataState"], "disconnected")
-                            self.assertLess(
-                                elapsed,
-                                0.1,
-                                f"GET /api/backend/status took {elapsed * 1000:.1f} ms while another connection was held",
+                    with managed_serve_host(
+                        EXE,
+                        base,
+                        home,
+                        telemetry_port=stalled_port,
+                        prepare_home=prepare_elevated_runtime_home,
+                        pre_exit=lambda: cli(
+                            home, "request", "--action", "stop-session"
+                        ),
+                        timeout_fallback="kill",
+                    ) as (host, runtime):
+                        try:
+                            # 1. Idle controller with a deliberately incomplete held HTTP connection.
+                            with socket.create_connection(
+                                ("127.0.0.1", runtime["port"]), timeout=2
+                            ) as held:
+                                held.sendall(
+                                    b"GET /api/backend/status HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                                )
+                                time.sleep(0.05)
+                                for _ in range(5):
+                                    started = time.monotonic()
+                                    with urlopen(
+                                        runtime["url"] + "/api/backend/status",
+                                        timeout=2,
+                                    ) as reply:
+                                        payload = json.load(reply)
+                                    elapsed = time.monotonic() - started
+                                    self.assertEqual(payload["sessionState"], "idle")
+                                    self.assertEqual(
+                                        payload["dataState"], "disconnected"
+                                    )
+                                    self.assertLess(
+                                        elapsed,
+                                        0.1,
+                                        f"GET /api/backend/status took {elapsed * 1000:.1f} ms while another connection was held",
+                                    )
+
+                            # 2. Running controller with a telemetry probe actively stalled in flight.
+                            start_req = Request(
+                                runtime["url"] + "/api/backend/start-session",
+                                data=json.dumps(
+                                    dict(ownerPid=os.getpid(), endpoint="fixture")
+                                ).encode(),
+                                headers={"Authorization": "Bearer " + runtime["token"]},
                             )
+                            with urlopen(start_req, timeout=10) as response:
+                                json.load(response)
 
-                    # 2. Running controller with a telemetry probe actively stalled in flight.
-                    start_req = Request(
-                        runtime["url"] + "/api/backend/start-session",
-                        data=json.dumps(
-                            dict(ownerPid=os.getpid(), endpoint="fixture")
-                        ).encode(),
-                        headers={"Authorization": "Bearer " + runtime["token"]},
-                    )
-                    with urlopen(start_req, timeout=10) as response:
-                        json.load(response)
+                            def session_state():
+                                with urlopen(
+                                    runtime["url"] + "/api/backend/status", timeout=2
+                                ) as reply:
+                                    return json.load(reply)["sessionState"]
 
-                    def session_state():
-                        with urlopen(
-                            runtime["url"] + "/api/backend/status", timeout=2
-                        ) as reply:
-                            return json.load(reply)["sessionState"]
-
-                    wait_for(lambda: session_state() == "running", host)
-                    self.assertTrue(
-                        probe_in_flight.wait(timeout=5.0),
-                        "TelemetryProbe did not send a probe while controller was running",
-                    )
-                    self.assertTrue(probe_requests)
-                    expected_prefix = (
-                        f"GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1:{stalled_port}\r\n"
-                    ).encode("ascii")
-                    self.assertTrue(
-                        probe_requests[0].startswith(expected_prefix),
-                        probe_requests[0],
-                    )
-                    with socket.create_connection(
-                        ("127.0.0.1", runtime["port"]), timeout=2
-                    ) as held:
-                        held.sendall(
-                            b"GET /api/backend/status HTTP/1.1\r\nHost: 127.0.0.1\r\n"
-                        )
-                        time.sleep(0.02)
-                        for _ in range(5):
-                            started = time.monotonic()
-                            with urlopen(
-                                runtime["url"] + "/api/backend/status", timeout=2
-                            ) as reply:
-                                payload = json.load(reply)
-                            elapsed = time.monotonic() - started
-                            self.assertEqual(payload["sessionState"], "running")
-                            self.assertEqual(payload["dataState"], "waiting-or-stale")
-                            self.assertLess(
-                                elapsed,
-                                0.1,
-                                f"GET /api/backend/status took {elapsed * 1000:.1f} ms while telemetry probe was stalled in flight",
+                            wait_for(lambda: session_state() == "running", host)
+                            self.assertTrue(
+                                probe_in_flight.wait(timeout=5.0),
+                                "TelemetryProbe did not send a probe while controller was running",
                             )
-                    release_probe.set()
-                    stop_mock.set()
-                    stop_result = cli(home, "request", "--action", "stop-session")
-                    self.assertEqual(stop_result.returncode, 0, stop_result.stderr)
-                    wait_for(lambda: session_state() == "stopped", host)
-                    exit_result = cli(home, "request", "--action", "exit")
-                    self.assertEqual(exit_result.returncode, 0, exit_result.stderr)
-                    self.assertEqual(host.wait(timeout=5), 0)
+                            self.assertTrue(probe_requests)
+                            expected_prefix = (
+                                f"GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1:{stalled_port}\r\n"
+                            ).encode("ascii")
+                            self.assertTrue(
+                                probe_requests[0].startswith(expected_prefix),
+                                probe_requests[0],
+                            )
+                            with socket.create_connection(
+                                ("127.0.0.1", runtime["port"]), timeout=2
+                            ) as held:
+                                held.sendall(
+                                    b"GET /api/backend/status HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                                )
+                                time.sleep(0.02)
+                                for _ in range(5):
+                                    started = time.monotonic()
+                                    with urlopen(
+                                        runtime["url"] + "/api/backend/status",
+                                        timeout=2,
+                                    ) as reply:
+                                        payload = json.load(reply)
+                                    elapsed = time.monotonic() - started
+                                    self.assertEqual(payload["sessionState"], "running")
+                                    self.assertEqual(
+                                        payload["dataState"], "waiting-or-stale"
+                                    )
+                                    self.assertLess(
+                                        elapsed,
+                                        0.1,
+                                        f"GET /api/backend/status took {elapsed * 1000:.1f} ms while telemetry probe was stalled in flight",
+                                    )
+                            release_probe.set()
+                            stop_mock.set()
+                            stop_result = cli(
+                                home, "request", "--action", "stop-session"
+                            )
+                            self.assertEqual(
+                                stop_result.returncode, 0, stop_result.stderr
+                            )
+                            wait_for(lambda: session_state() == "stopped", host)
+                            exit_result = cli(home, "request", "--action", "exit")
+                            self.assertEqual(
+                                exit_result.returncode, 0, exit_result.stderr
+                            )
+                            self.assertEqual(host.wait(timeout=5), 0)
+                        finally:
+                            release_probe.set()
+                            stop_mock.set()
                 finally:
                     release_probe.set()
                     stop_mock.set()
-                    if host.poll() is None:
-                        cli(home, "request", "--action", "stop-session")
-                        cli(home, "request", "--action", "exit")
-                        try:
-                            host.wait(timeout=5)
-                        except subprocess.TimeoutExpired:
-                            host.kill()
-                            host.wait(timeout=5)
                     mock_thread.join(timeout=3.0)
 
     def test_backend_status_enforces_loopback_host_and_fetch_headers(self):
@@ -1416,26 +1277,12 @@ try {
             dir=ROOT / "build", prefix="zig-http-host-"
         ) as temp:
             home = Path(temp)
-            prepare_elevated_runtime_home(home)
-            host = subprocess.Popen(
-                [
-                    str(EXE),
-                    "serve",
-                    "--root",
-                    str(ROOT),
-                    "--home",
-                    temp,
-                    "--port",
-                    "0",
-                    "--python",
-                    sys.executable,
-                ],
-                **FLAGS,
-            )
-            try:
-                runtime = wait_for(
-                    lambda: json.loads((home / "runtime.json").read_text()), host
-                )
+            with managed_serve_host(
+                EXE,
+                ROOT,
+                home,
+                prepare_home=prepare_elevated_runtime_home,
+            ) as (_, runtime):
                 port = runtime["port"]
                 self.assertEqual(
                     send_raw(
@@ -1458,9 +1305,6 @@ try {
                     ),
                     400,
                 )
-            finally:
-                cli(home, "request", "--action", "exit")
-                host.wait(timeout=5)
 
     def test_control_client_times_out_when_server_never_replies(self):
         with tempfile.TemporaryDirectory(
@@ -1636,24 +1480,12 @@ try {
                     )
                 )
             )
-            prepare_elevated_runtime_home(home)
-            host = subprocess.Popen(
-                [
-                    str(EXE),
-                    "serve",
-                    "--root",
-                    str(ROOT),
-                    "--home",
-                    temp,
-                    "--port",
-                    "0",
-                    "--python",
-                    sys.executable,
-                ],
-                **FLAGS,
-            )
-            try:
-                wait_for(lambda: (home / "runtime.json").exists(), host)
+            with managed_serve_host(
+                EXE,
+                ROOT,
+                home,
+                prepare_home=prepare_elevated_runtime_home,
+            ):
                 result = cli(home, "request")
                 self.assertEqual(
                     json.loads(result.stdout)["sessionState"], "recovery-required"
@@ -1675,9 +1507,6 @@ try {
                 result = cli(home, "request", "--action", "recover")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(json.loads(result.stdout)["sessionState"], "stopped")
-            finally:
-                cli(home, "request", "--action", "exit")
-                host.wait(timeout=5)
 
     def test_fsa_native_adapter_and_correlated_marker(self):
         adapter = Path(
@@ -1717,26 +1546,12 @@ try {
             dir=ROOT / "build", prefix="zig-control-"
         ) as temp:
             home = Path(temp)
-            prepare_elevated_runtime_home(home)
-            host = subprocess.Popen(
-                [
-                    str(EXE),
-                    "serve",
-                    "--root",
-                    str(ROOT),
-                    "--home",
-                    temp,
-                    "--port",
-                    "0",
-                    "--python",
-                    sys.executable,
-                ],
-                **FLAGS,
-            )
-            try:
-                runtime = wait_for(
-                    lambda: json.loads((home / "runtime.json").read_text()), host
-                )
+            with managed_serve_host(
+                EXE,
+                ROOT,
+                home,
+                prepare_home=prepare_elevated_runtime_home,
+            ) as (host, runtime):
                 url = runtime["url"]
                 # The dedicated web host owns the frontend. The control port
                 # serves status and authenticated commands.
@@ -1791,10 +1606,6 @@ try {
                 self.assertTrue(
                     json.loads((home / "config.json").read_text())["fullTiming"]
                 )
-            finally:
-                if host.poll() is None:
-                    cli(home, "request", "--action", "exit")
-                    host.wait(timeout=5)
 
     def test_client_control_contract_without_dotnet(self):
         with tempfile.TemporaryDirectory(
@@ -1832,28 +1643,20 @@ if(Test-Path -LiteralPath $fault){exit 2}
                 encoding="utf-8",
             )
             stage_trusted_install_subtree(root)
-            prepare_elevated_runtime_home(home)
-            backend = subprocess.Popen(
-                [
-                    str(EXE),
-                    "serve",
-                    "--root",
-                    str(root),
-                    "--home",
-                    str(home),
-                    "--port",
-                    "0",
-                    "--telemetry-port",
-                    str(free_port()),
-                    "--python",
-                    sys.executable,
-                ],
-                **FLAGS,
-            )
-            try:
-                runtime = wait_for(
-                    lambda: json.loads((home / "runtime.json").read_text()), backend
-                )
+
+            def cleanup_before_exit():
+                cli(home, "request", "--action", "stop-session")
+                cli(home, "request", "--action", "recover")
+
+            with managed_serve_host(
+                EXE,
+                root,
+                home,
+                telemetry_port=free_port(),
+                prepare_home=prepare_elevated_runtime_home,
+                pre_exit=cleanup_before_exit,
+                timeout_fallback="kill",
+            ) as (backend, runtime):
 
                 def request(action, body=None):
                     headers = (
@@ -2171,16 +1974,6 @@ if(Test-Path -LiteralPath $fault){exit 2}
                     assert_session(expect_state("stopped"), owner, legacy["id"])
                 request("exit", {})
                 self.assertEqual(backend.wait(timeout=8), 0)
-            finally:
-                if backend.poll() is None:
-                    cli(home, "request", "--action", "stop-session")
-                    cli(home, "request", "--action", "recover")
-                    cli(home, "request", "--action", "exit")
-                    try:
-                        backend.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        backend.kill()
-                        backend.wait(timeout=5)
 
     def test_native_fixture_audio_telemetry_and_clean_stop(self):
         self.fixture(False)
@@ -2774,26 +2567,12 @@ if(Test-Path -LiteralPath $fault){exit 2}
             dir=ROOT / "build", prefix="zig-split-auth-"
         ) as temp:
             home = Path(temp)
-            prepare_elevated_runtime_home(home)
-            host = subprocess.Popen(
-                [
-                    str(EXE),
-                    "serve",
-                    "--root",
-                    str(ROOT),
-                    "--home",
-                    str(home),
-                    "--port",
-                    "0",
-                    "--python",
-                    sys.executable,
-                ],
-                **FLAGS,
-            )
-            try:
-                runtime = wait_for(
-                    lambda: json.loads((home / "runtime.json").read_text()), host
-                )
+            with managed_serve_host(
+                EXE,
+                ROOT,
+                home,
+                prepare_home=prepare_elevated_runtime_home,
+            ) as (host, runtime):
                 web_runtime = wait_for(
                     lambda: json.loads((home / "web-runtime.json").read_text()), host
                 )
@@ -2831,9 +2610,6 @@ if(Test-Path -LiteralPath $fault){exit 2}
                         )
                     with err.exception as resp:
                         self.assertEqual(resp.code, 403, forbidden)
-            finally:
-                cli(home, "request", "--action", "exit")
-                host.wait(timeout=5)
 
         if not is_windows_elevated():
             return
@@ -2878,48 +2654,21 @@ if(Test-Path -LiteralPath $fault){exit 2}
 
             # Default elevated launch without --home provisions %ProgramData%\Merula\Runtime
             # and %ProgramData%\Merula\WebRuntime without writing to %LOCALAPPDATA%.
-            host = subprocess.Popen(
-                [
-                    str(EXE),
-                    "serve",
-                    "--root",
-                    str(ROOT),
-                    "--port",
-                    "0",
-                    "--python",
-                    sys.executable,
-                ],
-                env=env,
-                **FLAGS,
-            )
             pd_runtime = fake_pd / "Merula" / "Runtime"
             pd_web = fake_pd / "Merula" / "WebRuntime"
-            try:
-                runtime = wait_for(
-                    lambda: json.loads((pd_runtime / "runtime.json").read_text()), host
-                )
+            with managed_serve_host(
+                EXE,
+                ROOT,
+                None,
+                env=env,
+                runtime_path=pd_runtime / "runtime.json",
+            ) as (host, runtime):
                 web_runtime = wait_for(
                     lambda: json.loads((pd_web / "web-runtime.json").read_text()), host
                 )
                 self.assertEqual(web_runtime["port"], runtime["port"])
                 self.assertNotEqual(web_runtime["token"], runtime["token"])
                 self.assertEqual(list(unverified_home.iterdir()), [])
-            finally:
-                subprocess.run(
-                    [
-                        str(EXE),
-                        "request",
-                        "--action",
-                        "exit",
-                        "--root",
-                        str(ROOT),
-                    ],
-                    env=env,
-                    capture_output=True,
-                    timeout=15,
-                    **FLAGS,
-                )
-                host.wait(timeout=5)
 
             # Placing an NTFS junction at %ProgramData%\Merula\Runtime must fail closed.
             junction_base = base / "junction-test"
