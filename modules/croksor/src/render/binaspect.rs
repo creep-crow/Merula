@@ -12,7 +12,7 @@ use std::time::Duration;
 pub const BLOCK_SAMPLES: usize = 960;
 const SLOTS: usize = 16;
 const ANALYSIS_FRAMES: u64 = 4_800;
-const RMS_GATE: f64 = 10f64.powf(-35. / 20.);
+const RMS_GATE: f64 = 0.017_782_794_100_389_23;
 
 const _: () = assert!(SLOTS.is_power_of_two());
 
@@ -200,6 +200,9 @@ impl Control {
             *dst = u64::from(value.to_bits());
         }
         words[7] = pose.timestamp_ns;
+        self.shared
+            .pose_timestamp_ns
+            .store(pose.timestamp_ns, Ordering::Release);
         let _ = self.shared.pose.publish(words);
     }
 
@@ -237,7 +240,7 @@ impl Control {
         snapshot.pose_age_us = if timestamp_ns == 0 {
             0
         } else {
-            crate::packet::pose_age_us(timestamp_ns, crate::packet::qpc_ns)
+            super::binaural::pose_age_us(timestamp_ns, crate::packet::qpc_ns)
         };
         snapshot
     }
@@ -284,7 +287,7 @@ fn run_worker(shared: Arc<Shared>) {
         snapshot.pose_age_us = if meta.timestamp_ns == 0 {
             0
         } else {
-            crate::packet::pose_age_us(meta.timestamp_ns, crate::packet::qpc_ns)
+            super::binaural::pose_age_us(meta.timestamp_ns, crate::packet::qpc_ns)
         };
         let energy = block
             .iter()
@@ -297,7 +300,7 @@ fn run_worker(shared: Arc<Shared>) {
             snapshot.ilr_hist[200] = 65_535;
         }
         if window_frames >= ANALYSIS_FRAMES {
-            snapshot.sequence = snapshot.sequence.wrapping_add(1);
+            snapshot.sequence = snapshot.sequence.saturating_add(1).max(1);
             snapshot.valid_ratio_q16 = ((valid_blocks * 65_535) / (ANALYSIS_FRAMES / 480)) as u32;
             snapshot.reserved = 0;
             *shared.snapshots.lock().unwrap_or_else(|e| e.into_inner()) = snapshot;
