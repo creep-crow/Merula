@@ -519,15 +519,15 @@ static void request_exit(void) {
 static int exit_ready(void) {
     if(!InterlockedCompareExchange(&exit_requested,0,0))return 0;
     if(InterlockedCompareExchange(&edid_busy,0,0)){publish(-1,UI(TXT_EXIT_WAITING_EDID));return 0;}
-    int code=nsp_configured()?nsp_shutdown():InterlockedCompareExchange(&nsp_ui_locked,0,0)?NSP_UNKNOWN:NSP_STOPPED;
+    int code=nsp_configured()?nsp_shutdown():(InterlockedCompareExchange(&nsp_ui_locked,0,0) || nsp_session_marker_exists())?NSP_UNKNOWN:NSP_STOPPED;
     if(code==NSP_STOPPED)return 1;
     publish(-1,UI(TXT_EXIT_AWAITING_STOP));
     return 0;
 }
-static void retry_start_after_stop(LONG request,int code,int locked) {
+static void retry_start_after_stop(LONG request,int code,int prior_locked) {
     /* Backend teardown can finish before the UI worker's next observation.
-       Preserve an explicit new start across that last locked iteration. */
-    if(request==1 && locked && code==NSP_STOPPED && !InterlockedCompareExchange(&exit_requested,0,0)){
+       Retry only after observing a real stop of a prior locked session. */
+    if(request==1 && prior_locked && code==NSP_STOPPED && !InterlockedCompareExchange(&exit_requested,0,0)){
         nsp_queue_request(1);SetEvent(wake);
     }
 }
@@ -763,11 +763,35 @@ static HRESULT switch_mode(SpatialPolicy *p,int mode) {
     return hr;
 }
 static int nsp_handle_unconfigured_request(int *nsp_locked_io,int *nsp_fault_io,int *nsp_fault_notified_io) {
-    LONG pending=InterlockedExchange(&nsp_requested,0);
-    LONG starting=InterlockedExchange(&nsp_starting,0);
-    if(!pending && !starting)return 0;
-    InterlockedExchange(&nsp_next_mode,-1);
-    if(pending==1 || starting){
+    LONG pending=InterlockedCompareExchange(&nsp_requested,0,0);
+    int locked=nsp_locked_io && *nsp_locked_io;
+    int has_session=locked || nsp_session_marker_exists();
+    if(pending>=2){
+        /* Retain pending stop (2) / emergency stop (3) and keep existing
+           session state intact while explicitly reporting the missing scheduler. */
+        nsp_record_fault_category_ascii("installation_incomplete");
+        if(nsp_fault_io)*nsp_fault_io=1;
+        InterlockedExchange(&nsp_fault_state,1);
+        web_nsp_code=NSP_UNKNOWN;
+        publish(-1,UI(TXT_NSP_FAULT_INSTALL));
+        if(!nsp_fault_notified_io || !*nsp_fault_notified_io){
+            if(nsp_fault_notified_io)*nsp_fault_notified_io=1;
+            log_line(pending==3?L"Merula emergency stop failed: scheduler executable missing or unconfigured"
+                               :L"Merula stop failed: scheduler executable missing or unconfigured",
+                     HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));
+            if(window)PostMessageW(window,WM_FAULT_NOTICE,(WPARAM)TXT_NSP_FAULT_INSTALL,0);
+            if(window)PostMessageW(window,WM_STATUS,0,0);
+        }
+        return 1;
+    }
+    if(has_session){
+        /* Keep existing session locks and starting state until shutdown is confirmed. */
+        if(nsp_locked_io)*nsp_locked_io=1;
+        return 0;
+    }
+    if(pending==1 && InterlockedCompareExchange(&nsp_requested,0,1)==1){
+        InterlockedExchange(&nsp_starting,0);
+        InterlockedExchange(&nsp_next_mode,-1);
         nsp_record_fault_category_ascii("installation_incomplete");
         if(nsp_locked_io)*nsp_locked_io=0;
         if(nsp_fault_io)*nsp_fault_io=0;
@@ -776,13 +800,14 @@ static int nsp_handle_unconfigured_request(int *nsp_locked_io,int *nsp_fault_io,
         web_nsp_code=NSP_UNKNOWN;
         log_line(L"Merula start failed: scheduler executable missing or unconfigured",HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));
         publish(-1,UI(TXT_NSP_FAULT_INSTALL));
-        if(nsp_fault_notified_io && !*nsp_fault_notified_io){
-            *nsp_fault_notified_io=1;
+        if(!nsp_fault_notified_io || !*nsp_fault_notified_io){
+            if(nsp_fault_notified_io)*nsp_fault_notified_io=1;
             if(window)PostMessageW(window,WM_FAULT_NOTICE,(WPARAM)TXT_NSP_FAULT_INSTALL,0);
         }
         if(window)PostMessageW(window,WM_STATUS,0,0);
+        return 1;
     }
-    return 1;
+    return 0;
 }
 static unsigned __stdcall worker(void *unused) {
     (void)unused; HRESULT hr=CoInitializeEx(NULL,COINIT_MULTITHREADED);
@@ -954,6 +979,7 @@ static unsigned __stdcall worker(void *unused) {
         }
         if(nsp_configured() && (GetTickCount64()>=nsp_due || InterlockedCompareExchange(&nsp_requested,0,0))) {
             LONG request=InterlockedExchange(&nsp_requested,0);
+            int was_locked=nsp_locked;
             int code;
             if(request==1 && !nsp_locked) {
                 if(!nsp_playback_output_ready(ini)){
@@ -994,6 +1020,7 @@ static unsigned __stdcall worker(void *unused) {
                     if(!cancelled && audio_host && preflight_code==NSP_STOPPED){
                         al_close_audio_host(audio_host);
                         log_line(L"Merula start blocked: output device not configured; opening Configuration",S_OK);
+                        nsp_locked=0;
                         InterlockedExchange(&nsp_starting,0);
                         InterlockedExchange(&nsp_ui_locked,0);
                         InterlockedExchange(&nsp_fault_state,0);
@@ -1010,7 +1037,7 @@ static unsigned __stdcall worker(void *unused) {
                 code=nsp_poll_status(nsp_locked);
             } else code=nsp_control(request==3?L"emergency-stop":request==2?L"stop":L"status");
             web_nsp_code=code;
-            retry_start_after_stop(request,code,nsp_locked);
+            retry_start_after_stop(request,code,was_locked);
             nsp_due=GetTickCount64()+2000;
             if(!nsp_blocks_rules(code)){
                 if(nsp_locked && !GetPrivateProfileIntW(L"NSP",L"PersistEnumerationHook",0,ini) &&
@@ -1547,8 +1574,10 @@ static LRESULT CALLBACK wndproc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
         if(InterlockedCompareExchange(&exit_requested,0,0) && w!=3)return 0;
         if(w==1 && !nsp_configured()){
             nsp_record_fault_category_ascii("installation_incomplete");
-            InterlockedExchange(&nsp_starting,0);
-            InterlockedExchange(&nsp_next_mode,-1);
+            if(!InterlockedCompareExchange(&nsp_ui_locked,0,0) && !nsp_session_marker_exists()){
+                InterlockedExchange(&nsp_starting,0);
+                InterlockedExchange(&nsp_next_mode,-1);
+            }
             InterlockedExchange(&nsp_fault_state,1);
             web_nsp_code=NSP_UNKNOWN;
             log_line(L"Merula start failed: scheduler executable missing or unconfigured",HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));

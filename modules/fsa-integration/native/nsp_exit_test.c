@@ -25,6 +25,13 @@ int wmain(void) {
     nsp_control=fake_control;language=FSA_EN;
     wake=CreateEventW(NULL,FALSE,FALSE,NULL);stop=CreateEventW(NULL,TRUE,FALSE,NULL);
     retry_start_after_stop(1,NSP_STOPPED,1);assert(nsp_requested==1);nsp_requested=0;
+    /* Rejected preflight (OutputConfigurationRequired / 10) with no prior locked session must not requeue. */
+    for(int iter=0;iter<3;iter++){
+        int was_locked=0;
+        nsp_requested=0;
+        retry_start_after_stop(1,NSP_STOPPED,was_locked);
+        assert(nsp_requested==0);
+    }
     retry_start_after_stop(1,NSP_BUSY,1);assert(nsp_requested==0);
     retry_start_after_stop(1,NSP_UNKNOWN,1);assert(nsp_requested==0);
     retry_start_after_stop(2,NSP_STOPPED,1);assert(nsp_requested==0);

@@ -9,8 +9,49 @@ fn hasNonEmptyStringField(obj: std.json.ObjectMap, key: []const u8) bool {
     };
 }
 
+fn validateValueNoDuplicates(arena: std.mem.Allocator, scan: *std.json.Scanner, depth: usize) !void {
+    if (depth > 32) return error.TooDeep;
+    switch (try scan.nextAllocMax(arena, .alloc_if_needed, scan.input.len)) {
+        .object_begin => {
+            var seen = std.StringHashMap(void).init(arena);
+            while (true) {
+                const tok = try scan.nextAllocMax(arena, .alloc_if_needed, scan.input.len);
+                const key = switch (tok) {
+                    .object_end => break,
+                    inline .string, .allocated_string => |s| s,
+                    else => return error.UnexpectedToken,
+                };
+                const entry = try seen.getOrPut(key);
+                if (entry.found_existing) return error.DuplicateField;
+                try validateValueNoDuplicates(arena, scan, depth + 1);
+            }
+        },
+        .array_begin => {
+            while (true) {
+                switch (try scan.peekNextTokenType()) {
+                    .array_end => {
+                        _ = try scan.next();
+                        break;
+                    },
+                    else => try validateValueNoDuplicates(arena, scan, depth + 1),
+                }
+            }
+        },
+        .string, .allocated_string, .number, .allocated_number, .true, .false, .null => {},
+        else => return error.UnexpectedToken,
+    }
+}
+
 pub fn isOutputConfiguredJson(allocator: std.mem.Allocator, bytes: []const u8) bool {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return false;
+    const json_bytes = if (std.mem.startsWith(u8, bytes, "\xef\xbb\xbf")) bytes[3..] else bytes;
+    var temp = std.heap.ArenaAllocator.init(allocator);
+    defer temp.deinit();
+    var scan = std.json.Scanner.initCompleteInput(temp.allocator(), json_bytes);
+    defer scan.deinit();
+    validateValueNoDuplicates(temp.allocator(), &scan, 0) catch return false;
+    const tail = scan.next() catch return false;
+    if (tail != .end_of_document) return false;
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{}) catch return false;
     defer parsed.deinit();
     if (parsed.value != .object) return false;
     const backend_val = parsed.value.object.get("outputBackend");
@@ -58,4 +99,21 @@ test "output readiness matches shared fixture matrix" {
         }
         try std.testing.expectEqual(entry.ready, actual);
     }
+}
+
+test "output readiness aligns duplicate key, UTF-8 BOM, and surrogate handling" {
+    const alloc = std.testing.allocator;
+    try std.testing.expect(!isOutputConfiguredJson(alloc, "{\"driver\":\"asio:test\",\"driver\":\"\"}"));
+    try std.testing.expect(!isOutputConfiguredJson(alloc, "{\"driver\":\"\",\"driver\":\"asio:test\"}"));
+    try std.testing.expect(!isOutputConfiguredJson(alloc, "{\"driver\":\"asio:test\",\"\\u0064river\":\"asio:other\"}"));
+    try std.testing.expect(!isOutputConfiguredJson(alloc, "{\"outputBackend\":\"asio\",\"outputBackend\":\"wasapi\",\"driver\":\"asio:test\"}"));
+    try std.testing.expect(!isOutputConfiguredJson(alloc, "{\"outputBackend\":\"wasapi\",\"wasapi\":{\"endpointId\":\"a\",\"endpointId\":\"\"}}"));
+    try std.testing.expect(!isOutputConfiguredJson(alloc, "{\"outputBackend\":\"aoip\",\"aoip\":{\"interfaceIp\":\"192.168.1.10\",\"mac\":\"aa\",\"mac\":\"bb\"}}"));
+    try std.testing.expect(!isOutputConfiguredJson(alloc, "{\"driver\":\"asio:test\",\"extra\":1,\"extra\":2}"));
+    try std.testing.expect(!isOutputConfiguredJson(alloc, "{\"driver\":\"asio:test\",\"bad\":\"\\uD800\"}"));
+    try std.testing.expect(isOutputConfiguredJson(alloc, "\xef\xbb\xbf{\"outputBackend\":\"asio\",\"driver\":\"asio:test\"}"));
+    try std.testing.expect(isOutputConfiguredJson(alloc, "\xef\xbb\xbf{\"outputBackend\":\"wasapi\",\"wasapi\":{\"endpointId\":\"{1}\"}}"));
+    try std.testing.expect(!isOutputConfiguredJson(alloc, "\xef\xbb\xbf{\"outputBackend\":\"asio\",\"driver\":\"\"}"));
+    try std.testing.expect(!isOutputConfiguredJson(alloc, "\xef\xbb\xbf\xef\xbb\xbf{\"outputBackend\":\"asio\",\"driver\":\"asio:test\"}"));
+    try std.testing.expect(!isOutputConfiguredJson(alloc, "\xef\xbb\xbf{\"driver\":\"asio:test\",\"driver\":\"\"}"));
 }

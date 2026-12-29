@@ -235,39 +235,112 @@ static int nsp_json_find_bool(const char *json,const char *key,int *out) {
     }
     return 0;
 }
-static int nsp_is_hex(char ch) {
-    return (ch>='0' && ch<='9') || (ch>='a' && ch<='f') || (ch>='A' && ch<='F');
-}
 static const char *nsp_json_skip_ws_end(const char *p,const char *end) {
     while(p<end && (*p==' ' || *p=='\t' || *p=='\r' || *p=='\n'))p++;
     return p;
+}
+static int nsp_json_decode_char_end(const char **cursor,const char *end,char out_utf8[5],size_t *out_len) {
+    const char *p=*cursor;
+    if(p>=end)return 0;
+    unsigned char ch=(unsigned char)*p;
+    if(ch<0x20)return 0;
+    if(ch!='\\'){
+        out_utf8[0]=(char)ch;
+        *out_len=1;
+        *cursor=p+1;
+        return 1;
+    }
+    p++;
+    if(p>=end)return 0;
+    char esc=*p;
+    char decoded=0;
+    switch(esc){
+        case '"': decoded='"'; p++; break;
+        case '\\': decoded='\\'; p++; break;
+        case '/': decoded='/'; p++; break;
+        case 'b': decoded='\b'; p++; break;
+        case 'f': decoded='\f'; p++; break;
+        case 'n': decoded='\n'; p++; break;
+        case 'r': decoded='\r'; p++; break;
+        case 't': decoded='\t'; p++; break;
+        case 'u': {
+            if((size_t)(end-p)<5)return 0;
+            int d0=nsp_hex_val(p[1]);
+            int d1=nsp_hex_val(p[2]);
+            int d2=nsp_hex_val(p[3]);
+            int d3=nsp_hex_val(p[4]);
+            if(d0<0 || d1<0 || d2<0 || d3<0)return 0;
+            uint32_t cp=((uint32_t)d0<<12)|((uint32_t)d1<<8)|((uint32_t)d2<<4)|(uint32_t)d3;
+            p+=5;
+            if(cp>=0xD800u && cp<=0xDBFFu){
+                if((size_t)(end-p)<6 || p[0]!='\\' || p[1]!='u')return 0;
+                int l0=nsp_hex_val(p[2]);
+                int l1=nsp_hex_val(p[3]);
+                int l2=nsp_hex_val(p[4]);
+                int l3=nsp_hex_val(p[5]);
+                if(l0<0 || l1<0 || l2<0 || l3<0)return 0;
+                uint32_t lo=((uint32_t)l0<<12)|((uint32_t)l1<<8)|((uint32_t)l2<<4)|(uint32_t)l3;
+                if(lo<0xDC00u || lo>0xDFFFu)return 0;
+                cp=0x10000u+((cp-0xD800u)<<10)+(lo-0xDC00u);
+                p+=6;
+            }
+            size_t n=0;
+            if(!nsp_append_utf8(out_utf8,5,&n,cp))return 0;
+            *out_len=n;
+            *cursor=p;
+            return 1;
+        }
+        default:
+            return 0;
+    }
+    out_utf8[0]=decoded;
+    *out_len=1;
+    *cursor=p;
+    return 1;
+}
+static int nsp_json_decode_string_alloc(const char **cursor,const char *end,char **out_buf,size_t *out_len) {
+    const char *p=*cursor;
+    if(p>=end || *p!='"')return 0;
+    p++;
+    size_t cap=32,len=0;
+    char *buf=(char *)malloc(cap);
+    if(!buf)return 0;
+    while(p<end){
+        if(*p=='"'){
+            *cursor=p+1;
+            *out_buf=buf;
+            *out_len=len;
+            return 1;
+        }
+        char utf8[5];
+        size_t ulen=0;
+        if(!nsp_json_decode_char_end(&p,end,utf8,&ulen)){free(buf);return 0;}
+        if(len+ulen>cap){
+            size_t next_cap=cap*2u;
+            while(next_cap<len+ulen){
+                if(next_cap>SIZE_MAX/2u){free(buf);return 0;}
+                next_cap*=2u;
+            }
+            char *next=(char *)realloc(buf,next_cap);
+            if(!next){free(buf);return 0;}
+            buf=next;
+            cap=next_cap;
+        }
+        memcpy(buf+len,utf8,ulen);
+        len+=ulen;
+    }
+    free(buf);
+    return 0;
 }
 static int nsp_json_validate_string(const char **cursor,const char *end) {
     const char *p=*cursor;
     if(p>=end || *p!='"')return 0;
     p++;
     while(p<end){
-        unsigned char ch=(unsigned char)*p;
-        if(ch=='"'){*cursor=p+1;return 1;}
-        if(ch<0x20)return 0;
-        if(ch=='\\'){
-            p++;
-            if(p>=end)return 0;
-            switch(*p){
-                case '"': case '\\': case '/': case 'b': case 'f': case 'n': case 'r': case 't':
-                    p++;
-                    break;
-                case 'u':
-                    if((size_t)(end-p)<5)return 0;
-                    if(!nsp_is_hex(p[1]) || !nsp_is_hex(p[2]) || !nsp_is_hex(p[3]) || !nsp_is_hex(p[4]))return 0;
-                    p+=5;
-                    break;
-                default:
-                    return 0;
-            }
-            continue;
-        }
-        p++;
+        if(*p=='"'){*cursor=p+1;return 1;}
+        char utf8[5];
+        size_t ulen=0;
+        if(!nsp_json_decode_char_end(&p,end,utf8,&ulen))return 0;
     }
     return 0;
 }
@@ -307,18 +380,42 @@ static int nsp_json_validate_value(const char **cursor,const char *end,int depth
     if(*p=='{'){
         p=nsp_json_skip_ws_end(p+1,end);
         if(p<end && *p=='}'){*cursor=p+1;return 1;}
+        typedef struct { char *data; size_t len; } NspJsonKey;
+        NspJsonKey *keys=NULL;
+        size_t key_count=0,key_cap=0;
+        int ok=0;
         for(;;){
-            if(!nsp_json_validate_string(&p,end))return 0;
+            char *kdata=NULL;
+            size_t klen=0;
+            if(!nsp_json_decode_string_alloc(&p,end,&kdata,&klen))break;
+            int dup=0;
+            for(size_t i=0;i<key_count;i++){
+                if(keys[i].len==klen && (klen==0 || !memcmp(keys[i].data,kdata,klen))){dup=1;break;}
+            }
+            if(dup){free(kdata);break;}
+            if(key_count==key_cap){
+                size_t next_cap=key_cap?key_cap*2u:8u;
+                NspJsonKey *next=(NspJsonKey *)realloc(keys,next_cap*sizeof(NspJsonKey));
+                if(!next){free(kdata);break;}
+                keys=next;
+                key_cap=next_cap;
+            }
+            keys[key_count].data=kdata;
+            keys[key_count].len=klen;
+            key_count++;
             p=nsp_json_skip_ws_end(p,end);
-            if(p>=end || *p!=':')return 0;
+            if(p>=end || *p!=':')break;
             p++;
-            if(!nsp_json_validate_value(&p,end,depth+1))return 0;
+            if(!nsp_json_validate_value(&p,end,depth+1))break;
             p=nsp_json_skip_ws_end(p,end);
-            if(p>=end)return 0;
-            if(*p=='}'){*cursor=p+1;return 1;}
-            if(*p!=',')return 0;
+            if(p>=end)break;
+            if(*p=='}'){*cursor=p+1;ok=1;break;}
+            if(*p!=',')break;
             p=nsp_json_skip_ws_end(p+1,end);
         }
+        for(size_t i=0;i<key_count;i++)free(keys[i].data);
+        free(keys);
+        return ok;
     }
     if(*p=='['){
         p=nsp_json_skip_ws_end(p+1,end);
@@ -339,7 +436,7 @@ static int nsp_json_validate_value(const char **cursor,const char *end,int depth
     return nsp_json_validate_number(cursor,end);
 }
 static int nsp_json_validate_object(const char *body,size_t len) {
-    if(!body || len<2)return 0;
+    if(!body || len<2 || memchr(body,'\0',len)!=NULL)return 0;
     const char *end=body+len;
     const char *p=nsp_json_skip_ws_end(body,end);
     if(p>=end || *p!='{')return 0;
@@ -443,6 +540,10 @@ static int nsp_map_status_response(const char *body,size_t body_len,uint64_t now
     return NSP_UNKNOWN;
 }
 static int nsp_playback_json_output_ready(const char *json,size_t len) {
+    if(json && len>=3 && (unsigned char)json[0]==0xEF && (unsigned char)json[1]==0xBB && (unsigned char)json[2]==0xBF){
+        json+=3;
+        len-=3;
+    }
     if(!nsp_json_validate_object(json,len))return 0;
     char backend[32]="asio";
     const char *backend_val=nsp_json_find_value(json,"outputBackend");

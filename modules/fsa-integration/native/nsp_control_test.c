@@ -265,6 +265,28 @@ static void test_parse_and_mapping(void) {
     assert(fixture_count>=40);
     free(fixture_buf);
 
+    /* C/Zig parser alignment: reject duplicate keys (including escaped/nested) and lone surrogates, and handle single UTF-8 BOM. */
+    const char *dup_cases[]={
+        "{\"driver\":\"asio:test\",\"driver\":\"\"}",
+        "{\"driver\":\"\",\"driver\":\"asio:test\"}",
+        "{\"driver\":\"asio:test\",\"\\u0064river\":\"asio:other\"}",
+        "{\"outputBackend\":\"asio\",\"outputBackend\":\"wasapi\",\"driver\":\"asio:test\"}",
+        "{\"outputBackend\":\"wasapi\",\"wasapi\":{\"endpointId\":\"a\",\"endpointId\":\"\"}}",
+        "{\"outputBackend\":\"aoip\",\"aoip\":{\"interfaceIp\":\"192.168.1.10\",\"mac\":\"aa\",\"mac\":\"bb\"}}",
+        "{\"driver\":\"asio:test\",\"extra\":1,\"extra\":2}",
+        "{\"driver\":\"asio:test\",\"bad\":\"\\uD800\"}",
+        "\xEF\xBB\xBF{\"outputBackend\":\"asio\",\"driver\":\"\"}",
+        "\xEF\xBB\xBF\xEF\xBB\xBF{\"outputBackend\":\"asio\",\"driver\":\"asio:test\"}",
+        "\xEF\xBB\xBF{\"driver\":\"asio:test\",\"driver\":\"\"}"
+    };
+    for(size_t i=0;i<sizeof(dup_cases)/sizeof(dup_cases[0]);i++){
+        assert(!nsp_playback_json_output_ready(dup_cases[i],strlen(dup_cases[i])));
+    }
+    const char *bom_asio="\xEF\xBB\xBF{\"outputBackend\":\"asio\",\"driver\":\"asio:test\"}";
+    const char *bom_wasapi="\xEF\xBB\xBF{\"outputBackend\":\"wasapi\",\"wasapi\":{\"endpointId\":\"{1}\"}}";
+    assert(nsp_playback_json_output_ready(bom_asio,strlen(bom_asio)));
+    assert(nsp_playback_json_output_ready(bom_wasapi,strlen(bom_wasapi)));
+
     /* hook-status.ini handle-read parser tests */
     int ini_code=-1;
     uint64_t ini_checked=0;
@@ -414,8 +436,8 @@ int wmain(void) {
     assert(launch_hr==HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));
     assert(!web_start());
 
-    /* Missing scheduler must clear any pending start request/spinner instead of retaining it. */
-    int test_locked=1,test_fault=1,test_notified=0;
+    /* Missing scheduler must clear only an undispatched new start (no lock, no session.json). */
+    int test_locked=0,test_fault=0,test_notified=0;
     nsp_clear_fault_category();
     nsp_queue_request(1);
     InterlockedExchange(&nsp_starting,1);
@@ -455,6 +477,48 @@ int wmain(void) {
     assert(!nsp_idle_without_session(0));
     assert(nsp_poll_status(0)==NSP_UNKNOWN);
     assert(nsp_poll_status(1)==NSP_UNKNOWN);
+
+    /* After NSP_BUSY with session.json present and scheduler unavailable, preserve locks/starting and keep exit_ready()==0. */
+    test_locked=1;test_fault=0;test_notified=0;
+    InterlockedExchange(&nsp_ui_locked,1);
+    InterlockedExchange(&nsp_starting,1);
+    InterlockedExchange(&nsp_requested,0);
+    InterlockedExchange(&exit_requested,1);
+    assert(exit_ready()==0);
+    assert(nsp_handle_unconfigured_request(&test_locked,&test_fault,&test_notified)==0);
+    assert(test_locked==1);
+    assert(InterlockedCompareExchange(&nsp_ui_locked,0,0)==1);
+    assert(InterlockedCompareExchange(&nsp_starting,0,0)==1);
+    assert(InterlockedCompareExchange(&nsp_requested,0,0)==0);
+    assert(exit_ready()==0);
+    /* Even if nsp_ui_locked were 0, exit_ready() must stay 0 while session.json exists. */
+    InterlockedExchange(&nsp_ui_locked,0);
+    assert(exit_ready()==0);
+    InterlockedExchange(&exit_requested,0);
+
+    /* Pending stop (2) and emergency stop (3) must be retained and explicitly reported when scheduler is unavailable. */
+    for(LONG stop_req=2;stop_req<=3;stop_req++){
+        test_locked=1;test_fault=0;test_notified=0;
+        nsp_clear_fault_category();
+        InterlockedExchange(&nsp_ui_locked,1);
+        InterlockedExchange(&nsp_starting,0);
+        InterlockedExchange(&nsp_next_mode,MODE_STEREO);
+        InterlockedExchange(&nsp_fault_state,0);
+        InterlockedExchange(&nsp_requested,stop_req);
+        assert(nsp_handle_unconfigured_request(&test_locked,&test_fault,&test_notified)==1);
+        assert(InterlockedCompareExchange(&nsp_requested,0,0)==stop_req);
+        assert(test_locked==1 && test_fault==1 && test_notified==1);
+        assert(InterlockedCompareExchange(&nsp_ui_locked,0,0)==1);
+        assert(InterlockedCompareExchange(&nsp_next_mode,0,0)==MODE_STEREO);
+        assert(InterlockedCompareExchange(&nsp_fault_state,0,0)==1);
+        nsp_get_fault_category(recorded_cat,64);
+        assert(!wcscmp(recorded_cat,L"installation_incomplete"));
+    }
+    InterlockedExchange(&nsp_requested,0);
+    InterlockedExchange(&nsp_ui_locked,0);
+    InterlockedExchange(&nsp_starting,0);
+    InterlockedExchange(&nsp_next_mode,-1);
+    InterlockedExchange(&nsp_fault_state,0);
 
     /* Overlong runtime root env paths must fail closed in both path builders. */
     wchar_t too_long[MAX_PATH];

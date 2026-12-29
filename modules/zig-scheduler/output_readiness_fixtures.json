@@ -205,6 +205,11 @@
     "raw": "null"
   },
   {
+    "name": "asio_duplicate_driver_empty_last",
+    "ready": false,
+    "raw": "{\"driver\":\"asio:test\",\"driver\":\"\"}"
+  },
+  {
     "name": "invalid_json",
     "ready": false,
     "raw": "{invalid"
