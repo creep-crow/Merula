@@ -65,9 +65,9 @@ Return value 0 indicates success. Missing exports on older DLLs, unavailable sna
 
 ### Binaural controls
 
-`nsp_pipeline_binaural_capabilities()` returns a 32-bit mask. Bit 0 indicates extended static bed and PCM support. Bit 1 indicates coordinated output reloads. Bit 2 indicates the P1 renderer and version 2 headphone configuration. Check bit 2 before requesting P1 and both bits 1 and 2 before preparing a coordinated P1 reload. Treat a missing symbol as zero and ignore unknown bits.
+`nsp_pipeline_binaural_capabilities()` returns a 32-bit mask. Bit 0 indicates extended static beds and PCM support. Bit 1 enables coordinated output reloads and bit 2 identifies the P1 renderer and v2 headphone configuration. Check bit 2 before requesting P1 and bits 1 and 2 before a coordinated reload. Bit 3 enables timed tracking, bit 4 enables directional BRIRs, bit 5 enables live profile replacement and bit 6 enables measured decay trimming. Require the corresponding bit before requesting an extension. Treat a missing symbol as zero and ignore unknown bits.
 
-`nsp_pipeline_create_binaural_live` creates a stereo renderer and returns a null handle on failure. Creation prepares the selected decoder and profiles on the control thread. The first call can take longer while preparing the default measured SADIE II H7 profile. A supplied local HRIR SOFA replaces H7. An invalid profile fails creation. The BRIR path accepts a four-channel 48 kHz WAV in LL, LR, RL, RR order. A pipeline closed before its first rendered block produces no renderer tail.
+`nsp_pipeline_create_binaural_live` creates a stereo renderer and returns a null handle on failure. Creation prepares the selected decoder and profiles on the control thread. The first call can take longer while preparing the default measured SADIE II H7 profile. A supplied local HRIR SOFA replaces H7. An invalid profile fails creation. Directional rooms accept `SingleRoomMIMOSRIR` SOFA and 32-bit Impulcifer (16 tracks) or HeSuVi (14 tracks) WAV. Four-channel 48 kHz WAV in LL, LR, RL, RR order retains the stereo matrix path. A pipeline closed before its first rendered block produces no renderer tail.
 
 The headphone engine receives 480 source frames per block at 48 kHz. The selected device rate belongs to the output backend. The headphone pipeline supports native device output and rejects both AoIP bindings.
 
@@ -77,18 +77,23 @@ Creation, standalone updates and the inner headphone payload of a coordinated re
 | --- | --- | --- |
 | 1 | 88 | The original layout has `sofa` at offset 72 and `brir` at 80. Selects BiMagLS and enables near-field distance variation filtering (DVF). |
 | 2 | 96 | Keeps the original fields and appends two unsigned 32-bit integers. `decoder` at offset 88 accepts 0 for MagLS-PC or 1 for BiMagLS. `near_field_dvf` at 92 accepts 0 for disabled or 1 for enabled. |
+| 3 | 104 | Appends `uint32_t flags` at 96 and `uint32_t prediction_us` at 100. Set flags to 1 for timed creation or 2 for full profile replacement. |
+| 4 | 112 | Appends `float decay_trim_s` at 104 and a zero `uint32_t reserved` at 108. Requires a directional room and a finite nonnegative limit. Flags 0 and 1 create an untimed or timed renderer. Flag 2 replaces the profiles and limit during playback. |
+
+Timed creation keeps the 480-frame transport and processes four 120-frame views. Supply an estimated device and processing delay in `prediction_us`, from 0 to 15,000. The renderer adds the current slice offset and limits prediction to 15 ms. For all other requests set this field to zero. To change the tracking mode, create another pipeline.
 
 Use `decoder = 1` and `near_field_dvf = 1` for the production defaults. Unknown values and mismatched headers fail validation. A decoder change requires a new pipeline. This includes sending a version 1 update to a pipeline created with MagLS-PC.
 
 On a live binaural handle, the following calls return zero on success. A failed call leaves the previous settings, pose or caller's metrics buffer unchanged. Serialize control calls with pipeline setup, finish and destruction. Supply aligned, valid buffers that remain accessible for the duration of each call.
 
 - `nsp_pipeline_set_head_pose` takes an XYZW quaternion and position in metres, both in right/front/up axes. Use monotonic Windows QPC nanoseconds for the acquisition timestamp. Future samples and stale active samples are rejected. A zero timestamp means that pose age is unavailable. Set flag bit 0 for active tracking, bit 1 for translation and bit 2 for a recenter pulse.
-- `nsp_pipeline_update_binaural_config` publishes scalar changes for the next block. Head radius in millimetres, HOA order (3 or 4) and DVF can change during playback. Pass null for both paths to retain the prepared profiles. BRIR mode requires a room loaded at creation.
+- `nsp_pipeline_update_binaural_config` accepts scalar changes in a v1/v2 payload with both paths null. This preserves the tracking clock, loaded profiles and decay setting. With tracking enabled, large edits to the number of direct sources migrate up to two existing slots per packet until the requested limit is reached. BRIR mode requires a prepared room.
+- For a file change, submit the complete pair of local UTF-8 paths with flag 2. A null `sofa` selects H7 and a null `brir` removes the room. Use v3 to clear the optional decay limit. Keep strings valid through preparation. This call does file I/O and filter preparation on the caller's thread. Run it off the audio thread. The scheduler uses a background worker and the coordinated reload below.
 - `nsp_pipeline_binaural_metrics` reads the most recent rendered block. It returns an error before the first successful block or if the snapshot is unavailable. The 40-byte metrics payload reports the age of the pose consumed by that block, measured at query time. Zero denotes an inactive or untimed pose. Timed poses report at least one microsecond.
 
 For a coordinated reload, the DSP argument to `nsp_pipeline_prepare_output_reload` accepts either the existing DSP `Config` v3 or a 24-byte v4 `NativeOutputReloadConfig` containing `size`, `version`, a pointer to the v3 DSP config and a pointer to the binaural config, in that order. Use v4 for simultaneous binaural and DSP changes, with an optional convolution snapshot. Preparation returns `-109` for invalid or unavailable binaural settings. Older DLLs reject the v4 header. Other DSP calls continue to use v3.
 
-The pipeline serializes coordinated commits and standalone configuration writes on the control thread. The renderer and output writer each pick up changes at their own block boundaries. If audio is already queued, the first source frame processed with the new settings can differ between stages.
+The pipeline serializes coordinated commits and standalone configuration writes on the control thread. The inner headphone version is independent of the outer v4 envelope. A newer successful change can supersede an outstanding file preparation. Commit consumes that handle and returns `-109` before publishing any part of the stale update. A rejected or discarded preparation leaves the running profiles intact. A replacement waits for the incoming response to warm up, then blends for 960 frames. The renderer and output writer each pick up changes at their own block boundaries. If audio is already queued, the first source frame processed with the new settings can differ between stages.
 
 ### Migration from v0.1.0 (ABI v1)
 

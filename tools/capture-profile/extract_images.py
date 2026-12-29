@@ -51,7 +51,13 @@ def tool(name):
 
 def run(args, timeout=900, cwd=None):
     return subprocess.run(
-        args, capture_output=True, text=True, timeout=timeout, cwd=cwd
+        args,
+        capture_output=True,
+        text=True,
+        encoding="oem" if os.name == "nt" else "utf-8",
+        errors="backslashreplace",
+        timeout=timeout,
+        cwd=cwd,
     )
 
 

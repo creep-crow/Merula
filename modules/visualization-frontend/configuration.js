@@ -1,9 +1,9 @@
 // Adapted from BestGreed/NativeSpatialPipe, 2026-12-27.
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
-import {orders,getPath,setPath,prepare,numeric,parseConfigJson,finish,outputLayouts,layoutFor,deviceChannels,migrateLayout,switchRenderer,switchDeviceRate,binauralErrors,updateSourceSelection,hasStructuralChanges,isOutputReadyConfig,DSP_SAMPLE_RATE,BINAURAL_DEVICE_RATES,EQ_FILTER_TYPES,EQ_MAX_BANDS,EQ_BOUNDS,parseEqFieldPath,validateEqNumber,validateEqConfig,getInvalidEqScopes,defaultEqConfig,compileEqBiquads,createEqEvaluator,evaluateCompiledEqSamples,parseEqFilterText,isAbsoluteFilePath,linearToDb,formatDbInput,formatMsInput,formatDelayInput,parseGainInput,parseDelayInput,DELAY_UNITS,PCM_STEREO_GAIN,validateStereoGainDb,preserveStereoGainEdit} from './configuration-model.js';
+import {orders,getPath,setPath,prepare,numeric,parseConfigJson,finish,outputLayouts,layoutFor,deviceChannels,migrateLayout,switchRenderer,switchDeviceRate,switchTrackerSource,binauralErrors,updateSourceSelection,hasStructuralChanges,isOutputReadyConfig,DSP_SAMPLE_RATE,BINAURAL_DEVICE_RATES,HEAD_TRACKING_DEFAULTS,EQ_FILTER_TYPES,EQ_MAX_BANDS,EQ_BOUNDS,parseEqFieldPath,validateEqNumber,validateEqConfig,getInvalidEqScopes,defaultEqConfig,compileEqBiquads,createEqEvaluator,evaluateCompiledEqSamples,parseEqFilterText,isAbsoluteFilePath,linearToDb,formatDbInput,formatMsInput,formatDelayInput,parseGainInput,parseDelayInput,DELAY_UNITS,PCM_STEREO_GAIN,validateStereoGainDb,preserveStereoGainEdit} from './configuration-model.js';
 import {bindNumber,delayNumber,eqNumbers,fieldNumber,gainNumber,pendingNumber,setNumberText,settleNumber} from './numeric.js';
 import {getLanguage,t,uiReady} from './i18n.js';
-import {deviceRateRows} from './diagnostics.js';
+import {deviceRateRows,spatialAudioState} from './diagnostics.js';
 import {visuallyHideLabel,syncToggleGroup,announceStatus,addDescribedBy,removeDescribedBy} from './a11y.js';
 import {attachResponseProbe} from './eq-probe.js';
 import {createConfigNavigator} from './configuration-nav.js';
@@ -79,6 +79,8 @@ const errorGuidance={
  RestartRequiredForStructuralChange:{key:'config.err.RestartRequiredForStructuralChange'},
  DspReloadUnavailable:{key:'config.err.DspReloadUnavailable'},
  DspReloadFailed:{key:'config.err.DspReloadFailed'},
+ DspReloadBusy:{key:'config.err.DspReloadBusy'},
+ BinauralProfileReloadFailed:{key:'config.err.BinauralProfileReloadFailed'},
  ConfigurationBusy:{key:'config.err.ConfigurationBusy'},
  InvalidJson:{field:null,key:'config.err.InvalidJson'},
  DuplicateField:{field:null,key:'config.err.DuplicateField'},
@@ -885,17 +887,31 @@ function expandAncestors(node){
   cur=cur.parentElement;
  }
 }
+const trackerLabels={
+ enabled:['config.tracking.enabled','config.err.tracking.enabled'],
+ source:['config.tracking.source','config.err.tracking.source'],
+ port:['config.tracking.port','config.err.tracking.port'],
+ oscPath:['config.tracking.oscPath','config.err.tracking.oscPath'],
+ invertAxes:['config.tracking.invertAxes','config.err.tracking.invertAxes'],
+ serialPort:['config.tracking.serialPort','config.err.tracking.serialPort'],
+ midiDevice:['config.tracking.midiDevice','config.err.tracking.midiDevice'],
+};
 function applyValidationError(detail,options={}){
  clearFieldErrors();
  const code=detail?.code??detail?.message??'InvalidConfig';
  const guide=errorGuidance[code];
  const migratedFilter=detail?.field==='notebookFilterFile'&&guide?.field==='lsac.filterFile'&&findInput('lsac.filterFile');
  const targetPath=migratedFilter?'lsac.filterFile':detail?.field??guide?.field??null;
- const suffix=targetPath==='binaural.sofaFile'?'.sofa':targetPath==='binaural.brirFile'?'.wav':null;
+ const suffix=targetPath==='binaural.sofaFile'?'.sofa':targetPath==='binaural.brirFile'?t('config.binaural.roomExtensions'):null;
  let baseText=code==='InvalidDesktopPlaybackPath'&&suffix?t('config.err.binauralPath',{suffix}):guide?t(guide.key):(detail?.message||code);
  if(code==='InvalidBinauralConfig'){
   if(targetPath==='binaural.decoder')baseText=t('config.err.binauralDecoder');
   if(targetPath==='binaural.nearFieldDvf')baseText=t('config.err.binauralDvf');
+  if(targetPath==='binaural.decayTrimS')baseText=t('config.err.binauralDecayTrim');
+  if(targetPath?.startsWith('binaural.headTracking.')){
+   const key=targetPath.split('.').at(-1);
+   if(Object.hasOwn(trackerLabels,key))baseText=t(trackerLabels[key][1]);
+  }
  }
  const expectedText=detail?.expected?t('config.error.expectedSuffix',{expected:detail.expected}):'';
  const eqInfo=code==='BinauralRequiresStereoDsp'?null:parseEqFieldPath(targetPath);
@@ -1286,7 +1302,33 @@ function inputHealthSummary(backend,playback){
  }
  return {rows,hint};
 }
+function activeSpatialAudio(session){
+ const playback=session?.playback;
+ if(playback?.renderer!=='binaural'||playback.outputBackend!=='wasapi')return null;
+ return spatialAudioState(session.spatialAudio,playback.wasapi?.mode??'shared');
+}
+function updateSpatialWarning(){
+ const banner=$('spatialWarning'),button=$('spatialExclusive');
+ if(!banner||!button)return;
+ const session=hostConnected&&lastStatus?.backend?.sessionState==='running'?lastStatus.backend.session:null;
+ const spatial=activeSpatialAudio(session);
+ banner.hidden=!spatial?.warning||isSessionFaultedState(lastStatus);
+ if(banner.hidden){button.disabled=true;return;}
+ // Never overwrite an edited endpoint, another renderer's draft or raw JSON.
+ const endpoint=normalizeEndpointId(session.playback.wasapi?.endpointId);
+ const same=id==='playback'&&working?.renderer==='binaural'&&working.outputBackend==='wasapi'&&
+  endpoint!==''&&normalizeEndpointId(activeWasapiOutputEndpointId())===endpoint;
+ const mode=same?findInput('wasapi.mode'):null;
+ button.hidden=mode?.value!=='shared';
+ button.disabled=button.hidden||mode.disabled||rawDirty||loading||writeBusy||presetBusy||Boolean(loaded?.repairError);
+ const selected=mode?.value==='exclusive';
+ const detail=selected?t(loaded?.config?.wasapi?.mode==='exclusive'&&normalizeEndpointId(loaded.config.wasapi.endpointId)===endpoint?
+  'config.spatial.saved':'config.spatial.pending'):t('config.spatial.detail',{format:spatial.label});
+ const copy=$('spatialWarningDetail');
+ if(copy.textContent!==detail)copy.textContent=detail;
+}
 function renderRuntimeSummary(state){
+ updateSpatialWarning();
  const container=$('runtimeConfig');
  const rawPre=$('runtimeRawJson');
  if(!container)return;
@@ -1299,6 +1341,8 @@ function renderRuntimeSummary(state){
  const layoutId=activePlayback?.outputLayout;
  const layoutLabel=activePlayback?.renderer==='binaural'?t('config.binaural.title')+' · 2.0':layoutId?t('config.runtime.layoutValue',{layout:layoutId,count:layoutFor(layoutId).channels.length}):'–';
  const rateRows=deviceRateRows(session,activePlayback?.sampleRate);
+ const spatial=activeSpatialAudio(session);
+ if(spatial)rateRows.push([t('config.spatial.label'),spatial.label,spatial.warning?'stale':null]);
  const faulted=isSessionFaultedState(state);
  const health=inputHealthSummary(state?.backend,session?.playback);
  const feedback=$('inputHealthHint');
@@ -1630,6 +1674,8 @@ if(chooseOutput)chooseOutput.onclick=()=>{
 };
 function updateActionButtons(){
  syncHostConnectionUi();
+ updateRecenterControl();
+ updateSpatialWarning();
  renderFirstRunSetup();
  refreshStereoDownmix?.();
  if(chooseOutput)chooseOutput.hidden=!needsFirstOutput();
@@ -2266,6 +2312,12 @@ function field(container,path,label,type='number',options=null,note='',offset=0,
  };
  const fieldEdited=()=>{
   clearFieldError(input);
+  if(path==='binaural.brirFile')input._roomEdited=true;
+  if(path==='binaural.decayTrimS')input._decayEdited=true;
+  if(path.startsWith('binaural.headTracking.')){
+   input._trackerEdited=true;
+   if(type==='checkbox')input.indeterminate=false;
+  }
   if(unitBinding)input._edited=input.value!==input._renderedValue;
   refreshDraft();
   markDirty();
@@ -2274,9 +2326,11 @@ function field(container,path,label,type='number',options=null,note='',offset=0,
  if(!spec)input.addEventListener('change',()=>{
   clearFieldError(input);
   const headphoneModeChanged=path==='wasapi.mode'&&working.renderer==='binaural';
-  if(!headphoneModeChanged&&!['outputBackend','renderer','binaural.mode','sourcePolicy','channelOrder','outputLayout'].includes(path))return fieldEdited();
+  if(!headphoneModeChanged&&!['outputBackend','renderer','binaural.mode','binaural.headTracking.source','sourcePolicy','channelOrder','outputLayout'].includes(path))return fieldEdited();
   try{
-   let next=collect({preserveInactive:true});
+   const changingTracker=path==='binaural.headTracking.source';
+   let next=collect({preserveInactive:true,changingTracker});
+   if(changingTracker&&next.binaural.headTracking)switchTrackerSource(next.binaural.headTracking,working.binaural.headTracking);
    const backendChanged=path==='outputBackend'&&next.outputBackend!==working.outputBackend;
    if(path==='renderer')next=switchRenderer(next,working,rendererDrafts);
    if(headphoneModeChanged||backendChanged&&!(next.renderer==='binaural'&&next.outputBackend==='aoip')){
@@ -2365,7 +2419,7 @@ function group(title,liveApply=false,parent=$('fields'),section=null){
  const fieldset=document.createElement('fieldset');
  const legend=document.createElement('legend');
  if(section)fieldset.dataset.section=section;
- const showScope=parent===$('fields');
+ const showScope=parent===$('fields')&&liveApply!==null;
  legend.textContent=showScope?title+' ':title;
  if(showScope){
   const scope=scopeLabel(liveApply);
@@ -3115,6 +3169,186 @@ function renderLsacFilter(body){
   }}});
  };
 }
+let recenterUi=null,recenterRequest=null;
+function activeTrackingSession(){
+ const session=lastStatus?.backend?.session;
+ if(!hostConnected||!sessionRunning||id!=='playback'||working?.renderer!=='binaural'||isSessionFaultedState(lastStatus))return null;
+ if(session?.playback?.renderer!=='binaural'||session.playback.binaural?.headTracking?.enabled!==true)return null;
+ return typeof session.id==='string'&&session.id?session:null;
+}
+function updateRecenterControl(){
+ const session=activeTrackingSession(),status=session?.headTrackingStatus;
+ if(!session||recenterRequest?.sessionId!==session.id)recenterRequest=null;
+ if(!recenterUi)return;
+ const {button,note}=recenterUi;
+ const ready=status?.fresh===true&&status.fault==null;
+ const request=recenterRequest;
+ if(request?.phase==='pending'&&request.revision){
+  if(status?.recenteredUs===request.revision)request.phase='done';
+  else if(Date.now()-request.start>=2500)request.phase='failed';
+ }
+ button.disabled=!ready||request?.phase==='pending'||loading||writeBusy||presetBusy;
+ let key='config.tracking.inactive';
+ if(session){
+  const faults={socket:'config.tracking.socket',device:'config.tracking.device',publish:'config.tracking.publish',stale:'config.tracking.stale'};
+  key=ready?'config.tracking.ready':faults[status?.fault]??'config.tracking.waiting';
+  if(request?.phase==='pending')key='config.tracking.pending';
+  else if(ready&&request?.phase==='done')key='config.tracking.centered';
+  else if(ready&&request?.phase==='failed')key='config.tracking.unconfirmed';
+ }
+ const text=t(key);
+ if(note.textContent!==text)note.textContent=text;
+}
+async function recenterTracker(){
+ updateRecenterControl();
+ const session=activeTrackingSession();
+ if(!session||!recenterUi||recenterUi.button.disabled)return;
+ const request={sessionId:session.id,phase:'pending',start:Date.now(),revision:null};
+ recenterRequest=request;
+ updateRecenterControl();
+ try{
+  const reply=await ensureAuthorizedWrite('head-tracking/recenter',{method:'POST',body:JSON.stringify({sessionId:session.id})});
+  if(reply?.queued===true&&Number.isSafeInteger(reply.revisionUs)&&reply.revisionUs>0)request.revision=reply.revisionUs;
+  else request.phase='failed';
+ }catch{
+  request.phase='failed';
+ }
+ if(recenterRequest!==request)return;
+ updateRecenterControl();
+ schedulePoll(250);
+}
+function midiInputPicker(panel,input){
+ const row=document.createElement('div');
+ row.className='config-field';
+ const label=document.createElement('label');
+ label.textContent=t('config.tracking.midiInputs');
+ const group=document.createElement('div');
+ group.className='endpoint-picker-row';
+ const select=document.createElement('select');
+ select.id='trackerMidiInputs';
+ select.dataset.midiInputs='true';
+ label.setAttribute('for',select.id);
+ const scan=document.createElement('button');
+ scan.type='button';
+ scan.dataset.scanMidi='true';
+ scan.textContent=t('config.tracking.scanMidi');
+ scan.setAttribute('aria-controls',select.id);
+ const feedback=document.createElement('small');
+ feedback.id='trackerMidiStatus';
+ feedback.setAttribute('role','status');
+ addDescribedBy(select,feedback.id);
+ const empty=document.createElement('option');
+ empty.value='';empty.textContent=t('config.tracking.selectMidi');empty.disabled=true;
+ select.append(empty);select.disabled=true;
+ let available=[];
+ function sync(){
+  select.value=available.find(device=>device.midiDevice===input.value)?.midiDevice??'';
+ }
+ input.addEventListener('input',sync);
+ select.addEventListener('change',()=>{
+  if(select.disabled||!available.some(device=>device.midiDevice===select.value))return;
+  input.value=select.value;
+  input._trackerEdited=true;
+  clearFieldError(input);
+  markDirty();
+ });
+ scan.onclick=async()=>{
+  if(scan.disabled)return;
+  scan.disabled=true;select.disabled=true;
+  feedback.textContent=t('config.tracking.scanningMidi');
+  try{
+   const result=await ensureAuthorizedGet('head-tracking/midi-inputs');
+   if(findInput(input.dataset.path)!==input)return;
+   if(result?.inputsOpened!==false||!Array.isArray(result.devices))throw Error('MidiInputsUnavailable');
+   available=result.devices.filter(item=>item?.selectable===true&&typeof item.midiDevice==='string'&&item.midiDevice);
+   select.replaceChildren(empty);
+   const names=new Set();
+   for(const item of available){
+    const option=document.createElement('option');
+    option.value=item.midiDevice;
+    option.textContent=item.name&&!names.has(item.name)?item.name:item.midiDevice;
+    option.title=item.midiDevice;
+    names.add(item.name);
+    select.append(option);
+   }
+   // A scan never selects a device or rewrites an existing manual ID.
+   sync();
+   select.disabled=available.length===0;
+   feedback.textContent=t(available.length?'config.tracking.midiFound':'config.tracking.midiEmpty');
+  }catch{
+   feedback.textContent=t('config.tracking.midiFailed');
+  }finally{
+   scan.disabled=false;
+  }
+ };
+ group.append(select,scan);row.append(label,group,feedback);panel.append(row);
+}
+function renderHeadTracking(container){
+ const saved=working.binaural.headTracking;
+ // A malformed object is kept intact for repair in the JSON editor.
+ if(saved!==undefined&&(!saved||typeof saved!=='object'||Array.isArray(saved)))return;
+ const tracker={...HEAD_TRACKING_DEFAULTS,...saved};
+ const panel=subdisclosure(container,'binaural-tracking',t('config.tracking.title'));
+ function add(key,kind='text',options=null,note=''){
+  const control=field(panel,'binaural.headTracking.'+key,t(trackerLabels[key][0]),kind,options,note);
+  if(kind==='checkbox'){
+   control.indeterminate=typeof tracker[key]!=='boolean';
+   control.checked=tracker[key]===true;
+   control._trackerStart=control.checked;
+  }else{
+   control.value=String(tracker[key]??'');
+   control._trackerStart=control.value;
+   if(kind==='integer')control.inputMode='numeric';
+  }
+  return control;
+ }
+ const sources=[
+  {value:'none',label:t('config.tracking.none')},
+  {value:'opentrack',label:'OpenTrack · 127.0.0.1:4242'},
+  {value:'osc',label:'Supperware Bridgehead · OSC'},
+  {value:'midi',label:'Supperware · USB-MIDI'},
+  {value:'usb-imu',label:'CCTrack · USB-CDC'},
+ ];
+ if(!sources.some(option=>option.value===tracker.source)){
+  sources.unshift({value:tracker.source??'',label:String(tracker.source),disabled:true});
+ }
+ add('source','text',sources,t('config.tracking.note'));
+ add('enabled','checkbox');
+ if(tracker.source==='opentrack'){
+  const axes=[t('config.tracking.yaw'),t('config.tracking.pitch'),t('config.tracking.roll')];
+  const options=Array.from({length:8},(_,value)=>({
+   value,label:value?axes.filter((_,i)=>value&(1<<i)).join(' + '):t('config.tracking.none')
+  }));
+  if(!options.some(option=>option.value===tracker.invertAxes)){
+   options.unshift({value:tracker.invertAxes??'',label:String(tracker.invertAxes),disabled:true});
+  }
+  add('invertAxes','integer',options);
+  // An old or malformed explicit port stays editable instead of being hidden.
+  if(tracker.port!==4242)add('port','integer');
+ }else if(tracker.source==='osc'){
+  add('port','integer');
+  add('oscPath','text',null,t('config.tracking.oscNote'));
+ }else if(tracker.source==='usb-imu'){
+  add('serialPort','integer',null,t('config.tracking.serialNote'));
+ }else if(tracker.source==='midi'){
+  midiInputPicker(panel,add('midiDevice','text',null,t('config.tracking.midiNote')));
+ }
+ const row=document.createElement('div');
+ row.className='config-field';
+ const button=document.createElement('button');
+ button.type='button';
+ button.dataset.recenter='true';
+ button.setAttribute('aria-keyshortcuts','Control+Alt+H');
+ button.setAttribute('aria-describedby','headTrackingFeedback');
+ button.textContent=t('config.tracking.recenter');
+ button.onclick=recenterTracker;
+ const note=document.createElement('small');
+ note.id='headTrackingFeedback';
+ note.setAttribute('role','status');
+ row.append(button,note);panel.append(row);
+ recenterUi={button,note};
+ updateRecenterControl();
+}
 function renderHeadProfile(container){
  // The stored ABI selects the measured default with a null path. Keep the
  // selector and the last custom path strictly local to this editor.
@@ -3122,6 +3356,7 @@ function renderHeadProfile(container){
  row.className='config-field';
  const title=document.createElement('span');
  title.textContent=t('config.binaural.profile');
+ title.append(scopeLabel(true));
  const select=document.createElement('select');
  select.dataset.binauralProfile='true';
  for(const [value,label] of [['sadie-h7',t('config.binaural.sadie')],['user-sofa',t('config.binaural.userSofa')]]){
@@ -3149,6 +3384,7 @@ function renderHeadProfile(container){
  showProfile();
 }
 function render(){
+ recenterUi=null;
  refreshStereoDownmix=null;
  routePreview=null;eqController=null;endpointPickers=[];gainUnitButtons=[];delayUnitButtons=[];unitFieldBindings=[];masterLabelEl=null;trimHeaderEl=null;delayHeaderEl=null;eqFeedbackEl=null;refreshConvolutionUi=null;$('fields').replaceChildren();
  syncSchemaVersionMeta();
@@ -3449,6 +3685,7 @@ function render(){
    {value:'brir',label:t('config.binaural.brir')}
   ],t('config.binaural.note'));
   field(body,'binaural.equalLoudnessMatch',t('config.binaural.match'),'checkbox');
+  const headphonePanel=body.parentElement;
   if(binauralMode==='crossfeed'){
    field(body,'binaural.crossfeed.angleDeg',t('config.binaural.angle'));
    field(body,'binaural.crossfeed.feedDb',t('config.binaural.feed'));
@@ -3456,8 +3693,11 @@ function render(){
    field(body,'binaural.crossfeed.itdUs',t('config.binaural.delay'));
   }else if(binauralMode==='brir'){
    field(body,'binaural.lfeGainDb',t('config.binaural.lfe'));
-   body=group(t('config.binaural.profiles'),false,$('fields'),'profiles');
+   body=group(t('config.binaural.profiles'),true,$('fields'),'profiles');
    field(body,'binaural.brirFile',t('config.binaural.wav'),'text',null,t('config.binaural.wavNote'));
+   const trim=field(body,'binaural.decayTrimS',t('config.binaural.decayTrim'),'number',null,t('config.binaural.decayTrimNote'));
+   trim.inputMode='decimal';
+   trim._decayStart=trim.value;
   }else{
    field(body,'binaural.externalization',t('config.binaural.depth'));
    field(body,'binaural.rt60MidS',t('config.binaural.rt60'));
@@ -3471,14 +3711,17 @@ function render(){
    }
    field(geometryBody,'binaural.maxDirectObjects',t('config.binaural.objects'),'integer');
    field(geometryBody,'binaural.hoaOrder',t('config.binaural.order'),'integer',[3,4]);
-   body=group(t('config.binaural.profiles'),false,$('fields'),'profiles');
+   // Head profiles and the decoder have different application times.
+   body=group(t('config.binaural.profiles'),null,$('fields'),'profiles');
    const decoders=[{value:'bimagls',label:'BiMagLS'},{value:'magls-pc',label:'MagLS-PC'}];
    if(!decoders.some(option=>option.value===working.binaural.decoder)){
     decoders.unshift({value:working.binaural.decoder??'',label:String(working.binaural.decoder),disabled:true});
    }
-   field(body,'binaural.decoder',t('config.binaural.decoder'),'text',decoders,t('config.binaural.decoderNote'));
+   const decoder=field(body,'binaural.decoder',t('config.binaural.decoder'),'text',decoders,t('config.binaural.decoderNote'));
+   decoder._titleEl.append(scopeLabel(false));
    renderHeadProfile(body);
   }
+  renderHeadTracking(headphonePanel);
  }else{
 
  body=group(t('config.group.speakerLayout'),false,$('fields'),'layout');
@@ -5642,6 +5885,8 @@ function collectForWrite(){
 function collect(options){
  if(!working)throw Error(t('config.error.notLoaded'));
  const value=structuredClone(working);
+ const room=working.binaural?.mode==='brir'?findInput('binaural.brirFile'):null;
+ const clearedRoom=room?.value===''&&(room._roomEdited||working.binaural.brirFile);
  const errors=[];
  for(const input of $('fields').querySelectorAll('[data-path]')){
   if(input.dataset.path==='pcmCapture.allowPaddedStereo'){
@@ -5675,6 +5920,28 @@ function collect(options){
   const path=input.dataset.path;
   const kind=input.dataset.kind;
   const unitKind=input.dataset.unitKind;
+  if(path==='binaural.decayTrimS'){
+   if(clearedRoom){
+    setPath(value,path,null);
+    continue;
+   }
+   // Retain invalid imported values until edited. An empty editor clears
+   // the trim, whereas zero requests the shortest measured decay.
+   if(!input._decayEdited&&input._decayStart===input.value)continue;
+   if(!String(input.value).trim()){
+    setPath(value,path,null);
+    continue;
+   }
+  }
+  if(path.startsWith('binaural.headTracking.')){
+   // Keep missing defaults omitted, and retain invalid JSON values until
+   // deliberately edited. A blank COM number is never treated as COM0.
+   if(!input._trackerEdited&&input._trackerStart===(kind==='checkbox'?input.checked:input.value))continue;
+   if((path==='binaural.headTracking.serialPort'||path==='binaural.headTracking.midiDevice')&&input.value===''){
+    setPath(value,path,null);
+    continue;
+   }
+  }
   // Do not turn omitted capture defaults into structural changes when only
   // an input gain was edited. Explicit changes still go through setPath.
   if(path==='pcmCapture.enabled'&&!input.checked&&!value.pcmCapture)continue;
@@ -5691,6 +5958,9 @@ function collect(options){
    const nextVal=kind==='checkbox'?input.checked:kind==='toggle'?isButtonPressed(input):unitKind?resolveUnitRawValue(input,unitKind):(kind==='integer'||kind==='number'?numeric(input.value,kind==='integer')-Number(input.dataset.offset??0):input.value);
    setPath(value,path,nextVal);
   }catch(error){
+   // Skip a partial numeric edit only as its source is being left. The
+   // preceding valid draft in working remains available on the next visit.
+   if(options?.changingTracker&&(path==='binaural.headTracking.port'||path==='binaural.headTracking.serialPort'))continue;
    if(error&&typeof error==='object'&&!error.field)error.field=path;
    errors.push(error);
    continue;
@@ -5976,6 +6246,16 @@ document.addEventListener?.('focusin',dismissOutsidePanels);
 window.addEventListener('keydown',event=>{
  const manager=$('presetManager');
  if($('confirmAction').open)return;
+ if(event.ctrlKey&&event.altKey&&!event.metaKey&&!event.shiftKey&&String(event.key??'').toLowerCase()==='h'){
+  if(event.repeat||event.defaultPrevented||event.isComposing||document.hidden||manager?.open||event.getModifierState?.('AltGraph'))return;
+  if(event.target?.isContentEditable||['INPUT','TEXTAREA','SELECT'].includes(event.target?.tagName))return;
+  updateRecenterControl();
+  if(!recenterUi||recenterUi.button.disabled)return;
+  event.preventDefault?.();
+  const section=recenterUi.button.closest?.('details');
+  if(section)section.open=true;
+  return recenterTracker();
+ }
  if(event.key==='Escape'&&manager?.open){
   if(event.target===$('presetNameInput'))return;
   manager.open=false;
@@ -6000,6 +6280,14 @@ $('playbackTab').onclick=()=>{if(!loaded||!hostConnected)return;return load('pla
 if($('retryNow'))$('retryNow').onclick=()=>{if(!loaded||hostConnected||pollInFlight)return;return poll();};
 if($('faultRecoverBtn'))$('faultRecoverBtn').onclick=()=>{if(!hostConnected)return;return triggerFaultRecover();};
 if($('faultOpenLogBtn'))$('faultOpenLogBtn').onclick=()=>{if(!hostConnected)return;return triggerOpenLog();};
+if($('spatialExclusive'))$('spatialExclusive').onclick=()=>{
+ updateSpatialWarning();
+ if($('spatialExclusive').disabled)return;
+ const mode=findInput('wasapi.mode');
+ mode.value='exclusive';
+ triggerControlEvent(mode,'change');
+ if(findInput('wasapi.mode')?.value==='exclusive')$('save')?.focus({preventScroll:true});
+};
 $('toJson').onclick=()=>{if(!loaded||!working)return;try{$('rawConfig').value=JSON.stringify(collect(),null,2);rawDirty=false;updateActionButtons();message(t('config.result.syncedToJson'));}catch(error){applyValidationError(error);}};
 $('rawConfig').addEventListener('input',()=>{if(!loaded)return;rawDirty=true;markDirty();});
 $('fromJson').onclick=()=>{if(!loaded)return;try{const value=parseConfigJson($('rawConfig').value);working=prepare(value,id);rendererDrafts={};if(loaded?.repairError){delete loaded.repairError;delete loaded.repairErrorCode;}render();rawDirty=false;markDirty();updateActionButtons();message(t('config.result.appliedFromJson'));}catch(error){applyValidationError(error);}};
@@ -6190,6 +6478,29 @@ function schedulePoll(delay=2000){
   return poll();
  },delay);
 }
+async function readBackProfileRollback(rollback,startWriteGen){
+ // A newer edit must survive an asynchronous rejection. Advance the revision
+ // only when the server still exposes the exact document it restored.
+ if(!rollback?.failed||!rollback.restored||rollback.failed===rollback.restored||
+  loading||presetBusy||writeBusy||id!=='playback'||loaded?.revision!==rollback.failed||writeGeneration!==startWriteGen)return;
+ const failed=loaded;
+ const restored=await api('config/playback');
+ if(loaded!==failed||loading||presetBusy||writeBusy||id!=='playback'||writeGeneration!==startWriteGen||
+  restored.revision!==rollback.restored||restored.repairError||!restored.config)return;
+ loaded=restored;
+ lastPlaybackRevision=restored.revision;
+ if(restored.revision===activeSessionRevision)setActivePlaybackBaseline(restored.revision,restored.config);
+ if(!dirty&&!rawDirty&&!pendingNumber(document.activeElement)){
+  rendererDrafts={};
+  working=prepare(restored.config,'playback');
+  editGeneration++;
+  render();
+  $('rawConfig').value=JSON.stringify(restored.config,null,2);
+  $('dirtyState').dataset.tone='warn';
+  announceStatus($('dirtyState'),'config.err.BinauralProfileReloadFailed');
+ }
+ message(t('config.err.BinauralProfileReloadFailed'),true);
+}
 async function poll(prefetchedStatusResult=null){
  pollStarted=true;
  if(pollInFlight){schedulePoll(250);return;}
@@ -6231,6 +6542,7 @@ async function poll(prefetchedStatusResult=null){
   activeSessionRevision=state.activeConfigurationRevision??null;
   pendingSessionRevision=state.pendingConfigurationRevision??null;
   dspReloadError=state.dspReloadError??null;
+  if(sessionRunning&&dspReloadError&&!pendingSessionRevision)await readBackProfileRollback(state.profileRollback,startWriteGen);
   const backendAbsentConfirmed=state.backend!==null&&state.backend!==undefined&&state.backend.sessionState!=='running'&&state.backend.sessionState!=='starting';
   if(!sessionRunning){
    clearActivePlaybackBaseline();
@@ -6305,7 +6617,7 @@ async function poll(prefetchedStatusResult=null){
   else{$('runtime').textContent=t('config.error.statusFetchFailed',{error:error?.message||''});}
  }finally{
   pollInFlight=false;
-  const nextDelay=pollPendingDelay??2000;
+  const nextDelay=pollPendingDelay??(recenterRequest?.phase==='pending'?250:2000);
   pollPendingDelay=null;
   schedulePoll(nextDelay);
  }

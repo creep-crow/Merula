@@ -96,7 +96,7 @@ async function runAppSession({search='',hash='',fetchHandler,autoOpenSocket=true
     close(){this.closed=true;this.readyState=MockWebSocket.CLOSED;}
   }
 
-  const timers=new Map();
+  const timers=new Map(),intervals=new Map();
   const scheduledDelays=[];
   const noticeHistory=[];
   const offlineClassHistory=[];
@@ -124,8 +124,8 @@ async function runAppSession({search='',hash='',fetchHandler,autoOpenSocket=true
       };
       globalThis.setTimeout=(fn,delay=0)=>{const id=Symbol('timeout');timers.set(id,{fn,delay});scheduledDelays.push(delay);return id;};
       globalThis.clearTimeout=(id)=>{timers.delete(id);};
-      globalThis.setInterval=()=>{const id=Symbol('interval');return id;};
-      globalThis.clearInterval=()=>{};
+      globalThis.setInterval=(fn,delay)=>{const id=Symbol('interval');intervals.set(id,{fn,delay});return id;};
+      globalThis.clearInterval=id=>{intervals.delete(id);};
     },
   });
 
@@ -150,6 +150,11 @@ async function runAppSession({search='',hash='',fetchHandler,autoOpenSocket=true
     noticeHistory,
     offlineClassHistory,
     fireNextTimeout,
+    async pollSignalPath(){
+      const update=[...intervals.values()].find(timer=>timer.delay===1000);
+      assert.ok(update,'signal path polling is active');
+      await update.fn();
+    },
   };
 }
 
@@ -213,7 +218,8 @@ for(const [backend,adapter,metrics] of [
     adapter,binauralMetrics:metrics,rendererInstances:1,input:{spatialBlocks:[1,2]},
     binauralSettings:{profile:'user-sofa',decoder:'magls-pc',nearFieldDvf:false},
     // Deliberately include a stale sidecar in non-WASAPI replies.
-    output:{state:'running',stats:{writtenFrames:480},loudness:{hardwareAttenuationDb:-3}},
+    output:{state:'running',stats:{writtenFrames:480,mode:'shared'},loudness:{hardwareAttenuationDb:-3},
+      spatialAudio:{format:'WindowsSonic',maxDynamicObjects:16,countMismatch:false,doubleSpatialization:true}},
   };
   if(metrics?.mode===1){
     status.postDsp={frames:48000,overFrames:0,peak:0.5,maxPeak:0.875};
@@ -260,12 +266,21 @@ for(const [backend,adapter,metrics] of [
     }
     assert.equal(rows.get('Output chain'),chain);
     assert.equal(rows.has('WASAPI'),backend==='wasapi');
+    const doubleSpatial=backend==='wasapi'&&adapter==='Binaural';
+    assert.equal(session.getEl('signalSpatialWarning').hidden,!doubleSpatial);
+    assert.equal(rows.has('Windows spatial sound'),doubleSpatial);
+    assert.equal(readRows('signalPathSummary').has('Windows spatial sound'),doubleSpatial);
+    if(doubleSpatial){
+      assert.equal(rows.get('Windows spatial sound'),'Windows Sonic');
+      assert.equal(readRows('signalPathSummary').get('Windows spatial sound'),'Windows Sonic');
+    }
     assert.equal(rows.has('Device attenuation'),backend==='wasapi');
     assert.equal(chain.includes('ASIO'),backend==='asio');
     assert.equal(chain.includes('WASAPI'),backend==='wasapi');
     if(backend==='wasapi')assert.equal(rows.get('WASAPI'),'Running');
     if(adapter==='LSAC'){
       assert.ok(chain.includes('LSAC'));
+      assert.equal(rows.has('Tracker input'),false);
       assert.equal(rows.has('Interaural correlation'),false);
       assert.equal(rows.has('Head profile'),false);
       assert.equal(rows.get('Device frames written'),'480');
@@ -288,7 +303,9 @@ for(const [backend,adapter,metrics] of [
       assert.match(session.getEl('signalPathDiagMeta').textContent,/44,100 Hz/);
       assert.equal(rows.get('Direct / overflow / bed channels'),'16 / 3 / 16');
       assert.equal(rows.get('Mode crossfade'),'Active');
-      assert.equal(rows.get('Head pose age'),'1250 µs');
+      assert.equal(rows.get('Tracker input'),'No status received','legacy reply omits headTracking');
+      assert.equal(rows.has('Published pose age'),false);
+      assert.equal(rows.get('Rendered pose age'),'1250 µs');
       assert.equal(rows.get('Interaural level difference'),'−2.25 dB');
       assert.equal(rows.get('Interaural correlation'),'0.625');
     }else if(metrics?.mode===0){
@@ -303,7 +320,7 @@ for(const [backend,adapter,metrics] of [
       assert.equal(rows.get('Device frames written'),'0 · 0.000 s');
       assert.equal(rows.get('Direct / overflow / bed channels'),'0 / 0 / 0');
       assert.equal(rows.get('Mode crossfade'),'Idle');
-      assert.equal(rows.get('Head pose age'),'Unavailable');
+      assert.equal(rows.get('Rendered pose age'),'Unavailable');
       assert.equal(rows.get('Interaural level difference'),'0.00 dB');
       assert.equal(rows.get('Interaural correlation'),'0.000');
     }else if(!metrics){
@@ -314,10 +331,89 @@ for(const [backend,adapter,metrics] of [
     }else{
       assert.ok(chain.includes(metrics.mode===2?'Measured room':'Binaural headphones'));
       assert.equal(rows.get('Direct / overflow / bed channels'),'– / – / –');
-      for(const key of ['Head pose age','Mode crossfade','Interaural level difference','Interaural correlation']){
+      for(const key of ['Rendered pose age','Mode crossfade','Interaural level difference','Interaural correlation']){
         assert.equal(rows.get(key),'Unavailable',key);
       }
     }
+  }finally{session.cleanup();}
+}
+
+// Refresh the same panel through startup, a failed publication, stale input,
+// recovery and an expired report. Never substitute the renderer's pose age.
+for(const locale of ['en','zh']){
+  const zh=locale==='zh';
+  const input=zh?'头追输入':'Tracker input';
+  const publication=zh?'已发布的头姿距今':'Published pose age';
+  const rendered=zh?'渲染采用的头姿距今':'Rendered pose age';
+  const accepted=zh?'收到／已发布的姿态':'Poses received / published';
+  const losses=zh?'拒收／丢弃':'Rejected / dropped';
+  const missing=zh?'不可用':'Unavailable';
+  const status={adapter:'Binaural',outputBackend:'asio',headTracking:null,binauralMetrics:null};
+  const sample={source:'midi',fresh:true,fault:null,ageUs:0,received:103,rejected:2,published:100,dropped:1};
+  let expired=false;
+  const session=await runAppSession({
+    locale,
+    fetchHandler:async url=>{
+      if(url.endsWith('/v1/capabilities'))return {ok:true,json:async()=>makeCaps('native-route')};
+      if(url.endsWith('/layout'))return {ok:true,json:async()=>structuredClone(layout714Json)};
+      if(url.endsWith('/signal-path')&&!expired)return {ok:true,json:async()=>structuredClone(status)};
+      return {ok:false,status:404};
+    },
+  });
+  try{
+    const cells=()=>new Map(session.getEl('signalPathRows').children.map(({children:[key,value]})=>[key.textContent,value]));
+    const read=key=>cells().get(key)?.textContent;
+    const update=async changes=>{
+      status.headTracking={...sample,...changes};
+      await session.pollSignalPath();
+      assert.doesNotMatch([...cells().values()].map(cell=>cell.textContent).join(' '),/private|\[object Object\]|NaN/);
+    };
+    assert.equal(read(input),zh?'未激活或未上报':'Inactive or unreported');
+    assert.equal(read(accepted),undefined);
+    await update({source:'usb-imu',fresh:false,fault:'noData',ageUs:null,received:0,rejected:0,published:0,dropped:0});
+    assert.equal(read(input),zh?'CCTrack · 等待数据':'CCTrack · Waiting for data');
+    assert.equal(read(publication),missing);
+    assert.equal(read(rendered),missing);
+    assert.equal(read(accepted),'0 / 0');
+    status.binauralMetrics={mode:1,age_us:1250};
+    for(const [source,fault,label] of [
+      ['opentrack','socket',zh?'OpenTrack · UDP 端口不可用':'OpenTrack · UDP port unavailable'],
+      ['osc','publish',zh?'Bridgehead OSC · 姿态提交失败':'Bridgehead OSC · Pose rejected'],
+      ['midi','device',zh?'USB-MIDI · 设备不可用':'USB-MIDI · Device unavailable'],
+      ['midi','stale',zh?'USB-MIDI · 数据已过期':'USB-MIDI · Data stale'],
+    ]){
+      await update({source,fault,fresh:false,ageUs:100000});
+      assert.equal(read(input),label);
+      assert.equal(cells().get(input).className,'tone-warn');
+      assert.equal(read(publication),'100000 µs');
+      assert.equal(read(rendered),'1250 µs');
+    }
+    await update({ageUs:100001});
+    assert.equal(read(input),zh?'USB-MIDI · 数据已过期':'USB-MIDI · Data stale');
+    await update({midiDevice:'private'});
+    assert.equal(read(input),zh?'USB-MIDI · 接收中':'USB-MIDI · Receiving');
+    assert.equal(cells().get(input).className,'');
+    assert.equal(read(accepted),'103 / 100');
+    assert.equal(read(losses),'2 / 1');
+    assert.equal(read(publication),'0 µs');
+    assert.equal(read(rendered),'1250 µs');
+    await update({fault:'private',received:'private',ageUs:-1,rejected:1.25,dropped:false});
+    assert.equal(read(accepted),'– / 100');
+    assert.equal(read(losses),'– / –');
+    assert.equal(read(publication),missing);
+    await update({source:'private'});
+    assert.equal(read(input),zh?'未收到状态':'No status received');
+    assert.equal(read(accepted),undefined);
+    await update({});
+    expired=true;
+    await session.pollSignalPath();
+    assert.equal(session.getEl('signalPath').hidden,true);
+    expired=false;
+    status.adapter='LSAC';
+    await session.pollSignalPath();
+    assert.equal(session.getEl('signalPath').hidden,false);
+    assert.equal(read(input),undefined);
+    assert.equal(read(rendered),undefined);
   }finally{session.cleanup();}
 }
 

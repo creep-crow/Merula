@@ -24,6 +24,8 @@
 #define WM_WEB_COMMAND (WM_APP+9)
 #define WM_WEB_READY (WM_APP+10)
 #define WM_FAULT_NOTICE (WM_APP+11)
+#define WM_SPATIAL_NOTICE (WM_APP+12)
+static int spatial_balloon;
 static LONG exit_requested,exit_verified;
 static const wchar_t *names[]={L"Stereo",L"5.1",L"7.1",L"Dolby Atmos",L"DTS:X",L"Windows Sonic",L"Merula",L"Dolby Atmos Headphones",L"Dolby Atmos Speakers",L"DTS Headphone:X",L"DTS:X Ultra"};
 static const GUID encoders[3]={{0xa289735d,0xfa3e,0x4e35,{0x9d,0x7d,0xb6,0xf8,0x96,0xac,0xb2,0xe7}},{0x10201b4a,0x3322,0x4967,{0xbf,0x40,0x2c,0xaa,0x9b,0xaf,0xca,0x44}},{0xb53d940c,0xb846,0x4831,{0x9f,0x76,0xd1,0x02,0xb9,0xb7,0x25,0xa0}}};
@@ -978,6 +980,7 @@ static unsigned __stdcall worker(void *unused) {
     Debounce d={-1,0}; int cached=-1,verified=-1; ULONGLONG audit=0,retry=0; int failed_target=-1;
     LONG generation=-1;
     ULONGLONG nsp_due=0,route_due=0;
+    int previous_spatial=NSP_SPATIAL_MISSING;
     ULONGLONG pipeline_due=0;int pipeline_first=1;
     HANDLE events[]={stop,wake};
     while(WaitForSingleObject(stop,0)!=WAIT_OBJECT_0) {
@@ -1123,6 +1126,7 @@ static unsigned __stdcall worker(void *unused) {
             int was_locked=nsp_locked;
             LONG request=0;
             int code;
+            int spatial=NSP_SPATIAL_MISSING;
             if(nsp_has_pending_control()){
                 code=NSP_UNKNOWN;
             } else {
@@ -1210,7 +1214,9 @@ static unsigned __stdcall worker(void *unused) {
                     if(FAILED(endpoint_read) || wcscmp(default_endpoint.endpoint,profiles[0].endpoint))read=E_FAIL;
                 }
                 if(nsp_verified(code,SUCCEEDED(read) && pipeline_selected(&selection),nsp_fault)){
-                    InterlockedExchange(&nsp_starting,0);InterlockedExchange(&nsp_fault_state,0);nsp_fault_notified=0;publish(MODE_NSP,UI(TXT_NSP_FRONTEND_VERIFIED));
+                    if(!request)spatial=nsp_spatial_output;
+                    InterlockedExchange(&nsp_starting,0);InterlockedExchange(&nsp_fault_state,0);nsp_fault_notified=0;
+                    publish(MODE_NSP,UI(spatial==NSP_SPATIAL_WARNING?TXT_NSP_SPATIAL_WARNING:TXT_NSP_FRONTEND_VERIFIED));
                     if(!nsp_announced){InterlockedExchange(&nsp_success_requested,1);nsp_announced=1;PostMessageW(window,WM_STATUS,0,0);}
                 }
                 else {
@@ -1231,6 +1237,9 @@ static unsigned __stdcall worker(void *unused) {
                     if(code==0 && (FAILED(read) || !pipeline_selected(&selection)) && !nsp_fault){nsp_fault=1;InterlockedExchange(&nsp_fault_state,1);nsp_control(L"emergency-stop");}
                 }
             }
+            if(spatial!=previous_spatial && (spatial==NSP_SPATIAL_WARNING || previous_spatial==NSP_SPATIAL_WARNING))
+                PostMessageW(window,WM_SPATIAL_NOTICE,(WPARAM)spatial,0);
+            previous_spatial=spatial;
         } else if(!nsp_configured() && (InterlockedCompareExchange(&nsp_requested,0,0) || InterlockedCompareExchange(&nsp_starting,0,0) || nsp_locked || InterlockedCompareExchange(&nsp_ui_locked,0,0) || nsp_session_marker_exists() || nsp_has_pending_control())) {
             nsp_handle_unconfigured_request(&nsp_locked,&nsp_fault,&nsp_fault_notified);
         }
@@ -1663,6 +1672,25 @@ static LRESULT CALLBACK wndproc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
     if(!recreated) recreated=RegisterWindowMessageW(L"TaskbarCreated");
     if(msg==recreated) { Shell_NotifyIconW(NIM_ADD,&tray); return 0; }
     if(msg==WM_TRAY && (l==WM_RBUTTONUP || l==WM_LBUTTONUP)) {menu();return 0;}
+    if(msg==WM_TRAY && l==NIN_BALLOONUSERCLICK && spatial_balloon){
+        spatial_balloon=0;web_open(FSA_WEB_ROUTE_CONFIG);return 0;
+    }
+    if(msg==WM_TRAY && (l==NIN_BALLOONHIDE || l==NIN_BALLOONTIMEOUT))spatial_balloon=0;
+    if(msg==WM_SPATIAL_NOTICE){
+        /* Cancel a stale alert silently. Only a verified clear reading
+           warrants a recovery message, never a missing endpoint report. */
+        if(w==NSP_SPATIAL_MISSING && !spatial_balloon)return 0;
+        NOTIFYICONDATAW notice=tray;
+        notice.uFlags=NIF_INFO;
+        notice.dwInfoFlags=w==NSP_SPATIAL_WARNING?NIIF_WARNING:NIIF_INFO;
+        const wchar_t *title=w==NSP_SPATIAL_WARNING?UI(TXT_NSP_SPATIAL_WARNING):L"Merula";
+        const wchar_t *detail=w==NSP_SPATIAL_WARNING?UI(TXT_NSP_SPATIAL_HINT):
+            w==NSP_SPATIAL_CLEAR?UI(TXT_NSP_SPATIAL_CLEAR):L"";
+        swprintf(notice.szInfoTitle,64,L"%ls",title);
+        swprintf(notice.szInfo,256,L"%ls",detail);
+        spatial_balloon=Shell_NotifyIconW(NIM_MODIFY,&notice) && w==NSP_SPATIAL_WARNING;
+        return 0;
+    }
     if(msg==WM_NOTICE) {
         if(w==8 || w==9){MessageBoxW(hwnd,w==8?UI(TXT_WEB_START_FAILED):UI(TXT_WEB_TIMEOUT),L"Merula",MB_OK|MB_ICONWARNING);return 0;}
         if(w==6){MessageBoxW(hwnd,UI(TXT_CAPTURE_LAYOUT_UPDATED),L"Merula",MB_OK|MB_ICONINFORMATION);return 0;}
@@ -1708,6 +1736,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
         NOTIFYICONDATAW notice=tray;
         notice.uFlags=NIF_INFO;
         notice.dwInfoFlags=NIIF_ERROR;
+        spatial_balloon=0;
         fsa_format_balloon_notice(language,(FSA_Text)w,(FSA_Text)l,
                                   notice.szInfoTitle,sizeof(notice.szInfoTitle)/sizeof(notice.szInfoTitle[0]),
                                   notice.szInfo,sizeof(notice.szInfo)/sizeof(notice.szInfo[0]));

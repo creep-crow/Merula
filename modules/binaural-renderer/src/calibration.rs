@@ -16,12 +16,12 @@ pub(crate) const N: usize = 1024;
 
 // Squared magnitude of the two 48 kHz BS.1770 weighting sections applied to
 // a pink spectrum (power density 1/f). Only ratios are needed.
-fn pink_weight(bin: usize) -> f64 {
-    let hz = bin as f64 * SAMPLE_RATE_HZ as f64 / N as f64;
+pub(crate) fn pink_weight(bin: usize, n: usize) -> f64 {
+    let hz = bin as f64 * SAMPLE_RATE_HZ as f64 / n as f64;
     if !(20.0..=20_000.).contains(&hz) {
         return 0.;
     }
-    let z = Complex64::from_polar(1., -TAU * bin as f64 / N as f64);
+    let z = Complex64::from_polar(1., -TAU * bin as f64 / n as f64);
     let mag = |a: f64, b: f64, c: f64| (a + z * (b + z * c)).norm_sqr();
     let shelf = mag(1.53512485958697, -2.69169618940638, 1.19839281085285)
         / mag(1., -1.69065929318241, 0.73248077421585);
@@ -43,7 +43,7 @@ pub(crate) fn matched_gain(
     let mut buf = fft.make_input_vec();
     let mut bins = fft.make_output_vec();
     let mut scratch = fft.make_scratch_vec();
-    let weights: Vec<_> = (0..bins.len()).map(pink_weight).collect();
+    let weights: Vec<_> = (0..bins.len()).map(|bin| pink_weight(bin, N)).collect();
     let mut power = |frames: &[[f32; 2]]| -> Result<f64, BinauralError> {
         let mut sum = 0.;
         for ear in 0..2 {

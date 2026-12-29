@@ -4,6 +4,7 @@
 const std = @import("std");
 const Document = @import("config_document.zig");
 const config_file = @import("config_file.zig");
+const ProfileReload = @import("profile_reload.zig");
 const u = @import("common.zig");
 const backend = @import("backend.zig");
 const fault_mod = @import("fault.zig");
@@ -110,18 +111,14 @@ extern "ole32" fn CoUninitialize() callconv(std.os.windows.WINAPI) void;
 extern "ole32" fn CoCreateInstance(rclsid: *const ComGuid, pUnkOuter: ?*anyopaque, dwClsContext: u32, riid: *const ComGuid, ppv: *?*anyopaque) callconv(std.os.windows.WINAPI) i32;
 extern "ole32" fn CoTaskMemFree(pv: ?*anyopaque) callconv(std.os.windows.WINAPI) void;
 extern "ole32" fn PropVariantClear(pvar: *PropVariant) callconv(std.os.windows.WINAPI) i32;
-const Context = struct { root: []const u8, home: []const u8, backend_runtime_dir: []const u8, fallback_web_dir: ?[]const u8 = null, allow_runtime_fallback: bool = false, ini: []const u8, port: u16, token: []const u8, owner: u32, language: []const u8 = "en", isolated_preview: bool = false };
+const Context = struct { root: []const u8, home: []const u8, backend_runtime_dir: []const u8, fallback_web_dir: ?[]const u8 = null, allow_runtime_fallback: bool = false, ini: []const u8, port: u16, token: []const u8, owner: u32, language: []const u8 = "en", isolated_preview: bool = false, profiles: *ProfileReload };
 
 fn send(stream: std.net.Stream, code: u16, value: anytype) !void {
     const bytes = try u.json(value);
     defer a.free(bytes);
     try backend.sendResponse(stream, code, "application/json; charset=utf-8", bytes);
 }
-fn revision(bytes: ?[]const u8) [64]u8 {
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(bytes orelse "<missing>", &digest, .{});
-    return std.fmt.bytesToHex(digest, .lower);
-}
+const revision = ProfileReload.revision;
 fn iniPlayback(ctx: Context) ![]u8 {
     const path = try u.wide(ctx.ini);
     defer a.free(path);
@@ -730,8 +727,13 @@ const LiveReloadResult = struct {
             .preserveConvolution = preserve_convolution,
         });
         defer a.free(reloaded);
-        const parsed = u.parse(reloaded) catch null;
-        const session = if (parsed) |value| u.field(value.value, "session") else @as(u.Value, .null);
+        return fromReply(reloaded, new_rev);
+    }
+    fn fromReply(reply: []const u8, new_rev: []const u8) !LiveReloadResult {
+        const parsed = try u.parse(reply);
+        errdefer parsed.deinit();
+        const session = u.field(parsed.value, "session");
+        if (session != .object) return error.DspReloadFailed;
         const active_rev: ?[]const u8 = u.string(u.field(session, "activeConfigurationRevision")) catch null;
         const pending_rev: ?[]const u8 = u.string(u.field(session, "pendingConfigurationRevision")) catch null;
         const dsp_err: ?[]const u8 = u.string(u.field(session, "dspReloadError")) catch null;
@@ -744,6 +746,90 @@ const LiveReloadResult = struct {
         if (self.parsed) |*value| value.deinit();
     }
 };
+
+/// Persistent updates share the write lock with ordinary saves and preset
+/// activation. Only a profile change begins a rollback chain. Other live DSP
+/// edits preserve their existing saved-draft semantics.
+fn publishLive(ctx: Context, path: []const u8, prior: PriorConfig, bytes: []const u8, next: playback.Config, baseline: BackendStatus) !LiveReloadResult {
+    const active = baseline.active_playback.?.value;
+    const digest = revision(bytes);
+    const replacing = backend.binauralFilesChanged(active, next);
+    if (!replacing and ctx.profiles.pending.load(.acquire) == 0) {
+        try prior.writeBackup(path);
+        try u.write(path, bytes);
+        return LiveReloadResult.request(ctx, next, &digest, false) catch error.DspReloadFailed;
+    }
+    const session = try u.string(u.field(u.field(baseline.observed.?.value, "session"), "id"));
+    const ticket = try ctx.profiles.stage(path, session, prior.bytes, digest, baseline.active_revision, replacing);
+    prior.writeBackup(path) catch |err| {
+        ctx.profiles.unstage(ticket);
+        return err;
+    };
+    u.write(path, bytes) catch |err| {
+        ctx.profiles.unstage(ticket);
+        return err;
+    };
+    var result = LiveReloadResult.request(ctx, next, &digest, false) catch recover: {
+        if (ticket == 0) return error.DspReloadFailed;
+        // A lost HTTP reply is not proof that the controller rejected the
+        // request. Check the revision without resubmitting the file import.
+        if (queryBackendStatusRaw(ctx)) |raw| {
+            defer a.free(raw);
+            if (LiveReloadResult.fromReply(raw, &digest)) |status_reply| {
+                var candidate = status_reply;
+                const id = u.string(u.field(u.field(candidate.parsed.?.value, "session"), "id")) catch "";
+                if (std.mem.eql(u8, id, session)) break :recover candidate;
+                candidate.deinit();
+            } else |_| {}
+        }
+        break :recover LiveReloadResult{};
+    };
+    ctx.profiles.submitted(ticket);
+    if (ticket != 0 and !result.pending_live) {
+        if (!result.applied_live) {
+            defer result.deinit();
+            if (result.pending_rev != null) {
+                // An earlier request is still in flight. Keep monitoring its
+                // outcome instead of discarding its rollback snapshots.
+                try ctx.profiles.rejectLatest(ticket, path);
+                return error.DspReloadBusy;
+            }
+            try ctx.profiles.settle(ticket, path, session, result.active_rev orelse baseline.active_revision, true);
+            return error.BinauralProfileReloadFailed;
+        }
+        ctx.profiles.forget(ticket);
+    }
+    return result;
+}
+
+/// A poll is tied to the generation captured before requesting status. It
+/// cannot settle a later edit. Never keep a file lock across network I/O.
+fn settleProfiles(ctx: Context, ticket: u64, observed: u.Value) !void {
+    if (ticket == 0) return;
+    const state = try u.string(u.field(observed, "sessionState"));
+    if (!std.mem.eql(u8, state, "running")) return ctx.profiles.forget(ticket);
+    const session = u.field(observed, "session");
+    if (u.field(session, "pendingConfigurationRevision") != .null) return;
+    const id = try u.string(u.field(session, "id"));
+    const active = u.string(u.field(session, "activeConfigurationRevision")) catch null;
+    const failed = u.field(session, "dspReloadError") == .string;
+    const path = try configPath(ctx, "playback");
+    defer a.free(path);
+    if (!ctx.profiles.targets(ticket, path, id)) return;
+    const lock = try config_file.WriteLock.acquire(path);
+    defer lock.release();
+    try ctx.profiles.settle(ticket, path, id, active, failed);
+}
+
+fn pollProfiles(ctx: Context, ticket: u64) void {
+    defer ctx.profiles.polling.store(false, .release);
+    const reply = queryBackendStatusRaw(ctx) orelse return;
+    defer a.free(reply);
+    var observed = u.parse(reply) catch return;
+    defer observed.deinit();
+    settleProfiles(ctx, ticket, observed.value) catch {};
+}
+
 const DspApplyResponse = struct {
     id: []const u8 = "playback",
     path: []const u8,
@@ -950,6 +1036,9 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
             if (live_playback.pcmCapture) |*capture| {
                 capture.stereoGainDb = backend_status.active_playback.?.value.pcmStereoGainDb() orelse 0;
             }
+            // Temporary solo changes only the mask. It must never load an
+            // unsaved room or drop the profile of an active BRIR session.
+            if (live_playback.binauralEnabled()) live_playback.binaural = backend_status.active_playback.?.value.binaural;
             const live_rev = backend_status.active_revision orelse parsed.value.revision;
             var reload = LiveReloadResult.request(ctx, live_playback, live_rev, true) catch return send(stream, 409, .{ .@"error" = "DspReloadFailed" });
             defer reload.deinit();
@@ -957,16 +1046,31 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
         }
         return send(stream, 200, buildTransientDspApplyResponse(path, prior.bytes != null, parsed.value.revision, parsed.value.config.root, suggestions, .{}, any_solo));
     }
-    try prior.writeBackup(path);
-    try u.write(path, encoded);
     const new_rev = revision(encoded);
     if (active_matches_live) {
-        var reload = LiveReloadResult.request(ctx, live_playback, &new_rev, false) catch return send(stream, 409, .{ .@"error" = "DspReloadFailed" });
+        var reload = publishLive(ctx, path, prior, encoded, live_playback, backend_status) catch |err| switch (err) {
+            error.BinauralProfileReloadFailed, error.DspReloadFailed, error.DspReloadBusy => return send(stream, 409, .{ .@"error" = @errorName(err) }),
+            else => return err,
+        };
         defer reload.deinit();
         return send(stream, 200, buildDspApplyResponse(path, &new_rev, parsed.value.config.root, suggestions, reload, any_solo));
     }
+    try prior.writeBackup(path);
+    try u.write(path, encoded);
     try send(stream, 200, buildDspApplyResponse(path, &new_rev, parsed.value.config.root, suggestions, .{}, any_solo));
 }
+fn recenterHead(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
+    var parsed = std.json.parseFromSlice(struct { sessionId: []const u8 }, a, bytes, .{}) catch
+        return send(stream, 400, .{ .@"error" = "InvalidRecenterRequest" });
+    defer parsed.deinit();
+    if (parsed.value.sessionId.len == 0 or parsed.value.sessionId.len > 128)
+        return send(stream, 400, .{ .@"error" = "InvalidRecenterRequest" });
+    const reply = backend.requestWeb(ctx.backend_runtime_dir, ctx.fallback_web_dir, ctx.allow_runtime_fallback, "head-recenter", parsed.value) catch
+        return send(stream, 409, .{ .@"error" = "TrackerUnavailable" });
+    defer a.free(reply);
+    try backend.sendResponse(stream, 200, "application/json; charset=utf-8", reply);
+}
+
 fn testSignalStart(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
     const op = @import("output_processing.zig");
     const Request = struct {
@@ -1366,7 +1470,6 @@ fn activatePreset(ctx: Context, raw_name: []const u8, bytes: []const u8, stream:
     const prior = (try verifyRevision(path, parsed_req.value.revision, stream)) orelse return;
     defer prior.deinit();
     try prior.writeBackup(path);
-    try u.write(path, preset_bytes);
     const new_rev = revision(preset_bytes);
     const suggestions = try formDefaults(ctx, arena.allocator());
 
@@ -1375,16 +1478,21 @@ fn activatePreset(ctx: Context, raw_name: []const u8, bytes: []const u8, stream:
     if (backend_status.running) {
         const live_compatible = if (backend_status.active_playback) |active_parsed| try backend.onlyLiveDspChanged(active_parsed.value, next_playback.value) else false;
         if (live_compatible) {
-            var reload = LiveReloadResult.request(ctx, next_playback.value, &new_rev, false) catch {
+            var reload = publishLive(ctx, path, prior, preset_bytes, next_playback.value, backend_status) catch |err| {
+                if (err == error.BinauralProfileReloadFailed or err == error.DspReloadBusy)
+                    return send(stream, 409, .{ .@"error" = @errorName(err) });
+                if (err != error.DspReloadFailed) return err;
                 const failed_reload = LiveReloadResult{ .apply_state = "live-failed", .active_rev = backend_status.active_revision, .dsp_err = "DspReloadFailed" };
                 return send(stream, 200, buildPresetActivationResponse(name, path, &new_rev, preset_json.value.root, suggestions, failed_reload, false, true));
             };
             defer reload.deinit();
             return send(stream, 200, buildPresetActivationResponse(name, path, &new_rev, preset_json.value.root, suggestions, reload, false, true));
         }
+        try u.write(path, preset_bytes);
         const restart_reload = LiveReloadResult{ .apply_state = "restart-required", .active_rev = backend_status.active_revision };
         return send(stream, 200, buildPresetActivationResponse(name, path, &new_rev, preset_json.value.root, suggestions, restart_reload, true, false));
     }
+    try u.write(path, preset_bytes);
     try send(stream, 200, buildPresetActivationResponse(name, path, &new_rev, preset_json.value.root, suggestions, .{}, false, null));
 }
 fn fsaSnapshot(ctx: Context) ?c.FSA_WebSnapshot {
@@ -1696,7 +1804,22 @@ fn status(ctx: Context, stream: std.net.Stream) !void {
     const active_fault = resolveStatusFault(alloc, ctx, obs_val);
     const log_path = resolveLogPath(alloc, ctx, obs_val, active_fault);
     const is_faulted = std.mem.eql(u8, session_state, "faulted") or std.mem.eql(u8, session_state, "recovery-required") or active_fault != null;
-    try send(stream, 200, .{ .control = false, .fault = active_fault, .recovery = .{ .available = is_faulted, .canRecover = false, .requiresDesktopControl = is_faulted, .canOpenLog = log_path != null }, .fsa = .{ .known = known, .stale = !known or c.GetTickCount64() -| snapshot.observedMs > 10000, .pid = snapshot.pid, .mode = snapshot.mode, .availableModes = snapshot.available, .locked = snapshot.locked != 0, .starting = snapshot.starting != 0, .nspCode = snapshot.nspCode, .endpoint = endpoint, .message = message }, .backend = if (observed) |value| value.value else @as(u.Value, .null), .activeConfigurationRevision = active_revision, .pendingConfigurationRevision = pending_revision, .dspReloadError = dsp_reload_error });
+    const rollback = if (dsp_reload_error != null and pending_revision == null)
+        ctx.profiles.lastRollback(u.string(u.field(u.field(observed.?.value, "session"), "id")) catch "")
+    else
+        null;
+    const Revisions = struct { failed: []const u8, restored: []const u8 };
+    try send(stream, 200, .{
+        .control = false,
+        .fault = active_fault,
+        .recovery = .{ .available = is_faulted, .canRecover = false, .requiresDesktopControl = is_faulted, .canOpenLog = log_path != null },
+        .fsa = .{ .known = known, .stale = !known or c.GetTickCount64() -| snapshot.observedMs > 10000, .pid = snapshot.pid, .mode = snapshot.mode, .availableModes = snapshot.available, .locked = snapshot.locked != 0, .starting = snapshot.starting != 0, .nspCode = snapshot.nspCode, .endpoint = endpoint, .message = message },
+        .backend = if (observed) |value| value.value else @as(u.Value, .null),
+        .activeConfigurationRevision = active_revision,
+        .pendingConfigurationRevision = pending_revision,
+        .dspReloadError = dsp_reload_error,
+        .profileRollback = if (rollback) |*r| Revisions{ .failed = &r.failed, .restored = &r.restored } else null,
+    });
 }
 fn drivers(stream: std.net.Stream) !void {
     var result = std.ArrayList(struct { name: []const u8, driver: []const u8 }).init(a);
@@ -1873,6 +1996,14 @@ fn handle(ctx: Context, stream: std.net.Stream) !void {
             if (std.mem.eql(u8, path, "/api/web/status")) return status(ctx, stream);
             if (std.mem.eql(u8, path, "/api/web/drivers")) return drivers(stream);
             if (std.mem.eql(u8, path, "/api/web/endpoints")) return endpoints(stream);
+            if (std.mem.eql(u8, path, "/api/web/head-tracking/midi-inputs")) {
+                if (!authorized) return send(stream, 403, .{ .@"error" = "WriteAuthorizationRequired" });
+                if (ctx.isolated_preview) return send(stream, 200, .{ .devices = [_]u.Value{}, .inputsOpened = false });
+                const inputs = @import("tracker_midi.zig").listInputs(a) catch
+                    return send(stream, 503, .{ .@"error" = "MidiInputsUnavailable" });
+                defer a.free(inputs);
+                return backend.sendResponse(stream, 200, "application/json; charset=utf-8", inputs);
+            }
             if (std.mem.eql(u8, path, "/api/web/test-signal/status")) {
                 if (!authorized) return send(stream, 403, .{ .@"error" = "WriteAuthorizationRequired" });
                 return testSignalStatus(ctx, stream);
@@ -1903,12 +2034,13 @@ fn handle(ctx: Context, stream: std.net.Stream) !void {
     const is_apply_dsp = std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/api/web/dsp/apply");
     const is_test_signal_start = std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/api/web/test-signal/start");
     const is_test_signal_stop = std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/api/web/test-signal/stop");
+    const is_head_recenter = std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/api/web/head-tracking/recenter");
     const is_session_recover = std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/api/web/session/recover");
     const is_session_open_log = std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/api/web/session/open-log");
     const is_put_preset = std.mem.eql(u8, method, "PUT") and preset_route != null and preset_route.? == .item;
     const is_delete_preset = std.mem.eql(u8, method, "DELETE") and preset_route != null and preset_route.? == .item;
     const is_activate_preset = std.mem.eql(u8, method, "POST") and preset_route != null and preset_route.? == .activate;
-    if (!is_put_config and !is_apply_dsp and !is_test_signal_start and !is_test_signal_stop and !is_session_recover and !is_session_open_log and !is_put_preset and !is_delete_preset and !is_activate_preset) return send(stream, 405, .{ .@"error" = "ControlNotExposed" });
+    if (!is_put_config and !is_apply_dsp and !is_test_signal_start and !is_test_signal_stop and !is_head_recenter and !is_session_recover and !is_session_open_log and !is_put_preset and !is_delete_preset and !is_activate_preset) return send(stream, 405, .{ .@"error" = "ControlNotExposed" });
     if (!authorized or !json_type) return send(stream, 403, .{ .@"error" = "WriteAuthorizationRequired" });
     const allow_empty_body = is_delete_preset or is_test_signal_stop or is_session_recover or is_session_open_log;
     if ((!allow_empty_body and size == 0) or size > http_request.max_body_bytes) return send(stream, 413, .{ .@"error" = "BodyTooLarge" });
@@ -1919,6 +2051,8 @@ fn handle(ctx: Context, stream: std.net.Stream) !void {
         try testSignalStart(ctx, body, stream);
     } else if (is_test_signal_stop) {
         try testSignalStop(ctx, stream);
+    } else if (is_head_recenter) {
+        try recenterHead(ctx, body, stream);
     } else if (is_session_recover) {
         try sessionRecover(ctx, stream);
     } else if (is_session_open_log) {
@@ -1988,7 +2122,10 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
         module_guard.defaultWebRuntimeDir(a) catch try a.dupe(u8, home);
     defer a.free(backend_runtime_dir);
     const fallback_web_dir: ?[]const u8 = if (explicit_home or std.ascii.eqlIgnoreCase(backend_runtime_dir, home)) null else home;
+    var profiles = ProfileReload{};
+    defer profiles.deinit();
     const ctx = Context{
+        .profiles = &profiles,
         .root = root,
         .home = home,
         .backend_runtime_dir = backend_runtime_dir,
@@ -2022,10 +2159,18 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
         break opened;
     };
     defer server.deinit();
+    var next_profile_poll: u64 = 0;
     while (true) {
         if (process != null) {
             var code: u32 = 0;
             if (c.GetExitCodeProcess(process, &code) == 0 or code != c.STILL_ACTIVE) break;
+        }
+        // Finish pending profile requests even if the browser closes. At most
+        // one background status request occupies a WebHost worker.
+        const ticket = profiles.pending.load(.acquire);
+        if (ticket != 0 and c.GetTickCount64() >= next_profile_poll and !profiles.polling.swap(true, .acq_rel)) {
+            next_profile_poll = c.GetTickCount64() + 250;
+            pool.spawn(pollProfiles, .{ ctx, ticket }) catch profiles.polling.store(false, .release);
         }
         const connection = server.accept() catch |err| {
             if (err != error.WouldBlock) return err;

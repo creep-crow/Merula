@@ -3,7 +3,9 @@ const std = @import("std");
 const u = @import("common.zig");
 const module_guard = @import("module_guard.zig");
 const n = @import("native.zig");
+const ProfileQueue = @import("profile_worker.zig").Queue(n.Pipeline);
 const binaural = @import("binaural.zig");
+const tracker = @import("tracker.zig");
 const output_processing = @import("output_processing.zig");
 const routing = @import("routing.zig");
 const signal_levels = @import("signal_levels.zig");
@@ -168,6 +170,28 @@ const Recorder = struct {
 };
 const BinauralSettingsReport = signal_levels.Headphones;
 
+// Retain only validated paths, without borrowing from a request arena after
+// the commit. Unknown means unchanged since launch, zero means removed.
+const CommittedProfile = struct {
+    bytes: [1024]u8 = undefined,
+    len: ?usize = null,
+
+    fn record(self: *CommittedProfile, field: ?u.Value) void {
+        const value = field orelse return;
+        if (value == .null) {
+            self.len = 0;
+        } else if (value == .string and value.string.len <= self.bytes.len) {
+            @memcpy(self.bytes[0..value.string.len], value.string);
+            self.len = value.string.len;
+        }
+    }
+
+    fn current(self: *const CommittedProfile, initial: ?[]const u8) ?[]const u8 {
+        const len = self.len orelse return initial;
+        return if (len == 0) null else self.bytes[0..len];
+    }
+};
+
 const Bridge = struct {
     pipelines: []n.Pipeline,
     receiver: *n.Receiver,
@@ -184,7 +208,12 @@ const Bridge = struct {
     renderer_layout: []const u8,
     device_layout: []const u8,
     lsac_enabled: bool,
+    tracking: tracker.Session = .{},
     startup_binaural: ?binaural.Settings = null,
+    committed_sofa: CommittedProfile = .{},
+    committed_brir: CommittedProfile = .{},
+    // Outer null means no edit yet. An explicit inner null restores the room's decay.
+    committed_decay_trim: ??f32 = null,
     committed_dvf: ?bool = null,
     output_backend: ?[]const u8 = null,
     asio_dsp: ?*output_processing.Config = null,
@@ -243,8 +272,15 @@ const Bridge = struct {
         defer a.free(dsp_request_path);
         const test_request_path = try u.join(&.{ self.out, "test-signal-request.json" });
         defer a.free(test_request_path);
+        const recenter_path = if (self.tracking.config.enabled) try u.join(&.{ self.out, "head-recenter-request.json" }) else null;
+        defer if (recenter_path) |path| a.free(path);
+        var recenter_cache = u.FilePollCache{};
+        var recentered: ?u64 = null;
+        var tracker_fault: ?[]const u8 = null;
         var route_cache = u.FilePollCache{};
         var dsp_cache = u.FilePollCache{};
+        var profiles = ProfileQueue{};
+        defer profiles.deinit(); // Join and discard before any pipeline can close.
         var test_cache = u.FilePollCache{};
         var nextPoll: u64 = 0;
         var nextReport: u64 = 0;
@@ -264,6 +300,27 @@ const Bridge = struct {
                 var sizes: [4]?u64 = .{ null, null, null, null };
                 for (self.pipelines, 0..) |*pipeline, i| sizes[i] = pipeline.progress();
                 const next = self.routes.update(now, sizes);
+                if (recenter_path) |path| {
+                    switch (recenter_cache.check(path, now)) {
+                        .missing, .unchanged => {},
+                        .changed => |stamp| {
+                            if (u.load(path)) |request| {
+                                defer request.deinit();
+                                recenter_cache.commit(stamp, now);
+                                self.tracking.requestRecenter(u.number(u.field(request.value, "revisionUs")) catch 0);
+                            } else |_| {}
+                        },
+                    }
+                    // Acknowledge only an actual FFI publication. Never wait
+                    // for a sensor frame on the bridge or the controller.
+                    const current = self.tracking.recentered();
+                    if (current != recentered) nextReport = 0;
+                    recentered = current;
+                    if (self.tracking.report()) |observation| {
+                        if (!std.mem.eql(u8, observation.fault orelse "", tracker_fault orelse "")) nextReport = 0;
+                        tracker_fault = observation.fault;
+                    }
+                }
                 if (if (self.unified) null else self.audioRoute) |route| {
                     switch (route_cache.check(route_request_path, now)) {
                         .missing, .unchanged => {},
@@ -304,19 +361,16 @@ const Bridge = struct {
                     switch (dsp_cache.check(dsp_request_path, now)) {
                         .missing, .unchanged => {},
                         .changed => |stamp| {
-                            var request = u.load(dsp_request_path) catch null;
-                            defer if (request) |*parsed| parsed.deinit();
-                            if (request) |parsed| {
+                            if (u.load(dsp_request_path)) |parsed| {
                                 dsp_cache.commit(stamp, now);
-                                if (u.number(u.field(parsed.value, "revision"))) |revision| {
-                                    if (revision > self.dspRevision) {
-                                        self.applyDspReload(parsed.value, revision, now);
-                                        nextReport = 0;
-                                    }
-                                } else |_| {}
-                            }
+                                const revision = u.number(u.field(parsed.value, "revision")) catch 0;
+                                if (revision > self.dspRevision) {
+                                    profiles.offer(.{ .revision = revision, .parsed = parsed });
+                                } else parsed.deinit();
+                            } else |_| {}
                         },
                     }
+                    if (self.pollDspReload(&profiles, now)) nextReport = 0;
                     // Retry a failed atomic status write from the captured request.
                     // A retry must never reapply the configuration.
                     if (self.dspStatusPending) self.writeDspStatus() catch {};
@@ -413,7 +467,40 @@ const Bridge = struct {
             c.Sleep(5);
         }
     }
-    fn prepareAndCommit(self: *Bridge, request: u.Value) !?output_processing.Config {
+    fn pollDspReload(self: *Bridge, profiles: *ProfileQueue, now: u64) bool {
+        if (self.stop.load(.acquire)) return false;
+        switch (profiles.poll()) {
+            .idle => return false,
+            .dispatch => |request| {
+                if (self.currentBinauralConfig()) |current| {
+                    if (@import("desktop_playback.zig").liveBinauralNeedsPreparation(request.parsed.value, current)) {
+                        profiles.start(
+                            request,
+                            current,
+                            self.dspPipelines[0..self.dspPipelineCount],
+                            self.dspLabels[0..self.dspChannels],
+                            self.dspChannels,
+                            self.dspConvolutionSupported,
+                        ) catch |err| {
+                            defer request.deinit();
+                            self.completeDspReload(request.parsed.value, request.revision, now, err);
+                            return true;
+                        };
+                        return false;
+                    }
+                }
+                defer request.deinit();
+                self.applyDspReload(request.parsed.value, request.revision, now);
+            },
+            .complete => |job| {
+                defer job.destroy();
+                if (self.stop.load(.acquire)) return false;
+                self.completeDspReload(job.request.parsed.value, job.request.revision, now, job.result());
+            },
+        }
+        return true;
+    }
+    fn prepareAndCommit(self: *Bridge, request: u.Value, background: ?ProfileQueue.Outcome) !?output_processing.Config {
         self.dspRequestedConfigRevision = null;
         const revision = u.field(request, "configRevision");
         if (revision != .null) {
@@ -438,20 +525,27 @@ const Bridge = struct {
             try change.session.commitWithGain(change.db, &none);
             return null;
         }
+        if (background) |result| {
+            const batch = try result;
+            return try batch.commit(gain);
+        }
         return try desktop.applyLiveOutputReloadWithPcm(
             self.dspPipelines[0..self.dspPipelineCount],
             request,
             self.dspLabels[0..self.dspChannels],
             self.dspChannels,
             self.dspConvolutionSupported,
-            self.startup_binaural,
+            self.currentBinauralConfig(),
             gain,
         );
     }
     fn applyDspReload(self: *Bridge, request: u.Value, revision: u64, now: u64) void {
+        self.completeDspReload(request, revision, now, null);
+    }
+    fn completeDspReload(self: *Bridge, request: u.Value, revision: u64, now: u64, background: ?ProfileQueue.Outcome) void {
         self.dspRevision = revision;
         self.dspStatusPending = true;
-        const output = self.prepareAndCommit(request) catch |err| {
+        const output = self.prepareAndCommit(request, background) catch |err| {
             self.dspError = @errorName(err);
             return;
         };
@@ -496,13 +590,27 @@ const Bridge = struct {
     }
     fn recordBinauralCommit(self: *Bridge, request: u.Value) void {
         const profile = u.field(request, "binaural");
-        if (profile == .null) return; // A DSP-only edit preserves the previous value.
+        if (profile != .object) return; // A DSP-only edit preserves the previous value.
+        self.committed_sofa.record(profile.object.get("sofaFile"));
+        self.committed_brir.record(profile.object.get("brirFile"));
+        if (profile.object.get("decayTrimS")) |raw| {
+            self.committed_decay_trim = binaural.decodeDecayTrim(raw) catch return;
+        } else if (profile.object.get("brirFile")) |room| {
+            if (room == .null) self.committed_decay_trim = @as(?f32, null);
+        }
         const dvf = u.field(profile, "nearFieldDvf");
         self.committed_dvf = if (dvf == .bool) dvf.bool else (binaural.Settings{}).nearFieldDvf;
     }
+    fn currentBinauralConfig(self: *const Bridge) ?binaural.Settings {
+        var settings = self.startup_binaural orelse return null;
+        settings.sofaFile = self.committed_sofa.current(settings.sofaFile);
+        settings.brirFile = self.committed_brir.current(settings.brirFile);
+        if (self.committed_decay_trim) |trim| settings.decayTrimS = trim;
+        return settings;
+    }
     fn currentBinauralSettings(self: *const Bridge) ?BinauralSettingsReport {
-        const settings = self.startup_binaural orelse return null;
-        // Decoder and profile are session-owned. Never publish a local path.
+        const settings = self.currentBinauralConfig() orelse return null;
+        // Report the committed profile category. Never publish a local path.
         return .{
             .decoder = @tagName(settings.decoder),
             .nearFieldDvf = self.committed_dvf orelse settings.nearFieldDvf,
@@ -543,10 +651,11 @@ const Bridge = struct {
             .unifiedPrimaryPolicy = self.unified_primary_policy,
             .binauralSettings = self.currentBinauralSettings(),
             .binauralMetrics = self.currentBinauralMetrics(),
+            .headTracking = self.tracking.report(),
             .unifiedInput = if (ingress) |parsed| signal_levels.Input.project(parsed.value) else null,
         };
         if (route.encode(self.packet[32..])) |payload| self.sendSummary(payload.len);
-        try u.writeJsonNoSync(path, .{ .policy = "latest-active-render-output", .progressSource = "renderer-memory-counter", .pollSeconds = @as(f64, 0.1), .staleAfterSeconds = @as(f64, 1), .selectedPipeline = self.selected, .selectionChanges = self.routes.changes, .routes = rows[0..self.pipelines.len], .audioSourcePolicy = if (self.unified) "unified" else if (self.audioRoute == null) "external" else if (self.audioAutomatic) "active" else "fixed", .audioSourcePipeline = if (self.unified) @as(?usize, 0) else self.audioSelected, .rendererInstances = self.pipelines.len, .unifiedInput = if (ingress) |parsed| parsed.value else @as(u.Value, .null), .routeRevision = self.routeRevision, .routeError = self.routeError, .dspRevision = self.dspRevision, .dspAppliedRevision = self.dspAppliedRevision, .dspAppliedConfigRevision = self.appliedConfigRevision(), .dspError = self.dspError, .unifiedSlotProfile = self.unified_slot_profile, .unifiedPrimaryPolicy = self.unified_primary_policy, .receiverRoutes = if (receiver_status) |parsed| parsed.value else @as(u.Value, .null), .rendererLayout = self.renderer_layout, .deviceLayout = self.device_layout, .outputBackend = self.output_backend, .binauralSettings = route.binauralSettings, .binauralMetrics = route.binauralMetrics, .adapter = route.adapter });
+        try u.writeJsonNoSync(path, .{ .policy = "latest-active-render-output", .progressSource = "renderer-memory-counter", .pollSeconds = @as(f64, 0.1), .staleAfterSeconds = @as(f64, 1), .selectedPipeline = self.selected, .selectionChanges = self.routes.changes, .routes = rows[0..self.pipelines.len], .audioSourcePolicy = if (self.unified) "unified" else if (self.audioRoute == null) "external" else if (self.audioAutomatic) "active" else "fixed", .audioSourcePipeline = if (self.unified) @as(?usize, 0) else self.audioSelected, .rendererInstances = self.pipelines.len, .unifiedInput = if (ingress) |parsed| parsed.value else @as(u.Value, .null), .routeRevision = self.routeRevision, .routeError = self.routeError, .dspRevision = self.dspRevision, .dspAppliedRevision = self.dspAppliedRevision, .dspAppliedConfigRevision = self.appliedConfigRevision(), .dspError = self.dspError, .unifiedSlotProfile = self.unified_slot_profile, .unifiedPrimaryPolicy = self.unified_primary_policy, .receiverRoutes = if (receiver_status) |parsed| parsed.value else @as(u.Value, .null), .rendererLayout = self.renderer_layout, .deviceLayout = self.device_layout, .outputBackend = self.output_backend, .binauralSettings = route.binauralSettings, .binauralMetrics = route.binauralMetrics, .headTracking = route.headTracking, .recenteredUs = self.tracking.recentered(), .adapter = route.adapter });
     }
     fn jsonFloat(v: u.Value) !f64 {
         return switch (v) {
@@ -855,9 +964,10 @@ fn bindAsioSession(pipeline: anytype, session: anytype, processing: ?@import("de
     };
 }
 
-/// A fixed WASAPI PCM route lends its own pipeline to the bridge for DSP,
-/// test signals and metrics. Retire that borrower before native finish.
+/// The pose and telemetry workers can each borrow a fixed PCM renderer.
+/// Both must join before native finish, even if the second spawn fails.
 fn stopBridgeAndPcm(bridge: anytype, thread: *?std.Thread, pcm: anytype) void {
+    bridge.tracking.stop();
     const worker = thread.* orelse return;
     bridge.stop.store(true, .release);
     worker.join();
@@ -1249,8 +1359,20 @@ fn runSession(args: []const []const u8, root: []const u8, starting: *?[]const u8
         bridge.dspPipelineCount = 1;
         bridge.dspConvolutionSupported = true;
     }
-    var thread: ?std.Thread = try std.Thread.spawn(.{}, Bridge.run, .{&bridge});
+    var thread: ?std.Thread = null;
     defer stopBridgeAndPcm(&bridge, &thread, &pcm);
+    if (bridge.startup_binaural) |params| {
+        if (params.headTracking.enabled) {
+            for (pipelines) |*pipeline| try bridge.tracking.attach(&pipeline.lib, pipeline.handle);
+            // In unified mode PCM shares pipelines[0]. Only a separately
+            // owned, active PCM path needs an additional pose publication.
+            if (bridge.pcm_session) |session| {
+                if (session.pipeline) |*pipeline| try bridge.tracking.attach(&pipeline.lib, pipeline.handle);
+            }
+            try bridge.tracking.start(params.headTracking);
+        }
+    }
+    thread = try std.Thread.spawn(.{}, Bridge.run, .{&bridge});
     var recorder = Recorder{ .telemetry = &telemetry, .out = out };
     var recordThread: ?std.Thread = if (recording.telemetrySnapshots) try std.Thread.spawn(.{}, Recorder.run, .{&recorder}) else null;
     defer teardown.joinRecordThread(&recorder, &recordThread);
@@ -1314,7 +1436,9 @@ fn runSession(args: []const []const u8, root: []const u8, starting: *?[]const u8
         }
         if (wasapi) |*session| {
             session.pollVolume();
-            const key = WasapiReportKey{ .state = session.stateName(), .attenuation = session.hardwareAttenuation() };
+            const state = session.stateName();
+            session.pollSpatial(state);
+            const key = WasapiReportKey{ .state = state, .attenuation = session.hardwareAttenuation(), .spatial_audio = session.spatial_audio };
             if (wasapi_throttle.shouldReport(loop_now, key)) {
                 if (session.report(wasapi_report, wasapi_profile.?.endpointId, @intCast(wasapi_source))) |_| {
                     wasapi_throttle.record(loop_now, key);
@@ -1563,9 +1687,10 @@ const AsioReportKey = struct {
 const WasapiReportKey = struct {
     state: []const u8,
     attenuation: ?f64,
+    spatial_audio: ?wasapi_control.SpatialAudio = null,
 
     fn eql(lhs: WasapiReportKey, rhs: WasapiReportKey) bool {
-        return std.mem.eql(u8, lhs.state, rhs.state) and lhs.attenuation == rhs.attenuation;
+        return std.mem.eql(u8, lhs.state, rhs.state) and lhs.attenuation == rhs.attenuation and std.meta.eql(lhs.spatial_audio, rhs.spatial_audio);
     }
 };
 
@@ -1675,10 +1800,18 @@ test "ReportThrottle reports on first tick, every 1000 ms steady-state, and imme
     wasapi_throttle.record(tick_ms, louder);
     try std.testing.expect(!wasapi_throttle.shouldReport(tick_ms + 100, louder));
 
+    var changed = louder;
+    changed.spatial_audio = .{ .format = .WindowsSonic, .doubleSpatialization = true };
+    try std.testing.expect(wasapi_throttle.shouldReport(tick_ms + 100, changed));
+    wasapi_throttle.record(tick_ms + 100, changed);
+    try std.testing.expect(!wasapi_throttle.shouldReport(tick_ms + 200, changed));
+    try std.testing.expect(wasapi_throttle.shouldReport(tick_ms + 200, louder));
+    wasapi_throttle.record(tick_ms + 200, louder);
+
     // WASAPI state transition flushes immediately.
     const recovering = WasapiReportKey{ .state = "recovering", .attenuation = -3.0 };
-    try std.testing.expect(wasapi_throttle.shouldReport(tick_ms + 100, recovering));
-    wasapi_throttle.record(tick_ms + 100, recovering);
+    try std.testing.expect(wasapi_throttle.shouldReport(tick_ms + 300, recovering));
+    wasapi_throttle.record(tick_ms + 300, recovering);
 
     // Attached PCM source mask change flushes immediately.
     try std.testing.expect(pcm_throttle.shouldReport(tick_ms, 0x07));
@@ -1850,6 +1983,12 @@ test "ASIO missing startup IR joins the empty renderer before draining and destr
 
 test "fixed WASAPI PCM ownership returns from the bridge before finish on normal and early exits" {
     const FakeBridge = struct {
+        tracking: struct {
+            joined: bool = false,
+            fn stop(self: *@This()) void {
+                self.joined = true;
+            }
+        } = .{},
         stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
         borrowed: std.Thread.ResetEvent = .{},
         returned: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -1866,7 +2005,7 @@ test "fixed WASAPI PCM ownership returns from the bridge before finish on normal
         finish_calls: usize = 0,
 
         fn stopAndFinish(self: *@This()) void {
-            self.safe = self.borrower.returned.load(.acquire);
+            self.safe = self.borrower.tracking.joined and self.borrower.returned.load(.acquire);
             self.finish_calls += 1;
         }
     };
@@ -1952,6 +2091,119 @@ test "headphone reload failure reports the last applied revision without changin
     try std.testing.expectEqualStrings("a" ** 64, bridge.appliedConfigRevision().?);
 }
 
+test "profile preparation through the live DLL keeps the audible room after a rejected replacement" {
+    const dll = std.process.getEnvVarOwned(a, "NSP_RENDER_BRIDGE_TEST_DLL") catch |err| switch (err) {
+        error.EnvironmentVariableNotFound => return error.SkipZigTest,
+        else => return err,
+    };
+    defer a.free(dll);
+    const Sink = struct {
+        ready: std.Thread.ResetEvent = .{},
+        frame: [2]f32 = undefined,
+
+        fn publish(context: ?*anyopaque, _: u64, pcm: [*]const f32, frames: u32, channels: u32, tail: u32, token: ?*anyopaque, release: output_stream.Stream.Release) callconv(.C) c_int {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            if (tail == 0 and frames == 480 and channels == 2) {
+                self.frame = pcm[96..98].*;
+                self.ready.set();
+            }
+            release(token);
+            return 0;
+        }
+
+        fn impulse(self: *@This(), pipeline: *n.Pipeline, sequence: u64) !void {
+            var packet = [_]u32{0} ** (8 + 480);
+            packet[0..4].* = .{ 1, 480, 2, 4 }; // One FrontLeft bed.
+            packet[7] = @bitCast(@as(f32, 1));
+            packet[8] = @bitCast(@as(f32, 0.25));
+            self.ready.reset();
+            const bytes = std.mem.asBytes(&packet);
+            try std.testing.expect(pipeline.submit(pipeline.handle, sequence, 1, bytes, bytes.len) == 0);
+            try self.ready.timedWait(5 * std.time.ns_per_s);
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const out = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(out);
+    // One 48 kHz float matrix sample, LL=0.5 and LR=0.25.
+    const wave = "RIFF\x34\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x03\x00\x04\x00" ++
+        "\x80\xbb\x00\x00\x00\xb8\x0b\x00\x10\x00\x20\x00data\x10\x00\x00\x00" ++
+        "\x00\x00\x00\x3f\x00\x00\x80\x3e" ++ "\x00" ** 8;
+    try tmp.dir.writeFile(.{ .sub_path = "room.wav", .data = wave });
+    const room = try u.join(&.{ out, "room.wav" });
+    defer a.free(room);
+    const missing = try u.join(&.{ out, "missing.wav" });
+    defer a.free(missing);
+    var sink = Sink{};
+    var pipe = try n.Pipeline.initBinaural(dll, "", 8, .{ .renderer = "binaural", .binaural = .{} }, false);
+    defer pipe.close();
+    const Bind = *const fn (?*anyopaque, *const output_processing.NativeConfig, *const @TypeOf(Sink.publish), ?*anyopaque) callconv(.C) c_int;
+    const bind = try u.symbol(Bind, &pipe.lib, "nsp_pipeline_set_native_pool_output");
+    const config = output_processing.NativeConfig.from(.{ .channels = 2, .limiter = false, .lookahead_frames = 0 });
+    try std.testing.expect(bind(pipe.handle, &config, Sink.publish, &sink) == 0);
+    const bridge = try a.create(Bridge);
+    defer a.destroy(bridge);
+    bridge.* = .{
+        .pipelines = &.{},
+        .receiver = undefined,
+        .telemetry = undefined,
+        .out = out,
+        .renderer_layout = "7.1.4",
+        .device_layout = "2.0",
+        .lsac_enabled = false,
+        .startup_binaural = .{},
+        .dspPipelineCount = 1,
+        .dspChannels = 2,
+        .dspConvolutionSupported = true,
+    };
+    bridge.dspLabels[0..2].* = .{ "L", "R" };
+    bridge.dspPipelines[0] = &pipe;
+    var profiles = ProfileQueue{ .allocator = std.testing.allocator };
+    defer profiles.deinit();
+    for ([_][]const u8{ room, missing }, 1..) |path, revision| {
+        const bytes = try u.json(.{
+            .configRevision = if (revision == 1) "a" ** 64 else "b" ** 64,
+            .binaural = .{ .mode = "brir", .brirFile = path, .equalLoudnessMatch = false },
+            .processing = .{
+                .channels = 2,
+                .sampleRate = 48000,
+                .master = @as(f64, if (revision == 1) 1 else 0.25),
+                .limiter = false,
+                .ceiling = 0.89,
+                .releaseMs = 50,
+                .lookaheadFrames = 0,
+                .trim = .{ 1, 1 },
+                .delayFrames = .{ 0, 0 },
+            },
+        });
+        defer a.free(bytes);
+        profiles.offer(.{ .revision = revision, .parsed = try u.parse(bytes) });
+        try std.testing.expect(!bridge.pollDspReload(&profiles, tickMs()));
+        try std.testing.expect(!bridge.dspStatusPending and bridge.dspRevision < revision);
+        const deadline = tickMs() + 15000;
+        while (!bridge.pollDspReload(&profiles, tickMs())) {
+            if (tickMs() >= deadline) return error.Timeout;
+            sleepMs(1);
+        }
+        try std.testing.expect(bridge.dspStatusPending and bridge.dspRevision == revision);
+        if (revision == 1) {
+            try std.testing.expect(bridge.dspError == null);
+            try tmp.dir.deleteFile("room.wav");
+        } else {
+            try std.testing.expectEqualStrings("InvalidBinauralConfig", bridge.dspError.?);
+        }
+        try bridge.writeDspStatus();
+        try std.testing.expectEqualStrings(room, bridge.currentBinauralConfig().?.brirFile.?);
+        try std.testing.expectEqualStrings("a" ** 64, bridge.appliedConfigRevision().?);
+        for (0..4) |i| try sink.impulse(&pipe, (revision - 1) * 4 + i);
+        try std.testing.expectEqualSlices(f32, &.{ 0.125, 0.0625 }, &sink.frame);
+    }
+    var result = try pipe.finish();
+    defer result.deinit();
+    try std.testing.expect(u.yes(u.field(result.value, "passed")));
+}
+
 test "routing exposes only committed DVF and the profile identifier" {
     const bridge = try a.create(Bridge);
     defer a.destroy(bridge);
@@ -1989,6 +2241,39 @@ test "routing exposes only committed DVF and the profile identifier" {
     defer defaults.deinit();
     bridge.recordBinauralCommit(defaults.value);
     try std.testing.expect(bridge.currentBinauralSettings().?.nearFieldDvf);
+    {
+        const replacement = try u.parse(
+            \\{"binaural":{"sofaFile":"D:/second.sofa","brirFile":"D:/hall.sofa","decayTrimS":0.25}}
+        );
+        defer replacement.deinit();
+        bridge.recordBinauralCommit(replacement.value);
+    }
+    // A successful request must own both path strings after the JSON is freed.
+    bridge.recordBinauralCommit(dsp_only.value);
+    try std.testing.expectEqualStrings("D:/second.sofa", bridge.currentBinauralConfig().?.sofaFile.?);
+    try std.testing.expectEqualStrings("D:/hall.sofa", bridge.currentBinauralConfig().?.brirFile.?);
+    try std.testing.expect(bridge.currentBinauralConfig().?.decayTrimS == 0.25);
+    const restore = try u.parse(
+        \\{"binaural":{"decayTrimS":null}}
+    );
+    defer restore.deinit();
+    bridge.recordBinauralCommit(restore.value);
+    try std.testing.expect(bridge.currentBinauralConfig().?.decayTrimS == null);
+    const shortest = try u.parse(
+        \\{"binaural":{"decayTrimS":0}}
+    );
+    defer shortest.deinit();
+    bridge.recordBinauralCommit(shortest.value);
+    bridge.recordBinauralCommit(edit.value);
+    try std.testing.expect(bridge.currentBinauralConfig().?.decayTrimS == 0);
+    const clear = try u.parse(
+        \\{"binaural":{"sofaFile":null,"brirFile":null}}
+    );
+    defer clear.deinit();
+    bridge.recordBinauralCommit(clear.value);
+    const cleared = bridge.currentBinauralConfig().?;
+    try std.testing.expect(cleared.sofaFile == null and cleared.brirFile == null and cleared.decayTrimS == null);
+    try std.testing.expectEqualStrings("sadie-h7", bridge.currentBinauralSettings().?.profile);
 }
 
 test "ASIO live and final reports distinguish source duration, driver writes and missing observations" {

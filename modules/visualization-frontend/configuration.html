@@ -135,6 +135,15 @@
         <button type="button" id="faultOpenLogBtn" class="btn-fault-log" data-i18n="config.fault.openLog">打开日志</button>
       </div>
     </section>
+    <section id="spatialWarning" class="fault-recovery-banner" role="alert" aria-labelledby="spatialWarningTitle" hidden>
+      <div class="fault-recovery-body">
+        <div class="fault-recovery-copy">
+          <h2 id="spatialWarningTitle" class="fault-recovery-title" data-i18n="config.spatial.warning">空间音效可能被重复应用</h2>
+          <p id="spatialWarningDetail" class="fault-recovery-detail"></p>
+        </div>
+      </div>
+      <button type="button" id="spatialExclusive" class="btn-fault-log" data-i18n="config.spatial.exclusive">选择 WASAPI 独占</button>
+    </section>
     <p id="inputHealthHint" class="inline-feedback" data-tone="warn" role="status" aria-live="polite" aria-atomic="true"></p>
     <form id="configForm" novalidate>
       <div id="reconnectBanner" class="reconnect-banner" role="alert" aria-live="polite" hidden>

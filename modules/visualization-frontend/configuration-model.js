@@ -18,6 +18,9 @@ export const EQ_BOUNDS=Object.freeze({
 });
 export const DSP_SAMPLE_RATE=48000;
 export const BINAURAL_DEVICE_RATES=Object.freeze([44100,48000,96000]);
+export const HEAD_TRACKING_DEFAULTS=Object.freeze({
+ enabled:false,source:'none',port:4242,invertAxes:0,serialPort:null,midiDevice:null,oscPath:'/SceneRotator/quaternions',
+});
 const HEADPHONE_CEILING=10**(-1/20);
 export function parseEqFieldPath(path){
  if(typeof path!=='string'||!path.startsWith('outputProcessing.eq.'))return null;
@@ -303,6 +306,45 @@ export function isSafeBinauralProfilePath(path,extension){
  const device=/^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³])$/i;
  return parts.every(part=>!/[. ]$|[<>:"|?*]/.test(part)&&![...part].some(ch=>ch.charCodeAt(0)<0x20)&&!device.test(part.split('.')[0].trimEnd()));
 }
+function checkHeadTracking(value,problem){
+ const invalid=key=>problem('binaural.headTracking'+(key?'.'+key:''),'InvalidBinauralConfig');
+ if(!value||typeof value!=='object'||Array.isArray(value))return invalid();
+ if(Object.keys(value).some(key=>!Object.hasOwn(HEAD_TRACKING_DEFAULTS,key)))return problem('binaural.headTracking','UnknownField');
+ const {enabled,source,port,invertAxes,serialPort,midiDevice,oscPath}={...HEAD_TRACKING_DEFAULTS,...value};
+ if(typeof enabled!=='boolean')invalid('enabled');
+ if(!['none','osc','opentrack','usb-imu','midi'].includes(source))invalid('source');
+ else if(enabled&&source==='none')problem('binaural.headTracking.enabled','ExternalTrackerUnavailable');
+ if(!Number.isInteger(port)||port<1||port>65535||enabled&&source==='opentrack'&&port!==4242)invalid('port');
+ if(!Number.isInteger(invertAxes)||invertAxes<0||invertAxes>7||enabled&&source!=='opentrack'&&invertAxes!==0)invalid('invertAxes');
+ if(serialPort===null?enabled&&source==='usb-imu':!Number.isInteger(serialPort)||serialPort<1||serialPort>4096)invalid('serialPort');
+ if(midiDevice===null?enabled&&source==='midi':typeof midiDevice!=='string'||midiDevice.length<=4||!midiDevice.startsWith('\\\\?\\')||
+  new TextEncoder().encode(midiDevice).length>1024||[...midiDevice].some(ch=>{
+   const n=ch.codePointAt(0);
+   return n<32||n>=127&&n<=159||n>=0xd800&&n<=0xdfff;
+  }))invalid('midiDevice');
+ if(typeof oscPath!=='string'||oscPath.length<2||oscPath.length>128||!oscPath.startsWith('/')||oscPath.includes('//')||oscPath.endsWith('/')||
+  /[^!-~]|[*?[\]{}#,]/.test(oscPath))invalid('oscPath');
+}
+// A source change hides the previous transport's controls. Keep its valid
+// drafts, but do not persist a malformed hidden value that the host rejects.
+export function switchTrackerSource(tracker,previous){
+ if(tracker.source==='opentrack')tracker.port=4242;
+ else if(tracker.invertAxes!==undefined)tracker.invertAxes=0;
+ if(tracker.source==='none')tracker.enabled=false;
+ for(const [key,source] of [['port','osc'],['oscPath','osc'],['serialPort','usb-imu'],['midiDevice','midi']]){
+  if(tracker.source===source||!Object.hasOwn(tracker,key))continue;
+  // Validate the field independently, as a disabled draft. The current
+  // source's required fields are still checked on save.
+  const valid=value=>{
+   let ok=true;
+   checkHeadTracking({[key]:value},()=>{ok=false;});
+   return ok;
+  };
+  if(valid(tracker[key]))continue;
+  if(previous&&Object.hasOwn(previous,key)&&valid(previous[key]))tracker[key]=previous[key];
+  else delete tracker[key];
+ }
+}
 export function binauralErrors(value){
  if(value.renderer!=='binaural')return [];
  const errors=[];
@@ -330,13 +372,17 @@ export function binauralErrors(value){
   if(!Number.isFinite(settings.headRadiusMm)||settings.headRadiusMm<70||settings.headRadiusMm>110)problem('binaural.headRadiusMm','InvalidBinauralConfig','70–110 mm');
   if(!Number.isInteger(settings.maxDirectObjects)||settings.maxDirectObjects<0||settings.maxDirectObjects>64)problem('binaural.maxDirectObjects','InvalidBinauralConfig','0–64');
   if(![3,4].includes(settings.hoaOrder))problem('binaural.hoaOrder','InvalidBinauralConfig','3 | 4');
+  const trim=settings.decayTrimS;
+  if(trim!=null&&(!Number.isFinite(trim)||trim<0||trim>3.4028234663852886e38||!settings.brirFile)){
+   problem('binaural.decayTrimS','InvalidBinauralConfig',t('config.err.binauralDecayTrim'));
+  }
  }
- if(settings?.headTracking?.enabled)problem('binaural.headTracking.enabled','ExternalTrackerUnavailable');
- for(const [key,suffix] of [['sofaFile','.sofa'],['brirFile','.wav']]){
+ if(settings?.headTracking!==undefined)checkHeadTracking(settings.headTracking,problem);
+ for(const [key,suffix] of [['sofaFile',['.sofa']],['brirFile',['.wav','.sofa']]]){
   const path=settings?.[key];
   if(path==null||path===''){
    if(key==='brirFile'&&settings?.mode==='brir')problem('binaural.brirFile','BinauralBrirRequired');
-  }else if(!isSafeBinauralProfilePath(path,suffix))problem('binaural.'+key,'InvalidDesktopPlaybackPath');
+  }else if(!suffix.some(ext=>isSafeBinauralProfilePath(path,ext)))problem('binaural.'+key,'InvalidDesktopPlaybackPath');
  }
  return errors;
 }
@@ -581,7 +627,7 @@ function headphoneSettings(settings={}){
  return {enabled:true,mode:'hybrid',equalLoudnessMatch:true,headRadiusMm:87.5,maxDirectObjects:16,hoaOrder:3,
   decoder:'bimagls',nearFieldDvf:true,
   externalization:0.65,rt60MidS:0.28,roomDimsM:[4.2,5,2.8],drrFrontProtectDb:3,lfeGainDb:0,
-  sofaFile:null,brirFile:null,...settings,
+  sofaFile:null,brirFile:null,decayTrimS:null,...settings,
   crossfeed:{angleDeg:30,feedDb:-4.5,lowpassHz:700,itdUs:220,...settings?.crossfeed}};
 }
 
@@ -932,8 +978,10 @@ function stripLiveDspFields(config){
   if(Object.keys(copy.outputProcessing).length===0)delete copy.outputProcessing;
  }
  if(copy.binaural){
-  const {sofaFile,brirFile,headTracking,enabled,decoder}=copy.binaural;
-  copy.binaural={sofaFile,brirFile,headTracking,enabled,decoder};
+  // Files are staged together by the native renderer. Only changing the
+  // tracker transport or decoder needs a new headphone session.
+  const {headTracking,enabled,decoder}=copy.binaural;
+  copy.binaural={headTracking:{...HEAD_TRACKING_DEFAULTS,...headTracking},enabled,decoder};
  }
  if(copy.lsac){
   delete copy.lsac.gain;

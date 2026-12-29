@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "sinc_resampler.h"
+#include "spatial_endpoint_windows.h"
 #include "tpdf_dither.h"
 #include "wasapi_mock_platform.h"
 
@@ -42,6 +43,7 @@ int nsp_wasapi_drain(void* context, UINT32 timeout);
 void nsp_wasapi_stats(void* context, char* out, UINT32 capacity);
 HRESULT nsp_wasapi_error(void* context);
 UINT32 nsp_wasapi_state(void* context);
+int nsp_wasapi_spatial_status(void* context, NspWasapiSpatialStatus* out);
 void nsp_wasapi_close(void* context);
 UINT32 nsp_wasapi_abi_version();
 HRESULT nsp_wasapi_last_open_error();
@@ -668,6 +670,26 @@ void testV3FormatsAndAlignment() {
     cfg.mix = Mix::Extensible;
     void* ctx = nsp_wasapi_open_v3(L"mock", 0, 480, 0);
     expect(ctx && nsp_wasapi_last_open_error() == S_OK, "Could not follow valid shared mix");
+    NspWasapiSpatialStatus spatial;
+    spatial.format = 4;
+    spatial.countValid = spatial.doubleSpatialization = 1;
+    expect(nsp_wasapi_spatial_status(nullptr, &spatial) == -1 &&
+               nsp_wasapi_spatial_status(ctx, nullptr) == -1, "Null spatial arguments accepted");
+    alignas(NspWasapiSpatialStatus) BYTE unaligned[sizeof(NspWasapiSpatialStatus) + 1]{};
+    expect(nsp_wasapi_spatial_status(ctx, reinterpret_cast<NspWasapiSpatialStatus*>(unaligned + 1)) == -1,
+           "Unaligned spatial status accepted");
+    spatial.version = 2;
+    expect(nsp_wasapi_spatial_status(ctx, &spatial) == -1 && spatial.format == 4,
+           "Unsupported spatial status version overwritten");
+    spatial.version = 1;
+    spatial.size = 28;
+    expect(nsp_wasapi_spatial_status(ctx, &spatial) == -1 && spatial.format == 4,
+           "Short spatial status overwritten");
+    spatial.size = sizeof(spatial);
+    expect(nsp_wasapi_spatial_status(ctx, &spatial) == 0 && spatial.format == 5 &&
+               !spatial.countValid && !spatial.maxDynamicObjects && !spatial.countMismatch &&
+               !spatial.doubleSpatialization && !spatial.exclusive,
+           "Mock shared output retained stale spatial data or reported an unobserved Off");
     const auto stats = getStatsJson(ctx);
     expect(parseJsonUint64(stats, "requestedDeviceSampleRate") == 0 &&
                parseJsonUint64(stats, "endpointSampleRate") == rate, "Follow-mix stats lost the actual rate");
@@ -684,6 +706,9 @@ void testV3FormatsAndAlignment() {
       cfg.exclusiveFloat = false;
       ctx = nsp_wasapi_open_v3(L"mock", 1, 128, rate);
       expect(ctx && cfg.initCount == 2 && cfg.openCount == 2, "Exclusive alignment retry missing");
+      expect(nsp_wasapi_spatial_status(ctx, &spatial) == 0 && spatial.format == 5 &&
+                 spatial.exclusive == 1 && !spatial.doubleSpatialization,
+             "Mock exclusive output reported a spatial conflict");
       expect(cfg.initRate == rate && cfg.firstDuration == std::llround(144e7 / rate) &&
                  cfg.lastDuration == std::llround(512e7 / rate) && cfg.lastPeriodicity == cfg.lastDuration,
              "Exclusive minimum or aligned period used the wrong timebase");

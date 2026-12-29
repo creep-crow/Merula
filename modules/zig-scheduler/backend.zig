@@ -10,6 +10,8 @@ const module_guard = @import("module_guard.zig");
 const n = @import("native.zig");
 const fault_mod = @import("fault.zig");
 const output_stream = @import("output_stream.zig");
+const SpatialAudio = @import("wasapi_control.zig").SpatialAudio;
+const tracker = @import("tracker.zig");
 const a = u.a;
 const c = u.c;
 pub const Config = struct { version: u32 = 1, spatialFormat: []const u8 = "WindowsSonic", fullTiming: bool = false };
@@ -567,9 +569,18 @@ test "reload-dsp retains the actual binaural commit across an overlapping failur
     first.binaural.?.nearFieldDvf = false;
     first.binaural.?.headRadiusMm = 96;
     first.binaural.?.hoaOrder = 4;
+    first.binaural.?.sofaFile = "D:/head.sofa";
+    first.binaural.?.brirFile = "D:/room.sofa";
+    first.binaural.?.decayTrimS = 0.25;
+    var untrimmed = first;
+    untrimmed.binaural.?.decayTrimS = null;
+    try std.testing.expect(binauralFilesChanged(first, untrimmed));
     const rev1 = "a" ** 64;
     var structural = first;
     structural.binaural.?.decoder = .@"magls-pc";
+    try std.testing.expectError(error.RestartRequiredForStructuralChange, submit(&controller, structural, rev1));
+    structural = first;
+    structural.binaural.?.headTracking = .{ .enabled = true, .source = .opentrack };
     try std.testing.expectError(error.RestartRequiredForStructuralChange, submit(&controller, structural, rev1));
     structural = first;
     structural.sampleRate = 44100;
@@ -577,11 +588,20 @@ test "reload-dsp retains the actual binaural commit across an overlapping failur
     try std.testing.expect(!u.exists(req_path));
     const req1 = try submit(&controller, first, rev1);
     {
+        const transient = try u.json(.{ .playback = initial, .revision = rev1, .preserveConvolution = true });
+        defer a.free(transient);
+        var payload = try u.parse(transient);
+        defer payload.deinit();
+        try std.testing.expectError(error.DspReloadBusy, controller.command("reload-dsp", payload.value));
+        try std.testing.expectEqual(req1, controller.session.?.pendingDspRequestRevision.?);
+    }
+    {
         var published_request = try u.load(req_path);
         defer published_request.deinit();
         const hp = u.field(published_request.value, "binaural");
         try std.testing.expectEqualStrings("bimagls", try u.string(u.field(hp, "decoder")));
         try std.testing.expectEqual(false, u.field(hp, "nearFieldDvf").bool);
+        try std.testing.expectEqual(@as(f64, 0.25), u.field(hp, "decayTrimS").float);
         try std.testing.expectEqual(@as(u64, 4), try u.number(u.field(hp, "hoaOrder")));
         try std.testing.expectEqual(@as(u64, 48000), try u.number(u.field(u.field(published_request.value, "processing"), "sampleRate")));
     }
@@ -622,6 +642,9 @@ test "reload-dsp retains the actual binaural commit across an overlapping failur
     try std.testing.expectEqual(first.master, controller.session.?.playback.?.master);
     try std.testing.expectEqual(first.binaural.?.mode, controller.session.?.playback.?.binaural.?.mode);
     try std.testing.expect(!controller.session.?.playback.?.binaural.?.nearFieldDvf);
+    try std.testing.expectEqualStrings("D:/head.sofa", controller.session.?.playback.?.binaural.?.sofaFile.?);
+    try std.testing.expectEqualStrings("D:/room.sofa", controller.session.?.playback.?.binaural.?.brirFile.?);
+    try std.testing.expect(controller.session.?.playback.?.binaural.?.decayTrimS == 0.25);
     try std.testing.expectEqual(@as(f64, 96000), controller.session.?.playback.?.sampleRate);
     try std.testing.expectEqualStrings("OutputConvolutionFileIO", controller.session.?.dspReloadError.?);
     try std.testing.expect(controller.session.?.pendingDspRequestRevision == null);
@@ -857,6 +880,71 @@ test "reload-dsp propagates preserveConvolution for transient mask-only reloads 
     }
 }
 
+test "head-recenter belongs to a live tracked headphone session and requires a matching fresh source" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.makePath("observed");
+    const home = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    const report = try u.join(&.{ home, "observed", "telemetry-routing.json" });
+    defer a.free(report);
+    const target = try u.join(&.{ home, "observed", "head-recenter-request.json" });
+    defer a.free(target);
+    var controller = Controller{
+        .root = home,
+        .home = home,
+        .python = "unused",
+        .port = 0,
+        .telemetryPort = 0,
+        .state = "running",
+        .session = .{
+            .id = "head-fixture",
+            .ownerPid = 99,
+            .outputDirectory = home,
+            .config = .{},
+            .endpoint = "fixture",
+            .playback = .{ .renderer = "binaural", .binaural = .{ .headTracking = .{ .enabled = true, .source = .opentrack } } },
+        },
+    };
+    var recenter_request = try u.parse("{\"sessionId\":\"head-fixture\"}");
+    defer recenter_request.deinit();
+    var wrong = try u.parse("{\"sessionId\":\"old-session\"}");
+    defer wrong.deinit();
+    try std.testing.expect(isWebAllowedAction("head-recenter"));
+    try std.testing.expectError(error.OwnerConflict, controller.command("head-recenter", wrong.value));
+    try std.testing.expectError(error.TrackerUnavailable, controller.command("head-recenter", recenter_request.value));
+    const sample = .{ .source = "opentrack", .fresh = true, .fault = null, .ageUs = 3800 };
+    try u.writeJson(report, .{ .headTracking = .{ .source = "opentrack", .fresh = false, .fault = "stale", .ageUs = 200_000 } });
+    try std.testing.expectError(error.TrackerUnavailable, controller.command("head-recenter", recenter_request.value));
+    try u.writeJson(report, .{ .headTracking = sample });
+    const playback = &controller.session.?.playback.?;
+    playback.renderer = "roar";
+    try std.testing.expectError(error.TrackerUnavailable, controller.command("head-recenter", recenter_request.value));
+    playback.renderer = "binaural";
+    playback.binaural.?.headTracking.enabled = false;
+    try std.testing.expectError(error.TrackerUnavailable, controller.command("head-recenter", recenter_request.value));
+    playback.binaural.?.headTracking.enabled = true;
+    playback.binaural.?.headTracking.source = .osc;
+    try std.testing.expectError(error.TrackerUnavailable, controller.command("head-recenter", recenter_request.value));
+    playback.binaural.?.headTracking.source = .opentrack;
+    try std.testing.expect(!u.exists(target));
+    const result = try controller.command("head-recenter", recenter_request.value);
+    defer a.free(result);
+    var queued = try u.parse(result);
+    defer queued.deinit();
+    try std.testing.expect(u.yes(u.field(queued.value, "queued")));
+    const revision = try u.number(u.field(queued.value, "revisionUs"));
+    var intent = try u.load(target);
+    defer intent.deinit();
+    try std.testing.expectEqual(revision, try u.number(u.field(intent.value, "revisionUs")));
+    try std.testing.expect(controller.session.?.withOutputStatus(true).headTrackingStatus.?.recenteredUs == null);
+    try u.writeJson(report, .{ .headTracking = sample, .recenteredUs = revision });
+    try std.testing.expectEqual(revision, controller.session.?.withOutputStatus(true).headTrackingStatus.?.recenteredUs.?);
+    try std.testing.expect(controller.session.?.withOutputStatus(false).headTrackingStatus == null);
+    controller.state = "idle";
+    try std.testing.expectError(error.SessionNotRunning, controller.command("head-recenter", recenter_request.value));
+}
+
 test "test-signal-stop awaits matching host revision across delayed ack, host apply failure, retry, and session absence" {
     var temp = std.testing.tmpDir(.{});
     defer temp.cleanup();
@@ -1055,7 +1143,10 @@ fn stripLiveDsp(cfg: Playback) Playback {
     }
     if (copy.binauralEnabled()) {
         const settings = copy.binaural orelse @import("binaural.zig").Settings{};
-        copy.binaural = .{ .sofaFile = settings.sofaFile, .brirFile = settings.brirFile, .headTracking = settings.headTracking, .decoder = settings.decoder };
+        // SOFA and BRIR assets are prepared and swapped by the renderer on a
+        // live reload. Exclude their paths from the structural comparison.
+        // Decoder and tracker changes still require a new session.
+        copy.binaural = .{ .headTracking = settings.headTracking, .decoder = settings.decoder };
     }
     if (copy.outputProcessing) |op| {
         copy.outputProcessing = if (op.loudness != null) .{ .loudness = op.loudness } else null;
@@ -1079,6 +1170,12 @@ pub fn onlyLiveDspChanged(a_cfg: Playback, b_cfg: Playback) !bool {
     return std.mem.eql(u8, norm_a, norm_b);
 }
 
+pub fn binauralFilesChanged(active: Playback, next: Playback) bool {
+    if (!active.binauralEnabled() or !next.binauralEnabled()) return false;
+    const Binaural = @import("binaural.zig").Settings;
+    return !@import("desktop_playback.zig").sameBinauralFiles(active.binaural orelse Binaural{}, next.binaural orelse Binaural{});
+}
+
 fn unchangedExceptPcmGain(active: Playback, next: Playback) !bool {
     var copy = next;
     if (copy.pcmCapture) |*capture| capture.stereoGainDb = active.pcmStereoGainDb() orelse 0;
@@ -1088,6 +1185,12 @@ fn unchangedExceptPcmGain(active: Playback, next: Playback) !bool {
     defer a.free(second);
     return std.mem.eql(u8, first, second);
 }
+
+const TrackingStatus = struct {
+    fresh: bool,
+    fault: ?enum { noData, socket, device, publish, stale },
+    recenteredUs: ?u64,
+};
 
 const Session = struct {
     playback: ?Playback = null,
@@ -1112,6 +1215,8 @@ const Session = struct {
     deviceBufferFrames: ?u32 = null,
     deviceBufferMs: ?f64 = null,
     deviceRateMismatch: ?bool = null,
+    spatialAudio: ?SpatialAudio = null,
+    headTrackingStatus: ?TrackingStatus = null,
     rendererDelayFrames: ?u32 = null,
     rendererDelayMs: ?f64 = null,
     resamplerLookaheadSourceFrames: ?u32 = null,
@@ -1140,6 +1245,33 @@ const Session = struct {
         return u.parse(bytes) catch null;
     }
 
+    fn trackingStatus(self: Session) ?TrackingStatus {
+        const profile = self.playback orelse return null;
+        const hp = profile.binaural orelse return null;
+        if (!profile.binauralEnabled() or !hp.enabled or !hp.headTracking.enabled or hp.headTracking.source == .none) return null;
+        var report = self.observation("telemetry-routing.json", 1500) orelse return null;
+        defer report.deinit();
+        const tracking = u.field(report.value, "headTracking");
+        const source = u.string(u.field(tracking, "source")) catch return null;
+        if (!std.mem.eql(u8, source, @tagName(hp.headTracking.source))) return null;
+        const fresh = u.field(tracking, "fresh");
+        if (fresh != .bool) return null;
+        var result = TrackingStatus{
+            .fresh = fresh.bool,
+            .fault = null,
+            .recenteredUs = u.number(u.field(report.value, "recenteredUs")) catch null,
+        };
+        if (result.recenteredUs) |revision| if (revision > tracker.requestTimeUs()) return null;
+        const fault = u.field(tracking, "fault");
+        if (fresh.bool) {
+            if (fault != .null or (u.number(u.field(tracking, "ageUs")) catch return null) > 100_000) return null;
+        } else {
+            const name = u.string(fault) catch return null;
+            result.fault = std.meta.stringToEnum(@TypeOf(result.fault.?), name) orelse return null;
+        }
+        return result;
+    }
+
     fn rate(value: u.Value) ?f64 {
         const hz: f64 = switch (value) {
             .integer => @floatFromInt(value.integer),
@@ -1156,8 +1288,10 @@ const Session = struct {
     // Only the host opens devices. Overlay its latest observation on a copy
     // for each status response so neither stale nor guessed rates are cached.
     fn withOutputStatus(self: Session, running: bool) Session {
-        const profile = self.playback orelse return self;
         var result = self;
+        result.spatialAudio = null;
+        result.headTrackingStatus = if (running) self.trackingStatus() else null;
+        const profile = self.playback orelse return result;
         result.configuredDeviceSampleRate = profile.sampleRate;
         result.requestedDeviceSampleRate = profile.requestedDeviceSampleRate();
         result.deviceRatePolicy = profile.deviceRatePolicy();
@@ -1176,6 +1310,7 @@ const Session = struct {
             u.field(v, "failure") != .null) return result;
         if (wasapi) {
             if (!std.mem.eql(u8, state, "running")) return result;
+            result.spatialAudio = SpatialAudio.fromReport(v, &profile);
         } else if (!std.mem.eql(u8, state, "waiting") and !std.mem.eql(u8, state, "playing") and
             !std.mem.eql(u8, state, "rebuffering") and !std.mem.eql(u8, state, "draining")) return result;
         // Both delays use the source clock. A driver reset invalidates the
@@ -1679,6 +1814,9 @@ test "binaural status separates negotiated rates from configuration and expires 
     const Report = struct {
         outputBackend: []const u8 = "wasapi",
         state: []const u8 = "running",
+        endpointId: []const u8 = "fixture",
+        mode: []const u8 = "shared",
+        spatialAudio: ?SpatialAudio = .{ .format = .DolbyAtmosForHeadphones, .doubleSpatialization = true, .maxDynamicObjects = 30 },
         configuredDeviceSampleRate: u32 = 48000,
         failure: ?[]const u8 = null,
         sourceSampleRate: u32 = 48000,
@@ -1690,8 +1828,18 @@ test "binaural status separates negotiated rates from configuration and expires 
     for ([_]Report{ .{ .state = "recovering" }, .{ .state = "faulted" }, .{ .outputBackend = "asio" }, .{ .configuredDeviceSampleRate = 44100 }, .{ .sourceSampleRate = 96000 }, .{ .failure = "WasapiUnsupportedFormat" } }) |bad| {
         try u.writeJson(wasapi, bad);
         const rejected = session.withOutputStatus(true);
+        try std.testing.expect(rejected.spatialAudio == null);
         try std.testing.expect(rejected.deviceSampleRate == null and rejected.resamplerLookaheadSourceFrames == null);
         try std.testing.expect(rejected.rendererDelayFrames == null);
+    }
+    for ([_]Report{
+        .{ .endpointId = "retired-device" },
+        .{ .mode = "exclusive" },
+        .{ .spatialAudio = null },
+        .{ .spatialAudio = .{ .format = .off, .doubleSpatialization = true } },
+    }) |ignored| {
+        try u.writeJson(wasapi, ignored);
+        try std.testing.expect(session.withOutputStatus(true).spatialAudio == null);
     }
     for ([_]?u32{ null, 0 }) |missing| {
         try u.writeJson(wasapi, Report{ .deviceSampleRate = missing });
@@ -1701,6 +1849,9 @@ test "binaural status separates negotiated rates from configuration and expires 
     }
     try u.writeJson(wasapi, Report{});
     const shared = session.withOutputStatus(true);
+    try std.testing.expect(shared.spatialAudio.?.format == .DolbyAtmosForHeadphones and shared.spatialAudio.?.doubleSpatialization);
+    try std.testing.expect(shared.spatialAudio.?.maxDynamicObjects.? == 30);
+    try std.testing.expect(shared.withOutputStatus(false).spatialAudio == null);
     try std.testing.expectEqualStrings("system-mix", shared.deviceRatePolicy.?);
     try std.testing.expectEqual(@as(u32, 48000), shared.sourceSampleRate);
     try std.testing.expectEqual(@as(f64, 48000), shared.configuredDeviceSampleRate.?);
@@ -1716,6 +1867,7 @@ test "binaural status separates negotiated rates from configuration and expires 
         try file.updateTimes(old, old);
     }
     const stale = session.withOutputStatus(true);
+    try std.testing.expect(stale.spatialAudio == null);
     try std.testing.expect(stale.deviceSampleRate == null and stale.rendererDelayFrames == null and stale.resamplerLookaheadMs == null);
     const startup = try u.join(&.{ home, "observed", "start-error.json" });
     defer a.free(startup);
@@ -2024,12 +2176,12 @@ pub const Controller = struct {
         defer a.free(path);
         const body = try u.json(session.withOutputStatus(false));
         defer a.free(body);
-        try writeSessionBytes(path, body);
+        try writeControlBytes(path, body);
     }
-    fn writeSessionBytes(path: []const u8, body: []const u8) !void {
-        // An off-lock proof reader may still hold the previous session open
-        // at the instant of a Windows replacement. Retry only this control
-        // file, retaining the normal path checks and durable atomic write.
+    fn writeControlBytes(path: []const u8, body: []const u8) !void {
+        // Readers may briefly hold the previous session or reload request
+        // open during a Windows replacement. Retry the same serialized
+        // revision with the normal path checks and durable atomic write.
         var retry_ms: u64 = 1;
         while (true) {
             u.write(path, body) catch |err| {
@@ -2058,7 +2210,7 @@ pub const Controller = struct {
         try self.persistSession(next);
         const child = u.spawnLogUnderRoot(args, log, self.home) catch |spawn_error| {
             if (prior) |bytes| {
-                writeSessionBytes(path, bytes) catch |err| return .{ .rollback_failed = err };
+                writeControlBytes(path, bytes) catch |err| return .{ .rollback_failed = err };
             } else {
                 std.fs.cwd().deleteFile(path) catch |err| return .{ .rollback_failed = err };
             }
@@ -3194,11 +3346,12 @@ pub const Controller = struct {
             for (self.pending_reloads.items) |item| {
                 gain_pending = gain_pending or item.stereo_gain_db != null;
                 output_pending = output_pending or !item.pcm_gain_only;
+                if (preserve_convolution and binauralFilesChanged(active_playback, item.owner.value)) return error.DspReloadBusy;
             }
             if (preserve_convolution) {
                 // A transient mask must not supersede an unacknowledged
                 // permanent gain or carry a draft target into the session.
-                if (gain_pending) return error.DspReloadBusy;
+                if (gain_pending or binauralFilesChanged(active_playback, next_owner.?.value)) return error.DspReloadBusy;
                 if (next_owner.?.value.pcmCapture) |*capture| capture.stereoGainDb = active_gain orelse 0;
             }
             const next_gain = next_owner.?.value.pcmStereoGainDb();
@@ -3237,39 +3390,42 @@ pub const Controller = struct {
             const gcount = @min(@as(usize, dsp.eq_global_count), @import("output_processing.zig").max_eq_bands);
             // No fallible ownership transfer after publishing to the host.
             try self.pending_reloads.ensureUnusedCapacity(a, 1);
-            if (gain_only) {
-                try u.writeJson(path, .{ .revision = revision, .configRevision = config_revision, .pcmGainOnly = true, .pcmStereoGainDb = gain });
-            } else try u.writeJson(path, .{
-                .revision = revision,
-                .configRevision = config_revision,
-                .pcmStereoGainDb = gain,
-                .binaural = if (next_owner.?.value.binauralEnabled()) next_owner.?.value.binaural orelse @import("binaural.zig").Settings{} else null,
-                .processing = .{
-                    .channels = dsp.channels,
-                    .sampleRate = dsp.sample_rate,
-                    .bypass = dsp.bypass,
-                    .master = dsp.master,
-                    .limiter = dsp.limiter,
-                    .ceiling = dsp.ceiling,
-                    .releaseMs = dsp.release_ms,
-                    .lookaheadFrames = dsp.lookahead_frames,
-                    .trim = dsp.trim[0..dsp.channels],
-                    .delayFrames = dsp.delay_frames[0..dsp.channels],
-                    .mute = dsp.mute[0..dsp.channels],
-                    .invert = dsp.invert[0..dsp.channels],
-                    .eq = .{
-                        .enabled = dsp.eq_enabled,
-                        .preampDb = dsp.eq_preamp_db,
-                        .globalBands = dsp.eq_global_bands[0..gcount],
-                        .channelBands = eq_channel_slices[0..dsp.channels],
+            const request_body = if (gain_only)
+                try u.json(.{ .revision = revision, .configRevision = config_revision, .pcmGainOnly = true, .pcmStereoGainDb = gain })
+            else
+                try u.json(.{
+                    .revision = revision,
+                    .configRevision = config_revision,
+                    .pcmStereoGainDb = gain,
+                    .binaural = if (next_owner.?.value.binauralEnabled()) next_owner.?.value.binaural orelse @import("binaural.zig").Settings{} else null,
+                    .processing = .{
+                        .channels = dsp.channels,
+                        .sampleRate = dsp.sample_rate,
+                        .bypass = dsp.bypass,
+                        .master = dsp.master,
+                        .limiter = dsp.limiter,
+                        .ceiling = dsp.ceiling,
+                        .releaseMs = dsp.release_ms,
+                        .lookaheadFrames = dsp.lookahead_frames,
+                        .trim = dsp.trim[0..dsp.channels],
+                        .delayFrames = dsp.delay_frames[0..dsp.channels],
+                        .mute = dsp.mute[0..dsp.channels],
+                        .invert = dsp.invert[0..dsp.channels],
+                        .eq = .{
+                            .enabled = dsp.eq_enabled,
+                            .preampDb = dsp.eq_preamp_db,
+                            .globalBands = dsp.eq_global_bands[0..gcount],
+                            .channelBands = eq_channel_slices[0..dsp.channels],
+                        },
+                        .preserveConvolution = preserve_convolution,
+                        .convolution = if (!preserve_convolution and !next_owner.?.value.lsacEnabled())
+                            (if (next_owner.?.value.outputProcessing) |op| op.convolution else null)
+                        else
+                            null,
                     },
-                    .preserveConvolution = preserve_convolution,
-                    .convolution = if (!preserve_convolution and !next_owner.?.value.lsacEnabled())
-                        (if (next_owner.?.value.outputProcessing) |op| op.convolution else null)
-                    else
-                        null,
-                },
-            });
+                });
+            defer a.free(request_body);
+            try writeControlBytes(path, request_body);
             self.pending_reloads.appendAssumeCapacity(.{
                 .request = revision,
                 .revision = config_revision,
@@ -3282,6 +3438,20 @@ pub const Controller = struct {
             self.session.?.pendingDspRequestRevision = revision;
             self.session.?.dspReloadError = null;
             self.reload_save_pending = true;
+        } else if (std.mem.eql(u8, action, "head-recenter")) {
+            const session = self.session orelse return error.SessionNotRunning;
+            if (!std.mem.eql(u8, self.state, "running")) return error.SessionNotRunning;
+            if (value.object.count() != 1 or !std.mem.eql(u8, try u.string(u.field(value, "sessionId")), session.id))
+                return error.OwnerConflict;
+            const observed = session.trackingStatus() orelse return error.TrackerUnavailable;
+            if (!observed.fresh) return error.TrackerUnavailable;
+            const path = try u.join(&.{ session.outputDirectory, "observed", "head-recenter-request.json" });
+            defer a.free(path);
+            const revision = tracker.requestTimeUs();
+            try u.writeJsonUnderRoot(session.outputDirectory, path, .{ .revisionUs = revision });
+            // The next live frame establishes the new origin. Successful
+            // publication is acknowledged separately by headTrackingStatus.
+            return .{ .immediate = try u.json(.{ .queued = true, .revisionUs = revision }) };
         } else if (std.mem.eql(u8, action, "test-signal-start")) {
             const op = @import("output_processing.zig");
             const session = self.session orelse return error.SessionNotRunning;
@@ -3640,6 +3810,7 @@ const AuthScope = enum {
 pub fn isWebAllowedAction(action: []const u8) bool {
     return std.mem.eql(u8, action, "status") or
         std.mem.eql(u8, action, "reload-dsp") or
+        std.mem.eql(u8, action, "head-recenter") or
         std.mem.eql(u8, action, "test-signal-start") or
         std.mem.eql(u8, action, "test-signal-stop") or
         std.mem.eql(u8, action, "test-signal-status");

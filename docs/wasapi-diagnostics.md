@@ -22,6 +22,20 @@ Read `receivedFrames` as source frames and `writtenFrames` as submitted device f
 
 The Observatory signal path at `/v1/routes/native-route/signal-path` reports `rendererDelayFrames` and `resamplerLookaheadSourceFrames` in 48 kHz source frames. `rendererDelayMs` and `resamplerLookaheadMs` use the same source clock. `deviceBufferMs` converts `deviceBufferFrames` using the current device rate. Zero is a valid value. A missing measurement is `null`. The renderer reference and the resampler lookahead exclude the output limiter and do not establish end-to-end latency.
 
+## Check for a second spatial processor
+
+On Windows 11 the optional [endpoint check](../tools/endpoint-probe/Read-SpatialEndpoints.ps1) builds a small reader using the production monitor. Run it separately from the offline tests.
+
+```powershell
+./tools/endpoint-probe/Read-SpatialEndpoints.ps1
+```
+
+The reader checks active render endpoints. It leaves audio streams closed, preserves Windows settings and omits device names and persistent identifiers. The index is local to this run. `wouldWarn` describes what a binaural WASAPI **shared** sink would report on that endpoint. It does not imply that a Merula session is running.
+
+The runtime uses the WinRT active format for the selected endpoint, subscribes to configuration changes and compares the dynamic object count with that format. Sonic, Atmos and DTS variants retain separate names. A positive count alone cannot identify a format. A missing API, an unrecognized format and a confirmed disabled effect are separate states. A conflicting reading remains visible through `countMismatch`. Exclusive mode suppresses the shared-mode warning. A device recovery invalidates the previous observation.
+
+The portal and tray display a risk warning for a confirmed second processor. Selecting exclusive mode in the portal edits the matching endpoint's draft. Review and save it, then restart playback. The monitor never changes endpoint settings.
+
 ## Read a trace
 
 While a host is using the diagnostic DLL, pass that process ID to the reader.

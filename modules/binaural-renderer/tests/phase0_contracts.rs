@@ -1286,14 +1286,23 @@ fn t8_room_schroeder_decay_interaural_coherence_and_front_protection() {
         cfg.hybrid.drr_front_protect_db = 9.;
         cfg.hybrid.rt60_mid_s = rt60;
         let side = room_ir(cfg.clone(), 90.);
-        let front = room_ir(cfg, 0.);
+        let front = room_ir(cfg.clone(), 0.);
+        // Directional wall paths make an untreated front and side source
+        // acoustically different. Isolate the protection at each position.
+        cfg.hybrid.drr_front_protect_db = 0.;
+        let unprotected = room_ir(cfg.clone(), 0.);
+        let side_control = room_ir(cfg, 90.);
         let energy = |x: &[[f32; 2]]| {
             x.iter()
                 .flatten()
                 .map(|v| f64::from(*v).powi(2))
                 .sum::<f64>()
         };
-        let attenuation = 10. * (energy(&front[N..]) / energy(&side[N..])).log10();
+        let attenuation = 10. * (energy(&front[N..]) / energy(&unprotected[N..])).log10();
+        assert_eq!(
+            side, side_control,
+            "frontal protection changed the side source"
+        );
         assert!(
             (attenuation + 9.).abs() < 0.1,
             "front protection {attenuation} dB"

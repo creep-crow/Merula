@@ -71,21 +71,48 @@ pub fn integrated_lufs(stereo: &[[f32; 2]]) -> f64 {
     let relative = mean(absolute) / 10.;
     -0.691 + 10. * mean(absolute.max(relative)).log10()
 }
-pub fn correlation(frames: &[[f32; 2]]) -> (f32, f32) {
-    let (mut l, mut r, mut lr) = (0f64, 0f64, 0f64);
-    for &[a, b] in frames {
+
+/// Stereo programme statistics for one transport block, excluding LFE.
+/// Accumulate linear powers and cross-products across all render slices.
+/// Per-slice dB values and normalized correlations cannot be averaged.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Correlation {
+    left: f64,
+    right: f64,
+    cross: f64,
+}
+
+impl Correlation {
+    #[inline]
+    pub fn push(&mut self, [a, b]: [f32; 2]) {
         let (a, b) = (clean(a.into()), clean(b.into()));
-        l += a * a;
-        r += b * b;
-        lr += a * b;
+        self.left += a * a;
+        self.right += b * b;
+        self.cross += a * b;
     }
-    // The floor here is a power. Match the square of the amplitude floor
-    // above so quiet, correlated signals retain their actual ILD and IC.
-    let (l, r) = (l.max(FLOOR * FLOOR), r.max(FLOOR * FLOOR));
-    (
-        (10. * (l / r).log10()) as f32,
-        (lr / (l * r).sqrt()).clamp(-1., 1.) as f32,
-    )
+
+    pub fn extend(&mut self, frames: &[[f32; 2]]) {
+        for &frame in frames {
+            self.push(frame);
+        }
+    }
+
+    /// Return left-minus-right level in dB and signed interaural correlation.
+    pub fn finish(self) -> (f32, f32) {
+        // Apply the squared amplitude floor only after merging all slices.
+        let l = self.left.max(FLOOR * FLOOR);
+        let r = self.right.max(FLOOR * FLOOR);
+        (
+            (10. * (l / r).log10()) as f32,
+            (self.cross / (l * r).sqrt()).clamp(-1., 1.) as f32,
+        )
+    }
+}
+
+pub fn correlation(frames: &[[f32; 2]]) -> (f32, f32) {
+    let mut stats = Correlation::default();
+    stats.extend(frames);
+    stats.finish()
 }
 
 #[cfg(test)]
@@ -99,4 +126,35 @@ fn weighting_reaches_exact_silence_without_a_limit_cycle() {
     for _ in 0..480 {
         assert_eq!(meter.energy([0.; 2]), 0.);
     }
+}
+
+#[test]
+fn segmented_correlation_preserves_the_complete_transport_block() {
+    // The first and last intervals have opposite signs and very different
+    // energy. Looking at the last slice alone would report a reversed image.
+    let mut frames = [[0.; 2]; 480];
+    frames[..120].fill([0.75, 0.25]);
+    frames[120..240].fill([0.125, -0.25]);
+    frames[360..].fill([-0.0625, 0.125]);
+    let whole = correlation(&frames);
+    let power_l = 0.75_f64.powi(2) + 0.125_f64.powi(2) + 0.0625_f64.powi(2);
+    let power_r = 2. * 0.25_f64.powi(2) + 0.125_f64.powi(2);
+    let cross = 0.75 * 0.25 - 0.125 * 0.25 - 0.0625 * 0.125;
+    assert_eq!(whole.0, (10. * (power_l / power_r).log10()) as f32);
+    assert_eq!(whole.1, (cross / (power_l * power_r).sqrt()) as f32);
+    assert_ne!(whole, correlation(&frames[360..]));
+    for size in [1, 120, 127, 480] {
+        let mut stats = Correlation::default();
+        for (i, segment) in frames.chunks(size).enumerate() {
+            if i.is_multiple_of(2) {
+                stats.extend(segment);
+            } else {
+                for &sample in segment {
+                    stats.push(sample);
+                }
+            }
+        }
+        assert_eq!(stats.finish(), whole);
+    }
+    assert_eq!(Correlation::default().finish(), (0., 0.));
 }

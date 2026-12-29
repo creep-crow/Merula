@@ -360,6 +360,42 @@ class SchedulerTests(unittest.TestCase):
                     check({**base, "sampleRate": bad}, "InvalidBinauralSampleRate")
             for base in (asio, wasapi):
                 check({**base, "binaural": {"sofaFile": None, "brirFile": None}})
+                for radius in (69, 70, 110, 111):
+                    check(
+                        {**base, "binaural": {"headRadiusMm": radius}},
+                        None if 70 <= radius <= 110 else "InvalidBinauralConfig",
+                    )
+                room = {"mode": "brir", "brirFile": "D:/听音室/Studio.sOfA"}
+                measured = check({**base, "binaural": room})["playback"]["binaural"]
+                self.assertEqual(measured["brirFile"], room["brirFile"])
+                self.assertIsNone(measured["decayTrimS"])
+                for trim in (None, 0, 0.25):
+                    config = {**base, "binaural": {**room, "decayTrimS": trim}}
+                    effective = check(config)["playback"]["binaural"]
+                    self.assertEqual(effective["decayTrimS"], trim)
+                for trim in (-1, -1e-60, 1e60, "0.25", False):
+                    check(
+                        {**base, "binaural": {**room, "decayTrimS": trim}},
+                        "InvalidBinauralConfig",
+                    )
+                check(
+                    {**base, "binaural": {"decayTrimS": 0.25}},
+                    "InvalidBinauralConfig",
+                )
+                self.assertFalse(measured["headTracking"]["enabled"])
+                self.assertEqual(measured["headTracking"]["source"], "none")
+                for tracking in (
+                    {"enabled": False, "source": "opentrack", "port": 9000},
+                    {"enabled": True, "source": "opentrack", "invertAxes": 7},
+                    {"enabled": True, "source": "osc", "port": 8000, "oscPath": "/q"},
+                    {"enabled": True, "source": "usb-imu", "serialPort": 4096},
+                    {"enabled": True, "source": "midi", "midiDevice": r"\\?\usb#实例"},
+                ):
+                    result = check({**base, "binaural": {"headTracking": tracking}})
+                    effective = result["playback"]["binaural"]["headTracking"]
+                    for key, value in tracking.items():
+                        self.assertEqual(effective[key], value)
+                    self.assertEqual(effective["port"], tracking.get("port", 4242))
                 for dsp in (None, calibration, {"limiter": {"enabled": True}}):
                     result = check({**base, "outputProcessing": dsp})
                     self.assertEqual(
@@ -457,6 +493,44 @@ class SchedulerTests(unittest.TestCase):
                 ):
                     check({**base, **changes}, error)
 
+            for tracking in (
+                {"enabled": "true"},
+                {"source": "1"},
+                {"enabled": True, "source": "opentrack", "port": 9000},
+                {"enabled": True, "source": "osc", "invertAxes": 1},
+                {"enabled": True, "source": "usb-imu"},
+                {"enabled": True, "source": "usb-imu", "serialPort": None},
+                {"enabled": True, "source": "midi"},
+                {"midiDevice": 3},
+                {"midiDevice": "2"},
+                {"midiDevice": "\\\\?\\test\x00"},
+                {"midiDevice": "\\\\?\\test\n"},
+                {"midiDevice": "\\\\?\\test\x85"},
+                {"serialPort": 0},
+                {"serialPort": 4097},
+                {"port": "4242"},
+                {"port": 0},
+                {"port": 65536},
+                {"invertAxes": 8},
+                {"invertAxes": -1},
+                {"invertAxes": 0.1},
+                {"invertAxes": "1"},
+                {"oscPath": "/"},
+                {"oscPath": "/q/"},
+                {"oscPath": "/a//b"},
+                {"oscPath": "/*"},
+                {"oscPath": "/q\n"},
+                {"oscPath": "/中文"},
+                {"oscPath": "/" + "a" * 128},
+            ):
+                check(
+                    {**asio, "binaural": {"headTracking": tracking}},
+                    "InvalidBinauralConfig",
+                )
+            check(
+                {**asio, "binaural": {"headTracking": {"host": "192.0.2.1"}}},
+                "UnknownField",
+            )
             for field, bad in (
                 ("sofaFile", "C:/ears.wav"),
                 ("sofaFile", r"\\server\profiles\one.sofa"),
@@ -469,7 +543,9 @@ class SchedulerTests(unittest.TestCase):
                 ("sofaFile", "C:/..sofa"),
                 ("brirFile", "room.wav"),
                 ("brirFile", "C:/ .wav"),
-                ("brirFile", "C:/room.sofa"),
+                ("brirFile", "C:/.sofa"),
+                ("brirFile", "C:/room.sofa:stream.sofa"),
+                ("brirFile", "C:/room.sofa.backup"),
                 ("brirFile", "C:/room.wav.backup"),
             ):
                 check({**asio, "binaural": {field: bad}}, "InvalidDesktopPlaybackPath")

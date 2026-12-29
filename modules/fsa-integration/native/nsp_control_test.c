@@ -144,6 +144,28 @@ static void test_parse_and_mapping(void) {
     const char *nested="{\"session\":{\"sessionState\":\"running\",\"checkedAt\":1000,\"hookVerified\":true,\"observedCode\":0},\"checkedAt\":1000,\"sessionState\":\"stopped\",\"hookVerified\":true,\"observedCode\":10}";
     assert(nsp_map_status_response(nested,strlen(nested),1000)==NSP_STOPPED);
 
+    /* Only the live session's binaural WASAPI sink can request a warning.
+       The frontend is deliberately active even for the off control. */
+    const char *modes[]={"WindowsSonic","DolbyAtmosForHeadphones","DTSHeadphoneX","DolbyAtmosForSpeakers",
+                         "DolbyAtmosForHomeTheater","DTSXUltra","DTSXForHomeTheater","off","unknown","unavailable"};
+    char endpoint[512];
+    for(size_t i=0;i<sizeof(modes)/sizeof(*modes);i++){
+        for(int shared=0;shared<=1;shared++){
+            const int missing=!strcmp(modes[i],"unknown") || !strcmp(modes[i],"unavailable");
+            const int risk=!missing && strcmp(modes[i],"off") && shared;
+            int n=snprintf(endpoint,sizeof(endpoint),
+                "{\"config\":{\"spatialFormat\":\"WindowsSonic\"},\"session\":{\"playback\":{\"renderer\":\"binaural\","
+                "\"outputBackend\":\"wasapi\",\"wasapi\":{\"mode\":\"%s\"}},"
+                "\"spatialAudio\":{\"format\":\"%s\",\"doubleSpatialization\":%s}}}",
+                shared?"shared":"exclusive",modes[i],risk?"true":"false");
+            assert(n>0 && (size_t)n<sizeof(endpoint));
+            assert(nsp_spatial_observation(endpoint)==(missing?NSP_SPATIAL_MISSING:risk?NSP_SPATIAL_WARNING:NSP_SPATIAL_CLEAR));
+        }
+    }
+    assert(nsp_spatial_observation(run_ok)==NSP_SPATIAL_MISSING);
+    assert(nsp_spatial_observation("{\"session\":{\"playback\":{\"renderer\":\"binaural\",\"outputBackend\":\"wasapi\",\"wasapi\":{\"mode\":\"exclusive\"}},\"spatialAudio\":{\"format\":\"WindowsSonic\",\"doubleSpatialization\":true}}}")==NSP_SPATIAL_MISSING);
+    assert(nsp_spatial_observation("{\"session\":{\"playback\":{\"renderer\":\"roar\",\"outputBackend\":\"wasapi\",\"wasapi\":{\"mode\":\"shared\"}},\"spatialAudio\":{\"format\":\"WindowsSonic\",\"doubleSpatialization\":true}}}")==NSP_SPATIAL_MISSING);
+
     /* Fault category extraction from structured fault payload. */
     char fault_cat[64]={0};
     const char *with_fault="{\"checkedAt\":1000,\"sessionState\":\"faulted\",\"fault\":{\"code\":\"HookActivationFailed\",\"category\":\"hook_activation\"}}";

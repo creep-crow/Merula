@@ -1208,20 +1208,63 @@ fn sameProfile(a: ?[]const u8, b: ?[]const u8) bool {
     return std.mem.eql(u8, a.?, b.?);
 }
 
-fn parseLiveBinaural(request: std.json.Value, startup: ?live_binaural.Settings) !?live_binaural.Native {
+pub fn sameBinauralFiles(a: live_binaural.Settings, b: live_binaural.Settings) bool {
+    return sameProfile(a.sofaFile, b.sofaFile) and sameProfile(a.brirFile, b.brirFile) and a.decayTrimS == b.decayTrimS;
+}
+
+// Fast check for routing a potentially expensive prepare to a worker. Missing
+// keys preserve committed paths. The full parser still validates every edit.
+pub fn liveBinauralNeedsPreparation(request: std.json.Value, current: live_binaural.Settings) bool {
+    const profile = jsonField(request, "binaural");
+    if (profile != .object) return false;
+    inline for (.{ "sofaFile", "brirFile" }) |key| {
+        if (profile.object.get(key)) |next| {
+            const previous = @field(current, key);
+            switch (next) {
+                .null => if (previous != null) return true,
+                .string => |path| if (!sameProfile(previous, path)) return true,
+                else => {},
+            }
+        }
+    }
+    if (profile.object.get("decayTrimS")) |v| {
+        const trim = live_binaural.decodeDecayTrim(v) catch return false;
+        if (trim != current.decayTrimS) return true;
+    }
+    return false;
+}
+
+const LiveBinauralUpdate = struct {
+    params: ?live_binaural.Native = null,
+    // This value is consumed only when preparing a replacement file set.
+    decay_trim_s: ?f32 = null,
+};
+
+fn parseLiveBinaural(arena: std.mem.Allocator, request: std.json.Value, current: ?live_binaural.Settings) !LiveBinauralUpdate {
     const value = jsonField(request, "binaural");
-    if (value == .null) return null; // Legacy DSP-only request.
+    if (value == .null) return .{}; // Legacy DSP-only request.
     if (live_binaural.Settings.jsonIssue(value)) |issue| return issue.err;
-    const active = startup orelse return error.RestartRequiredForStructuralChange;
-    const parsed = std.json.parseFromValue(live_binaural.Settings, std.heap.page_allocator, value, .{}) catch return error.InvalidBinauralConfig;
-    defer parsed.deinit();
-    const next = parsed.value;
+    const active = current orelse return error.RestartRequiredForStructuralChange;
+    var next = std.json.parseFromValueLeaky(live_binaural.Settings, arena, value, .{}) catch return error.InvalidBinauralConfig;
+    // Older host requests may omit both file fields for a scalar-only edit.
+    // A null field in the full controller snapshot explicitly clears it.
+    if (!value.object.contains("sofaFile")) next.sofaFile = active.sofaFile;
+    if (!value.object.contains("brirFile")) next.brirFile = active.brirFile;
+    if (!value.object.contains("decayTrimS") and next.brirFile != null) next.decayTrimS = active.decayTrimS;
     try next.validate();
-    // Files are owned by the current session. Never silently strip a requested
-    // profile change when converting the remaining live fields to the ABI.
-    if (active.decoder != next.decoder or !sameProfile(active.sofaFile, next.sofaFile) or !sameProfile(active.brirFile, next.brirFile) or
-        !std.meta.eql(active.headTracking, next.headTracking)) return error.RestartRequiredForStructuralChange;
-    return next.native();
+    if (active.decoder != next.decoder or !active.headTracking.eql(next.headTracking))
+        return error.RestartRequiredForStructuralChange;
+    var native = next.native();
+    if (!sameBinauralFiles(active, next)) {
+        if (try parseLivePreserveConvolution(request)) return error.DspReloadBusy;
+        // Null pointers retain the active pair. A replacement supplies both
+        // NUL-terminated strings, including "" to remove a profile. The caller
+        // owns their storage through every pipeline's commit or discard.
+        native.sofa = (try arena.dupeZ(u8, next.sofaFile orelse "")).ptr;
+        native.brir = (try arena.dupeZ(u8, next.brirFile orelse "")).ptr;
+        return .{ .params = native, .decay_trim_s = next.decayTrimS };
+    }
+    return .{ .params = native };
 }
 
 pub fn applyLiveDspReload(
@@ -1266,61 +1309,88 @@ pub fn applyLiveOutputReloadWithPcm(
     startup: ?live_binaural.Settings,
     gain: ?PcmGainChange,
 ) !processing.Config {
-    const headphones = try parseLiveBinaural(request_val, startup);
-    var first_pipeline: @TypeOf(pipelines[0]) = null;
-    for (pipelines) |maybe_pipeline| {
-        if (maybe_pipeline == null and startup != null) return error.NoDspPipelineAvailable;
-        if (first_pipeline == null) first_pipeline = maybe_pipeline;
-    }
-    const loader = first_pipeline orelse return error.NoDspPipelineAvailable;
+    const Pipeline = @typeInfo(@TypeOf(pipelines[0].?)).Pointer.child;
+    var batch = PreparedOutput(Pipeline){};
+    defer batch.deinit();
+    try batch.prepare(pipelines, request_val, labels, expected_channels, convolution_supported, startup);
+    return batch.commit(gain);
+}
 
-    var cfg = try parseLiveDspConfig(request_val);
-    if (expected_channels > 0 and cfg.channels != expected_channels) {
-        return error.OutputDspChannelMismatch;
-    }
-    if (startup != null and cfg.channels != 2) return error.OutputDspChannelMismatch;
-    if (cfg.channels > labels.len) {
-        return error.InvalidOutputConfig;
-    }
+/// One transaction, shared by synchronous scalar edits and the profile worker.
+/// The caller retains its request JSON until deinit. NUL-terminated paths and
+/// prepared handles must likewise survive until the bridge commits or discards.
+pub fn PreparedOutput(comptime Pipeline: type) type {
+    return struct {
+        const Self = @This();
+        const Entry = Pipeline.PreparedLiveReload;
+        arena: std.heap.ArenaAllocator = std.heap.ArenaAllocator.init(std.heap.page_allocator),
+        config: processing.Config = undefined,
+        entries: []Entry = &.{},
+        count: usize = 0,
 
-    const PipelineType = @typeInfo(@TypeOf(loader)).Pointer.child;
-    const SnapshotType = PipelineType.ConvolutionSnapshot;
-    const PreparedType = PipelineType.PreparedLiveReload;
-
-    var conv_snapshot: ?SnapshotType = null;
-    defer if (conv_snapshot) |*snap| snap.deinit();
-    const preserve_convolution = try parseLivePreserveConvolution(request_val);
-    if (convolution_supported and !preserve_convolution) {
-        const parsed_conv = try parseLiveConvolutionConfig(request_val);
-        const conv = if (parsed_conv) |c|
-            (if (c.enabled) c else ConvolutionConfig{ .enabled = false })
-        else
-            ConvolutionConfig{ .enabled = false };
-        conv_snapshot = try loader.loadConvolutionSnapshot(conv, labels[0..cfg.channels]);
-        cfg.conv_enabled = conv.enabled and conv.hasAnyFile();
-    }
-
-    var prepared: [32]PreparedType = undefined;
-    var prepared_count: usize = 0;
-    errdefer {
-        for (prepared[0..prepared_count]) |*entry| {
-            entry.discard();
+        pub fn deinit(self: *Self) void {
+            for (self.entries[0..self.count]) |*entry| entry.discard();
+            self.arena.deinit();
         }
-    }
 
-    const snap_ptr: ?*const SnapshotType = if (conv_snapshot) |*snap| snap else null;
-    for (pipelines) |maybe_pipeline| {
-        if (maybe_pipeline) |pipeline| {
-            if (prepared_count >= prepared.len) return error.InvalidOutputConfig;
-            prepared[prepared_count] = try pipeline.prepareLiveReload(cfg, snap_ptr, headphones);
-            prepared_count += 1;
+        pub fn prepare(
+            self: *Self,
+            pipelines: []const ?*Pipeline,
+            request: std.json.Value,
+            labels: []const []const u8,
+            expected_channels: u32,
+            convolution_supported: bool,
+            current: ?live_binaural.Settings,
+        ) !void {
+            const allocator = self.arena.allocator();
+            const headphones = try parseLiveBinaural(allocator, request, current);
+            var first: ?*Pipeline = null;
+            for (pipelines) |pipeline| {
+                if (pipeline == null and current != null) return error.NoDspPipelineAvailable;
+                if (first == null) first = pipeline;
+            }
+            const loader = first orelse return error.NoDspPipelineAvailable;
+            var cfg = try parseLiveDspConfig(request);
+            if (expected_channels > 0 and cfg.channels != expected_channels) return error.OutputDspChannelMismatch;
+            if (current != null and cfg.channels != 2) return error.OutputDspChannelMismatch;
+            if (cfg.channels > labels.len) return error.InvalidOutputConfig;
+
+            var snapshot: ?Pipeline.ConvolutionSnapshot = null;
+            defer if (snapshot) |*snap| snap.deinit();
+            const preserve_convolution = try parseLivePreserveConvolution(request);
+            if (convolution_supported and !preserve_convolution) {
+                const parsed = try parseLiveConvolutionConfig(request);
+                const conv = if (parsed) |c|
+                    (if (c.enabled) c else ConvolutionConfig{ .enabled = false })
+                else
+                    ConvolutionConfig{ .enabled = false };
+                snapshot = try loader.loadConvolutionSnapshot(conv, labels[0..cfg.channels]);
+                cfg.conv_enabled = conv.enabled and conv.hasAnyFile();
+            }
+            const snap_ptr: ?*const Pipeline.ConvolutionSnapshot = if (snapshot) |*snap| snap else null;
+            self.entries = try allocator.alloc(Entry, @min(pipelines.len, 32));
+            for (pipelines) |maybe_pipeline| {
+                if (maybe_pipeline) |pipeline| {
+                    if (self.count >= self.entries.len) return error.InvalidOutputConfig;
+                    self.entries[self.count] = if (headphones.decay_trim_s) |seconds| blk: {
+                        if (!@hasDecl(Pipeline, "prepareLiveReloadWithDecay")) return error.BinauralReloadUnavailable;
+                        break :blk try pipeline.prepareLiveReloadWithDecay(cfg, snap_ptr, headphones.params, seconds);
+                    } else try pipeline.prepareLiveReload(cfg, snap_ptr, headphones.params);
+                    self.count += 1;
+                }
+            }
+            self.config = cfg;
         }
-    }
 
-    if (gain) |change| {
-        try change.session.commitWithGain(change.db, prepared[0..prepared_count]);
-    } else {
-        for (prepared[0..prepared_count]) |*entry| try entry.commit();
-    }
-    return cfg;
+        pub fn commit(self: *Self, gain: ?PcmGainChange) !processing.Config {
+            const prepared = self.entries[0..self.count];
+            if (gain) |change| {
+                try change.session.commitWithGain(change.db, prepared);
+            } else {
+                for (prepared) |*entry| try entry.commit();
+            }
+            self.count = 0;
+            return self.config;
+        }
+    };
 }

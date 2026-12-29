@@ -19,6 +19,17 @@ use container::{Asset, Kind};
 
 type Result<T> = std::result::Result<T, BinauralError>;
 
+/// WAV room responses share the SOFA Data.IR converter and its cached
+/// plans. The caller limits the aggregate number of samples before allocation.
+#[derive(Default)]
+pub(crate) struct RoomResampler(resample::Converter);
+
+impl RoomResampler {
+    pub(crate) fn convert(&mut self, ir: &[f32], rate: u32, out: &mut [f32]) -> Result<()> {
+        self.0.convert(ir, rate, out)
+    }
+}
+
 fn invalid(reason: impl std::fmt::Display) -> BinauralError {
     BinauralError::SofaLoadFailed(reason.to_string())
 }

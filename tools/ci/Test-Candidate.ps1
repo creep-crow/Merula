@@ -136,6 +136,7 @@ try {
      }
      Push-Location -LiteralPath $stageRoot
      try {
+      $env:NSP_RENDER_BRIDGE_TEST_DLL=Join-Path $stageRoot 'build/nsp-product/runtime/release/nsp_croksor.dll'
       & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'modules/zig-scheduler/Build.ps1') @zigBuildArgs
       if($LASTEXITCODE){throw 'Zig unit tests failed'}
      } finally { Pop-Location }
@@ -145,7 +146,6 @@ try {
      }
      $env:NSP_SCHEDULER_TEST_ROOT=$stageRoot
      $env:NSP_SCHEDULER_TEST_EXE=$stagedSchedulerExe
-     $env:NSP_RENDER_BRIDGE_TEST_DLL=Join-Path $stageRoot 'build/nsp-product/runtime/release/nsp_croksor.dll'
      & $Python (Join-Path $root 'modules/zig-scheduler/Test-Scheduler.py')
      if($LASTEXITCODE){throw 'Scheduler lifecycle contracts failed'}
      & $Python (Join-Path $root 'modules/zig-scheduler/Test-NativeLibrary.py') --probe $stagedProbeExe --module $asioModuleDll --runtime-dir $asioRuntimeDir --work-dir (Join-Path $stageRoot 'build') --report (Join-Path $root 'build/ci-logs/native-library.json')
@@ -168,10 +168,10 @@ try {
     }
     $zigBuildArgs += '-TestOnly'
    }
+   $env:NSP_RENDER_BRIDGE_TEST_DLL=Join-Path $root 'build/nsp-product/runtime/release/nsp_croksor.dll'
    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File modules/zig-scheduler/Build.ps1 @zigBuildArgs
    if($LASTEXITCODE){throw 'Zig unit tests failed'}
    $env:NSP_SCHEDULER_TEST_EXE=$schedulerExe
-   $env:NSP_RENDER_BRIDGE_TEST_DLL=Join-Path $root 'build/nsp-product/runtime/release/nsp_croksor.dll'
    & $Python modules/zig-scheduler/Test-Scheduler.py
    if($LASTEXITCODE){throw 'Scheduler lifecycle contracts failed'}
    & $Python modules/zig-scheduler/Test-NativeLibrary.py --probe $probeExe --module $asioModuleDll --runtime-dir $asioRuntimeDir --report (Join-Path $root 'build/ci-logs/native-library.json')
@@ -258,6 +258,21 @@ try {
   if($LASTEXITCODE){throw 'Offline suite build failed: Wasapi (wasapi_pool_tests.cpp)'}
   & $wasapiExe
   if($LASTEXITCODE){throw 'Offline suite failed: Wasapi (wasapi_pool_tests.exe)'}
+  $wasapiGuardExe = Join-Path $wasapiOut 'spatial_endpoint_guard_tests.exe'
+  & $clangxxExe -std=c++20 -O2 @warningFlags -DNOMINMAX -Imodules/audio-backends/src `
+   modules/audio-backends/tests/spatial_endpoint_guard_tests.cpp `
+   modules/audio-backends/src/spatial_endpoint_guard.cpp -o $wasapiGuardExe
+  if($LASTEXITCODE){throw 'Offline suite build failed: Wasapi (spatial_endpoint_guard_tests.cpp)'}
+  & $wasapiGuardExe
+  if($LASTEXITCODE){throw 'Offline suite failed: Wasapi (spatial_endpoint_guard_tests.exe)'}
+  $wasapiMonitorExe = Join-Path $wasapiOut 'spatial_endpoint_windows_tests.exe'
+  & $clangxxExe -std=c++20 -O2 @warningFlags -DUNICODE -D_UNICODE -DNOMINMAX -DNSP_SPATIAL_ENDPOINT_TEST `
+   -Imodules/audio-backends/src modules/audio-backends/tests/spatial_endpoint_windows_tests.cpp `
+   modules/audio-backends/src/spatial_endpoint_windows.cpp modules/audio-backends/src/spatial_endpoint_guard.cpp `
+   -lole32 -luuid -lruntimeobject -o $wasapiMonitorExe
+  if($LASTEXITCODE){throw 'Offline suite build failed: Wasapi (spatial_endpoint_windows_tests.cpp)'}
+  & $wasapiMonitorExe
+  if($LASTEXITCODE){throw 'Offline suite failed: Wasapi (spatial_endpoint_windows_tests.exe)'}
  }
 
  if (Test-ShouldRun 'SincResampler') {

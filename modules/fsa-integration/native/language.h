@@ -38,6 +38,7 @@ typedef enum {
     TXT_RESET_PROFILES, TXT_PROFILE_INIT_RECOVERY,
     TXT_PROFILE_RESET_OK, TXT_PROFILE_RESET_FAILED,
     TXT_NSP_LSAC_INVALID, TXT_NSP_LSAC_UNAVAILABLE,
+    TXT_NSP_SPATIAL_WARNING, TXT_NSP_SPATIAL_HINT, TXT_NSP_SPATIAL_CLEAR,
     TXT_CAPTURE_LAUNCH_NOTIFY_TITLE, TXT_CAPTURE_LAUNCH_ELEVATED_PYTHON,
     TXT_CAPTURE_LAUNCH_PYTHON_INVALID, TXT_CAPTURE_LAUNCH_PROGRAM_MISSING,
     TXT_CAPTURE_LAUNCH_FAILED,
@@ -149,6 +150,9 @@ static inline const wchar_t *fsa_text(FSA_Language language,FSA_Text id) {
         ,{L"Failed to reset audio profiles. See the log for details.",L"重置音频配置失败。详情请查看日志。"}
         ,{L"LSAC requires a 48 kHz 12-to-2 .nbf matrix. Choose a valid file or use binaural rendering.",L"LSAC 需要 48 kHz 的 12→2 .nbf 矩阵。请选择有效文件或切换到双耳渲染。"}
         ,{L"Cannot read the LSAC filter. Check the local .nbf path and read permissions.",L"无法读取 LSAC 滤波器。请检查本地 .nbf 文件的路径和读取权限。"}
+        ,{L"Spatial sound may be applied twice",L"空间音效可能被重复应用"}
+        ,{L"Windows spatial sound is active on the shared output. Open Configuration to select WASAPI Exclusive, then save and restart the session.",L"共享输出设备已开启 Windows 空间音效。点击此通知打开配置，选择 WASAPI 独占，保存后重启会话。"}
+        ,{L"The risk of double spatial processing has cleared.",L"重复空间化风险已解除。"}
         ,{L"Capture layout unavailable",L"\u6355\u83b7\u5e03\u5c40\u4e0d\u53ef\u7528"}
         ,{L"Elevated mode requires a trusted [NSP] Python path in merula.ini. Configure Python or run without administrator privileges.",L"\u7ba1\u7406\u5458\u6a21\u5f0f\u4e0b\u9700\u8981\u5728 merula.ini \u4e2d\u914d\u7f6e\u53d7\u4fe1\u4efb\u7684 [NSP] Python \u8def\u5f84\u3002\u8bf7\u914d\u7f6e Python \u6216\u4ee5\u666e\u901a\u6743\u9650\u8fd0\u884c\u3002"}
         ,{L"Configured [NSP] Python path in merula.ini is invalid or unavailable. Check the path in merula.ini.",L"merula.ini \u4e2d\u914d\u7f6e\u7684 [NSP] Python \u8def\u5f84\u65e0\u6548\u6216\u4e0d\u53ef\u7528\u3002\u8bf7\u68c0\u67e5 merula.ini \u4e2d\u7684\u8def\u5f84\u3002"}

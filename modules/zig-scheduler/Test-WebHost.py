@@ -121,6 +121,29 @@ def check_headphone_errors(request, headers, revision, saved_path):
         "InvalidBinauralConfig",
         "binaural.headTracking.source",
     )
+    for settings, field in (
+        ({"enabled": 1}, "enabled"),
+        ({"source": "0"}, "source"),
+        ({"enabled": True, "source": "opentrack", "port": 9000}, "port"),
+        ({"port": 65536}, "port"),
+        ({"invertAxes": 8}, "invertAxes"),
+        ({"enabled": True, "source": "osc", "invertAxes": 1}, "invertAxes"),
+        ({"enabled": True, "source": "usb-imu"}, "serialPort"),
+        ({"enabled": True, "source": "midi"}, "midiDevice"),
+        ({"midiDevice": 5}, "midiDevice"),
+        ({"midiDevice": r"\\?\usb#" + "测" * 341}, "midiDevice"),
+        ({"serialPort": "2"}, "serialPort"),
+        ({"serialPort": 0}, "serialPort"),
+        ({"oscPath": "/bad//path"}, "oscPath"),
+        ({"oscPath": "/q/*"}, "oscPath"),
+        ({"oscPath": "/q\n"}, "oscPath"),
+        ({"oscPath": list(b"/q")}, "oscPath"),
+    ):
+        reject(
+            {"binaural": {"headTracking": settings}},
+            "InvalidBinauralConfig",
+            f"binaural.headTracking.{field}",
+        )
     reject(
         {"lsac": lsac},
         "BinauralConflictsWithLsac",
@@ -169,6 +192,8 @@ def check_headphone_errors(request, headers, revision, saved_path):
         ("sofaFile", "D:/studio/wrong.wav"),
         ("brirFile", "D:/studio/room.wav:stream.wav"),
         ("brirFile", "relative.wav"),
+        ("brirFile", "D:/studio/room.sofa:stream.sofa"),
+        ("brirFile", "D:/studio/../room.sofa"),
     ):
         reject(
             {"binaural": {field: path}},
@@ -331,7 +356,7 @@ def check_pcm_stereo_gain(request, headers, saved_path, mock_state, root):
 
 
 def check_headphone_reload(request, headers, saved_path, mock_state, root):
-    """DVF, order and stereo DSP edits are live. Decoder, profile and device rate need a new session."""
+    """Profiles switch live. Tracker transport, decoder and device rate require restart."""
     initial = {
         "outputBackend": "asio",
         "driver": "asio:test",
@@ -412,8 +437,12 @@ def check_headphone_reload(request, headers, saved_path, mock_state, root):
     for change in (
         {"sampleRate": 44100},
         {"binaural": {**settings, "decoder": "bimagls"}},
-        {"binaural": {**settings, "sofaFile": "D:/studio/new.sofa"}},
-        {"binaural": {**settings, "brirFile": "C:/studio/new.wav"}},
+        {
+            "binaural": {
+                **settings,
+                "headTracking": {"enabled": True, "source": "opentrack"},
+            }
+        },
     ):
         status, detail = apply(result["revision"], {**config, **change})
         assert (
@@ -421,6 +450,118 @@ def check_headphone_reload(request, headers, saved_path, mock_state, root):
         ), detail
         assert saved_path.read_bytes() == snapshot
     assert len(mock_state["reloads"]) == prior + 1
+    for files in (
+        {"sofaFile": "D:/studio/new.sofa"},
+        {"sofaFile": "D:/studio/new.sofa", "brirFile": "C:/studio/new.wav"},
+        {"mode": "brir", "brirFile": "C:/studio/mimo.sofa"},
+        {"sofaFile": None, "brirFile": None},
+    ):
+        next_config = {**config, "binaural": {**settings, **files}}
+        status, result = apply(result["revision"], next_config)
+        assert status == 200 and result["appliedLive"], result
+        for key in ("sofaFile", "brirFile"):
+            assert mock_state["playback"]["binaural"].get(key) == next_config[
+                "binaural"
+            ].get(key)
+        assert json.loads(saved_path.read_bytes()) == next_config
+
+    # An unsaved room in the editor cannot be pulled in by a transient Solo.
+    draft = {
+        **next_config,
+        "binaural": {**settings, "mode": "brir", "brirFile": "C:/draft.sofa"},
+    }
+    confirmed = saved_path.read_bytes()
+    confirmed_revision = result["revision"]
+    status, body, _ = request(
+        "POST",
+        "/api/web/dsp/apply",
+        json.dumps(
+            {
+                "revision": confirmed_revision,
+                "config": draft,
+                "persist": False,
+                "solo": [True, False],
+            }
+        ),
+        headers,
+    )
+    assert status == 200 and json.loads(body)["transient"], body
+    assert mock_state["reloads"][-1]["playback"]["binaural"]["brirFile"] is None
+    assert saved_path.read_bytes() == confirmed
+
+    # Synchronous rejection restores the exact document under the edit lock.
+    mock_state["mode"] = "fail"
+    status, failed = apply(confirmed_revision, draft)
+    assert status == 409 and failed["error"] == "BinauralProfileReloadFailed", failed
+    assert saved_path.read_bytes() == confirmed
+    preset = "/api/web/presets/BadRoom"
+    assert request("PUT", preset, json.dumps({"config": draft}), headers)[0] == 200
+    status, body, _ = request(
+        "POST",
+        preset + "/activate",
+        json.dumps({"revision": confirmed_revision}),
+        headers,
+    )
+    assert status == 409 and json.loads(body)["error"] == "BinauralProfileReloadFailed"
+    assert saved_path.read_bytes() == confirmed
+    assert request("DELETE", preset, "", headers)[0] == 200
+
+    # The actual controller can acknowledge after the Web response, even
+    # with the browser closed. Exercise two pending writes and reject both.
+    mock_state.update(mode="pending", dsp_error=None)
+    status, pending = apply(confirmed_revision, draft)
+    assert status == 200 and pending["pendingLive"], pending
+    next_draft = {
+        **draft,
+        "binaural": {**draft["binaural"], "brirFile": "C:/other.sofa"},
+    }
+    # A full native queue cannot cancel an in-flight request. Only the newest
+    # publication should be rolled back and the previous digest kept pending.
+    mock_state["mode"] = "busy"
+    status, busy = apply(pending["revision"], next_draft)
+    assert status == 409 and busy["error"] == "DspReloadBusy", busy
+    assert json.loads(saved_path.read_bytes()) == draft
+    mock_state["mode"] = "pending"
+    status, later = apply(pending["revision"], next_draft)
+    assert status == 200 and later["pendingLive"], later
+    assert json.loads(saved_path.read_bytes()) == next_draft
+    mock_state.update(dsp_error="InvalidBinauralConfig", pending_rev=None)
+    for _ in range(80):
+        if saved_path.read_bytes() == confirmed:
+            break
+        time.sleep(0.05)
+    assert saved_path.read_bytes() == confirmed
+
+    # If only the second request fails, retain the successful intermediate.
+    mock_state.update(mode="pending", dsp_error=None)
+    status, pending = apply(confirmed_revision, draft)
+    assert status == 200 and pending["pendingLive"], pending
+    first_bytes = saved_path.read_bytes()
+    status, later = apply(pending["revision"], next_draft)
+    assert status == 200 and later["pendingLive"], later
+    mock_state.update(
+        active_rev=pending["revision"],
+        pending_rev=None,
+        dsp_error="InvalidBinauralConfig",
+    )
+    for _ in range(80):
+        if saved_path.read_bytes() == first_bytes:
+            break
+        time.sleep(0.05)
+    assert saved_path.read_bytes() == first_bytes
+    status, body, _ = request("GET", "/api/web/status")
+    assert status == 200
+    assert json.loads(body)["profileRollback"] == {
+        "failed": later["revision"],
+        "restored": pending["revision"],
+    }
+    mock_state.update(mode="drop-reply", dsp_error=None)
+    before_retry = len(mock_state["reloads"])
+    status, recovered = apply(pending["revision"], next_draft)
+    assert status == 200 and recovered["appliedLive"], recovered
+    assert len(mock_state["reloads"]) == before_retry + 1
+    assert json.loads(saved_path.read_bytes()) == next_draft
+    mock_state.update(mode="apply", dsp_error=None)
 
 
 def main():
@@ -499,6 +640,13 @@ def main():
                 }
                 status = get("/api/web/status")
                 assert status["backend"] is None and status["control"] is False
+                # Device interface IDs are returned only to a token-bearing
+                # request. Exercise the refusal without querying physical MIDI.
+                code, body, _ = request("GET", "/api/web/head-tracking/midi-inputs")
+                assert (
+                    code == 403
+                    and json.loads(body)["error"] == "WriteAuthorizationRequired"
+                )
                 empty_presets = get("/api/web/presets")
                 assert empty_presets["presets"] == []
                 assert empty_presets["sessionRunning"] is False
@@ -1542,6 +1690,7 @@ def main():
                                 "session": {
                                     "id": "mock-session",
                                     "playback": mock_state["playback"],
+                                    "spatialAudio": mock_state.get("spatial_audio"),
                                     "activeConfigurationRevision": mock_state[
                                         "active_rev"
                                     ],
@@ -1578,6 +1727,11 @@ def main():
                             }
                         elif self.path == "/api/backend/reload-dsp":
                             mock_state["reloads"].append(payload_obj)
+                            if mock_state["mode"] == "busy":
+                                self.send_response(409)
+                                self.send_header("Content-Length", "0")
+                                self.end_headers()
+                                return
                             if mock_state["mode"] == "pending":
                                 mock_state["pending_rev"] = payload_obj["revision"]
                                 mock_state["dsp_error"] = None
@@ -1589,6 +1743,8 @@ def main():
                                 mock_state["active_rev"] = payload_obj["revision"]
                                 mock_state["pending_rev"] = None
                                 mock_state["dsp_error"] = None
+                                if mock_state["mode"] == "drop-reply":
+                                    return
                             reply = {
                                 "backend": "ready",
                                 "scheduler": "zig",
@@ -1605,6 +1761,9 @@ def main():
                                     "dspReloadError": mock_state["dsp_error"],
                                 },
                             }
+                        elif self.path == "/api/backend/head-recenter":
+                            mock_state["recenter"] = payload_obj
+                            reply = {"queued": True, "revisionUs": 7_654_321}
                         elif self.path == "/api/backend/test-signal-start":
                             mock_state["test_signal"] = {
                                 "active": True,
@@ -1698,6 +1857,45 @@ def main():
                     assert live_status["backend"]["inputHealth"] == health
                     assert live_status["backend"]["dataState"] == "waiting-or-stale"
                     checks.append("input-health-without-live-render-telemetry")
+                    # Forward the actual output probe while the frontend's
+                    # independently configured capture format stays untouched.
+                    original_playback = mock_state["playback"]
+                    mock_state["playback"] = {
+                        "renderer": "binaural",
+                        "outputBackend": "wasapi",
+                        "wasapi": {"endpointId": "mock-output", "mode": "shared"},
+                    }
+                    for fmt in (
+                        "WindowsSonic",
+                        "DolbyAtmosForHeadphones",
+                        "DTSHeadphoneX",
+                        "DolbyAtmosForSpeakers",
+                        "DolbyAtmosForHomeTheater",
+                        "DTSXUltra",
+                        "DTSXForHomeTheater",
+                        "off",
+                        "unknown",
+                        "unavailable",
+                        None,
+                    ):
+                        probe = (
+                            {
+                                "format": fmt,
+                                "maxDynamicObjects": None,
+                                "countMismatch": False,
+                                "doubleSpatialization": fmt
+                                not in ("off", "unknown", "unavailable"),
+                            }
+                            if fmt
+                            else None
+                        )
+                        mock_state["spatial_audio"] = probe
+                        snapshot = get("/api/web/status")
+                        assert snapshot["backend"]["session"]["spatialAudio"] == probe
+                        assert snapshot["fault"] is None and not snapshot["control"]
+                    mock_state["playback"] = original_playback
+                    assert not mock_state["reloads"] and not mock_state["starts"]
+                    checks.append("wasapi-output-spatial-warning-and-recovery")
                     assert (
                         live_status["activeConfigurationRevision"]
                         == offline_apply["revision"]
@@ -2146,7 +2344,7 @@ def main():
                     check_headphone_reload(
                         request, headers, saved_path, mock_state, root
                     )
-                    checks.append("binaural-live-dsp-and-profile-restart-boundary")
+                    checks.append("binaural-live-profiles-and-tracker-restart-boundary")
                     check_pcm_stereo_gain(
                         request, headers, saved_path, mock_state, root
                     )
@@ -2573,6 +2771,40 @@ def main():
                     )
                     checks.append("named-dsp-presets-crud-live-reload-and-guardrails")
 
+                    # Recenter acts only on the current session, without posting a
+                    # pose, rewriting playback settings or reloading the DSP.
+                    recenter = "/api/web/head-tracking/recenter"
+                    target = {"sessionId": "mock-session"}
+                    previous = saved_path.read_bytes()
+                    reload_count = len(mock_state["reloads"])
+                    assert request("POST", recenter, "{}", {})[0] == 403
+                    assert (
+                        request(
+                            "POST",
+                            recenter,
+                            json.dumps(target),
+                            {**headers, "Origin": "https://example.invalid"},
+                        )[0]
+                        == 403
+                    )
+                    for invalid in ({}, {"sessionId": ""}, {**target, "pose": [1]}):
+                        assert (
+                            request("POST", recenter, json.dumps(invalid), headers)[0]
+                            == 400
+                        )
+                    assert "recenter" not in mock_state
+                    code, body, _ = request(
+                        "POST", recenter, json.dumps(target), headers
+                    )
+                    assert code == 200 and json.loads(body) == {
+                        "queued": True,
+                        "revisionUs": 7_654_321,
+                    }
+                    assert mock_state["recenter"] == target
+                    assert len(mock_state["reloads"]) == reload_count
+                    assert previous == saved_path.read_bytes()
+                    checks.append("head-recenter-session-auth-and-transient-isolation")
+
                     # Test-signal routes: auth + origin enforcement, start/status/stop, ceiling validation, zero playback.json writes.
                     saved_before_test = saved_path.read_text(encoding="utf-8")
                     assert request("GET", "/api/web/test-signal/status")[0] == 403
@@ -2989,17 +3221,27 @@ def main():
         owner = subprocess.Popen(["python", "-c", "import time; time.sleep(30)"])
         try:
             with subprocess.Popen(
-                command + ["--owner-pid", str(owner.pid)],
+                command + ["--owner-pid", str(owner.pid), "--isolated-preview"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
             ) as host:
                 try:
                     for _ in range(60):
                         try:
-                            get("/api/web/bootstrap")
+                            preview = get("/api/web/bootstrap")
                             break
                         except OSError:
                             time.sleep(0.05)
+                    code, body, _ = request(
+                        "GET",
+                        "/api/web/head-tracking/midi-inputs",
+                        headers={"X-NSP-Token": preview["token"]},
+                    )
+                    assert code == 200 and json.loads(body) == {
+                        "devices": [],
+                        "inputsOpened": False,
+                    }
+                    checks.append("midi-list-auth-and-isolated-preview")
                     owner.terminate()
                     owner.wait(timeout=5)
                     assert host.wait(timeout=5) == 0, host.stderr.read()
