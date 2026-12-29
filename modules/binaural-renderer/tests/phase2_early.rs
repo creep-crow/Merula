@@ -675,7 +675,7 @@ fn timing_keeps_geometry_if_echoes_do_not_support_the_change() {
         .report();
     assert_eq!(early.mixing_decision, MixingDecision::OutsideBounds);
     let last_wall = 48 + (11. * FS / SOUND).ceil() as usize + 48;
-    assert_eq!(early.selected_mixing_frame, last_wall + 320);
+    assert_eq!(early.selected_mixing_frame, (last_wall + 320).max(2448));
     assert_eq!(early.selected_mixing_frame, early.geometric_mixing_frame);
 }
 

@@ -1847,8 +1847,8 @@
       "path": "modules/binaural-renderer/tests/phase2_early.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "35aa747c1331b50a35d40fb46d083c4380efddc3855fd68484228df37edc2333",
-      "bytes": 32158
+      "sha256": "e7c65dcef08913de7211c80aa5ab24089e28619fe54b2ba800438a20f5905716",
+      "bytes": 32170
     },
     {
       "path": "modules/binaural-renderer/tests/phase2_integration.rs",
