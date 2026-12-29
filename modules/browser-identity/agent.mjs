@@ -66,6 +66,11 @@ function isValidSnapshotMessage(m){
 
 export function createPeerConsumer({peer,socket,onInvalidateTab,onInvalidateAll,onRouteChange,onPublish,now=()=>Date.now()}){
  let wire=Buffer.alloc(0),fragments=[];
+ function requestResync(reason){
+  if(typeof socket?.write==='function'){
+   frame(socket,1,Buffer.from(JSON.stringify({version:1,resync:true,reason})));
+  }
+ }
  function invalidatePeer(){
   peer.latest=null;
   peer.snapshotValid=false;
@@ -117,16 +122,23 @@ export function createPeerConsumer({peer,socket,onInvalidateTab,onInvalidateAll,
      peer.routeKey=undefined;
     }
     if(m.seq<=peer.seq){
-     if(expired&&hadPreviousValid)invalidatePeer();
+     if(expired){
+      if(hadPreviousValid)invalidatePeer();
+      requestResync('expired');
+     }
      continue;
     }
     peer.seq=m.seq;peer.seen=currentNow;
     if(m.heartbeat===true){
-     const invalidHeartbeat=m.snapshotValid===false||(peer.snapshotValid&&m.snapshotSeq!==undefined&&m.snapshotSeq!==peer.snapshotSeq);
+     const seqMismatch=peer.snapshotValid&&m.snapshotSeq!==undefined&&m.snapshotSeq!==peer.snapshotSeq;
+     const invalidHeartbeat=m.snapshotValid===false||seqMismatch;
      if(invalidHeartbeat&&(peer.snapshotValid||peer.latest||hadPreviousValid)){
       invalidatePeer();
      }else if((instanceChanged||expired)&&hadPreviousValid){
       invalidatePeer();
+     }
+     if(m.snapshotValid!==false&&(!peer.snapshotValid||expired||seqMismatch)){
+      requestResync(expired?'expired':seqMismatch?'seq-mismatch':'desync');
      }
      continue;
     }
@@ -137,6 +149,7 @@ export function createPeerConsumer({peer,socket,onInvalidateTab,onInvalidateAll,
     if(m.invalidateTab!==undefined){
      peer.routeKey=undefined;
      onInvalidateTab(m.invalidateTab);
+     if(expired)requestResync('expired');
      continue;
     }
     if(Array.isArray(m.tabs)&&m.tabs.length<=512){
@@ -154,6 +167,7 @@ export function createPeerConsumer({peer,socket,onInvalidateTab,onInvalidateAll,
      if(changed)onPublish();
     }else if((instanceChanged||expired)&&hadPreviousValid){
      invalidatePeer();
+     if(expired)requestResync('expired');
     }
    }
   }catch{socket.destroy();}

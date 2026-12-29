@@ -40,6 +40,31 @@ function encodeMaskedFrame(payload, {opcode = 1, fin = true, masked = true} = {}
   return Buffer.concat([header, mask, maskedData]);
 }
 
+function decodeServerTextFrames(buf) {
+  const messages = [];
+  let offset = 0;
+  while (offset + 2 <= buf.length) {
+    const opcode = buf[offset] & 0x0f;
+    const masked = Boolean(buf[offset + 1] & 0x80);
+    assert.equal(masked, false, 'server-to-client WebSocket frames must be unmasked');
+    let length = buf[offset + 1] & 0x7f;
+    let at = offset + 2;
+    if (length === 126) {
+      length = buf.readUInt16BE(at);
+      at += 2;
+    } else if (length === 127) {
+      length = Number(buf.readBigUInt64BE(at));
+      at += 8;
+    }
+    const payload = buf.subarray(at, at + length);
+    offset = at + length;
+    if (opcode === 1) {
+      messages.push(payload.toString('utf8'));
+    }
+  }
+  return messages;
+}
+
 function createFakeClock() {
   let now = 10000;
   let nextId = 1;
@@ -188,6 +213,7 @@ function createWorkerHarness(tabCount, {sharedRendererTabs = false, hooks = {}} 
       this.url = url;
       this.readyState = FakeWebSocket.CONNECTING;
       this.onopen = null;
+      this.onmessage = null;
       this.onclose = null;
       this.onerror = null;
       sockets.push(this);
@@ -196,6 +222,11 @@ function createWorkerHarness(tabCount, {sharedRendererTabs = false, hooks = {}} 
     open() {
       this.readyState = FakeWebSocket.OPEN;
       if (this.onopen) this.onopen();
+    }
+
+    receive(raw) {
+      if (this.readyState !== FakeWebSocket.OPEN) return;
+      if (this.onmessage) this.onmessage({data: raw});
     }
 
     send(raw) {
@@ -325,7 +356,7 @@ function createWorkerHarness(tabCount, {sharedRendererTabs = false, hooks = {}} 
   };
 }
 
-function createAgentPeerHarness(nowFn = () => Date.now()) {
+function createAgentPeerHarness(nowFn = () => Date.now(), {onWrite = null} = {}) {
   const peer = {
     socket: null,
     latest: null,
@@ -347,7 +378,9 @@ function createAgentPeerHarness(nowFn = () => Date.now()) {
   };
   const socket = {
     write(buf) {
-      state.writes.push(Buffer.from(buf));
+      const copy = Buffer.from(buf);
+      state.writes.push(copy);
+      if (onWrite) onWrite(copy);
     },
     end() {
       state.ended = true;
@@ -1421,4 +1454,199 @@ test('agent requires a fresh valid snapshot after liveness expiry rather than re
   agent.sendJson({version: 1, instance: 'inst-1', seq: 4, blockedTabs: [], tabs: [freshTabA]});
   assert.equal(agent.peer.snapshotValid, true);
   assert.equal(collectOwners(new Set([agent.peer]), targetIds, now).get(100)?.get('inst-1:1')?.documentId, 'doc-1-fresh');
+});
+
+test('agent lease expiry while worker keeps same valid snapshot triggers explicit full-snapshot resync and recovers owner', async () => {
+  const worker = createWorkerHarness(1);
+  let deliverToAgent = true;
+  const agent = createAgentPeerHarness(worker.clock.now, {
+    onWrite(buf) {
+      if (!deliverToAgent) return;
+      const ws = worker.sockets[worker.sockets.length - 1];
+      for (const text of decodeServerTextFrames(buf)) {
+        ws.receive(text);
+      }
+    },
+  });
+  worker.onSend(raw => {
+    if (deliverToAgent) agent.sendRaw(raw);
+  });
+
+  const targetIds = new Set([...worker.targets.values()].map(t => t.id));
+  const ctrl = 'A'.repeat(32);
+  const components = [{component_type: 1, render_process_id: 1001, controllerId: ctrl}];
+
+  await worker.connectAndInitialSync();
+  assert.equal(agent.peer.snapshotValid, true);
+  assert.equal(collectOwners(new Set([agent.peer]), targetIds, worker.clock.now()).get(1001)?.size, 1);
+
+  // Stall delivery to agent past the 3000ms lease TTL while worker keeps ticking with the same valid snapshot
+  deliverToAgent = false;
+  await worker.clock.advance(4000);
+  assert.equal(collectOwners(new Set([agent.peer]), targetIds, worker.clock.now()).size, 0, 'expired agent lease must expose 0 owners');
+
+  // Resume delivery: worker heartbeat reports valid, agent requests explicit full-snapshot resync,
+  // worker emits full snapshot even though tab/frame state is unchanged, and agent recovers 1 owner.
+  const writesBeforeResume = agent.state.writes.length;
+  deliverToAgent = true;
+  await worker.clock.advance(1000);
+
+  const resyncFrames = agent.state.writes
+    .slice(writesBeforeResume)
+    .flatMap(buf => decodeServerTextFrames(buf))
+    .map(text => JSON.parse(text));
+  assert.ok(
+    resyncFrames.some(m => m.version === 1 && m.resync === true),
+    'agent must send explicit resync request after lease expiry',
+  );
+  assert.equal(agent.peer.snapshotValid, true, 'agent must recover valid snapshot after explicit resync');
+  const recoveredOwners = collectOwners(new Set([agent.peer]), targetIds, worker.clock.now());
+  assert.equal(recoveredOwners.get(1001)?.size, 1, 'ownership must recover to 1 owner');
+  assert.equal(selectLogicalOwners(components, recoveredOwners, new Map()).get(ctrl)?.tabId, 1);
+});
+
+test('positively identified discarded tabs with empty frames are excluded while uncertain active tabs still fail closed', async () => {
+  const worker = createWorkerHarness(2);
+  // Tab 1 is valid active; Tab 2 is positively identified as discarded and returns empty frames + no debugger target
+  worker.tabs.set(2, {
+    id: 2,
+    windowId: 1,
+    url: 'https://example.test/discarded',
+    audible: false,
+    active: false,
+    discarded: true,
+  });
+  worker.frames.set(2, []);
+  worker.targets.delete(2);
+
+  const agent = createAgentPeerHarness(worker.clock.now);
+  worker.onSend(raw => agent.sendRaw(raw));
+
+  const targetIds = new Set(['target-1']);
+  const ctrl = 'B'.repeat(32);
+  const components = [{component_type: 1, render_process_id: 1001, controllerId: ctrl}];
+
+  await worker.connectAndInitialSync();
+  assert.equal(agent.peer.snapshotValid, true, 'discarded tab must not invalidate active tab ownership');
+  assert.deepEqual(
+    agent.peer.latest.tabs.map(t => t.tabId),
+    [1],
+    'discarded tab must be excluded from snapshot',
+  );
+  const initialOwners = collectOwners(new Set([agent.peer]), targetIds, worker.clock.now());
+  assert.equal(initialOwners.get(1001)?.size, 1);
+  assert.equal(selectLogicalOwners(components, initialOwners, new Map()).get(ctrl)?.tabId, 1);
+
+  // Advance across multiple seconds: discarded tab must not trigger retry invalidations
+  await worker.clock.advance(5000);
+  assert.equal(agent.peer.snapshotValid, true);
+  assert.equal(collectOwners(new Set([agent.peer]), targetIds, worker.clock.now()).get(1001)?.size, 1);
+
+  // Undiscard tab 2 with valid frames and target -> re-admitted into snapshot
+  worker.tabs.set(2, {
+    id: 2,
+    windowId: 1,
+    url: 'https://example.test/restored',
+    audible: false,
+    active: false,
+    discarded: false,
+  });
+  worker.targets.set(2, {id: 'target-2', tabId: 2});
+  worker.frames.set(2, [
+    {frameId: 0, parentFrameId: -1, documentId: 'doc-2-restored', processId: 1002, documentLifecycle: 'active'},
+  ]);
+  targetIds.add('target-2');
+  for (const fn of worker.listeners.onUpdated) {
+    fn(2, {discarded: false}, worker.tabs.get(2));
+  }
+  await worker.clock.advance(80);
+  assert.equal(agent.peer.snapshotValid, true);
+  assert.deepEqual(
+    agent.peer.latest.tabs.map(t => t.tabId),
+    [1, 2],
+  );
+
+  // Discard tab 2 again via tabs.onUpdated -> excluded without losing tab 1 ownership
+  worker.tabs.set(2, {...worker.tabs.get(2), discarded: true});
+  worker.frames.set(2, []);
+  worker.targets.delete(2);
+  targetIds.delete('target-2');
+  for (const fn of worker.listeners.onUpdated) {
+    fn(2, {discarded: true}, worker.tabs.get(2));
+  }
+  await worker.clock.advance(80);
+  assert.equal(agent.peer.snapshotValid, true);
+  assert.deepEqual(
+    agent.peer.latest.tabs.map(t => t.tabId),
+    [1],
+  );
+  assert.equal(collectOwners(new Set([agent.peer]), targetIds, worker.clock.now()).get(1001)?.size, 1);
+
+  // Now add an UNCERTAIN active tab (discarded omitted/false) returning empty frames -> MUST still fail closed
+  worker.tabs.set(3, {
+    id: 3,
+    windowId: 1,
+    url: 'https://example.test/uncertain-active',
+    audible: false,
+    active: false,
+    discarded: false,
+  });
+  worker.targets.set(3, {id: 'target-3', tabId: 3});
+  worker.frames.set(3, []);
+  targetIds.add('target-3');
+  for (const fn of worker.listeners.onCommitted) {
+    fn({tabId: 3, frameId: 0});
+  }
+  await worker.clock.advance(80);
+  assert.equal(agent.peer.snapshotValid, false, 'uncertain active tab with empty frames must fail closed');
+  assert.equal(collectOwners(new Set([agent.peer]), targetIds, worker.clock.now()).size, 0);
+});
+
+test('detaching a subframe without navigation event is reconciled periodically so reassigned renderer has one valid owner', async () => {
+  const worker = createWorkerHarness(2);
+  // Tab 1 initially hosts a cross-origin subframe in renderer process 7000
+  worker.frames.set(1, [
+    {frameId: 0, parentFrameId: -1, documentId: 'doc-1-v1', processId: 1001, documentLifecycle: 'active'},
+    {frameId: 10, parentFrameId: 0, documentId: 'subdoc-1', processId: 7000, documentLifecycle: 'active'},
+  ]);
+  worker.frames.set(2, [
+    {frameId: 0, parentFrameId: -1, documentId: 'doc-2-v1', processId: 1002, documentLifecycle: 'active'},
+  ]);
+
+  const agent = createAgentPeerHarness(worker.clock.now);
+  worker.onSend(raw => agent.sendRaw(raw));
+
+  const targetIds = new Set([...worker.targets.values()].map(t => t.id));
+  const ctrl = 'C'.repeat(32);
+  const components = [{component_type: 1, render_process_id: 7000, controllerId: ctrl}];
+
+  await worker.connectAndInitialSync();
+  assert.equal(agent.peer.snapshotValid, true);
+  assert.equal(collectOwners(new Set([agent.peer]), targetIds, worker.clock.now()).get(7000)?.get(`${agent.peer.instance}:1`)?.tabId, 1);
+
+  // Detach the subframe from Tab 1 WITHOUT firing any webNavigation or tabs event
+  worker.frames.set(1, [
+    {frameId: 0, parentFrameId: -1, documentId: 'doc-1-v1', processId: 1001, documentLifecycle: 'active'},
+  ]);
+
+  // Advance 30 seconds -> periodic frame reconciliation must drop the stale subframe renderer mapping
+  for (let sec = 1; sec <= 30; sec++) {
+    await worker.clock.advance(1000);
+  }
+  const afterDetachOwners = collectOwners(new Set([agent.peer]), targetIds, worker.clock.now());
+  assert.equal(afterDetachOwners.has(7000), false, 'stale detached subframe renderer mapping must be dropped within 30s');
+
+  // Reassign renderer process 7000 to Tab 2 -> must yield 1 unambiguous owner (Tab 2), not 2 conflicting owners
+  worker.frames.set(2, [
+    {frameId: 0, parentFrameId: -1, documentId: 'doc-2-v2', processId: 7000, documentLifecycle: 'active'},
+  ]);
+  for (const fn of worker.listeners.onCommitted) {
+    fn({tabId: 2, frameId: 0});
+  }
+  await worker.clock.advance(80);
+
+  const reassignedOwners = collectOwners(new Set([agent.peer]), targetIds, worker.clock.now());
+  assert.equal(reassignedOwners.get(7000)?.size, 1, 'reassigned renderer must have exactly 1 owner');
+  assert.equal(reassignedOwners.get(7000)?.get(`${agent.peer.instance}:2`)?.tabId, 2);
+  assert.equal(selectLogicalOwners(components, reassignedOwners, new Map()).get(ctrl)?.tabId, 2);
 });

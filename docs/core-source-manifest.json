@@ -1708,8 +1708,8 @@
       "path": "modules/browser-identity/agent.mjs",
       "sourcePath": "modules/browser-identity/agent.mjs",
       "sourceSha256": "c8f245bdc267cbf8eab9dfc582f2acb6d67f456c2ceb1203b2208bc8f37017ea",
-      "sha256": "4a7c42460b4f970d1c4ba5e1c10e4ea2f4eb32949b2c680c84605a5b081447d9",
-      "bytes": 21376
+      "sha256": "dc6295fa1fac159794cc9c640a720573bea3d983424cd2bb33e62b5edd1a75f0",
+      "bytes": 21866
     },
     {
       "path": "modules/browser-identity/atomic-file.mjs",
@@ -1760,8 +1760,8 @@
       "path": "modules/browser-identity/extension/worker.js",
       "sourcePath": "modules/browser-identity/extension/worker.js",
       "sourceSha256": "4e4b250e90a049e8fbd789d918776c852ee9ec4c8db4b230eb0a49bd9ab8a4cf",
-      "sha256": "757ab0c0b69956bcd61775547bec4f8adc84c8c3942642d13466ec5e7a643e17",
-      "bytes": 24093
+      "sha256": "e16afa5e7e74e7c108caaf84b5940bbf30d88a429b1585267eb0a0984cdc1163",
+      "bytes": 26933
     },
     {
       "path": "modules/browser-identity/media-internals-cache.mjs",
@@ -1786,10 +1786,10 @@
     },
     {
       "path": "modules/browser-identity/worker-agent.test.mjs",
-      "sha256": "1585b206b6560b1438d9e34811acbded2bf244b705d7265d4874650821227e12",
+      "sha256": "adfc87e0dc929d14e1035ccbd9368e64e5ad4213879707aec0935efc88752150",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 56769
+      "bytes": 66208
     },
     {
       "path": "modules/croksor/Build.ps1",

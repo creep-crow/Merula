@@ -19,11 +19,15 @@ let snapshotValid = false;
 let lastValidSnapshotSeq = 0;
 let lastSnapshotPayload = null;
 let lastActivityAt = 0;
+let lastReconcileAt = 0;
+let keepaliveTicksSinceReconcile = 0;
 let currentRemovedSet = null;
 
 const SNAPSHOT_DEBOUNCE_MS = 75;
 const BOUNDS_DEBOUNCE_MS = 250;
 const KEEPALIVE_INTERVAL_MS = 1000;
+const FRAME_RECONCILE_INTERVAL_MS = 15000;
+const FRAME_RECONCILE_TICKS = Math.ceil(FRAME_RECONCILE_INTERVAL_MS / KEEPALIVE_INTERVAL_MS);
 const DISCOVERY_TIMEOUT_MS = 1500;
 const SNAPSHOT_EXPIRY_MS = 3000;
 const RETRY_BASE_DELAY_MS = 250;
@@ -40,6 +44,10 @@ const tabGenerations = new Map();
 
 function isWebUrl(url) {
   return WEB_URL_RE.test(url || '');
+}
+
+function isDiscardedTab(tab) {
+  return Boolean(tab && tab.discarded === true);
 }
 
 function hasValidTargetId(targetId) {
@@ -128,7 +136,7 @@ function reconcileTargets(targets, removed) {
 
 function upsertTab(tab) {
   if (!tab || tab.id === undefined) return false;
-  if (!isWebUrl(tab.url)) {
+  if (isDiscardedTab(tab) || !isWebUrl(tab.url)) {
     removeTabFromCache(tab.id);
     return false;
   }
@@ -181,6 +189,20 @@ function isOwnershipUncertain() {
   return inFlightDiscovery || !hasCompleteSnapshotState();
 }
 
+function handleResyncRequest(reason = 'resync') {
+  if (socket?.readyState !== WebSocket.OPEN) return;
+  lastSnapshotPayload = null;
+  needsFullRefresh = true;
+  clearScheduledSnapshot();
+  clearRetryTimer();
+  if (inFlightRunId !== 0) {
+    pendingReason = reason;
+    pendingIsBoundsOnly = false;
+    return;
+  }
+  snapshot(reason);
+}
+
 function sendKeepalive() {
   if (socket?.readyState !== WebSocket.OPEN) return;
   const nowMs = Date.now();
@@ -199,6 +221,14 @@ function sendKeepalive() {
   const payload = {version: 1, instance, seq: ++seq, heartbeat: true, snapshotValid};
   if (snapshotValid) payload.snapshotSeq = lastValidSnapshotSeq;
   socket.send(JSON.stringify(payload));
+  keepaliveTicksSinceReconcile++;
+  const reconcileDue =
+    keepaliveTicksSinceReconcile >= FRAME_RECONCILE_TICKS ||
+    (lastReconcileAt > 0 && nowMs - lastReconcileAt >= FRAME_RECONCILE_INTERVAL_MS);
+  if (reconcileDue && inFlightRunId === 0 && debounceTimer === null && retryTimer === null) {
+    needsFullRefresh = true;
+    snapshot('reconcile');
+  }
 }
 
 function buildRows() {
@@ -259,7 +289,12 @@ async function refreshFullCache(connGen, runId, removed) {
   const webTabs = [];
   const staleTabs = new Set();
   for (const t of tabs) {
-    if (t.id === undefined || removed.has(t.id) || !isWebUrl(t.url)) continue;
+    if (t.id === undefined || removed.has(t.id)) continue;
+    if (isDiscardedTab(t)) {
+      blocked.delete(t.id);
+      continue;
+    }
+    if (!isWebUrl(t.url)) continue;
     const expectedGen = startTabGens.get(t.id) || 0;
     if (getTabGeneration(t.id) !== expectedGen) {
       staleTabs.add(t.id);
@@ -443,27 +478,40 @@ async function refreshDirtyTabs(dirtyIds, doTargetRefresh, connGen, runId, remov
         try {
           const frames = await withDeadline(chrome.webNavigation.getAllFrames({tabId}), 'webNavigation.getAllFrames');
           if (!Array.isArray(frames)) {
-            return {tabId, callGen, ok: false, frames: null};
+            return {tabId, callGen, ok: false, discarded: false, frames: null};
           }
           const normalized = normalizeFrames(frames);
           if (!hasValidActiveTopFrame(normalized)) {
-            return {tabId, callGen, ok: false, frames: null};
+            if (typeof chrome.tabs.get === 'function') {
+              try {
+                const currentTab = await withDeadline(chrome.tabs.get(tabId), 'tabs.get');
+                if (isDiscardedTab(currentTab)) {
+                  return {tabId, callGen, ok: true, discarded: true, frames: null};
+                }
+              } catch {
+                // Unable to positively identify discarded state; fail closed below.
+              }
+            }
+            return {tabId, callGen, ok: false, discarded: false, frames: null};
           }
-          return {tabId, callGen, ok: true, frames: normalized};
+          return {tabId, callGen, ok: true, discarded: false, frames: normalized};
         } catch {
-          return {tabId, callGen, ok: false, frames: null};
+          return {tabId, callGen, ok: false, discarded: false, frames: null};
         }
       }),
     );
     if (!isRunActive(connGen, runId)) {
       return {aborted: true, hadFailure: false, hadStale: false};
     }
-    for (const {tabId, callGen, ok, frames} of results) {
+    for (const {tabId, callGen, ok, discarded, frames} of results) {
       if (removed.has(tabId) || !tabCache.has(tabId)) continue;
       if (getTabGeneration(tabId) !== callGen) {
         frameCache.delete(tabId);
         dirtyTabs.add(tabId);
         hadStale = true;
+      } else if (discarded) {
+        blocked.delete(tabId);
+        removeTabFromCache(tabId);
       } else if (!ok) {
         frameCache.delete(tabId);
         failedIds.add(tabId);
@@ -564,6 +612,10 @@ async function snapshot(reason) {
     }
 
     retryAttempt = 0;
+    if (doFull) {
+      lastReconcileAt = Date.now();
+      keepaliveTicksSinceReconcile = 0;
+    }
     const blockedTabs = [...blocked].sort((a, b) => a - b);
     const rows = buildRows();
     const payloadKey = JSON.stringify({blockedTabs, tabs: rows});
@@ -685,7 +737,23 @@ async function connect() {
     lastValidSnapshotSeq = 0;
     lastSnapshotPayload = null;
     lastActivityAt = Date.now();
+    lastReconcileAt = 0;
+    keepaliveTicksSinceReconcile = 0;
     snapshot('connected');
+  };
+  ws.onmessage = event => {
+    if (socket !== ws) return;
+    let msg;
+    try {
+      const raw = typeof event?.data === 'string' ? event.data : String(event?.data ?? '');
+      msg = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    if (!msg || msg.version !== 1) return;
+    if (msg.resync === true) {
+      handleResyncRequest(typeof msg.reason === 'string' && msg.reason ? msg.reason : 'resync');
+    }
   };
   ws.onclose = () => {
     if (socket !== ws) return;
@@ -701,6 +769,8 @@ async function connect() {
     lastValidSnapshotSeq = 0;
     lastSnapshotPayload = null;
     lastActivityAt = 0;
+    lastReconcileAt = 0;
+    keepaliveTicksSinceReconcile = 0;
     socket = null;
     setTimeout(connect, 1000);
   };
@@ -749,10 +819,23 @@ chrome.tabs.onRemoved.addListener(id => {
   scheduleSnapshot('removed');
 });
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (changeInfo?.discarded === true || isDiscardedTab(tab)) {
+    bumpTabGeneration(tabId);
+    blocked.delete(tabId);
+    if (currentRemovedSet) currentRemovedSet.add(tabId);
+    const wasCached = tabCache.has(tabId);
+    removeTabFromCache(tabId);
+    if (wasCached) {
+      sendInvalidateTab(tabId);
+      scheduleSnapshot('discarded');
+    }
+    return;
+  }
   const hasUrl = Boolean(changeInfo?.url);
   const url = changeInfo?.url ?? tab?.url ?? tabCache.get(tabId)?.url ?? '';
   const isCompleteWeb = changeInfo?.status === 'complete' && isWebUrl(url);
-  if (!hasUrl && !isCompleteWeb) return;
+  const isUndiscardedWeb = changeInfo?.discarded === false && isWebUrl(url);
+  if (!hasUrl && !isCompleteWeb && !isUndiscardedWeb) return;
   bumpTabGeneration(tabId);
   if (hasUrl && !isWebUrl(changeInfo.url)) {
     if (currentRemovedSet) currentRemovedSet.add(tabId);
