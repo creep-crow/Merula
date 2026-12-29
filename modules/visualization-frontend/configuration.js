@@ -310,11 +310,7 @@ async function refreshWriteToken(){
   tokenRefreshPromise=null;
  }
 }
-async function ensureAuthorizedWrite(path,options={}){
- const send=()=>{
-  const headers={'Content-Type':'application/json',...(options.headers??{}),'X-NSP-Token':token};
-  return api(path,{...options,headers});
- };
+async function runAuthorizedRequest(send){
  try{
   return await send();
  }catch(error){
@@ -329,21 +325,14 @@ async function ensureAuthorizedWrite(path,options={}){
   throw error;
  }
 }
+async function ensureAuthorizedWrite(path,options={}){
+ return runAuthorizedRequest(()=>{
+  const headers={'Content-Type':'application/json',...(options.headers??{}),'X-NSP-Token':token};
+  return api(path,{...options,headers});
+ });
+}
 async function ensureAuthorizedGet(path){
- const send=()=>api(path,{headers:{'X-NSP-Token':token}});
- try{
-  return await send();
- }catch(error){
-  if(error?.status===403&&error?.code==='WriteAuthorizationRequired'){
-   try{
-    await refreshWriteToken();
-   }catch(refreshError){
-    throw refreshError?.offline?refreshError:error;
-   }
-   return await send();
-  }
-  throw error;
- }
+ return runAuthorizedRequest(()=>api(path,{headers:{'X-NSP-Token':token}}));
 }
 function stopTestSignalCountdown(){
  if(testSignalCountdownTimer!=null){
@@ -1168,59 +1157,59 @@ function renderFaultRecoveryBanner(state){
  }
  banner.hidden=false;
 }
-async function triggerFaultRecover(){
- if(faultActionBusy)return;
+async function runFaultAction(kind,action){
+ if(faultActionBusy)return false;
  faultActionBusy=true;
- faultActionKind='recover';
+ faultActionKind=kind;
  faultFeedbackText='';
  faultFeedbackTone='';
  renderFaultRecoveryBanner(lastStatus);
  try{
-  await ensureAuthorizedWrite('session/recover',{method:'POST',body:'{}'});
-  faultFeedbackText=t('config.fault.recovered');
-  faultFeedbackTone='success';
-  message(faultFeedbackText);
-  announceStatus($('faultRecoveryFeedback'),faultFeedbackText);
- }catch(error){
-  const code=error?.code;
-  if(error?.status===409||error?.status===403||FAULT_REASONS.has(code)){
-   faultFeedbackText=t('config.fault.recoveryBlocked',{reason:localizeFaultReason(code)});
-  }else{
-   faultFeedbackText=t('config.fault.recoveryFailed',{error:error?.message||localizeFaultReason(code)});
-  }
-  faultFeedbackTone='error';
-  message(faultFeedbackText,true);
+  await action();
  }finally{
   faultActionBusy=false;
   faultActionKind=null;
   renderFaultRecoveryBanner(lastStatus);
  }
- await poll();
+ return true;
+}
+async function triggerFaultRecover(){
+ const ran=await runFaultAction('recover',async()=>{
+  try{
+   await ensureAuthorizedWrite('session/recover',{method:'POST',body:'{}'});
+   faultFeedbackText=t('config.fault.recovered');
+   faultFeedbackTone='success';
+   message(faultFeedbackText);
+   announceStatus($('faultRecoveryFeedback'),faultFeedbackText);
+  }catch(error){
+   const code=error?.code;
+   if(error?.status===409||error?.status===403||FAULT_REASONS.has(code)){
+    faultFeedbackText=t('config.fault.recoveryBlocked',{reason:localizeFaultReason(code)});
+   }else{
+    faultFeedbackText=t('config.fault.recoveryFailed',{error:error?.message||localizeFaultReason(code)});
+   }
+   faultFeedbackTone='error';
+   message(faultFeedbackText,true);
+  }
+ });
+ if(ran)await poll();
 }
 async function triggerOpenLog(){
- if(faultActionBusy)return;
- faultActionBusy=true;
- faultActionKind='open-log';
- faultFeedbackText='';
- faultFeedbackTone='';
- renderFaultRecoveryBanner(lastStatus);
- try{
-  const result=await ensureAuthorizedWrite('session/open-log',{method:'POST',body:'{}'});
-  faultFeedbackText=t('config.fault.logOpened',{path:result?.logPath||result?.path||''});
-  faultFeedbackTone='success';
-  announceStatus($('faultRecoveryFeedback'),faultFeedbackText);
- }catch(error){
-  if(error?.status===404||error?.code==='LogNotFound'||error?.code==='LogFileNotFound'){
-   faultFeedbackText=t('config.fault.logUnavailable');
-  }else{
-   faultFeedbackText=t('config.fault.logOpenFailed',{error:error?.message||''});
+ await runFaultAction('open-log',async()=>{
+  try{
+   const result=await ensureAuthorizedWrite('session/open-log',{method:'POST',body:'{}'});
+   faultFeedbackText=t('config.fault.logOpened',{path:result?.logPath||result?.path||''});
+   faultFeedbackTone='success';
+   announceStatus($('faultRecoveryFeedback'),faultFeedbackText);
+  }catch(error){
+   if(error?.status===404||error?.code==='LogNotFound'||error?.code==='LogFileNotFound'){
+    faultFeedbackText=t('config.fault.logUnavailable');
+   }else{
+    faultFeedbackText=t('config.fault.logOpenFailed',{error:error?.message||''});
+   }
+   faultFeedbackTone='error';
   }
-  faultFeedbackTone='error';
- }finally{
-  faultActionBusy=false;
-  faultActionKind=null;
-  renderFaultRecoveryBanner(lastStatus);
- }
+ });
 }
 // Read only the running session's status. A ready watcher or a bound PCM
 // source does not prove that frames reached the output or contain audio.
@@ -1444,6 +1433,21 @@ function triggerControlEvent(control,type){
  if(typeof control.dispatchEvent==='function'&&typeof Event==='function')control.dispatchEvent(new Event(type,{bubbles:true}));
  else control.listeners?.[type]?.();
 }
+function syncSelectOptions(selectEl,opts,selectedValue){
+ const existing=selectEl.children??[];
+ const changed=existing.length!==opts.length||opts.some((o,idx)=>!existing[idx]||existing[idx].value!==o.value||existing[idx].textContent!==o.label);
+ if(changed){
+  selectEl.replaceChildren();
+  for(const o of opts){
+   const option=document.createElement('option');
+   option.value=o.value;
+   if(o.preserve)option.dataset.i18nPreserve='';
+   option.textContent=o.label;
+   selectEl.append(option);
+  }
+ }
+ if(selectEl.value!==selectedValue)selectEl.value=selectedValue;
+}
 function renderFirstRunSetup(){
  const panel=$('firstRunSetup');
  if(!panel)return;
@@ -1501,19 +1505,7 @@ function renderFirstRunSetup(){
     if(currentDriver&&!opts.some(o=>o.value===currentDriver)){
      opts.push({value:currentDriver,label:currentDriver,preserve:true});
     }
-    const existing=deviceSelect.children??[];
-    const changed=existing.length!==opts.length||opts.some((o,idx)=>!existing[idx]||existing[idx].value!==o.value||existing[idx].textContent!==o.label);
-    if(changed){
-     deviceSelect.replaceChildren();
-     for(const o of opts){
-      const option=document.createElement('option');
-      option.value=o.value;
-      if(o.preserve)option.dataset.i18nPreserve='';
-      option.textContent=o.label;
-      deviceSelect.append(option);
-     }
-    }
-    if(deviceSelect.value!==currentDriver)deviceSelect.value=currentDriver;
+    syncSelectOptions(deviceSelect,opts,currentDriver);
    }else{
     const currentEndpoint=String(findInput('wasapi.endpointId')?.value??working?.wasapi?.endpointId??'');
     opts.push({value:'',label:t('config.setup.wasapiDefault')});
@@ -1523,19 +1515,7 @@ function renderFirstRunSetup(){
     if(currentEndpoint&&!opts.some(o=>o.value===currentEndpoint)){
      opts.push({value:currentEndpoint,label:currentEndpoint,preserve:true});
     }
-    const existing=deviceSelect.children??[];
-    const changed=existing.length!==opts.length||opts.some((o,idx)=>!existing[idx]||existing[idx].value!==o.value||existing[idx].textContent!==o.label);
-    if(changed){
-     deviceSelect.replaceChildren();
-     for(const o of opts){
-      const option=document.createElement('option');
-      option.value=o.value;
-      if(o.preserve)option.dataset.i18nPreserve='';
-      option.textContent=o.label;
-      deviceSelect.append(option);
-     }
-    }
-    if(deviceSelect.value!==currentEndpoint)deviceSelect.value=currentEndpoint;
+    syncSelectOptions(deviceSelect,opts,currentEndpoint);
    }
   }
  }
@@ -2536,6 +2516,18 @@ function scheduleSoloSync(transitionContext=null){
  soloSyncPromise=runPromise;
  return runPromise;
 }
+function reconcileFailedSoloSync(targetSolo){
+ if(setsEqual(soloChannels,targetSolo)){
+  replaceSet(soloChannels,confirmedSoloChannels);
+  syncCalibrationSoloUi();
+  return true;
+ }
+ if(setsEqual(soloChannels,pendingSoloChannels??confirmedSoloChannels)){
+  syncCalibrationSoloUi();
+  return true;
+ }
+ return false;
+}
 async function drainSoloSync(){
  if(!hostConnected){
   soloSyncQueued=true;
@@ -2590,15 +2582,7 @@ async function drainSoloSync(){
      if(id==='playback'&&!isTransition&&writeGeneration===startWriteGen){
       message(t('config.result.liveFailed',{error:reloadErrorText(applied.dspReloadError)}),true);
      }
-     if(setsEqual(soloChannels,targetSolo)){
-      replaceSet(soloChannels,confirmedSoloChannels);
-      syncCalibrationSoloUi();
-      break;
-     }
-     if(setsEqual(soloChannels,pendingSoloChannels??confirmedSoloChannels)){
-      syncCalibrationSoloUi();
-      break;
-     }
+     if(reconcileFailedSoloSync(targetSolo))break;
      continue;
     }
     if(applied.appliedLive){
@@ -2630,15 +2614,7 @@ async function drainSoloSync(){
     if(id==='playback'&&!isTransition&&writeGeneration===startWriteGen){
      applyValidationError(error);
     }
-    if(setsEqual(soloChannels,targetSolo)){
-     replaceSet(soloChannels,confirmedSoloChannels);
-     syncCalibrationSoloUi();
-     break;
-    }
-    if(setsEqual(soloChannels,pendingSoloChannels??confirmedSoloChannels)){
-     syncCalibrationSoloUi();
-     break;
-    }
+    if(reconcileFailedSoloSync(targetSolo))break;
    }
   }
  }finally{

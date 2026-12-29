@@ -17,6 +17,32 @@ function Test-ShouldRun([string]$Name) {
  return ($Suite -contains 'All') -or ($Suite -contains $Name)
 }
 
+function Test-IsElevated {
+ $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
+ $principal=[Security.Principal.WindowsPrincipal]::new($identity)
+ return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Invoke-WithElevatedInstallStage([scriptblock]$Action, [string[]]$RelativePaths) {
+ $stageParent="$($env:SystemDrive)\MerulaCiStage"
+ try {
+  New-Item -ItemType Directory -Path $stageParent -Force | Out-Null
+  & icacls.exe $stageParent /setowner '*S-1-5-32-544' /Q
+  if($LASTEXITCODE){throw 'Failed to set owner on elevated CI stage parent'}
+  & icacls.exe $stageParent /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' /Q
+  if($LASTEXITCODE){throw 'Failed to lock ACL on elevated CI stage parent'}
+  if ($PSBoundParameters.ContainsKey('RelativePaths')) {
+   & "$root/tools/ci/Invoke-InstallLayoutStage.ps1" -RepoRoot $root -StageParent $stageParent -RelativePaths $RelativePaths -Action $Action
+  } else {
+   & "$root/tools/ci/Invoke-InstallLayoutStage.ps1" -RepoRoot $root -StageParent $stageParent -Action $Action
+  }
+ } finally {
+  if((Test-Path -LiteralPath $stageParent) -and @(Get-ChildItem -LiteralPath $stageParent -Force).Count -eq 0){
+   Remove-Item -LiteralPath $stageParent -Force -ErrorAction SilentlyContinue
+  }
+ }
+}
+
 Start-Transcript build/ci-logs/contracts.txt
 try {
  $needsCargo = (Test-ShouldRun 'Core') -or (Test-ShouldRun 'LsacAdapter') -or (Test-ShouldRun 'Binaural') -or (Test-ShouldRun 'MediaFoundationDecoder')
@@ -89,23 +115,15 @@ try {
   if (-not (Test-Path -LiteralPath $asioModuleDll -PathType Leaf)) {
    throw "Expected built ASIO module: $asioModuleDll (run modules/audio-backends/Build.ps1 first)"
   }
-  $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
-  $principal=[Security.Principal.WindowsPrincipal]::new($identity)
-  if($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+  if(Test-IsElevated) {
    # Stage elevated runtime tests in a disposable temp directory with install-layout
    # ACLs so module_guard.zig exercises the real admin-owned boundary without ever
    # altering the repository root or existing build tree.
    $savedTestRoot=$env:NSP_SCHEDULER_TEST_ROOT
    $savedTestExe=$env:NSP_SCHEDULER_TEST_EXE
    $savedBridgeDll=$env:NSP_RENDER_BRIDGE_TEST_DLL
-   $stageParent="$($env:SystemDrive)\MerulaCiStage"
    try {
-    New-Item -ItemType Directory -Path $stageParent -Force | Out-Null
-    & icacls.exe $stageParent /setowner '*S-1-5-32-544' /Q
-    if($LASTEXITCODE){throw 'Failed to set owner on elevated CI stage parent'}
-    & icacls.exe $stageParent /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' /Q
-    if($LASTEXITCODE){throw 'Failed to lock ACL on elevated CI stage parent'}
-    & "$root/tools/ci/Invoke-InstallLayoutStage.ps1" -RepoRoot $root -StageParent $stageParent -Action {
+    Invoke-WithElevatedInstallStage -Action {
      param($stageRoot)
      $stagedSchedulerExe = Join-Path $stageRoot 'build/nsp-product/merula-scheduler.exe'
      $stagedProbeExe = Join-Path $stageRoot 'build/nsp-product/native_library_probe.exe'
@@ -137,9 +155,6 @@ try {
     $env:NSP_SCHEDULER_TEST_ROOT=$savedTestRoot
     $env:NSP_SCHEDULER_TEST_EXE=$savedTestExe
     $env:NSP_RENDER_BRIDGE_TEST_DLL=$savedBridgeDll
-    if((Test-Path -LiteralPath $stageParent) -and @(Get-ChildItem -LiteralPath $stageParent -Force).Count -eq 0){
-     Remove-Item -LiteralPath $stageParent -Force -ErrorAction SilentlyContinue
-    }
    }
    $env:NSP_SCHEDULER_TEST_EXE=Join-Path $root 'build/nsp-product/merula-scheduler.exe'
    $env:NSP_RENDER_BRIDGE_TEST_DLL=Join-Path $root 'build/nsp-product/runtime/release/nsp_croksor.dll'
@@ -279,6 +294,16 @@ try {
   New-Item -ItemType Directory -Force $asioOut | Out-Null
   & $Python tools/asio-output/Test-DeviceModule.py --compiler $clangxxExe --output $asioOut --host-abi
   if($LASTEXITCODE){throw 'Offline suite failed: Asio (tools/asio-output/Test-DeviceModule.py)'}
+  if (Test-IsElevated) {
+   Invoke-WithElevatedInstallStage -RelativePaths @() -Action {
+    param($stageRoot)
+    & $Python tools/asio-output/Test-ControlWorker.py --stage-root $stageRoot
+    if($LASTEXITCODE){throw 'Offline suite failed: Asio (tools/asio-output/Test-ControlWorker.py)'}
+   }
+  } else {
+   & $Python tools/asio-output/Test-ControlWorker.py
+   if($LASTEXITCODE){throw 'Offline suite failed: Asio (tools/asio-output/Test-ControlWorker.py)'}
+  }
  }
 
  if (Test-ShouldRun 'SpatialRenderer') {
@@ -371,8 +396,14 @@ try {
  }
 
  if (Test-ShouldRun 'Core') {
+  & $Python modules/croksor/Test-RecordingIsolation.py --bridge (Join-Path $root 'build/nsp-product/runtime/release/nsp_croksor.dll') --lira (Join-Path $root 'build/backend-relocation-20261022/lira/NSP.SpatialRenderer.dll') --report (Join-Path $root 'build/ci-logs/recording-isolation.json')
+  if($LASTEXITCODE){throw 'Live recording isolation contract failed'}
+  & $Python tools/spatial-renderer/Test-Load.py (Join-Path $root 'build/backend-relocation-20261022/lira')
+  if($LASTEXITCODE){throw 'Standalone spatial renderer load contract failed'}
   & $Python tools/capture-profile/test_extract.py
   if($LASTEXITCODE){throw 'Synthetic capture-profile extraction failed'}
+  & $Python tools/capture-profile/test_resolve.py
+  if($LASTEXITCODE){throw 'Capture-profile resolution contract failed'}
   if (-not $SkipCrossPlatform) {
    Push-Location modules/visualization-frontend
    try {
