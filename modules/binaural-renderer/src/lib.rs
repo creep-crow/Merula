@@ -317,6 +317,12 @@ pub struct BinauralEngine {
     pose: HeadPose,
     head: assets::SpatialHead,
     bus: hoa_bus::HoaBus,
+    /// Private early-reflection bus.  It is kept separate from Path B so a
+    /// dry session remains sample-for-sample identical.  The room currently
+    /// owns the final late/early mix, so this bus is drained each block while
+    /// its isolated staging contract is adopted by the room profile.
+    early_sh: hoa_bus::EarlyShBus,
+    early_sh_scratch: Vec<[f32; 2]>,
     // Only an opt-in bilateral session needs a separate single-bus decoder.
     native_bus: Option<Box<hoa_bus::HoaBus>>,
     front_itd_us_per_m: f32,
@@ -419,6 +425,8 @@ impl BinauralEngine {
         Ok(Self {
             head,
             bus,
+            early_sh: hoa_bus::EarlyShBus::new(n),
+            early_sh_scratch: vec![[0.; 2]; n],
             native_bus: None,
             front_itd_us_per_m,
             mixer,
@@ -445,6 +453,7 @@ impl BinauralEngine {
     pub fn reset(&mut self) {
         self.routes.reset();
         self.bus.reset();
+        self.early_sh.reset();
         if let Some(native) = &mut self.native_bus {
             native.reset();
         }
@@ -711,6 +720,21 @@ impl BinauralEngine {
                     (y / radius) as f32,
                 ]
             };
+            // Only the selected direct objects and active beds enter the
+            // isolated early bus. Overflow objects continue through the
+            // diffuse FOA send below and never consume private early state.
+            if bed.is_some() || self.routes.direct(id, generation) {
+                let flight = (radius.max(0.) * SAMPLE_RATE_HZ as f64 / 343.).ceil() as usize;
+                let delay = direct_path::REFERENCE_DELAY
+                    .saturating_add(flight)
+                    .min(hoa_bus::EARLY_SH_RING_FRAMES - 1);
+                self.early_sh.push_foa_ramped(
+                    delay,
+                    basis,
+                    pcm,
+                    [first / SPATIAL_SCALE, step / SPATIAL_SCALE],
+                );
+            }
             if step == 0. {
                 let weights = basis.map(|v| v * first);
                 for (x, send) in pcm.iter().zip(&mut self.send) {
@@ -883,6 +907,7 @@ impl BinauralEngine {
                 self.config.hybrid.head_radius_m,
                 &self.pose,
             );
+            self.early_sh.begin(&self.pose);
             self.routes.commit(
                 scene,
                 direct_limit,
@@ -941,6 +966,11 @@ impl BinauralEngine {
                         flush_pcm(*x, (PCM_FLOOR * SPATIAL_SCALE).to_bits()) * (1. / SPATIAL_SCALE);
                 }
                 self.room.add(&self.send, &mut self.spatial, &self.pose);
+            // Drain the isolated early bus after the room's existing readout.
+            // This keeps the ring bounded and makes the Path-B/direct output
+            // bit-identical while the profile transition to EarlyShBus is
+            // prepared off-thread.
+            self.early_sh.finish(&mut self.early_sh_scratch);
             }
         }
         self.protect.advance(scene.frames);
@@ -1020,6 +1050,7 @@ impl BinauralEngine {
             self.room.reset();
             self.routes.reset();
             self.bus.reset();
+            self.early_sh.reset();
             if let Some(native) = &mut self.native_bus {
                 native.reset();
             }

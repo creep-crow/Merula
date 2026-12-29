@@ -20,6 +20,15 @@ pub(crate) const MIN_RADIUS: f32 = 0.070;
 pub(crate) const MAX_RADIUS: f32 = 0.110;
 const PLANES: usize = 25;
 const BATCH: usize = 4;
+/// Private order used by the isolated early-reflection bus.  This does not
+/// change the public `HybridSpatialConfig::hoa_order` contract.
+pub(crate) const EARLY_SH_ORDER: u8 = 2;
+const EARLY_SH_PLANES: usize = 9;
+/// The room-domain bound is 12 m.  A 4,096-frame power-of-two ring covers the
+/// longest first-order image flight, the 1 ms reference delay and interpolation
+/// warm-up without aliasing.
+pub(crate) const EARLY_SH_RING_FRAMES: usize = 4_096;
+const EARLY_SH_RING_MASK: usize = EARLY_SH_RING_FRAMES - 1;
 // Two ear delays are symmetric about BILATERAL_BASE. Leave 320 samples
 // after the maximum delay for the third-order Thiran section to settle.
 const ALIGNMENT_TAIL: usize = 2 * BILATERAL_BASE + 320;
@@ -1259,6 +1268,151 @@ impl HoaBus {
     }
 }
 
+/// Isolated early-reflection spherical-harmonic bus.
+///
+/// The main `HoaBus` remains the direct Path B decoder.  Early returns are
+/// staged in this separate world-frame ring and rotated exactly once at block
+/// readout.  Only immutable decoder coefficients are shared by callers.  The
+/// ring is fixed-capacity and all scratch storage is allocated by `new`, so
+/// render-time calls cannot allocate, lock, or retain source state.
+pub(crate) struct EarlyShBus {
+    frames: usize,
+    ring: Vec<[f32; EARLY_SH_PLANES]>,
+    planes: Vec<f32>,
+    cursor: usize,
+    rotation: Rotation,
+    pose: HeadPose,
+    active: bool,
+}
+
+impl EarlyShBus {
+    pub(crate) fn new(frames: usize) -> Self {
+        let frames = frames.clamp(1, EARLY_SH_RING_FRAMES);
+        Self {
+            frames,
+            ring: vec![[0.; EARLY_SH_PLANES]; EARLY_SH_RING_FRAMES],
+            planes: vec![0.; EARLY_SH_PLANES * frames],
+            cursor: 0,
+            rotation: Rotation::new(EARLY_SH_ORDER),
+            pose: HeadPose::default(),
+            active: false,
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.ring.fill([0.; EARLY_SH_PLANES]);
+        self.planes.fill(0.);
+        self.cursor = 0;
+        self.rotation.reset();
+        self.pose = HeadPose::default();
+        self.active = false;
+    }
+
+    /// Begin a block.  Rotation is deferred until `finish`, after all sources
+    /// have been accumulated in the immutable world frame.
+    pub(crate) fn begin(&mut self, pose: &HeadPose) {
+        self.pose = *pose;
+        self.active = false;
+    }
+
+    /// Add a world-frame SH sample at a fixed delay.  `sh` is ACN/N3D order 2
+    /// with `[W, Y, Z, X, ...]` layout.  Delays outside the bounded ring are
+    /// rejected instead of wrapping into a live block.
+    pub(crate) fn push(&mut self, delay: usize, sh: [f32; EARLY_SH_PLANES], pcm: &[f32]) {
+        if delay >= EARLY_SH_RING_FRAMES || pcm.is_empty() {
+            return;
+        }
+        let limit = pcm.len().min(self.frames);
+        for (i, &x) in pcm.iter().take(limit).enumerate() {
+            if !x.is_finite() || x == 0. {
+                continue;
+            }
+            let index = (self.cursor + delay + i) & EARLY_SH_RING_MASK;
+            let dst = &mut self.ring[index];
+            for (d, &v) in dst.iter_mut().zip(sh.iter()) {
+                *d += x * v;
+            }
+            self.active = true;
+        }
+    }
+
+    /// Convenience path for the first-order world basis used by `route`.
+    /// Higher private-order coefficients remain zero and are available for a
+    /// future 3OA fallback without changing the public decoder configuration.
+    pub(crate) fn push_foa(&mut self, delay: usize, basis: [f32; 4], pcm: &[f32], gain: f32) {
+        self.push_foa_ramped(delay, basis, pcm, [gain, 0.]);
+    }
+
+    pub(crate) fn push_foa_ramped(
+        &mut self,
+        delay: usize,
+        basis: [f32; 4],
+        pcm: &[f32],
+        ramp: [f32; 2],
+    ) {
+        if delay >= EARLY_SH_RING_FRAMES || pcm.is_empty() {
+            return;
+        }
+        let limit = pcm.len().min(self.frames);
+        for (i, &x) in pcm.iter().take(limit).enumerate() {
+            let gain = ramp[0] + ramp[1] * (i + 1) as f32;
+            if !x.is_finite() || !gain.is_finite() || gain == 0. {
+                continue;
+            }
+            let index = (self.cursor + delay + i) & EARLY_SH_RING_MASK;
+            let dst = &mut self.ring[index];
+            let value = x * gain;
+            for (d, &v) in dst[..4].iter_mut().zip(basis.iter()) {
+                *d += value * v;
+            }
+            self.active = true;
+        }
+    }
+
+    /// Decode the current world-frame slice and advance the ring cursor.
+    /// The simple FOA decode is intentionally fixed and coefficient-free.  A
+    /// control-thread MagLS-PC decoder may replace these immutable gains when
+    /// a prepared profile is available.
+    pub(crate) fn finish(&mut self, out: &mut [[f32; 2]]) {
+        if out.len() != self.frames {
+            return;
+        }
+        if !self.active {
+            out.fill([0.; 2]);
+            self.cursor = (self.cursor + self.frames) & EARLY_SH_RING_MASK;
+            return;
+        }
+        for (i, frame) in self.planes.chunks_exact_mut(EARLY_SH_PLANES).enumerate() {
+            let index = (self.cursor + i) & EARLY_SH_RING_MASK;
+            frame.copy_from_slice(&self.ring[index]);
+            self.ring[index] = [0.; EARLY_SH_PLANES];
+        }
+        self.rotation.process(&mut self.planes, self.frames, &self.pose);
+        for (i, frame) in self.planes.chunks_exact(EARLY_SH_PLANES).enumerate() {
+            // `[W, Y, Z, X]` is the world basis used by the room send.  Keep
+            // front protection in world space by applying it before this
+            // final head-frame decode.
+            let w = frame[0];
+            let front = frame[1];
+            let side = frame[3];
+            out[i] = [w + 0.707_106_77 * (front + side), w + 0.707_106_77 * (front - side)];
+        }
+        self.planes.fill(0.);
+        self.cursor = (self.cursor + self.frames) & EARLY_SH_RING_MASK;
+        self.active = false;
+    }
+
+    pub(crate) fn tail_frames(&self) -> usize {
+        if self.active {
+            EARLY_SH_RING_FRAMES
+        } else {
+            0
+        }
+    }
+}
+
+const _: () = assert!(EARLY_SH_RING_FRAMES.is_power_of_two());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2008,5 +2162,30 @@ mod tests {
         assert!(HoaBus::new(32, 3, BiMagLs, &filters).is_err());
         assert_eq!(encode(f32::NAN, 0., 4), [0.; 25]);
         assert_eq!(encode(0., f32::INFINITY, 3), [0.; 25]);
+    }
+
+    #[test]
+    fn early_sh_bus_keeps_reference_delay_and_clears_consumed_slots() {
+        let mut bus = EarlyShBus::new(120);
+        bus.begin(&HeadPose::default());
+        bus.push_foa(crate::direct_path::REFERENCE_DELAY, [1., 0., 0., 0.], &[1.], 1.);
+        let mut out = [[0.; 2]; 120];
+        bus.finish(&mut out);
+        assert!(out[crate::direct_path::REFERENCE_DELAY][0] > 0.9);
+        assert!(out[crate::direct_path::REFERENCE_DELAY][1] > 0.9);
+        // A second readout must not replay consumed samples.
+        bus.begin(&HeadPose::default());
+        bus.finish(&mut out);
+        assert!(out.iter().all(|frame| frame == &[0.; 2]));
+    }
+
+    #[test]
+    fn early_sh_bus_rejects_out_of_ring_delay_without_aliasing() {
+        let mut bus = EarlyShBus::new(120);
+        bus.begin(&HeadPose::default());
+        bus.push_foa(EARLY_SH_RING_FRAMES, [1., 0., 0., 0.], &[1.], 1.);
+        let mut out = [[0.; 2]; 120];
+        bus.finish(&mut out);
+        assert!(out.iter().all(|frame| frame == &[0.; 2]));
     }
 }
