@@ -207,6 +207,7 @@ int main() {
     late.Reset();
   }
   expect(source.adds == 1 && source.removes == 1, "teardown leaked event handler");
+  source.count = 24;
   source.wrongId = true;
   const auto reads = source.reads.load();
   {

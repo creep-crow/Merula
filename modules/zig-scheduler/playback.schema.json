@@ -340,24 +340,21 @@
               },
               {
                 "properties": {
-                  "source": { "const": "osc" },
-                  "invertAxes": { "const": 0 }
+                  "source": { "const": "osc" }
                 }
               },
               {
                 "required": ["midiDevice"],
                 "properties": {
                   "source": { "const": "midi" },
-                  "midiDevice": { "type": "string" },
-                  "invertAxes": { "const": 0 }
+                  "midiDevice": { "type": "string" }
                 }
               },
               {
                 "required": ["serialPort"],
                 "properties": {
                   "source": { "const": "usb-imu" },
-                  "serialPort": { "type": "integer" },
-                  "invertAxes": { "const": 0 }
+                  "serialPort": { "type": "integer" }
                 }
               }
             ]

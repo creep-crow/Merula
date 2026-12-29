@@ -127,7 +127,6 @@ def check_headphone_errors(request, headers, revision, saved_path):
         ({"enabled": True, "source": "opentrack", "port": 9000}, "port"),
         ({"port": 65536}, "port"),
         ({"invertAxes": 8}, "invertAxes"),
-        ({"enabled": True, "source": "osc", "invertAxes": 1}, "invertAxes"),
         ({"enabled": True, "source": "usb-imu"}, "serialPort"),
         ({"enabled": True, "source": "midi"}, "midiDevice"),
         ({"midiDevice": 5}, "midiDevice"),

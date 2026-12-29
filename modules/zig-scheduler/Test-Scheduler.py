@@ -387,9 +387,25 @@ class SchedulerTests(unittest.TestCase):
                 for tracking in (
                     {"enabled": False, "source": "opentrack", "port": 9000},
                     {"enabled": True, "source": "opentrack", "invertAxes": 7},
-                    {"enabled": True, "source": "osc", "port": 8000, "oscPath": "/q"},
-                    {"enabled": True, "source": "usb-imu", "serialPort": 4096},
-                    {"enabled": True, "source": "midi", "midiDevice": r"\\?\usb#实例"},
+                    {
+                        "enabled": True,
+                        "source": "osc",
+                        "port": 8000,
+                        "oscPath": "/q",
+                        "invertAxes": 1,
+                    },
+                    {
+                        "enabled": True,
+                        "source": "usb-imu",
+                        "serialPort": 4096,
+                        "invertAxes": 3,
+                    },
+                    {
+                        "enabled": True,
+                        "source": "midi",
+                        "midiDevice": r"\\?\usb#实例",
+                        "invertAxes": 5,
+                    },
                 ):
                     result = check({**base, "binaural": {"headTracking": tracking}})
                     effective = result["playback"]["binaural"]["headTracking"]
@@ -497,7 +513,6 @@ class SchedulerTests(unittest.TestCase):
                 {"enabled": "true"},
                 {"source": "1"},
                 {"enabled": True, "source": "opentrack", "port": 9000},
-                {"enabled": True, "source": "osc", "invertAxes": 1},
                 {"enabled": True, "source": "usb-imu"},
                 {"enabled": True, "source": "usb-imu", "serialPort": None},
                 {"enabled": True, "source": "midi"},

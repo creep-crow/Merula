@@ -315,7 +315,7 @@ function checkHeadTracking(value,problem){
  if(!['none','osc','opentrack','usb-imu','midi'].includes(source))invalid('source');
  else if(enabled&&source==='none')problem('binaural.headTracking.enabled','ExternalTrackerUnavailable');
  if(!Number.isInteger(port)||port<1||port>65535||enabled&&source==='opentrack'&&port!==4242)invalid('port');
- if(!Number.isInteger(invertAxes)||invertAxes<0||invertAxes>7||enabled&&source!=='opentrack'&&invertAxes!==0)invalid('invertAxes');
+ if(!Number.isInteger(invertAxes)||invertAxes<0||invertAxes>7)invalid('invertAxes');
  if(serialPort===null?enabled&&source==='usb-imu':!Number.isInteger(serialPort)||serialPort<1||serialPort>4096)invalid('serialPort');
  if(midiDevice===null?enabled&&source==='midi':typeof midiDevice!=='string'||midiDevice.length<=4||!midiDevice.startsWith('\\\\?\\')||
   new TextEncoder().encode(midiDevice).length>1024||[...midiDevice].some(ch=>{

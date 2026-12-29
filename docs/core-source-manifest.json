@@ -1057,8 +1057,8 @@
       "path": "modules/audio-backends/tests/spatial_endpoint_windows_tests.cpp",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "6e76c8998a2ed63feca3c47770f206be30a697f8922ce779d23a609fedc0645a",
-      "bytes": 8517
+      "sha256": "1a59cb36521f7bf89ff48cec4bc2b2da0c46ca89a186e24faa6026f41acaf8a8",
+      "bytes": 10413
     },
     {
       "path": "modules/audio-backends/tests/spatial_renderer_planar_soa_tests.cpp",
@@ -1824,10 +1824,10 @@
     },
     {
       "path": "modules/binaural-renderer/tests/phase1_scene.rs",
-      "sha256": "a29bdeb90239e44c0311682df10d9c1ad9271830d2152bab8b0f33859decb446",
+      "sha256": "58900f87b2291dd35283414956087d320dc4c8cd8c6c41bbfabba04faf038dcc",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 47781
+      "bytes": 49276
     },
     {
       "path": "modules/binaural-renderer/tests/phase2_brir_profile.rs",
@@ -1943,10 +1943,10 @@
     },
     {
       "path": "modules/binaural-renderer/tests/support/phase1_moving.rs",
-      "sha256": "4e658b39ffefa188c70b09743285072430ef01eed54e50cd664c9fed793e1705",
+      "sha256": "86c64e1821ae518096ad2c574bcda4934d2327fda4efbd6e375f8da3c75f7d7f",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 15002
+      "bytes": 16598
     },
     {
       "path": "modules/binaural-renderer/tests/support/phase2_probe.rs",
@@ -6816,8 +6816,8 @@
       "path": "modules/visualization-frontend/configuration-model.js",
       "sourcePath": "modules/visualization-frontend/configuration-model.js",
       "sourceSha256": "3000996c39c9d8f35cded181654ec78c5a5de47b1cde2506109e588919b1ecbd",
-      "sha256": "b6b061d3b0c6405df9c1881e4de878ec77a64132e77b783d96c4ab895c09e385",
-      "bytes": 45770
+      "sha256": "b33f6bd1333a7a5943836b6e27298191be8a40db3999080546263e3eecd7d524",
+      "bytes": 47766
     },
     {
       "path": "modules/visualization-frontend/configuration-nav.css",
@@ -7162,8 +7162,8 @@
       "path": "modules/visualization-frontend/test-configuration.js",
       "sourcePath": "modules/visualization-frontend/test-configuration.js",
       "sourceSha256": "9a8e7c2f0f03d2b0177d93a5805616ff3459cffbec44d225e679f3773e6d7909",
-      "sha256": "3e004dd5cfd394b7777e7b9b121ccaae1384c52d432cd76c230fff81d90c814b",
-      "bytes": 46815
+      "sha256": "f1352494ed66d6fe1e87b473112ef97be6b136ad56c44bb14e3844c688a4b7bf",
+      "bytes": 49501
     },
     {
       "path": "modules/visualization-frontend/test-contrast.js",
@@ -7439,15 +7439,15 @@
       "path": "modules/zig-scheduler/Test-Scheduler.py",
       "sourcePath": "modules/zig-scheduler/Test-Scheduler.py",
       "sourceSha256": "66926e7dfa6da053482cb295bb3329dee98b7ab17bd5f06b601ef8c742c528db",
-      "sha256": "31006693fb1153bdfd1adff840dfb9f8d3111d2b6d8789651278ee46966c7da5",
-      "bytes": 127087
+      "sha256": "043ed061c0a88afea7392c6d57829738b9ddad7bdc05a9776179255af76e2e20",
+      "bytes": 127450
     },
     {
       "path": "modules/zig-scheduler/Test-WebHost.py",
       "sourcePath": "modules/zig-scheduler/Test-WebHost.py",
       "sourceSha256": "2af6aabba4ccd5f87bdf88f4d6da7adda11c8518ae42d781be52ee496a3c96ff",
-      "sha256": "06e198f11a437691ca8cc4d566091deaa0601041c2f37cfc4a0351a9493e85b2",
-      "bytes": 148804
+      "sha256": "22e61c1022dc5378a6bb35fa762086ae2263b56216b3db71045df582d32937e3",
+      "bytes": 148727
     },
     {
       "path": "modules/zig-scheduler/_scheduler_test_support.py",
@@ -7771,8 +7771,8 @@
       "path": "modules/zig-scheduler/playback.schema.json",
       "sourcePath": "modules/zig-scheduler/playback.schema.json",
       "sourceSha256": "12cea5d50d230e7567cfa1b60ebc8909a57bb280a090b0534204f9d7c40ee3fd",
-      "sha256": "c5aacf6bea3ca0927b32574fd4a902da1fdedb6360f40d9aae1d4a2f7caa388b",
-      "bytes": 48769
+      "sha256": "8ea169b0f60f56467b5913029633d84f93621ce9e1510dd3c7b26f235ddb41ff",
+      "bytes": 48625
     },
     {
       "path": "modules/zig-scheduler/playback.wasapi.example.json",

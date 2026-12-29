@@ -908,7 +908,8 @@ fn explicit_k_edits_can_overlap_three_live_cohorts_without_losing_winners() {
         })
         .collect::<Vec<_>>();
     let (mut l, mut r) = ([0.; N], [0.; N]);
-    for (step, (k, leader)) in [(64, 0), (0, 0), (64, 1), (64, 1), (0, 1), (64, 2)]
+    let mut active = 64_usize;
+    for (phase, (target_k, leader)) in [(64, 0), (0, 0), (64, 1), (0, 1), (64, 2)]
         .into_iter()
         .enumerate()
     {
@@ -919,18 +920,29 @@ fn explicit_k_edits_can_overlap_three_live_cohorts_without_losing_winners() {
                 0.01
             };
         }
-        cfg.hybrid.max_direct_objects = k;
-        allocations::start();
-        assert!(e.update(&cfg));
-        e.process_block(&frame(&group, &[]), &mut l, &mut r)
-            .unwrap();
-        allocations::assert_none();
-        let metrics = e.metrics();
-        assert_eq!(metrics.active_direct_objects as usize, k, "block {step}");
-        assert_eq!(metrics.overflow_hoa_objects as usize, group.len() - k);
-        assert!(l.iter().chain(&r).all(|x| x.is_finite()));
-        assert!(l.iter().any(|x| x.abs() > 1e-6));
-        if k > 0 {
+        cfg.hybrid.max_direct_objects = target_k;
+        for step in 0..=32 {
+            allocations::start();
+            assert!(e.update(&cfg));
+            e.process_block(&frame(&group, &[]), &mut l, &mut r)
+                .unwrap();
+            allocations::assert_none();
+            let metrics = e.metrics();
+            let next = metrics.active_direct_objects as usize;
+            assert!(
+                active.abs_diff(next) <= 2,
+                "phase {phase} step {step}: {active} -> {next}"
+            );
+            assert_eq!(metrics.overflow_hoa_objects as usize, group.len() - next);
+            assert!(l.iter().chain(&r).all(|x| x.is_finite()));
+            assert!(l.iter().any(|x| x.abs() > 1e-6));
+            active = next;
+            if active == target_k {
+                break;
+            }
+        }
+        assert_eq!(active, target_k, "phase {phase}");
+        if target_k > 0 {
             for src in group.iter().skip(leader * 64).take(64) {
                 assert!(e.is_direct_object(src.slot_id, src.generation));
             }
@@ -1018,10 +1030,28 @@ fn ranked_bursts_keep_sounding_and_fill_vacancies_without_stale_ids() {
             assert!(!e.is_direct_object(id, 1) && !e.is_direct_object(id, 2));
             cfg.hybrid.max_direct_objects = 0;
             assert!(e.update(&cfg));
-            assert_eq!(push(&mut e, &group), 0);
+            let max_steps = (k * (N / 2)).div_ceil(n) + 2;
+            let mut active = k;
+            for _ in 0..max_steps {
+                let next = push(&mut e, &group);
+                assert!(next <= active && active.abs_diff(next) <= 2);
+                active = next;
+                if active == 0 {
+                    break;
+                }
+            }
+            assert_eq!(active, 0);
             cfg.hybrid.max_direct_objects = k;
             assert!(e.update(&cfg));
-            assert_eq!(push(&mut e, &group), k);
+            for _ in 0..max_steps {
+                let next = push(&mut e, &group);
+                assert!(next >= active && active.abs_diff(next) <= 2);
+                active = next;
+                if active == k {
+                    break;
+                }
+            }
+            assert_eq!(active, k);
         }
     }
 }
@@ -1172,6 +1202,7 @@ fn g2_no_heap_activity_on_full_h7_render_or_live_parameter_edits() {
             })
             .collect();
         let (mut l, mut r) = ([0.; N], [0.; N]);
+        let mut expected_k: Option<usize> = None;
         allocations::start();
         for b in 0..500 {
             cfg.hybrid.max_direct_objects = [16, 0, 32, 64][(b / 23) % 4];
@@ -1192,18 +1223,28 @@ fn g2_no_heap_activity_on_full_h7_render_or_live_parameter_edits() {
             let mut scene = frame(&sources, &beds);
             scene.seq = b as u64;
             scene.discontinuity = b % 127 == 126;
+            if scene.discontinuity {
+                expected_k = None;
+            }
+            let target = cfg.hybrid.max_direct_objects;
+            let next_k = match expected_k {
+                None => target,
+                Some(cur) => {
+                    let step = cur.abs_diff(target).min(2);
+                    if target > cur { cur + step } else { cur - step }
+                }
+            };
+            expected_k = Some(next_k);
             e.process_block(&scene, &mut l, &mut r).unwrap();
             let m = e.metrics();
             assert_eq!(m.active_direct_objects + m.overflow_hoa_objects, 160);
-            assert_eq!(
-                m.active_direct_objects as usize,
-                cfg.hybrid.max_direct_objects
-            );
+            assert_eq!(m.active_direct_objects as usize, next_k);
             assert_eq!(m.active_bed_channels, 16);
             assert!(l.iter().chain(&r).all(|s| s.is_finite()));
             assert!(l.iter().chain(&r).any(|s| s.abs() > 1e-5));
             if b % 139 == 138 {
-                e.reset()
+                e.reset();
+                expected_k = None;
             }
         }
         allocations::assert_none();

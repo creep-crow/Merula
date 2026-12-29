@@ -786,7 +786,7 @@ console.log('PASS binaural rate drafts, decoder/DVF defaults and structural vali
  for(const profile of [
   {},{enabled:false,source:'opentrack',port:9000},
   {enabled:true,source:'opentrack',invertAxes:7},
-  {enabled:true,source:'osc',port:8000,oscPath:'/q'},
+  {enabled:true,source:'osc',port:8000,oscPath:'/q',invertAxes:2},
   {enabled:true,source:'osc',oscPath:'/'+'a'.repeat(127)},
   {enabled:true,source:'usb-imu',serialPort:4096},
   {enabled:true,source:'midi',midiDevice:'\\\\?\\usb#vid_1234&pid_1234#测试'}
@@ -800,7 +800,6 @@ console.log('PASS binaural rate drafts, decoder/DVF defaults and structural vali
   [null,''],[[],''],[{enabled:true},'.enabled'],[{enabled:'true'},'.enabled'],[{source:0},'.source'],
   [{enabled:true,source:'opentrack',port:9000},'.port'],[{port:0},'.port'],[{port:65536},'.port'],
   [{port:'4242'},'.port'],[{port:1.5},'.port'],[{invertAxes:8},'.invertAxes'],
-  [{enabled:true,source:'osc',invertAxes:2},'.invertAxes'],
   [{enabled:true,source:'usb-imu'},'.serialPort'],[{serialPort:0},'.serialPort'],[{serialPort:4097},'.serialPort'],
   [{enabled:true,source:'midi'},'.midiDevice'],[{midiDevice:'1'},'.midiDevice'],[{midiDevice:'\\\\?\\usb\0'},'.midiDevice'],
   [{midiDevice:'\\\\?\\'+'测'.repeat(341)},'.midiDevice'],

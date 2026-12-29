@@ -16,7 +16,7 @@ const TRACKS: [(usize, usize, usize); 11] = [
     (4, 4, 6),
     (0, 5, 6),
 ];
-const BUDGETS: [usize; 6] = [16, 0, 0, 16, 0, 16];
+const BUDGETS: [usize; 6] = [4, 0, 0, 4, 4, 4];
 
 fn samples(n: usize, id: usize) -> Vec<f32> {
     let mut x = vec![0.; (TRACKS[id].2 * N).next_multiple_of(n)];
@@ -48,6 +48,7 @@ fn replay(
     cfg: &mut BinauralConfig,
     pcm: &[Vec<f32>],
     solo: Option<usize>,
+    routes: &mut [[bool; TRACKS.len()]],
 ) -> Vec<[f32; 2]> {
     let n = cfg.block_frames;
     let duration = (BUDGETS.len() * N).next_multiple_of(n);
@@ -56,16 +57,47 @@ fn replay(
     let mut tail = 0;
     let offset = solo.map_or(0, |i| i + 1) * result.len();
     let (mut l, mut r) = (vec![0.; n], vec![0.; n]);
+    let initial_k = if let Some(track) = solo {
+        let birth_block = (TRACKS[track].1 * N).div_ceil(n);
+        usize::from(routes[birth_block][track])
+    } else {
+        BUDGETS[0]
+    };
+    let mut budget_cur = initial_k;
+    let mut budget_units = N - 1;
     allocations::start();
-    cfg.hybrid.max_direct_objects = BUDGETS[0];
+    cfg.hybrid.max_direct_objects = initial_k;
     assert!(e.update(cfg));
     e.reset();
     for (b, dst) in result.chunks_exact_mut(n).enumerate() {
         let t = b * n;
-        let k = BUDGETS[(t / N).min(BUDGETS.len() - 1)];
-        if k != cfg.hybrid.max_direct_objects {
-            cfg.hybrid.max_direct_objects = k;
+        let requested_k = if let Some(track) = solo {
+            if (TRACKS[track].1 * N..TRACKS[track].2 * N).contains(&t) {
+                usize::from(routes[b][track])
+            } else {
+                cfg.hybrid.max_direct_objects
+            }
+        } else {
+            BUDGETS[(t / N).min(BUDGETS.len() - 1)]
+        };
+        if requested_k != cfg.hybrid.max_direct_objects {
+            cfg.hybrid.max_direct_objects = requested_k;
             assert!(e.update(cfg));
+        }
+        if budget_cur == requested_k {
+            budget_units = (budget_units + n * 2).min(N - 1);
+        } else {
+            budget_units += n * 2;
+            let steps = budget_units / N;
+            if steps > 0 {
+                budget_units %= N;
+                let delta = steps.min(budget_cur.abs_diff(requested_k));
+                if requested_k > budget_cur {
+                    budget_cur += delta;
+                } else {
+                    budget_cur -= delta;
+                }
+            }
         }
         // Reverse yaw and pitch together at 20 ms and 40 ms, including
         // during a change of route. Limit pose updates to 400 Hz.
@@ -99,8 +131,16 @@ fn replay(
         e.process_block(&scene, &mut l, &mut r).unwrap();
         assert_eq!(e.pose_timestamp_ns(), timestamp);
         let m = e.metrics();
-        assert_eq!(m.active_direct_objects as usize, count.min(k));
-        assert_eq!(m.overflow_hoa_objects as usize, count.saturating_sub(k));
+        assert_eq!(m.active_direct_objects as usize, count.min(budget_cur));
+        assert_eq!(
+            m.overflow_hoa_objects as usize,
+            count.saturating_sub(budget_cur)
+        );
+        if solo.is_none() {
+            for (i, &(lane, _, _)) in TRACKS.iter().enumerate() {
+                routes[b][i] = e.is_direct_object(sparse_id(lane), i as u64 + 1);
+            }
+        }
         if t + n == release {
             tail = e.tail_frames();
         }
@@ -130,9 +170,9 @@ fn replay(
 
 #[test]
 fn g2_moving_handoffs_and_simultaneous_retirements_sum_by_generation() {
-    // All sources take the same route in a given callback, even in solo.
-    // Retiring a moving voice can freeze its last coefficients. Reproduce
-    // that lifecycle in each solo, including pose changes after retirement.
+    // Each solo replays the exact direct/HOA schedule taken by that track in
+    // the combined scene so superposition linearity holds even while W1-1
+    // rate-limits K transitions at <= 2 seats / 480 frames.
     for decoder in DECODERS {
         for n in [1, 31, 127, N] {
             let mut cfg = dry(decoder, 4, BUDGETS[0]);
@@ -140,10 +180,13 @@ fn g2_moving_handoffs_and_simultaneous_retirements_sum_by_generation() {
             let slot = Arc::new(AtomicHeadPoseSlot::new());
             let mut e = BinauralEngine::new(cfg.clone(), slot.clone()).unwrap();
             let pcm: Vec<_> = (0..TRACKS.len()).map(|i| samples(n, i)).collect();
-            let actual = replay(&mut e, &slot, &mut cfg, &pcm, None);
+            let duration = (BUDGETS.len() * N).next_multiple_of(n);
+            let blocks = (duration + (4 * N).next_multiple_of(n)) / n;
+            let mut routes = vec![[false; TRACKS.len()]; blocks];
+            let actual = replay(&mut e, &slot, &mut cfg, &pcm, None, &mut routes);
             let mut reference = vec![[0_f64; 2]; actual.len()];
             for i in 0..TRACKS.len() {
-                let solo = replay(&mut e, &slot, &mut cfg, &pcm, Some(i));
+                let solo = replay(&mut e, &slot, &mut cfg, &pcm, Some(i), &mut routes);
                 for (sum, sample) in reference.iter_mut().zip(solo) {
                     for ear in 0..2 {
                         sum[ear] += f64::from(sample[ear]);
