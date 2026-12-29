@@ -61,7 +61,7 @@ impl<T> RingQueue<T> {
         let cap = capacity.max(1);
         let slots = (0..cap)
             .map(|i| Slot {
-                sequence: AtomicU64::new(i as u64),
+                sequence: AtomicU64::new((i as u64).wrapping_mul(2)),
                 value: UnsafeCell::new(MaybeUninit::uninit()),
             })
             .collect::<Vec<_>>()
@@ -104,20 +104,24 @@ impl<T> RingQueue<T> {
         loop {
             let slot = &self.slots[(pos % self.cap) as usize];
             let seq = slot.sequence.load(Ordering::Acquire);
-            let diff = seq as i64 - pos as i64;
+            // Stride-2 sequence numbers keep readable (2*pos + 1) distinct from
+            // the next writable generation (2*(pos + cap)) even when cap == 1.
+            let expected = pos.wrapping_mul(2);
+            let diff = seq.wrapping_sub(expected) as i64;
             if diff == 0 {
                 match self.tail.compare_exchange_weak(
                     pos,
-                    pos + 1,
-                    Ordering::Relaxed,
+                    pos.wrapping_add(1),
+                    Ordering::Release,
                     Ordering::Relaxed,
                 ) {
                     Ok(_) => {
-                        // SAFETY: We exclusively claimed `pos` while `seq == pos`.
+                        // SAFETY: We exclusively claimed `pos` while `seq == 2 * pos`.
                         unsafe {
                             (*slot.value.get()).write(value);
                         }
-                        slot.sequence.store(pos + 1, Ordering::Release);
+                        slot.sequence
+                            .store(expected.wrapping_add(1), Ordering::Release);
                         return Ok(());
                     }
                     Err(actual) => pos = actual,
@@ -139,18 +143,22 @@ impl<T> RingQueue<T> {
         loop {
             let slot = &self.slots[(pos % self.cap) as usize];
             let seq = slot.sequence.load(Ordering::Acquire);
-            let diff = seq as i64 - (pos + 1) as i64;
+            let expected = pos.wrapping_mul(2).wrapping_add(1);
+            let diff = seq.wrapping_sub(expected) as i64;
             if diff == 0 {
                 match self.head.compare_exchange_weak(
                     pos,
-                    pos + 1,
+                    pos.wrapping_add(1),
                     Ordering::Relaxed,
                     Ordering::Relaxed,
                 ) {
                     Ok(_) => {
-                        // SAFETY: Producer published `value` before storing `seq == pos + 1`.
+                        // SAFETY: Producer published `value` before storing `seq == 2 * pos + 1`.
                         let value = unsafe { (*slot.value.get()).assume_init_read() };
-                        slot.sequence.store(pos + self.cap, Ordering::Release);
+                        slot.sequence.store(
+                            pos.wrapping_add(self.cap).wrapping_mul(2),
+                            Ordering::Release,
+                        );
                         return Ok(value);
                     }
                     Err(actual) => pos = actual,
@@ -252,6 +260,101 @@ mod tests {
         const TOTAL: usize = PRODUCERS * PER_PRODUCER;
 
         let q = Arc::new(RingQueue::<usize>::new(16));
+        let seen: Arc<Vec<AtomicUsize>> =
+            Arc::new((0..TOTAL).map(|_| AtomicUsize::new(0)).collect());
+        let consumed = Arc::new(AtomicUsize::new(0));
+
+        let mut p_handles = Vec::new();
+        for p in 0..PRODUCERS {
+            let q = Arc::clone(&q);
+            p_handles.push(thread::spawn(move || {
+                let start = p * PER_PRODUCER;
+                for mut item in start..start + PER_PRODUCER {
+                    loop {
+                        match q.try_push(item) {
+                            Ok(()) => break,
+                            Err(TryPushError::Full(v)) => {
+                                item = v;
+                                thread::yield_now();
+                            }
+                            Err(TryPushError::Closed(_)) => panic!("unexpected close"),
+                        }
+                    }
+                }
+            }));
+        }
+
+        let mut c_handles = Vec::new();
+        for _ in 0..CONSUMERS {
+            let q = Arc::clone(&q);
+            let seen = Arc::clone(&seen);
+            let consumed = Arc::clone(&consumed);
+            c_handles.push(thread::spawn(move || {
+                loop {
+                    match q.try_pop() {
+                        Ok(item) => {
+                            seen[item].fetch_add(1, AtomicOrdering::Relaxed);
+                            consumed.fetch_add(1, AtomicOrdering::Relaxed);
+                        }
+                        Err(TryPopError::Empty) => thread::yield_now(),
+                        Err(TryPopError::Closed) => break,
+                    }
+                }
+            }));
+        }
+
+        for h in p_handles {
+            h.join().unwrap();
+        }
+        q.close();
+        for h in c_handles {
+            h.join().unwrap();
+        }
+
+        assert_eq!(consumed.load(AtomicOrdering::Relaxed), TOTAL);
+        for (i, slot) in seen.iter().enumerate() {
+            assert_eq!(slot.load(AtomicOrdering::Relaxed), 1, "item {i} count");
+        }
+    }
+
+    #[test]
+    fn one_slot_fifo_full_wraparound_and_close() {
+        let q = RingQueue::new(1);
+        assert_eq!(q.capacity(), 1);
+        assert_eq!(q.len(), 0);
+        assert_eq!(q.try_pop(), Err(TryPopError::Empty));
+
+        for round in 0..16u64 {
+            assert_eq!(q.try_push(round), Ok(()));
+            assert_eq!(q.len(), 1);
+            assert_eq!(
+                q.try_push(round + 100),
+                Err(TryPushError::Full(round + 100))
+            );
+            assert_eq!(q.len(), 1);
+            assert_eq!(q.try_pop(), Ok(round));
+            assert_eq!(q.len(), 0);
+            assert_eq!(q.try_pop(), Err(TryPopError::Empty));
+        }
+
+        assert_eq!(q.try_push(777), Ok(()));
+        assert_eq!(q.try_push(888), Err(TryPushError::Full(888)));
+        q.close();
+        assert!(q.is_closed());
+        assert_eq!(q.try_push(999), Err(TryPushError::Closed(999)));
+        assert_eq!(q.try_pop(), Ok(777));
+        assert_eq!(q.try_pop(), Err(TryPopError::Closed));
+    }
+
+    #[test]
+    fn mpmc_stress_one_slot_preserves_every_item_exactly_once() {
+        const PRODUCERS: usize = 4;
+        const CONSUMERS: usize = 4;
+        const PER_PRODUCER: usize = 500;
+        const TOTAL: usize = PRODUCERS * PER_PRODUCER;
+
+        let q = Arc::new(RingQueue::<usize>::new(1));
+        assert_eq!(q.capacity(), 1);
         let seen: Arc<Vec<AtomicUsize>> =
             Arc::new((0..TOTAL).map(|_| AtomicUsize::new(0)).collect());
         let consumed = Arc::new(AtomicUsize::new(0));

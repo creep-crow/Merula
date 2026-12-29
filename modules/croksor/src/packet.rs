@@ -1894,6 +1894,7 @@ impl Pipeline {
             && enqueued == stats.input_packets + ingress_discarded
             && stats.processed + stats.tail_packets == writer.written
             && dropped == 0
+            && backpressure_drops == 0
             && stats.error.is_none();
         let error = stats
             .error
@@ -7066,11 +7067,14 @@ mod source_lease_tests {
         // Pre-build object-churn packets before entering the measured RT session.
         let variants: Vec<(usize, Vec<u8>)> = (0..10).map(make_object_churn_packet).collect();
 
-        // Phase 1: 1,200 blocks through submit_packet -> worker -> writer -> release,
-        // exercising object churn and periodic pool exhaustion / backpressure.
+        // Phase 1: 1,200 blocks through submit_packet -> worker -> writer -> release
+        // with object churn and lossless steady-state pacing so >= 1,000 blocks are
+        // accepted, published, and drained with zero allocations/deallocations.
         struct ConsumerCtx {
             leases: Arc<RingQueue<(usize, crate::output_pool::Release)>>,
             published: AtomicUsize,
+            expected_first: AtomicU64,
+            timestamp_mismatch: AtomicBool,
             reject: AtomicBool,
             rejected: AtomicBool,
         }
@@ -7091,9 +7095,9 @@ mod source_lease_tests {
 
         unsafe extern "C" fn ring_publish(
             ctx: *mut c_void,
-            _: u64,
+            first: u64,
             _: *const f32,
-            _: u32,
+            frames: u32,
             _: u32,
             _: u32,
             token: *mut c_void,
@@ -7103,6 +7107,12 @@ mod source_lease_tests {
             if state.reject.load(Ordering::Acquire) {
                 state.rejected.store(true, Ordering::Release);
                 return -1;
+            }
+            let expected = state
+                .expected_first
+                .fetch_add(u64::from(frames), Ordering::AcqRel);
+            if first != expected {
+                state.timestamp_mismatch.store(true, Ordering::Release);
             }
             state.published.fetch_add(1, Ordering::AcqRel);
             let mut item = (token as usize, release);
@@ -7120,16 +7130,19 @@ mod source_lease_tests {
 
         const BLOCKS: usize = 1_200;
         let leases = Arc::new(RingQueue::new(64));
+        let released_counter = Arc::new(AtomicUsize::new(0));
         let ctx = Box::new(ConsumerCtx {
             leases: Arc::clone(&leases),
             published: AtomicUsize::new(0),
+            expected_first: AtomicU64::new(0),
+            timestamp_mismatch: AtomicBool::new(false),
             reject: AtomicBool::new(false),
             rejected: AtomicBool::new(false),
         });
         let raw_ctx = std::ptr::from_ref(ctx.as_ref()).cast_mut().cast::<c_void>();
 
         let raw_p = unsafe {
-            nsp_pipeline_create_live(480, 4, 714, 0, 1., std::ptr::null(), c"".as_ptr(), 0)
+            nsp_pipeline_create_live(480, 16, 714, 0, 1., std::ptr::null(), c"".as_ptr(), 0)
         };
         assert!(!raw_p.is_null());
         let mut pipeline = unsafe { Box::from_raw(raw_p.cast::<Pipeline>()) };
@@ -7147,110 +7160,85 @@ mod source_lease_tests {
         );
 
         let consumer_leases = Arc::clone(&leases);
+        let consumer_released = Arc::clone(&released_counter);
         let consumer = std::thread::spawn(move || {
-            let mut released = 0usize;
-            let mut held: [(usize, Option<crate::output_pool::Release>); 16] = [(0, None); 16];
-            let mut held_len = 0usize;
+            let mut drained = 0usize;
             loop {
                 match consumer_leases.try_pop() {
                     Ok((token, release)) => {
-                        // Periodically hold up to 16 leases to saturate the bounded
-                        // output pool and exercise pool exhaustion / backpressure.
-                        if (released % 200) < 16 && held_len < held.len() {
-                            held[held_len] = (token, Some(release));
-                            held_len += 1;
-                            if held_len == held.len() {
-                                std::thread::sleep(Duration::from_millis(2));
-                                for slot in held.iter_mut().take(held_len) {
-                                    if let Some(rel) = slot.1.take() {
-                                        unsafe { rel(slot.0 as *mut c_void) };
-                                        released += 1;
-                                    }
-                                }
-                                held_len = 0;
-                            }
-                        } else {
-                            unsafe { release(token as *mut c_void) };
-                            released += 1;
-                        }
+                        unsafe { release(token as *mut c_void) };
+                        drained += 1;
+                        consumer_released.fetch_add(1, Ordering::Release);
                     }
-                    Err(TryPopError::Empty) => {
-                        if held_len > 0 {
-                            for slot in held.iter_mut().take(held_len) {
-                                if let Some(rel) = slot.1.take() {
-                                    unsafe { rel(slot.0 as *mut c_void) };
-                                    released += 1;
-                                }
-                            }
-                            held_len = 0;
-                        }
-                        std::thread::yield_now();
-                    }
+                    Err(TryPopError::Empty) => std::thread::yield_now(),
                     Err(TryPopError::Closed) => break,
                 }
             }
-            for slot in held.iter_mut().take(held_len) {
-                if let Some(rel) = slot.1.take() {
-                    unsafe { rel(slot.0 as *mut c_void) };
-                    released += 1;
-                }
-            }
-            released
+            drained
         });
 
         // Start the global RT allocation/deallocation session after pipeline &
         // thread creation so only steady-state RT paths are measured.
         let session = crate::rt_alloc::Session::start();
-        let mut submit_backpressure_hits = 0u64;
+        let mut accepted = 0usize;
+        let mut submit_rejected = 0usize;
         {
             let _submit_guard = crate::rt_alloc::RoleGuard::enter(crate::rt_alloc::Role::Submit);
             for seq in 0..BLOCKS {
                 let (count, ref payload) = variants[seq % variants.len()];
-                loop {
-                    let rc = unsafe {
-                        nsp_pipeline_submit(
-                            p_ptr,
-                            seq as u64,
-                            count as u32,
-                            payload.as_ptr(),
-                            payload.len(),
-                        )
-                    };
-                    if rc == 0 {
-                        break;
-                    }
-                    assert_eq!(rc, -2, "unexpected submit failure code {rc} at seq {seq}");
-                    submit_backpressure_hits += 1;
+                // Keep in-flight count strictly below queue/pool capacity so the
+                // representative steady-state workload completes without drops.
+                while accepted.saturating_sub(released_counter.load(Ordering::Acquire)) >= 8 {
                     std::thread::yield_now();
+                }
+                let rc = unsafe {
+                    nsp_pipeline_submit(
+                        p_ptr,
+                        seq as u64,
+                        count as u32,
+                        payload.as_ptr(),
+                        payload.len(),
+                    )
+                };
+                if rc == 0 {
+                    accepted += 1;
+                } else {
+                    assert_eq!(rc, -2, "unexpected submit failure code {rc} at seq {seq}");
+                    submit_rejected += 1;
                 }
             }
         }
-        // Wait for all submitted blocks to either be published or dropped under
-        // output-pool backpressure before teardown.
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let published = ctx.published.load(Ordering::Acquire);
-            let worker_drops = pipeline
-                .backpressure_drops
-                .load(Ordering::Acquire)
-                .saturating_sub(submit_backpressure_hits) as usize;
-            if published + worker_drops >= BLOCKS {
+            let worker_drops = (pipeline.backpressure_drops.load(Ordering::Acquire) as usize)
+                .saturating_sub(submit_rejected);
+            if published + worker_drops >= accepted {
                 break;
             }
             assert!(
                 Instant::now() < deadline,
-                "timed out waiting for {BLOCKS} accounted blocks (published={published}, worker_drops={worker_drops})"
+                "timed out waiting for {accepted} accounted blocks (published={published}, worker_drops={worker_drops})"
             );
             std::thread::sleep(Duration::from_millis(1));
         }
         leases.close();
-        let released = consumer.join().unwrap();
+        let drained = consumer.join().unwrap();
         let published = ctx.published.load(Ordering::Acquire);
-        assert_eq!(released, published);
+        let queue_dropped = pipeline.dropped.load(Ordering::Acquire) as usize;
+        let worker_drops = (pipeline.backpressure_drops.load(Ordering::Acquire) as usize)
+            .saturating_sub(submit_rejected);
+        assert_eq!(accepted, BLOCKS);
+        assert_eq!(submit_rejected, 0);
+        assert_eq!(queue_dropped, 0);
+        assert_eq!(worker_drops, 0);
+        assert_eq!(published + worker_drops, accepted);
+        assert_eq!(drained, published);
         assert!(
             published >= 1_000,
             "expected >= 1000 published blocks, got {published}"
         );
+        assert!(!ctx.timestamp_mismatch.load(Ordering::Acquire));
         // Verify zero allocations and zero deallocations across all four RT roles
         // before teardown drops the pipeline and pool slab.
         session.assert_all_zero();
@@ -7264,12 +7252,260 @@ mod source_lease_tests {
         drop(pipeline);
         drop(ctx);
 
-        // Phase 2: Rejected publish must recycle the slab lease back to the pool
+        // Phase 2: Deterministic output-pool exhaustion / backpressure must remain
+        // allocation-free across all RT roles, account for accepted/published/dropped/
+        // drained blocks, preserve contiguous presentation timestamps, and report
+        // passed:false on the lossy run.
+        const BP_CAPACITY: usize = 4;
+        const BP_POOL_SLOTS: usize = BP_CAPACITY + 1;
+        const BP_BURST: usize = 32;
+        const BP_RECOVERY: usize = 8;
+        let bp_leases = Arc::new(RingQueue::new(64));
+        let bp_released = Arc::new(AtomicUsize::new(0));
+        let bp_held_count = Arc::new(AtomicUsize::new(0));
+        let bp_release_held = Arc::new(AtomicBool::new(false));
+        let bp_ctx = Box::new(ConsumerCtx {
+            leases: Arc::clone(&bp_leases),
+            published: AtomicUsize::new(0),
+            expected_first: AtomicU64::new(0),
+            timestamp_mismatch: AtomicBool::new(false),
+            reject: AtomicBool::new(false),
+            rejected: AtomicBool::new(false),
+        });
+        let raw_bp_ctx = std::ptr::from_ref(bp_ctx.as_ref())
+            .cast_mut()
+            .cast::<c_void>();
+        let raw_bp = unsafe {
+            nsp_pipeline_create_live(
+                480,
+                BP_CAPACITY,
+                714,
+                0,
+                1.,
+                std::ptr::null(),
+                c"".as_ptr(),
+                0,
+            )
+        };
+        assert!(!raw_bp.is_null());
+        let mut pipeline_bp = unsafe { Box::from_raw(raw_bp.cast::<Pipeline>()) };
+        let bp_ptr = std::ptr::from_mut(pipeline_bp.as_mut()).cast::<c_void>();
+        assert_eq!(
+            unsafe {
+                nsp_pipeline_set_pool_output(
+                    bp_ptr,
+                    Some(passthrough_process),
+                    Some(ring_publish),
+                    raw_bp_ctx,
+                )
+            },
+            0
+        );
+
+        let bp_consumer_leases = Arc::clone(&bp_leases);
+        let bp_consumer_released = Arc::clone(&bp_released);
+        let bp_consumer_held = Arc::clone(&bp_held_count);
+        let bp_consumer_release_flag = Arc::clone(&bp_release_held);
+        let bp_consumer = std::thread::spawn(move || {
+            let mut drained = 0usize;
+            let mut held: [(usize, Option<crate::output_pool::Release>); BP_POOL_SLOTS] =
+                [(0, None); BP_POOL_SLOTS];
+            let mut held_len = 0usize;
+            let mut held_released = false;
+            loop {
+                if !held_released
+                    && held_len == BP_POOL_SLOTS
+                    && bp_consumer_release_flag.load(Ordering::Acquire)
+                {
+                    for slot in held.iter_mut().take(held_len) {
+                        if let Some(rel) = slot.1.take() {
+                            unsafe { rel(slot.0 as *mut c_void) };
+                            drained += 1;
+                            bp_consumer_released.fetch_add(1, Ordering::Release);
+                        }
+                    }
+                    held_len = 0;
+                    held_released = true;
+                }
+                match bp_consumer_leases.try_pop() {
+                    Ok((token, release)) => {
+                        if !held_released && held_len < BP_POOL_SLOTS {
+                            held[held_len] = (token, Some(release));
+                            held_len += 1;
+                            bp_consumer_held.store(held_len, Ordering::Release);
+                        } else {
+                            unsafe { release(token as *mut c_void) };
+                            drained += 1;
+                            bp_consumer_released.fetch_add(1, Ordering::Release);
+                        }
+                    }
+                    Err(TryPopError::Empty) => std::thread::yield_now(),
+                    Err(TryPopError::Closed) => break,
+                }
+            }
+            for slot in held.iter_mut().take(held_len) {
+                if let Some(rel) = slot.1.take() {
+                    unsafe { rel(slot.0 as *mut c_void) };
+                    drained += 1;
+                    bp_consumer_released.fetch_add(1, Ordering::Release);
+                }
+            }
+            drained
+        });
+
+        let session_bp = crate::rt_alloc::Session::start();
+        let mut bp_accepted = 0usize;
+        let mut bp_seq = 0u64;
+        // Saturate all BP_POOL_SLOTS output pool leases one-by-one.
+        {
+            let _submit_guard = crate::rt_alloc::RoleGuard::enter(crate::rt_alloc::Role::Submit);
+            for _ in 0..BP_POOL_SLOTS {
+                let (count, ref payload) = variants[(bp_seq as usize) % variants.len()];
+                while bp_accepted > bp_ctx.published.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                assert_eq!(
+                    unsafe {
+                        nsp_pipeline_submit(
+                            bp_ptr,
+                            bp_seq,
+                            count as u32,
+                            payload.as_ptr(),
+                            payload.len(),
+                        )
+                    },
+                    0
+                );
+                bp_accepted += 1;
+                bp_seq += 1;
+            }
+        }
+        let bp_deadline = Instant::now() + Duration::from_secs(10);
+        while bp_held_count.load(Ordering::Acquire) < BP_POOL_SLOTS {
+            assert!(
+                Instant::now() < bp_deadline,
+                "timed out waiting for consumer to hold all {BP_POOL_SLOTS} pool leases"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Submit a burst while every output-pool slot is held so the worker
+        // deterministically drops blocks under output-pool backpressure.
+        {
+            let _submit_guard = crate::rt_alloc::RoleGuard::enter(crate::rt_alloc::Role::Submit);
+            for _ in 0..BP_BURST {
+                let (count, ref payload) = variants[(bp_seq as usize) % variants.len()];
+                while pipeline_bp.tx.as_ref().unwrap().len() > 0 {
+                    std::thread::yield_now();
+                }
+                assert_eq!(
+                    unsafe {
+                        nsp_pipeline_submit(
+                            bp_ptr,
+                            bp_seq,
+                            count as u32,
+                            payload.as_ptr(),
+                            payload.len(),
+                        )
+                    },
+                    0
+                );
+                bp_accepted += 1;
+                bp_seq += 1;
+            }
+        }
+        while (pipeline_bp.backpressure_drops.load(Ordering::Acquire) as usize) < BP_BURST {
+            assert!(
+                Instant::now() < bp_deadline,
+                "timed out waiting for {BP_BURST} worker backpressure drops (got {})",
+                pipeline_bp.backpressure_drops.load(Ordering::Acquire)
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Release held leases and submit recovery blocks.
+        bp_release_held.store(true, Ordering::Release);
+        while bp_released.load(Ordering::Acquire) < BP_POOL_SLOTS {
+            assert!(
+                Instant::now() < bp_deadline,
+                "timed out waiting for held leases to release"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        {
+            let _submit_guard = crate::rt_alloc::RoleGuard::enter(crate::rt_alloc::Role::Submit);
+            for _ in 0..BP_RECOVERY {
+                let (count, ref payload) = variants[(bp_seq as usize) % variants.len()];
+                while bp_accepted.saturating_sub(
+                    bp_released.load(Ordering::Acquire)
+                        + pipeline_bp.backpressure_drops.load(Ordering::Acquire) as usize,
+                ) >= 2
+                {
+                    std::thread::yield_now();
+                }
+                assert_eq!(
+                    unsafe {
+                        nsp_pipeline_submit(
+                            bp_ptr,
+                            bp_seq,
+                            count as u32,
+                            payload.as_ptr(),
+                            payload.len(),
+                        )
+                    },
+                    0
+                );
+                bp_accepted += 1;
+                bp_seq += 1;
+            }
+        }
+        loop {
+            let published_bp = bp_ctx.published.load(Ordering::Acquire);
+            let drops_bp = pipeline_bp.backpressure_drops.load(Ordering::Acquire) as usize;
+            if published_bp + drops_bp >= bp_accepted {
+                break;
+            }
+            assert!(
+                Instant::now() < bp_deadline,
+                "timed out waiting for backpressure phase accounting (published={published_bp}, drops={drops_bp}, accepted={bp_accepted})"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        bp_leases.close();
+        let bp_drained = bp_consumer.join().unwrap();
+        let bp_published = bp_ctx.published.load(Ordering::Acquire);
+        let bp_worker_drops = pipeline_bp.backpressure_drops.load(Ordering::Acquire) as usize;
+        assert_eq!(pipeline_bp.dropped.load(Ordering::Acquire), 0);
+        assert_eq!(bp_worker_drops, BP_BURST);
+        assert_eq!(bp_published, BP_POOL_SLOTS + BP_RECOVERY);
+        assert_eq!(bp_published + bp_worker_drops, bp_accepted);
+        assert_eq!(bp_drained, bp_published);
+        assert!(
+            !bp_ctx.timestamp_mismatch.load(Ordering::Acquire),
+            "presentation timestamps must stay contiguous across backpressure drops"
+        );
+        session_bp.assert_all_zero();
+        drop(session_bp);
+        pipeline_bp.finish();
+        assert!(
+            pipeline_bp.report.contains(r#""passed":false"#),
+            "lossy run must not report passed:true: {}",
+            pipeline_bp.report
+        );
+        assert!(
+            pipeline_bp.report.contains(r#""error":null"#),
+            "{}",
+            pipeline_bp.report
+        );
+        drop(pipeline_bp);
+        drop(bp_ctx);
+
+        // Phase 3: Rejected publish must recycle the slab lease back to the pool
         // with zero allocations/deallocations and clean teardown.
         let reject_leases = Arc::new(RingQueue::new(8));
         let reject_ctx = Box::new(ConsumerCtx {
             leases: Arc::clone(&reject_leases),
             published: AtomicUsize::new(0),
+            expected_first: AtomicU64::new(0),
+            timestamp_mismatch: AtomicBool::new(false),
             reject: AtomicBool::new(true),
             rejected: AtomicBool::new(false),
         });
@@ -7341,5 +7577,132 @@ mod source_lease_tests {
             "expected publish rejected error in report: {}",
             pipeline2.report
         );
+    }
+
+    #[test]
+    fn pipeline_slow_writer_backpressure_drops_report_lossy_and_preserve_timestamps() {
+        use std::time::Duration;
+
+        struct SlowWriterCtx {
+            timestamps: Mutex<Vec<(u64, u32, u32)>>,
+        }
+
+        unsafe extern "C" fn passthrough_process(
+            _: *mut c_void,
+            op: u32,
+            _: *mut f32,
+            _: u32,
+            _: u32,
+            frames: *mut u32,
+        ) -> i32 {
+            if op != 0 {
+                unsafe { *frames = 0 };
+            }
+            0
+        }
+
+        unsafe extern "C" fn slow_publish(
+            ctx: *mut c_void,
+            first: u64,
+            _: *const f32,
+            frames: u32,
+            _: u32,
+            tail: u32,
+            token: *mut c_void,
+            release: crate::output_pool::Release,
+        ) -> i32 {
+            let state = unsafe { &*ctx.cast::<SlowWriterCtx>() };
+            state.timestamps.lock().unwrap().push((first, frames, tail));
+            std::thread::sleep(Duration::from_millis(6));
+            unsafe { release(token) };
+            0
+        }
+
+        let ctx = Box::new(SlowWriterCtx {
+            timestamps: Mutex::new(Vec::new()),
+        });
+        let raw_ctx = std::ptr::from_ref(ctx.as_ref()).cast_mut().cast::<c_void>();
+        let raw_p = unsafe {
+            nsp_pipeline_create_live(480, 4, 714, 0, 1., std::ptr::null(), c"".as_ptr(), 0)
+        };
+        assert!(!raw_p.is_null());
+        let mut pipeline = unsafe { Box::from_raw(raw_p.cast::<Pipeline>()) };
+        let p_ptr = std::ptr::from_mut(pipeline.as_mut()).cast::<c_void>();
+        assert_eq!(
+            unsafe {
+                nsp_pipeline_set_pool_output(
+                    p_ptr,
+                    Some(passthrough_process),
+                    Some(slow_publish),
+                    raw_ctx,
+                )
+            },
+            0
+        );
+
+        const SUBMITTED: u64 = 32;
+        let payload = make_bed_packet(0.125);
+        for seq in 0..SUBMITTED {
+            // Keep input queue empty before each submit so queueDropped stays 0
+            // and drops occur specifically at the worker -> slow-writer boundary.
+            while pipeline.tx.as_ref().unwrap().len() > 0 {
+                std::thread::yield_now();
+            }
+            assert_eq!(
+                unsafe { nsp_pipeline_submit(p_ptr, seq, 1, payload.as_ptr(), payload.len()) },
+                0
+            );
+        }
+
+        pipeline.finish();
+        let queue_dropped = pipeline.dropped.load(Ordering::Acquire);
+        let backpressure_drops = pipeline.backpressure_drops.load(Ordering::Acquire);
+        assert_eq!(
+            queue_dropped, 0,
+            "expected worker-side backpressure drops with queueDropped == 0"
+        );
+        assert!(
+            backpressure_drops > 0,
+            "expected slow writer to trigger worker backpressure drops"
+        );
+        assert!(
+            pipeline.report.contains(r#""passed":false"#),
+            "lossy run must not report passed:true: {}",
+            pipeline.report
+        );
+        assert!(
+            pipeline.report.contains(r#""error":null"#),
+            "{}",
+            pipeline.report
+        );
+        assert!(
+            pipeline
+                .report
+                .contains(&format!(r#""backpressureDrops":{backpressure_drops}"#)),
+            "{}",
+            pipeline.report
+        );
+
+        let timestamps = ctx.timestamps.lock().unwrap();
+        let non_tail = timestamps.iter().filter(|&&(_, _, tail)| tail == 0).count() as u64;
+        assert!(
+            non_tail >= 2,
+            "expected multiple blocks published around drops, got {non_tail}"
+        );
+        assert_eq!(
+            non_tail + backpressure_drops,
+            SUBMITTED,
+            "accepted blocks must equal published + backpressure_drops"
+        );
+        let mut expected_first = 0u64;
+        for &(first, frames, _tail) in timestamps.iter() {
+            assert_eq!(
+                first, expected_first,
+                "presentation timestamp must remain contiguous across backpressure drops"
+            );
+            assert!(frames > 0);
+            expected_first += u64::from(frames);
+        }
+        assert_eq!(expected_first, non_tail * 480);
     }
 }
