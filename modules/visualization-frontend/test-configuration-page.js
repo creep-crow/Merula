@@ -5430,17 +5430,21 @@ console.log('PASS configuration page lossless numeric repairError safe mode, Dup
   el('firstRunBackendWasapi').onclick();
   assert.equal(setupField('renderer').value,'binaural');
   assert.equal(setupField('sampleRate').value,'96000');
+  assert.equal(el('firstRunSave').disabled,true,'WASAPI disables Save output until an endpoint is selected');
   el('firstRunDevice').value=mockEndpoints[0].id;
   el('firstRunDevice').listeners.change();
   assert.equal(setupField('wasapi.endpointId').value,mockEndpoints[0].id);
   setupField('sampleRate').value='44100';
   setupField('sampleRate').listeners.change();
   assert.equal(el('firstRunBackendWasapi').attrs['aria-pressed'],'true');
-  assert.equal(el('firstRunSave').disabled,false,'WASAPI enables Save output immediately');
+  assert.equal(el('firstRunSave').disabled,false,'WASAPI enables Save output once endpointId is set');
 
-  // 3. Switching back to ASIO, picking a driver, and clicking Save output completes Step 2 and persists localStorage.
+  // 3. Switching back to ASIO, rejecting whitespace-only driver suffix, picking a driver, and clicking Save output completes Step 2 and persists localStorage.
   el('firstRunBackendAsio').onclick();
   assert.equal(el('firstRunSave').disabled,true,'ASIO disables Save output while driver is empty');
+  setupField('driver').value='asio:   ';
+  setupField('driver').listeners.change();
+  assert.equal(el('firstRunSave').disabled,true,'ASIO disables Save output for whitespace-only suffix after asio:');
   el('firstRunDevice').value='asio:{focusrite}';
   el('firstRunDevice').listeners.change();
   assert.equal(el('firstRunSave').disabled,false,'Selecting ASIO driver enables Save output');
@@ -5460,6 +5464,18 @@ console.log('PASS configuration page lossless numeric repairError safe mode, Dup
   assert.doesNotMatch(el('sessionFormat').textContent,/kHz/,'A saved rate is not a device reading');
   assert.equal(el('statusDot').dataset.state,'idle','Saving the first output clears setup immediately');
 
+  // 3b. AoIP draft requires both non-empty interfaceIp and string mac.
+  el('firstRunBackendAoip').onclick();
+  el('firstRunAoipIp').value='192.168.1.10';
+  el('firstRunAoipIp').listeners.input();
+  assert.equal(el('firstRunSave').disabled,true,'AoIP disables Save output while mac is missing');
+  setupField('aoip.mac').value='   ';
+  setupField('aoip.mac').listeners.input();
+  assert.equal(el('firstRunSave').disabled,true,'AoIP disables Save output while mac is whitespace');
+  setupField('aoip.mac').value='f0d7afd04b1d';
+  setupField('aoip.mac').listeners.input();
+  assert.equal(el('firstRunSave').disabled,false,'AoIP enables Save output when interfaceIp and mac are set');
+
   // 4. Jump to test opens calibration disclosure.
   el('firstRunJumpTest').onclick();
   const calPanel=el('fields').querySelectorAll('[data-section="calibration"]')[0];
@@ -5476,6 +5492,23 @@ console.log('PASS configuration page lossless numeric repairError safe mode, Dup
   setupExists=true;
   await import('./configuration.js?first-run-existing-user-test');
   assert.equal(el('firstRunSetup').hidden,true,'Existing users with playback.json bypass checklist');
+
+  // 6b. Existing playback.json with incomplete output still shows guided setup on ?setup=output redirect.
+  globalThis.location={search:'?setup=output'};
+  setupExists=true;
+  for(const [label,incompleteCfg] of [
+   ['asio-spaces',{renderer:'roar',outputBackend:'asio',driver:'asio:   ',master:1}],
+   ['wasapi-empty',{renderer:'roar',outputBackend:'wasapi',wasapi:{},master:1}],
+   ['aoip-no-mac',{renderer:'roar',outputBackend:'aoip',aoip:{interfaceIp:'192.168.1.10'},master:1}],
+  ]){
+   setupStorage.clear();
+   setupPlayback=incompleteCfg;
+   await import('./configuration.js?first-run-incomplete-redirect-'+label);
+   assert.equal(el('firstRunSetup').hidden,false,`?setup=output keeps setup guide visible for existing file (${label})`);
+   assert.equal(el('firstRunRedirectNotice').hidden,false,`?setup=output shows redirect notice for existing file (${label})`);
+   assert.equal(el('statusDot').dataset.state,'setup',`status dot shows setup needed (${label})`);
+   assert.equal(el('firstRunSave').disabled,true,`Save output stays disabled for incomplete draft (${label})`);
+  }
 
   // 7. An incomplete output can coexist with a startup fault. Keep recovery visible.
   setupExists=false;

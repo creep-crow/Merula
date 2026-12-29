@@ -180,50 +180,90 @@ static void test_parse_and_mapping(void) {
     assert(!nsp_json_find_string("{\"bad\":\"\\u123\"}","bad",decoded,sizeof(decoded)));
     assert(!nsp_json_find_string("{\"bad\":\"trailing\\","bad",decoded,sizeof(decoded)));
 
-    /* Pre-start playback.json output readiness guard checks. */
-    const char *empty_asio="{\"outputBackend\":\"asio\",\"driver\":\"\"}";
-    const char *missing_driver="{\"outputBackend\":\"asio\"}";
-    const char *prefix_only="{\"outputBackend\":\"asio\",\"driver\":\"asio:\"}";
-    const char *ws_asio="{\"outputBackend\":\"asio\",\"driver\":\"asio:   \"}";
-    const char *valid_asio="{\"outputBackend\":\"asio\",\"driver\":\"asio:{fixture}\"}";
-    const char *escaped_asio="{\"outputBackend\":\"asio\",\"driver\":\"asio:C:\\\\Audio\\\\Driver\"}";
-    const char *implicit_asio="{\"driver\":\"asio:ASIO4ALL\"}";
-    const char *implicit_empty="{\"master\":1}";
-    const char *valid_wasapi="{\"outputBackend\":\"wasapi\",\"wasapi\":{\"endpointId\":\"{0.0.0.00000000}.{1111}\"}}";
-    const char *escaped_wasapi="{\"outputBackend\":\"wasapi\",\"wasapi\":{\"endpointId\":\"\\\\?\\\\SWD#MMDEVAPI#{0.0.0.00000000}.{1111}\"}}";
-    const char *null_wasapi="{\"outputBackend\":\"wasapi\",\"wasapi\":null}";
-    const char *empty_wasapi="{\"outputBackend\":\"wasapi\",\"wasapi\":{}}";
-    const char *blank_wasapi="{\"outputBackend\":\"wasapi\",\"wasapi\":{\"endpointId\":\"\"}}";
-    const char *ws_wasapi="{\"outputBackend\":\"wasapi\",\"wasapi\":{\"endpointId\":\"  \\t\\n \"}}";
-    const char *valid_aoip="{\"outputBackend\":\"aoip\",\"aoip\":{\"interfaceIp\":\"192.168.1.10\",\"mac\":\"f0d7afd04b1d\"}}";
-    const char *empty_aoip="{\"outputBackend\":\"aoip\",\"aoip\":{}}";
-    const char *missing_mac_aoip="{\"outputBackend\":\"aoip\",\"aoip\":{\"interfaceIp\":\"192.168.1.10\"}}";
-    const char *missing_ip_aoip="{\"outputBackend\":\"aoip\",\"aoip\":{\"mac\":\"f0d7afd04b1d\"}}";
-    const char *ws_mac_aoip="{\"outputBackend\":\"aoip\",\"aoip\":{\"interfaceIp\":\"192.168.1.10\",\"mac\":\"  \"}}";
-    const char *ws_ip_aoip="{\"outputBackend\":\"aoip\",\"aoip\":{\"interfaceIp\":\"\\t\",\"mac\":\"f0d7afd04b1d\"}}";
-    const char *unknown_backend="{\"outputBackend\":\"jack\"}";
-    assert(!nsp_playback_json_output_ready(empty_asio,strlen(empty_asio)));
-    assert(!nsp_playback_json_output_ready(missing_driver,strlen(missing_driver)));
-    assert(!nsp_playback_json_output_ready(prefix_only,strlen(prefix_only)));
-    assert(!nsp_playback_json_output_ready(ws_asio,strlen(ws_asio)));
-    assert(nsp_playback_json_output_ready(valid_asio,strlen(valid_asio)));
-    assert(nsp_playback_json_output_ready(escaped_asio,strlen(escaped_asio)));
-    assert(nsp_playback_json_output_ready(implicit_asio,strlen(implicit_asio)));
-    assert(!nsp_playback_json_output_ready(implicit_empty,strlen(implicit_empty)));
-    assert(nsp_playback_json_output_ready(valid_wasapi,strlen(valid_wasapi)));
-    assert(nsp_playback_json_output_ready(escaped_wasapi,strlen(escaped_wasapi)));
-    assert(!nsp_playback_json_output_ready(null_wasapi,strlen(null_wasapi)));
-    assert(!nsp_playback_json_output_ready(empty_wasapi,strlen(empty_wasapi)));
-    assert(!nsp_playback_json_output_ready(blank_wasapi,strlen(blank_wasapi)));
-    assert(!nsp_playback_json_output_ready(ws_wasapi,strlen(ws_wasapi)));
-    assert(nsp_playback_json_output_ready(valid_aoip,strlen(valid_aoip)));
-    assert(!nsp_playback_json_output_ready(empty_aoip,strlen(empty_aoip)));
-    assert(!nsp_playback_json_output_ready(missing_mac_aoip,strlen(missing_mac_aoip)));
-    assert(!nsp_playback_json_output_ready(missing_ip_aoip,strlen(missing_ip_aoip)));
-    assert(!nsp_playback_json_output_ready(ws_mac_aoip,strlen(ws_mac_aoip)));
-    assert(!nsp_playback_json_output_ready(ws_ip_aoip,strlen(ws_ip_aoip)));
-    assert(!nsp_playback_json_output_ready(unknown_backend,strlen(unknown_backend)));
-    assert(!nsp_playback_json_output_ready("{invalid",8));
+    /* Escaped JSON member names must decode consistently across string/u64/bool/nested readers. */
+    assert(nsp_json_find_string("{\"\\u0064river\":\"asio:EscapedKey\"}","driver",decoded,sizeof(decoded)));
+    assert(!strcmp(decoded,"asio:EscapedKey"));
+    uint64_t esc_u64=0;
+    assert(nsp_json_find_u64("{\"p\\u006frt\":8865}","port",&esc_u64) && esc_u64==8865ULL);
+    int esc_bool=0;
+    assert(nsp_json_find_bool("{\"hook\\u0056erified\":true}","hookVerified",&esc_bool) && esc_bool==1);
+    assert(nsp_extract_fault_category("{\"\\u0066ault\":{\"cat\\u0065gory\":\"config_invalid\"}}",fault_cat,sizeof(fault_cat)));
+    assert(!strcmp(fault_cat,"config_invalid"));
+
+    /* Pre-start playback.json output readiness guard checks against shared fixture matrix. */
+    char fixture_path[1024]={0};
+    FILE *fp=NULL;
+    const char *slash=strrchr(__FILE__,'/');
+    const char *bslash=strrchr(__FILE__,'\\');
+    const char *sep=slash && bslash ? (slash>bslash ? slash : bslash) : (slash ? slash : bslash);
+    if(sep){
+        size_t dir_len=(size_t)(sep-__FILE__);
+        if(dir_len+64<sizeof(fixture_path)){
+            memcpy(fixture_path,__FILE__,dir_len);
+            snprintf(fixture_path+dir_len,sizeof(fixture_path)-dir_len,"/../../zig-scheduler/output_readiness_fixtures.json");
+            fp=fopen(fixture_path,"rb");
+        }
+    }
+    if(!fp)fp=fopen("modules/zig-scheduler/output_readiness_fixtures.json","rb");
+    if(!fp)fp=fopen("../../zig-scheduler/output_readiness_fixtures.json","rb");
+    assert(fp!=NULL);
+    assert(fseek(fp,0,SEEK_END)==0);
+    long fixture_size=ftell(fp);
+    assert(fixture_size>0 && fixture_size<1024*1024);
+    assert(fseek(fp,0,SEEK_SET)==0);
+    char *fixture_buf=(char *)malloc((size_t)fixture_size+1u);
+    assert(fixture_buf!=NULL);
+    assert(fread(fixture_buf,1,(size_t)fixture_size,fp)==(size_t)fixture_size);
+    fixture_buf[fixture_size]=0;
+    fclose(fp);
+    const char *cur=nsp_json_skip_ws(fixture_buf);
+    assert(*cur=='[');
+    cur++;
+    int fixture_count=0;
+    while(*cur){
+        cur=nsp_json_skip_ws(cur);
+        if(*cur==']')break;
+        if(*cur==','){cur++;continue;}
+        assert(*cur=='{');
+        const char *obj_start=cur;
+        int depth=0;
+        while(*cur){
+            if(*cur=='"'){
+                cur=nsp_json_skip_string(cur);
+                assert(cur!=NULL);
+                continue;
+            }
+            if(*cur=='{')depth++;
+            else if(*cur=='}'){
+                depth--;
+                cur++;
+                if(depth==0)break;
+                continue;
+            }
+            cur++;
+        }
+        assert(depth==0);
+        size_t obj_len=(size_t)(cur-obj_start);
+        char *obj_copy=(char *)malloc(obj_len+1u);
+        assert(obj_copy!=NULL);
+        memcpy(obj_copy,obj_start,obj_len);
+        obj_copy[obj_len]=0;
+        char case_name[128]={0};
+        char case_raw[1024]={0};
+        int expected_ready=0;
+        assert(nsp_json_find_string(obj_copy,"name",case_name,sizeof(case_name)));
+        assert(nsp_json_find_bool(obj_copy,"ready",&expected_ready));
+        assert(nsp_json_find_string(obj_copy,"raw",case_raw,sizeof(case_raw)));
+        int actual_ready=nsp_playback_json_output_ready(case_raw,strlen(case_raw));
+        if(actual_ready!=(expected_ready?1:0)){
+            fprintf(stderr,"output readiness mismatch for %s: expected=%d actual=%d raw=%s\n",case_name,expected_ready,actual_ready,case_raw);
+            assert(0);
+        }
+        free(obj_copy);
+        fixture_count++;
+    }
+    assert(fixture_count>=40);
+    free(fixture_buf);
 
     /* hook-status.ini handle-read parser tests */
     int ini_code=-1;

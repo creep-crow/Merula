@@ -950,3 +950,30 @@ export function hasStructuralChanges(savedConfig,nextConfig){
  if(!savedConfig||!nextConfig)return false;
  return JSON.stringify(stripLiveDspFields(savedConfig))!==JSON.stringify(stripLiveDspFields(nextConfig));
 }
+
+const OUTPUT_ASCII_WS_ONLY=/^[ \t\r\n]*$/;
+function isPlainObject(value){
+ return Boolean(value)&&typeof value==='object'&&!Array.isArray(value);
+}
+function hasNonEmptyStringField(obj,key){
+ if(!isPlainObject(obj)||!Object.hasOwn(obj,key))return false;
+ const value=obj[key];
+ return typeof value==='string'&&!OUTPUT_ASCII_WS_ONLY.test(value);
+}
+export function isOutputReadyConfig(cfg){
+ if(!isPlainObject(cfg))return false;
+ const hasBackend=Object.hasOwn(cfg,'outputBackend')&&cfg.outputBackend!==undefined;
+ const backend=hasBackend?cfg.outputBackend:'asio';
+ if(typeof backend!=='string')return false;
+ if(backend==='asio'){
+  if(!Object.hasOwn(cfg,'driver')||typeof cfg.driver!=='string')return false;
+  return cfg.driver.startsWith('asio:')&&!OUTPUT_ASCII_WS_ONLY.test(cfg.driver.slice(5));
+ }
+ if(backend==='wasapi'){
+  return hasNonEmptyStringField(cfg.wasapi,'endpointId');
+ }
+ if(backend==='aoip'){
+  return hasNonEmptyStringField(cfg.aoip,'interfaceIp')&&hasNonEmptyStringField(cfg.aoip,'mac');
+ }
+ return false;
+}

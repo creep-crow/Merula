@@ -19,36 +19,6 @@ static const char *nsp_json_skip_string(const char *p) {
     }
     return NULL;
 }
-static const char *nsp_json_find_value(const char *json,const char *key) {
-    if(!json || !key || !key[0])return NULL;
-    size_t key_len=strlen(key);
-    const char *p=nsp_json_skip_ws(json);
-    if(*p!='{')return NULL;
-    p++;
-    int depth=1;
-    while(*p && depth>0){
-        p=nsp_json_skip_ws(p);
-        if(!*p)return NULL;
-        if(*p=='{'){depth++;p++;continue;}
-        if(*p=='}'){depth--;p++;continue;}
-        if(*p=='['){depth++;p++;continue;}
-        if(*p==']'){depth--;p++;continue;}
-        if(*p=='"'){
-            const char *start=p+1;
-            const char *end=nsp_json_skip_string(p);
-            if(!end)return NULL;
-            size_t len=(size_t)((end-1)-start);
-            p=nsp_json_skip_ws(end);
-            if(depth==1 && *p==':'){
-                p=nsp_json_skip_ws(p+1);
-                if(len==key_len && !memcmp(start,key,key_len))return p;
-            }
-            continue;
-        }
-        p++;
-    }
-    return NULL;
-}
 static int nsp_hex_val(char ch) {
     if(ch>='0' && ch<='9')return ch-'0';
     if(ch>='a' && ch<='f')return 10+(ch-'a');
@@ -80,6 +50,119 @@ static int nsp_append_utf8(char *out,size_t out_cap,size_t *n_io,uint32_t cp) {
     *n_io=n;
     return 1;
 }
+static int nsp_json_decode_char(const char **cursor,char out_utf8[5],size_t *out_len) {
+    const char *p=*cursor;
+    unsigned char ch=(unsigned char)*p;
+    if(ch<0x20)return 0;
+    if(ch!='\\'){
+        out_utf8[0]=(char)ch;
+        *out_len=1;
+        *cursor=p+1;
+        return 1;
+    }
+    p++;
+    char esc=*p;
+    if(!esc)return 0;
+    char decoded=0;
+    switch(esc){
+        case '"': decoded='"'; p++; break;
+        case '\\': decoded='\\'; p++; break;
+        case '/': decoded='/'; p++; break;
+        case 'b': decoded='\b'; p++; break;
+        case 'f': decoded='\f'; p++; break;
+        case 'n': decoded='\n'; p++; break;
+        case 'r': decoded='\r'; p++; break;
+        case 't': decoded='\t'; p++; break;
+        case 'u': {
+            int d0=nsp_hex_val(p[1]);
+            if(d0<0)return 0;
+            int d1=nsp_hex_val(p[2]);
+            if(d1<0)return 0;
+            int d2=nsp_hex_val(p[3]);
+            if(d2<0)return 0;
+            int d3=nsp_hex_val(p[4]);
+            if(d3<0)return 0;
+            uint32_t cp=((uint32_t)d0<<12)|((uint32_t)d1<<8)|((uint32_t)d2<<4)|(uint32_t)d3;
+            p+=5;
+            if(cp>=0xD800u && cp<=0xDBFFu){
+                if(p[0]!='\\' || p[1]!='u')return 0;
+                int l0=nsp_hex_val(p[2]);
+                if(l0<0)return 0;
+                int l1=nsp_hex_val(p[3]);
+                if(l1<0)return 0;
+                int l2=nsp_hex_val(p[4]);
+                if(l2<0)return 0;
+                int l3=nsp_hex_val(p[5]);
+                if(l3<0)return 0;
+                uint32_t lo=((uint32_t)l0<<12)|((uint32_t)l1<<8)|((uint32_t)l2<<4)|(uint32_t)l3;
+                if(lo<0xDC00u || lo>0xDFFFu)return 0;
+                cp=0x10000u+((cp-0xD800u)<<10)+(lo-0xDC00u);
+                p+=6;
+            }
+            size_t n=0;
+            if(!nsp_append_utf8(out_utf8,5,&n,cp))return 0;
+            *out_len=n;
+            *cursor=p;
+            return 1;
+        }
+        default:
+            return 0;
+    }
+    out_utf8[0]=decoded;
+    *out_len=1;
+    *cursor=p;
+    return 1;
+}
+static int nsp_json_match_key(const char *p,const char *key,size_t key_len,int *matched_out) {
+    if(!p || *p!='"' || !matched_out)return 0;
+    p++;
+    size_t pos=0;
+    int eq=1;
+    while(*p && *p!='"'){
+        char utf8[5];
+        size_t ulen=0;
+        if(!nsp_json_decode_char(&p,utf8,&ulen))return 0;
+        if(eq){
+            if(pos+ulen<=key_len && !memcmp(key+pos,utf8,ulen))pos+=ulen;
+            else eq=0;
+        }
+    }
+    if(*p!='"')return 0;
+    *matched_out=(eq && pos==key_len);
+    return 1;
+}
+static const char *nsp_json_find_value(const char *json,const char *key) {
+    if(!json || !key || !key[0])return NULL;
+    size_t key_len=strlen(key);
+    const char *p=nsp_json_skip_ws(json);
+    if(*p!='{')return NULL;
+    p++;
+    int depth=1;
+    while(*p && depth>0){
+        p=nsp_json_skip_ws(p);
+        if(!*p)return NULL;
+        if(*p=='{'){depth++;p++;continue;}
+        if(*p=='}'){depth--;p++;continue;}
+        if(*p=='['){depth++;p++;continue;}
+        if(*p==']'){depth--;p++;continue;}
+        if(*p=='"'){
+            const char *end=nsp_json_skip_string(p);
+            if(!end)return NULL;
+            const char *after=nsp_json_skip_ws(end);
+            if(depth==1 && *after==':'){
+                int key_match=0;
+                if(!nsp_json_match_key(p,key,key_len,&key_match))return NULL;
+                p=nsp_json_skip_ws(after+1);
+                if(key_match)return p;
+                continue;
+            }
+            p=after;
+            continue;
+        }
+        p++;
+    }
+    return NULL;
+}
 static int nsp_str_has_non_ws(const char *s) {
     if(!s)return 0;
     while(*s){
@@ -95,61 +178,12 @@ static int nsp_json_find_string(const char *json,const char *key,char *out,size_
     p++;
     size_t n=0;
     while(*p && *p!='"'){
-        unsigned char ch=(unsigned char)*p;
-        if(ch<0x20)return 0;
-        if(ch=='\\'){
-            p++;
-            char esc=*p;
-            if(!esc)return 0;
-            char decoded=0;
-            switch(esc){
-                case '"': decoded='"'; p++; break;
-                case '\\': decoded='\\'; p++; break;
-                case '/': decoded='/'; p++; break;
-                case 'b': decoded='\b'; p++; break;
-                case 'f': decoded='\f'; p++; break;
-                case 'n': decoded='\n'; p++; break;
-                case 'r': decoded='\r'; p++; break;
-                case 't': decoded='\t'; p++; break;
-                case 'u': {
-                    int d0=nsp_hex_val(p[1]);
-                    if(d0<0)return 0;
-                    int d1=nsp_hex_val(p[2]);
-                    if(d1<0)return 0;
-                    int d2=nsp_hex_val(p[3]);
-                    if(d2<0)return 0;
-                    int d3=nsp_hex_val(p[4]);
-                    if(d3<0)return 0;
-                    uint32_t cp=((uint32_t)d0<<12)|((uint32_t)d1<<8)|((uint32_t)d2<<4)|(uint32_t)d3;
-                    p+=5;
-                    if(cp>=0xD800u && cp<=0xDBFFu){
-                        if(p[0]!='\\' || p[1]!='u')return 0;
-                        int l0=nsp_hex_val(p[2]);
-                        if(l0<0)return 0;
-                        int l1=nsp_hex_val(p[3]);
-                        if(l1<0)return 0;
-                        int l2=nsp_hex_val(p[4]);
-                        if(l2<0)return 0;
-                        int l3=nsp_hex_val(p[5]);
-                        if(l3<0)return 0;
-                        uint32_t lo=((uint32_t)l0<<12)|((uint32_t)l1<<8)|((uint32_t)l2<<4)|(uint32_t)l3;
-                        if(lo<0xDC00u || lo>0xDFFFu)return 0;
-                        cp=0x10000u+((cp-0xD800u)<<10)+(lo-0xDC00u);
-                        p+=6;
-                    }
-                    if(!nsp_append_utf8(out,out_cap,&n,cp))return 0;
-                    continue;
-                }
-                default:
-                    return 0;
-            }
-            if(n+1>=out_cap)return 0;
-            out[n++]=decoded;
-            continue;
-        }
-        if(n+1>=out_cap)return 0;
-        out[n++]=(char)ch;
-        p++;
+        char utf8[5];
+        size_t ulen=0;
+        if(!nsp_json_decode_char(&p,utf8,&ulen))return 0;
+        if(n+ulen>=out_cap)return 0;
+        memcpy(out+n,utf8,ulen);
+        n+=ulen;
     }
     if(*p!='"')return 0;
     out[n]=0;

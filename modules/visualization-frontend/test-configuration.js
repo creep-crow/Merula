@@ -1,9 +1,10 @@
 // Adapted from BestGreed/NativeSpatialPipe, 2026-12-27.
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import {
  prepare,numeric,parseConfigJson,checkedNumber,decimalKey,finish,setPath,orders,updateSourceSelection,
- outputLayouts,migrateLayout,switchRenderer,switchDeviceRate,deviceChannels,layoutFor,hasStructuralChanges,
+ outputLayouts,migrateLayout,switchRenderer,switchDeviceRate,deviceChannels,layoutFor,hasStructuralChanges,isOutputReadyConfig,
  DSP_SAMPLE_RATE,MIN_LINEAR_GAIN,MAX_LINEAR_GAIN,MAX_GAIN_DB,MIN_DELAY_FRAMES,MAX_DELAY_FRAMES,MUTE_DB_TOKEN,PCM_STEREO_GAIN,validateStereoGainDb,preserveStereoGainEdit,
  linearToDb,dbToLinear,framesToMs,formatDbInput,formatMsInput,parseGainInput,parseDelayInput,
  parseEqFilterText,computeBiquadCoeffs,compileEqBiquads,evaluateCompiledEqMagnitudeDb,createEqEvaluator,evaluateCompiledEqSamples,evaluateEqMagnitudeDb,EQ_FILTER_TYPES,EQ_MAX_BANDS,isAbsoluteFilePath,isSafeBinauralProfilePath,binauralErrors,
@@ -692,3 +693,14 @@ console.log('PASS binaural profile safety, stereo DSP field attribution and defa
  assert.equal(aoip.sampleRate,48000);
 }
 console.log('PASS binaural rate drafts, decoder/DVF defaults and structural validation');
+
+{
+ const fixtures=JSON.parse(fs.readFileSync(new URL('../zig-scheduler/output_readiness_fixtures.json',import.meta.url),'utf8'));
+ assert.ok(Array.isArray(fixtures)&&fixtures.length>=40,'shared output readiness fixture matrix must be populated');
+ for(const entry of fixtures){
+  let parsed=null;
+  try{parsed=JSON.parse(entry.raw);}catch{parsed=null;}
+  assert.equal(isOutputReadyConfig(parsed),entry.ready,`output readiness mismatch for ${entry.name}: ${entry.raw}`);
+ }
+}
+console.log('PASS shared output readiness fixture matrix');

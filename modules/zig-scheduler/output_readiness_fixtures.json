@@ -1,0 +1,212 @@
+[
+  {
+    "name": "asio_valid",
+    "ready": true,
+    "raw": "{\"outputBackend\":\"asio\",\"driver\":\"asio:{fixture}\"}"
+  },
+  {
+    "name": "asio_escaped_value",
+    "ready": true,
+    "raw": "{\"outputBackend\":\"asio\",\"driver\":\"asio:C:\\\\Audio\\\\Driver\"}"
+  },
+  {
+    "name": "asio_implicit_backend_valid",
+    "ready": true,
+    "raw": "{\"driver\":\"asio:ASIO4ALL\"}"
+  },
+  {
+    "name": "asio_escaped_keys",
+    "ready": true,
+    "raw": "{\"\\u006futputBackend\":\"\\u0061sio\",\"dr\\u0069ver\":\"\\u0061sio:Focusrite\"}"
+  },
+  {
+    "name": "asio_empty_driver",
+    "ready": false,
+    "raw": "{\"outputBackend\":\"asio\",\"driver\":\"\"}"
+  },
+  {
+    "name": "asio_missing_driver",
+    "ready": false,
+    "raw": "{\"outputBackend\":\"asio\"}"
+  },
+  {
+    "name": "asio_prefix_only",
+    "ready": false,
+    "raw": "{\"outputBackend\":\"asio\",\"driver\":\"asio:\"}"
+  },
+  {
+    "name": "asio_spaces_after_prefix",
+    "ready": false,
+    "raw": "{\"outputBackend\":\"asio\",\"driver\":\"asio:   \"}"
+  },
+  {
+    "name": "asio_tabs_newlines_after_prefix",
+    "ready": false,
+    "raw": "{\"outputBackend\":\"asio\",\"driver\":\"asio:\\t \\r\\n\"}"
+  },
+  {
+    "name": "asio_missing_prefix",
+    "ready": false,
+    "raw": "{\"outputBackend\":\"asio\",\"driver\":\"ASIO4ALL\"}"
+  },
+  {
+    "name": "asio_non_string_driver",
+    "ready": false,
+    "raw": "{\"outputBackend\":\"asio\",\"driver\":123}"
+  },
+  {
+    "name": "asio_implicit_empty",
+    "ready": false,
+    "raw": "{\"master\":1}"
+  },
+  {
+    "name": "wasapi_valid",
+    "ready": true,
+    "raw": "{\"outputBackend\":\"wasapi\",\"wasapi\":{\"endpointId\":\"{0.0.0.00000000}.{1111}\"}}"
+  },
+  {
+    "name": "wasapi_escaped_value",
+    "ready": true,
+    "raw": "{\"outputBackend\":\"wasapi\",\"wasapi\":{\"endpointId\":\"\\\\?\\\\SWD#MMDEVAPI#{0.0.0.00000000}.{1111}\"}}"
+  },
+  {
+    "name": "wasapi_escaped_keys",
+    "ready": true,
+    "raw": "{\"\\u006futputBackend\":\"wasapi\",\"was\\u0061pi\":{\"endp\\u006fintId\":\"{0.0.0.00000000}.{1111}\"}}"
+  },
+  {
+    "name": "wasapi_missing_object",
+    "ready": false,
+    "raw": "{\"outputBackend\":\"wasapi\"}"
+  },
+  {
+    "name": "wasapi_null_object",
+    "ready": false,
+    "raw": "{\"outputBackend\":\"wasapi\",\"wasapi\":null}"
+  },
+  {
+    "name": "wasapi_empty_object",
+    "ready": false,
+    "raw": "{\"outputBackend\":\"wasapi\",\"wasapi\":{}}"
+  },
+  {
+    "name": "wasapi_empty_endpoint",
+    "ready": false,
+    "raw": "{\"outputBackend\":\"wasapi\",\"wasapi\":{\"endpointId\":\"\"}}"
+  },
+  {
+    "name": "wasapi_whitespace_endpoint",
+    "ready": false,
+    "raw": "{\"outputBackend\":\"wasapi\",\"wasapi\":{\"endpointId\":\"  \\t\\n \"}}"
+  },
+  {
+    "name": "wasapi_non_string_endpoint",
+    "ready": false,
+    "raw": "{\"outputBackend\":\"wasapi\",\"wasapi\":{\"endpointId\":123}}"
+  },
+  {
+    "name": "aoip_valid",
+    "ready": true,
+    "raw": "{\"outputBackend\":\"aoip\",\"aoip\":{\"interfaceIp\":\"192.168.1.10\",\"mac\":\"f0d7afd04b1d\"}}"
+  },
+  {
+    "name": "aoip_escaped_keys",
+    "ready": true,
+    "raw": "{\"\\u006futputBackend\":\"aoip\",\"ao\\u0069p\":{\"inter\\u0066aceIp\":\"192.168.1.10\",\"\\u006dac\":\"f0d7afd04b1d\"}}"
+  },
+  {
+    "name": "aoip_missing_object",
+    "ready": false,
+    "raw": "{\"outputBackend\":\"aoip\"}"
+  },
+  {
+    "name": "aoip_null_object",
+    "ready": false,
+    "raw": "{\"outputBackend\":\"aoip\",\"aoip\":null}"
+  },
+  {
+    "name": "aoip_empty_object",
+    "ready": false,
+    "raw": "{\"outputBackend\":\"aoip\",\"aoip\":{}}"
+  },
+  {
+    "name": "aoip_missing_mac",
+    "ready": false,
+    "raw": "{\"outputBackend\":\"aoip\",\"aoip\":{\"interfaceIp\":\"192.168.1.10\"}}"
+  },
+  {
+    "name": "aoip_non_string_mac",
+    "ready": false,
+    "raw": "{\"outputBackend\":\"aoip\",\"aoip\":{\"interfaceIp\":\"192.168.1.10\",\"mac\":12345}}"
+  },
+  {
+    "name": "aoip_null_mac",
+    "ready": false,
+    "raw": "{\"outputBackend\":\"aoip\",\"aoip\":{\"interfaceIp\":\"192.168.1.10\",\"mac\":null}}"
+  },
+  {
+    "name": "aoip_empty_mac",
+    "ready": false,
+    "raw": "{\"outputBackend\":\"aoip\",\"aoip\":{\"interfaceIp\":\"192.168.1.10\",\"mac\":\"\"}}"
+  },
+  {
+    "name": "aoip_whitespace_mac",
+    "ready": false,
+    "raw": "{\"outputBackend\":\"aoip\",\"aoip\":{\"interfaceIp\":\"192.168.1.10\",\"mac\":\"  \\t \"}}"
+  },
+  {
+    "name": "aoip_missing_ip",
+    "ready": false,
+    "raw": "{\"outputBackend\":\"aoip\",\"aoip\":{\"mac\":\"f0d7afd04b1d\"}}"
+  },
+  {
+    "name": "aoip_non_string_ip",
+    "ready": false,
+    "raw": "{\"outputBackend\":\"aoip\",\"aoip\":{\"interfaceIp\":192,\"mac\":\"f0d7afd04b1d\"}}"
+  },
+  {
+    "name": "aoip_empty_ip",
+    "ready": false,
+    "raw": "{\"outputBackend\":\"aoip\",\"aoip\":{\"interfaceIp\":\"\",\"mac\":\"f0d7afd04b1d\"}}"
+  },
+  {
+    "name": "aoip_whitespace_ip",
+    "ready": false,
+    "raw": "{\"outputBackend\":\"aoip\",\"aoip\":{\"interfaceIp\":\"\\t \",\"mac\":\"f0d7afd04b1d\"}}"
+  },
+  {
+    "name": "unknown_backend",
+    "ready": false,
+    "raw": "{\"outputBackend\":\"jack\",\"driver\":\"asio:ok\"}"
+  },
+  {
+    "name": "null_backend",
+    "ready": false,
+    "raw": "{\"outputBackend\":null,\"driver\":\"asio:ok\"}"
+  },
+  {
+    "name": "non_string_backend",
+    "ready": false,
+    "raw": "{\"outputBackend\":42,\"driver\":\"asio:ok\"}"
+  },
+  {
+    "name": "nested_fields_ignored",
+    "ready": false,
+    "raw": "{\"nested\":{\"outputBackend\":\"asio\",\"driver\":\"asio:ok\"}}"
+  },
+  {
+    "name": "non_object_array",
+    "ready": false,
+    "raw": "[]"
+  },
+  {
+    "name": "non_object_null",
+    "ready": false,
+    "raw": "null"
+  },
+  {
+    "name": "invalid_json",
+    "ready": false,
+    "raw": "{invalid"
+  }
+]

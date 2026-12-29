@@ -228,44 +228,9 @@ fn retireOrphanWithAudio(root: []const u8, home: []const u8, audio_pid: *const f
     }
     return true;
 }
-fn hasNonEmptyStringField(obj: std.json.ObjectMap, key: []const u8) bool {
-    const val = obj.get(key) orelse return false;
-    return switch (val) {
-        .string => |s| std.mem.trim(u8, s, " \t\r\n").len > 0,
-        else => false,
-    };
-}
+const output_readiness = @import("output_readiness.zig");
 pub fn isOutputConfiguredJson(bytes: []const u8) bool {
-    var parsed = std.json.parseFromSlice(u.Value, a, bytes, .{}) catch return false;
-    defer parsed.deinit();
-    if (parsed.value != .object) return false;
-    const backend_val = parsed.value.object.get("outputBackend");
-    const output_backend: []const u8 = if (backend_val) |val| switch (val) {
-        .string => |s| s,
-        else => return false,
-    } else "asio";
-    if (std.mem.eql(u8, output_backend, "asio")) {
-        const driver_val = parsed.value.object.get("driver") orelse return false;
-        return switch (driver_val) {
-            .string => |s| std.mem.startsWith(u8, s, "asio:") and std.mem.trim(u8, s[5..], " \t\r\n").len > 0,
-            else => false,
-        };
-    }
-    if (std.mem.eql(u8, output_backend, "wasapi")) {
-        const wasapi_val = parsed.value.object.get("wasapi") orelse return false;
-        return switch (wasapi_val) {
-            .object => |obj| hasNonEmptyStringField(obj, "endpointId"),
-            else => false,
-        };
-    }
-    if (std.mem.eql(u8, output_backend, "aoip")) {
-        const aoip_val = parsed.value.object.get("aoip") orelse return false;
-        return switch (aoip_val) {
-            .object => |obj| hasNonEmptyStringField(obj, "interfaceIp") and hasNonEmptyStringField(obj, "mac"),
-            else => false,
-        };
-    }
-    return false;
+    return output_readiness.isOutputConfiguredJson(a, bytes);
 }
 fn action(args: []const []const u8, root: []const u8, home: []const u8) !u8 {
     const command = args[1];
@@ -469,26 +434,22 @@ test "preflight reports a missing session script without touching the audio host
     try std.testing.expectEqual(@as(u8, 10), try observe(home, home));
 }
 
-test "pre-start output guard rejects empty asio driver without fault exit code 20" {
-    try std.testing.expect(!isOutputConfiguredJson("{\"outputBackend\":\"asio\",\"driver\":\"\"}"));
-    try std.testing.expect(!isOutputConfiguredJson("{\"outputBackend\":\"asio\"}"));
-    try std.testing.expect(!isOutputConfiguredJson("{\"outputBackend\":\"asio\",\"driver\":\"asio:\"}"));
-    try std.testing.expect(!isOutputConfiguredJson("{\"outputBackend\":\"asio\",\"driver\":\"asio:   \"}"));
-    try std.testing.expect(isOutputConfiguredJson("{\"outputBackend\":\"asio\",\"driver\":\"asio:test\"}"));
-    try std.testing.expect(isOutputConfiguredJson("{\"outputBackend\":\"wasapi\",\"wasapi\":{\"endpointId\":\"{0.0.0.00000000}.{1111}\"}}"));
-    try std.testing.expect(!isOutputConfiguredJson("{\"outputBackend\":\"wasapi\",\"wasapi\":null}"));
-    try std.testing.expect(!isOutputConfiguredJson("{\"outputBackend\":\"wasapi\",\"wasapi\":{}}"));
-    try std.testing.expect(!isOutputConfiguredJson("{\"outputBackend\":\"wasapi\",\"wasapi\":{\"endpointId\":\"\"}}"));
-    try std.testing.expect(!isOutputConfiguredJson("{\"outputBackend\":\"wasapi\",\"wasapi\":{\"endpointId\":\"   \\t\\n\"}}"));
-    try std.testing.expect(!isOutputConfiguredJson("{\"outputBackend\":\"wasapi\",\"wasapi\":{\"endpointId\":123}}"));
-    try std.testing.expect(isOutputConfiguredJson("{\"outputBackend\":\"aoip\",\"aoip\":{\"interfaceIp\":\"192.168.1.10\",\"mac\":\"f0d7afd04b1d\"}}"));
-    try std.testing.expect(!isOutputConfiguredJson("{\"outputBackend\":\"aoip\",\"aoip\":{}}"));
-    try std.testing.expect(!isOutputConfiguredJson("{\"outputBackend\":\"aoip\",\"aoip\":{\"interfaceIp\":\"192.168.1.10\"}}"));
-    try std.testing.expect(!isOutputConfiguredJson("{\"outputBackend\":\"aoip\",\"aoip\":{\"mac\":\"f0d7afd04b1d\"}}"));
-    try std.testing.expect(!isOutputConfiguredJson("{\"outputBackend\":\"aoip\",\"aoip\":{\"interfaceIp\":\"\",\"mac\":\"f0d7afd04b1d\"}}"));
-    try std.testing.expect(!isOutputConfiguredJson("{\"outputBackend\":\"aoip\",\"aoip\":{\"interfaceIp\":\"   \",\"mac\":\"f0d7afd04b1d\"}}"));
-    try std.testing.expect(!isOutputConfiguredJson("{\"outputBackend\":\"aoip\",\"aoip\":{\"interfaceIp\":\"192.168.1.10\",\"mac\":\"\"}}"));
-    try std.testing.expect(!isOutputConfiguredJson("{\"outputBackend\":\"aoip\",\"aoip\":{\"interfaceIp\":\"192.168.1.10\",\"mac\":\"  \\t \"}}"));
+test "pre-start output guard matches shared readiness fixture matrix" {
+    const FixtureCase = struct {
+        name: []const u8,
+        ready: bool,
+        raw: []const u8,
+    };
+    var parsed = try std.json.parseFromSlice([]const FixtureCase, a, @embedFile("output_readiness_fixtures.json"), .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.len >= 40);
+    for (parsed.value) |entry| {
+        const actual = isOutputConfiguredJson(entry.raw);
+        if (actual != entry.ready) {
+            std.debug.print("output readiness mismatch for {s}: expected={} actual={} raw={s}\n", .{ entry.name, entry.ready, actual, entry.raw });
+        }
+        try std.testing.expectEqual(entry.ready, actual);
+    }
     try std.testing.expectEqual(@as(u8, 10), exitCodeForError(error.OutputConfigurationRequired));
     try std.testing.expectEqual(@as(u8, 20), exitCodeForError(error.InvalidDesktopPlayback));
 }

@@ -12,6 +12,7 @@ comptime {
     _ = @import("http_request.zig");
     _ = @import("host_teardown.zig");
     _ = @import("control.zig");
+    _ = @import("output_readiness.zig");
     _ = @import("backend.zig");
     _ = @import("endpoint_retirement.zig");
     _ = @import("output_control_tests.zig");

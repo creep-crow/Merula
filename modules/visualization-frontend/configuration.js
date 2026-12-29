@@ -1,6 +1,6 @@
 // Adapted from BestGreed/NativeSpatialPipe, 2026-12-27.
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
-import {orders,getPath,setPath,prepare,numeric,parseConfigJson,finish,outputLayouts,layoutFor,deviceChannels,migrateLayout,switchRenderer,switchDeviceRate,binauralErrors,updateSourceSelection,hasStructuralChanges,DSP_SAMPLE_RATE,BINAURAL_DEVICE_RATES,EQ_FILTER_TYPES,EQ_MAX_BANDS,EQ_BOUNDS,parseEqFieldPath,validateEqNumber,validateEqConfig,getInvalidEqScopes,defaultEqConfig,compileEqBiquads,createEqEvaluator,evaluateCompiledEqSamples,parseEqFilterText,isAbsoluteFilePath,linearToDb,formatDbInput,formatMsInput,formatDelayInput,parseGainInput,parseDelayInput,DELAY_UNITS,PCM_STEREO_GAIN,validateStereoGainDb,preserveStereoGainEdit} from './configuration-model.js';
+import {orders,getPath,setPath,prepare,numeric,parseConfigJson,finish,outputLayouts,layoutFor,deviceChannels,migrateLayout,switchRenderer,switchDeviceRate,binauralErrors,updateSourceSelection,hasStructuralChanges,isOutputReadyConfig,DSP_SAMPLE_RATE,BINAURAL_DEVICE_RATES,EQ_FILTER_TYPES,EQ_MAX_BANDS,EQ_BOUNDS,parseEqFieldPath,validateEqNumber,validateEqConfig,getInvalidEqScopes,defaultEqConfig,compileEqBiquads,createEqEvaluator,evaluateCompiledEqSamples,parseEqFilterText,isAbsoluteFilePath,linearToDb,formatDbInput,formatMsInput,formatDelayInput,parseGainInput,parseDelayInput,DELAY_UNITS,PCM_STEREO_GAIN,validateStereoGainDb,preserveStereoGainEdit} from './configuration-model.js';
 import {bindNumber,delayNumber,eqNumbers,fieldNumber,gainNumber,pendingNumber,setNumberText,settleNumber} from './numeric.js';
 import {getLanguage,t,uiReady} from './i18n.js';
 import {deviceRateRows} from './diagnostics.js';
@@ -1315,28 +1315,33 @@ function updateSyncStatus(){
   if(revisionEl&&loaded){revisionEl.textContent=t('config.sync.fileBackend',{file:loaded.revision});}
  }
 }
-function isOutputReadyConfig(cfg){
- if(!cfg||typeof cfg!=='object')return false;
- const backend=cfg.outputBackend??'asio';
- if(backend==='wasapi')return true;
- if(backend==='aoip')return String(cfg.aoip?.interfaceIp??'').trim().length>0;
- return String(cfg.driver??'').trim().length>0;
-}
 function isSetupNeeded(){
  if(id!=='playback'||!loaded||!working||loaded.repairError||sessionRunning)return false;
  if(loaded.exists===false)return true;
  return !isOutputReadyConfig(loaded.config);
 }
-function isWorkingOutputReady(){
- if(!working)return false;
- const backend=working.outputBackend??'asio';
- if(backend==='wasapi')return true;
- if(backend==='aoip'){
-  const ip=findInput('aoip.interfaceIp')?.value??working.aoip?.interfaceIp??'';
-  return String(ip).trim().length>0;
+function workingOutputDraft(){
+ if(!working||typeof working!=='object')return null;
+ const backendInput=findInput('outputBackend');
+ const outputBackend=backendInput?backendInput.value:working.outputBackend;
+ if(outputBackend==='wasapi'){
+  const endpointInput=findInput('wasapi.endpointId');
+  const endpointId=endpointInput?endpointInput.value:working.wasapi?.endpointId;
+  return {outputBackend,wasapi:{endpointId}};
  }
- const drv=findInput('driver')?.value??working.driver??'';
- return String(drv).trim().length>0;
+ if(outputBackend==='aoip'){
+  const ipInput=findInput('aoip.interfaceIp');
+  const macInput=findInput('aoip.mac');
+  const interfaceIp=ipInput?ipInput.value:working.aoip?.interfaceIp;
+  const mac=macInput?macInput.value:working.aoip?.mac;
+  return {outputBackend,aoip:{interfaceIp,mac}};
+ }
+ const driverInput=findInput('driver');
+ const driver=driverInput?driverInput.value:working.driver;
+ return {outputBackend,driver};
+}
+function isWorkingOutputReady(){
+ return isOutputReadyConfig(workingOutputDraft());
 }
 function shouldShowFirstRunSetup(){
  if(id!=='playback'||!loaded||!working||loaded.repairError)return false;
@@ -5708,7 +5713,9 @@ async function load(next=id,prefetched=null){
   }
   id=next;loaded=value;if(id==='playback'&&value?.revision)lastPlaybackRevision=value.revision;dirty=false;working=null;rendererDrafts={};eqGraphScaleMode='auto';
   if(id==='playback'){
-   if(value.exists===false&&!firstRunDismissedSession&&!readStoredFlag(FIRST_RUN_DISMISSED_KEY)&&!readStoredFlag(FIRST_RUN_COMPLETE_KEY)){
+   if(isSetupOutputRedirect()&&!isOutputReadyConfig(value.config)&&!firstRunDismissedSession){
+    firstRunSessionActive=true;
+   }else if(value.exists===false&&!firstRunDismissedSession&&!readStoredFlag(FIRST_RUN_DISMISSED_KEY)&&!readStoredFlag(FIRST_RUN_COMPLETE_KEY)){
     firstRunSessionActive=true;
    }else if(value.exists===true&&!isSetupOutputRedirect()){
     firstRunSessionActive=false;
