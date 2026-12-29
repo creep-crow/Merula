@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TOOLS_DIR = str(REPO_ROOT / "tools")
@@ -492,6 +493,35 @@ class ControlWorkerTests(unittest.TestCase):
             "test_control_worker_module",
             REPO_ROOT / "tools/asio-output/Test-ControlWorker.py",
         )
+
+    def test_icacls_localized_output_preserves_exit_status_and_diagnostics(self):
+        scheduler = _load_module(
+            "test_scheduler_support",
+            REPO_ROOT / "modules/zig-scheduler/_scheduler_test_support.py",
+        )
+        for helper in (self.control_worker, scheduler):
+            run = helper.subprocess.run
+
+            def localized(command, **kwargs):
+                self.assertEqual(command[0], "icacls.exe")
+                # Exercise real pipe readers with non-UTF-8 OEM bytes, without
+                # changing the host ACLs or requiring a specific system locale.
+                script = (
+                    r"import sys; sys.stdout.buffer.write(b'\xd2\xd1'); "
+                    r"sys.stderr.buffer.write(b'\xd2\xd1 fixture error'); "
+                    f"sys.exit({int(command[1])})"
+                )
+                return run([sys.executable, "-c", script], **kwargs)
+
+            with (
+                self.subTest(helper=helper.__name__),
+                patch.object(helper.subprocess, "run", localized),
+            ):
+                helper.run_icacls("0")
+                with self.assertRaisesRegex(
+                    AssertionError, r"failed \(5\).*fixture error"
+                ):
+                    helper.run_icacls("5")
 
     def test_parse_zig_test_count_derives_passed_count_and_rejects_skips_or_failures(
         self,
