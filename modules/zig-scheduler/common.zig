@@ -110,9 +110,6 @@ fn writeAtomic(path: []const u8, bytes: []const u8, comptime durable: bool) !voi
 pub fn write(path: []const u8, bytes: []const u8) !void {
     try writeAtomic(path, bytes, true);
 }
-pub fn writeUnderRoot(verified_root: []const u8, path: []const u8, bytes: []const u8) !void {
-    try writeAtomicUnderRoot(verified_root, path, bytes, true);
-}
 pub fn writeJson(path: []const u8, value: anytype) !void {
     const bytes = try json(value);
     defer a.free(bytes);

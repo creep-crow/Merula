@@ -240,22 +240,8 @@ const RemoteStatusFlight = struct {
         self.in_flight = true;
         return .{ .tracker = self };
     }
-
-    fn resetForTests(self: *RemoteStatusFlight) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        if (self.orphaned) |orphan| {
-            self.close_fn(orphan.thread, self.ctx);
-            self.close_fn(orphan.process, self.ctx);
-            self.orphaned = null;
-        }
-        self.in_flight = false;
-    }
 };
 var remote_status_flight = RemoteStatusFlight{};
-pub fn resetRemoteStatusFlightForTests() void {
-    remote_status_flight.resetForTests();
-}
 test "the native host rejects a cached profile with an empty prologue" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -518,9 +504,6 @@ pub const LocalHookDllCache = struct {
     }
 };
 var local_hook_dll_cache = LocalHookDllCache{};
-pub fn resetLocalHookDllCacheForTests() void {
-    local_hook_dll_cache.invalidate();
-}
 const StatusTargetBinding = struct {
     valid: bool = false,
     pid: u32 = 0,

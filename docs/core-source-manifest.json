@@ -7425,8 +7425,8 @@
       "path": "modules/zig-scheduler/backend.zig",
       "sourcePath": "modules/zig-scheduler/backend.zig",
       "sourceSha256": "f1bdce7f54ec0f9fa9bb3dd06e7d0b109caf5192a04a833059e59b8de06003a6",
-      "sha256": "4975a7b6b62fa75ec7e6f99e2c26aa73b8198b2c624d65de61be2aa7db070342",
-      "bytes": 288634
+      "sha256": "0b643dc8cecb0a58e3c3a69f0720ba9e5db9ea94ab348955ebedec597f332931",
+      "bytes": 288533
     },
     {
       "path": "modules/zig-scheduler/binaural.zig",
@@ -7439,8 +7439,8 @@
       "path": "modules/zig-scheduler/common.zig",
       "sourcePath": "modules/zig-scheduler/common.zig",
       "sourceSha256": "d652f24c1ce24b9b8bd3d69b0254fbfd3397c4fd2b74ec356fae2bd5f6abfddd",
-      "sha256": "537aa43a708ccb5a6c0d723ef3af190a27484ec3f12e5fb719889e8738e0557b",
-      "bytes": 34738
+      "sha256": "dc5140fcd533b90f15c3ad6371d49a1e66cddd089d8c060b893a441153b8dec2",
+      "bytes": 34578
     },
     {
       "path": "modules/zig-scheduler/config_document.zig",
@@ -7565,8 +7565,8 @@
       "path": "modules/zig-scheduler/native.zig",
       "sourcePath": "modules/zig-scheduler/native.zig",
       "sourceSha256": "f42bc29d5ee6e4faf188ed910c894614d2d6930f97696f1d6be3e7d9c2f499fa",
-      "sha256": "051cde5c1cfa03b77cb0a5b17b122656393668c868b42dc9bcc35cb793b1e4f5",
-      "bytes": 83051
+      "sha256": "e66e154be3422feee7edbd6395bbef97c43f2ff76085e01efab693339c9bfe9e",
+      "bytes": 82528
     },
     {
       "path": "modules/zig-scheduler/native_library.zig",
@@ -7755,8 +7755,8 @@
       "path": "modules/zig-scheduler/profile_refresh.zig",
       "sourcePath": "modules/zig-scheduler/profile_refresh.zig",
       "sourceSha256": "780ecb3afdca30d61535619486f766dd286c5a78e0c906c17e51700c3d5d2ea9",
-      "sha256": "214badf6e2cf2523c1599e7f1e7953576b7b1c8ea3e2c2f9b07e4798fef21509",
-      "bytes": 16460
+      "sha256": "ccbe4a1d365ea89cf9f105ed2dd570d6b32f41006c3574497709de8578d37df1",
+      "bytes": 16340
     },
     {
       "path": "modules/zig-scheduler/profile_refresh_tests.zig",

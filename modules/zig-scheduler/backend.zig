@@ -3011,9 +3011,6 @@ pub const Controller = struct {
         }
     };
     var default_status_proof_cache = StatusProofCache{};
-    pub fn resetStatusProofCacheForTests() void {
-        default_status_proof_cache.deinit();
-    }
     fn observeStatusProofWithOps(cache: *StatusProofCache, input: HookProofInput, ops: StatusProofOps) HookObservation {
         const now_ms = ops.now_ms_fn(ops.ctx);
         var output_dir: []u8 = undefined;
