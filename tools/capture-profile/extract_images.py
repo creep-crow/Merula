@@ -339,7 +339,7 @@ def select_wim_member(members):
     return None
 
 
-def scan_iso(iso, out, index, manifest, arch="x64"):
+def scan_iso(iso, out, index, manifest):
     members = iso_members(iso)
     selected = select_wim_member(members)
     if not selected:
@@ -419,7 +419,7 @@ def main(argv=None):
             manifest = json.load(fh)
     try:
         if args.command == "iso":
-            scan_iso(args.package, out, args.index, manifest, args.arch)
+            scan_iso(args.package, out, args.index, manifest)
         elif args.command == "update":
             scan_update(args.package, out, manifest, args.arch)
         else:

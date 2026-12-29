@@ -48,26 +48,6 @@ def sections_from_pdb(stream):
     return out
 
 
-def image_sections(pe):
-    """Return section start RVAs indexed by segment-1 from a PE image."""
-    if len(pe) < 0x40 or pe[:2] != b"MZ":
-        raise LayoutError("not a PE image")
-    e = struct.unpack_from("<I", pe, 0x3C)[0]
-    if pe[e : e + 4] != b"PE\0\0":
-        raise LayoutError("missing PE signature")
-    nsec = struct.unpack_from("<H", pe, e + 6)[0]
-    opt_size = struct.unpack_from("<H", pe, e + 20)[0]
-    base = e + 24 + opt_size
-    out = []
-    for i in range(nsec):
-        o = base + i * SECTION_HEADER
-        if o + SECTION_HEADER > len(pe):
-            raise LayoutError("section table truncated")
-        _vsize, vaddr = struct.unpack_from("<II", pe, o + 8)
-        out.append(vaddr)
-    return out
-
-
 def rva_of(sections, segment, offset):
     if segment < 1 or segment > len(sections):
         return None
