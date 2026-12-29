@@ -115,8 +115,16 @@ assert.equal(
 );
 assert.equal(t('config.actions.applyLive', {}, 'en'), 'Apply Live');
 assert.equal(t('config.actions.applyLive', {}, 'zh'), '实时应用');
+assert.equal(t('config.actions.applyJsonLive', {}, 'en'), 'Apply JSON & Apply Live');
+assert.equal(t('config.actions.applyJsonLive', {}, 'zh'), '应用 JSON 并实时生效');
 assert.equal(t('config.actions.saveNextRestart', {}, 'en'), 'Save for Next Restart');
 assert.equal(t('config.actions.saveNextRestart', {}, 'zh'), '保存供下次重启');
+assert.equal(t('config.actions.applyJsonSave', {}, 'en'), 'Apply JSON & Save');
+assert.equal(t('config.actions.applyJsonSave', {}, 'zh'), '应用 JSON 并保存');
+assert.equal(t('config.dirty.unsavedJson', {}, 'en'), 'Unsaved JSON changes');
+assert.equal(t('config.dirty.unsavedJson', {}, 'zh'), '有未保存的 JSON 修改');
+assert.equal(t('config.eq.deleteBandDone', {index: 1, scope: 'Global'}, 'en'), 'Deleted EQ band 1 on Global');
+assert.equal(t('config.eq.deleteBandDone', {index: 1, scope: '全局'}, 'zh'), '已删除 全局 上的 EQ 频段 1');
 assert.equal(t('config.dirty.structural', {}, 'en'), 'Structural changes apply on next session restart');
 assert.equal(t('config.dirty.structural', {}, 'zh'), '结构性变更将在下次重启会话后生效');
 assert.equal(t('config.dirty.savedManual', {}, 'en'), 'Saved. Restart the session to apply.');

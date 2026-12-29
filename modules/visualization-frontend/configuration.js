@@ -240,7 +240,16 @@ function message(text,error=false,options={}){
   }
  }
 }
-function markDirty(){editGeneration++;dirty=true;clearPendingUndo();$('dirtyState').dataset.tone='dirty';announceStatus($('dirtyState'),'config.dirty.unsaved');updateActionButtons();}
+function markDirty(){editGeneration++;dirty=true;clearPendingUndo();$('dirtyState').dataset.tone='dirty';announceStatus($('dirtyState'),rawDirty?'config.dirty.unsavedJson':'config.dirty.unsaved');updateActionButtons();}
+function restoreDirtyState(wasDirty){
+ markDirty();
+ if(!wasDirty){
+  dirty=false;
+  $('dirtyState').dataset.tone='';
+  announceStatus($('dirtyState'),'');
+  updateActionButtons();
+ }
+}
 async function api(path,options={}){
  let response;
  try{
@@ -1529,6 +1538,20 @@ if(chooseOutput)chooseOutput.onclick=()=>{
  field?.scrollIntoView?.({block:'center'});
  field?.focus?.({preventScroll:true});
 };
+function isStructuralPlaybackDraft(){
+ if(id!=='playback'||!loaded?.config||!working)return false;
+ try{return hasStructuralChanges(activePlaybackBaseline??loaded.config,collect());}catch{return false;}
+}
+function applyRawJsonToForm({announce=true}={}){
+ const value=parseConfigJson($('rawConfig').value);
+ working=prepare(value,id);
+ rendererDrafts={};
+ if(loaded?.repairError){delete loaded.repairError;delete loaded.repairErrorCode;}
+ render();
+ rawDirty=false;
+ markDirty();
+ if(announce)message(t('config.result.appliedFromJson'));
+}
 function updateActionButtons(){
  syncHostConnectionUi();
  renderFirstRunSetup();
@@ -1537,14 +1560,13 @@ function updateActionButtons(){
  const repairBlocked=Boolean(loaded?.repairError)||!working;
  const writeBlocked=!hostConnected||loading||presetBusy||writeBusy||!loaded;
  if($('reload'))$('reload').disabled=Boolean(loaded&&!hostConnected)||loading||presetBusy||writeBusy;
- let structural=false;
- if(id==='playback'&&loaded?.config&&working){
-  try{structural=hasStructuralChanges(activePlaybackBaseline??loaded.config,collect());}catch{structural=false;}
- }
+ const structural=isStructuralPlaybackDraft();
  const useLive=id==='playback'&&sessionRunning&&!structural;
  const saveBtn=$('save');
  if(saveBtn){
-  const labelKey=useLive?'config.actions.applyLive':'config.actions.saveNextRestart';
+  const labelKey=rawDirty
+   ?(useLive?'config.actions.applyJsonLive':'config.actions.applyJsonSave')
+   :(useLive?'config.actions.applyLive':'config.actions.saveNextRestart');
   saveBtn.hidden=false;
   saveBtn.dataset.mode=useLive?'live':'restart';
   saveBtn.dataset.structural=String(structural);
@@ -1555,6 +1577,7 @@ function updateActionButtons(){
  }
  const dirtyEl=$('dirtyState');
  if(dirtyEl){
+  const dirtyKey=rawDirty?'config.dirty.unsavedJson':'config.dirty.unsaved';
   if(id==='playback'&&sessionRunning&&structural){
    const preserveStatus=
     (!dirty&&!rawDirty&&(dirtyEl.dataset.tone==='saved'||dirtyEl.textContent===t('config.preset.dirtyRestart')))
@@ -1566,11 +1589,13 @@ function updateActionButtons(){
   }else if(dirtyEl.dataset.tone==='warn'&&dirtyEl.textContent===t('config.dirty.structural')){
    if(dirty||rawDirty){
     dirtyEl.dataset.tone='dirty';
-    announceStatus(dirtyEl,'config.dirty.unsaved');
+    announceStatus(dirtyEl,dirtyKey);
    }else{
     dirtyEl.dataset.tone='';
     announceStatus(dirtyEl,'');
    }
+  }else if(dirtyEl.dataset.tone==='dirty'){
+   announceStatus(dirtyEl,dirtyKey);
   }
  }
  renderPresetBar();
@@ -1733,14 +1758,14 @@ async function savePreset(name,configOverride=null,successKey='config.preset.sav
  presetBusy=true;renderPresetBar();
  let shouldCloseInline=false;
  try{
-  if(rawDirty&&!configOverride)throw Error(t('config.error.applyRawFirst'));
+  if(rawDirty&&!configOverride)applyRawJsonToForm({announce:false});
   const config=configOverride??collectForWrite();
   let saved;
   try{
    saved=await ensureAuthorizedWrite(presetUrl(trimmed),{method:'PUT',body:JSON.stringify({config,overwrite})});
   }catch(error){
    if(!overwrite&&allowConfirmOverwrite&&error?.code==='PresetAlreadyExists'){
-    if(!await askBeforeChange('config.preset.confirmOverwrite','config.confirm.overwriteAction',{name:trimmed}))throw error;
+    if(!await askBeforeChange('config.preset.confirmOverwrite','config.confirm.overwriteAction',{name:trimmed}))return false;
     saved=await ensureAuthorizedWrite(presetUrl(trimmed),{method:'PUT',body:JSON.stringify({config,overwrite:true})});
    }else{
     throw error;
@@ -1754,7 +1779,7 @@ async function savePreset(name,configOverride=null,successKey='config.preset.sav
   applyValidationError(error,{scope:'preset'});
   return false;
  }finally{
-  presetBusy=false;renderPresetBar();
+  presetBusy=false;updateActionButtons();
   if(shouldCloseInline)closeSavePresetInline();
  }
 }
@@ -3214,6 +3239,7 @@ function render(){
   tbody.append(row);
  }
  resetCalBtn.addEventListener('click',()=>{
+  const wasDirty=dirty;
   const calBindings=unitFieldBindings.filter(b=>isCalibrationPath(b.input.dataset.path)&&b.input.dataset.path.startsWith(`${calibrationPrefix}.`));
   const snapshot={
    prefix:calibrationPrefix,
@@ -3268,8 +3294,7 @@ function render(){
       updateUnitReadout(b);
      }
      updateCalibrationHighlights();
-     markDirty();
-     updateActionButtons();
+     restoreDirtyState(wasDirty);
      message(t('config.calibration.undoDone'),false);
     }
    }
@@ -4904,9 +4929,35 @@ function renderParametricEq(channelLabels){
    delBtn.append(deleteIcon);
    delBtn.addEventListener('click',()=>{
     clearScopedFeedback('eq');
-    const list=getEqBandsForScope(ensureEqState(),eqScope,true);
-    list.splice(idx,1);
+    const targetScope=eqScope;
+    const wasDirty=dirty;
+    const list=getEqBandsForScope(ensureEqState(),targetScope,true);
+    const [removed]=list.splice(idx,1);
+    const savedBand=removed?structuredClone(removed):null;
     renderBandTable();markDirty();updateActionButtons();
+    if(savedBand){
+     message(
+      t('config.eq.deleteBandDone',{index:idx+1,scope:scopeDisplayLabel(targetScope)}),
+      false,
+      {
+       scope:'eq',
+       undo:{
+        label:t('config.actions.undo'),
+        restore(){
+         const restoreList=getEqBandsForScope(ensureEqState(),targetScope,true);
+         const insertAt=Math.min(idx,restoreList.length);
+         restoreList.splice(insertAt,0,structuredClone(savedBand));
+         eqScope=targetScope;
+         clearAllEqErrors();
+         syncScopePills();
+         renderBandTable();
+         restoreDirtyState(wasDirty);
+         message(t('config.eq.undoDone'),false,{scope:'eq'});
+        }
+       }
+      }
+     );
+    }
     const next=tableWrap.querySelector(`[data-eq-delete="${Math.min(idx,list.length-1)}"]`);
     (next??addBtn).focus?.({preventScroll:true});
    });
@@ -5033,7 +5084,8 @@ function renderParametricEq(channelLabels){
   const snap={
    hadEq:Boolean(existing),
    eq:existing?structuredClone(existing):null,
-   scope:eqScope
+   scope:eqScope,
+   wasDirty:dirty
   };
   if(includeConv){
    const existingConv=working.outputProcessing?.convolution;
@@ -5070,14 +5122,13 @@ function renderParametricEq(channelLabels){
     clearAllEqErrors();
     syncScopePills();
     renderBandTable();
-    markDirty();
-    updateActionButtons();
+    restoreDirtyState(snapshot.wasDirty);
     message(t('config.eq.undoDone'),false,{scope:'eq'});
    }
   };
  }
 
- function createEqScopeUndo(targetScope,savedBands){
+ function createEqScopeUndo(targetScope,savedBands,wasDirty=true){
   return {
    label:t('config.actions.undo'),
    restore(){
@@ -5092,8 +5143,7 @@ function renderParametricEq(channelLabels){
     clearAllEqErrors();
     syncScopePills();
     renderBandTable();
-    markDirty();
-    updateActionButtons();
+    restoreDirtyState(wasDirty);
     message(t('config.eq.undoDone'),false,{scope:'eq'});
    }
   };
@@ -5104,6 +5154,7 @@ function renderParametricEq(channelLabels){
   const scopeBands=getEqBandsForScope(curEq,eqScope,false);
   if(scopeBands.length===0)return;
   const targetScope=eqScope;
+  const wasDirty=dirty;
   const savedBands=structuredClone(scopeBands);
   const state=ensureEqState();
   if(targetScope==='Global')state.globalBands=[];
@@ -5112,7 +5163,7 @@ function renderParametricEq(channelLabels){
   renderBandTable();
   markDirty();
   updateActionButtons();
-  message(t('config.eq.resetScopeDone',{scope:scopeDisplayLabel(targetScope)}),false,{scope:'eq',undo:createEqScopeUndo(targetScope,savedBands)});
+  message(t('config.eq.resetScopeDone',{scope:scopeDisplayLabel(targetScope)}),false,{scope:'eq',undo:createEqScopeUndo(targetScope,savedBands,wasDirty)});
  });
 
  resetAllBtn.addEventListener('click',()=>{
@@ -5741,11 +5792,16 @@ async function load(next=id,prefetched=null){
 }
 async function applyLive(){
  if(id!=='playback'||!loaded||!hostConnected||!working||Boolean(loaded?.repairError)||loading||presetBusy||writeBusy)return;
+ if(rawDirty){
+  clearFieldErrors();
+  try{applyRawJsonToForm({announce:false});}
+  catch(error){applyValidationError(error);return;}
+  if(!sessionRunning||isStructuralPlaybackDraft())return saveConfig();
+ }
  let soloSnapshot=null;
  await runLivePlaybackMutation({
   setBusy:busy=>{writeBusy=busy;},
   request:async()=>{
-   if(rawDirty)throw Error(t('config.error.applyRawFirst'));
    const config=collectForWrite();
    soloSnapshot=new Set(soloChannels);
    const solo=soloSnapshot.size>0?activeSoloArrayFromSet(soloSnapshot,deviceChannels(config).length):undefined;
@@ -5802,6 +5858,12 @@ if($('importPreset'))$('importPreset').onclick=()=>{if(!loaded||!hostConnected)r
 if($('importPresetFile'))$('importPresetFile').addEventListener('change',event=>{const file=event?.target?.files?.[0]??$('importPresetFile')?.files?.[0];if(file)return importPresetFile(file);});
 async function saveConfig(){
  if(!hostConnected||loading||presetBusy||writeBusy||!loaded||!working||Boolean(loaded?.repairError))return;
+ if(rawDirty){
+  clearFieldErrors();
+  try{applyRawJsonToForm({announce:false});}
+  catch(error){applyValidationError(error);return;}
+  if(id==='playback'&&sessionRunning&&!isStructuralPlaybackDraft())return applyLive();
+ }
  const targetId=id;
  const startTabGen=tabGeneration;
  const startEditGen=editGeneration;
@@ -5809,7 +5871,6 @@ async function saveConfig(){
  const context=writeContext();
  clearFieldErrors();writeBusy=true;if($('save'))$('save').disabled=true;renderPresetBar();
  try{
-  if(rawDirty)throw Error(t('config.error.applyRawFirst'));
   const config=collectForWrite();
   const saved=await ensureAuthorizedWrite('config/'+targetId,{method:'PUT',body:JSON.stringify({revision:loaded.revision,config})});
   const currentRequest=id===targetId&&tabGeneration===startTabGen&&writeGeneration===startWriteGen;
@@ -5896,13 +5957,13 @@ window.addEventListener('keydown',event=>{
  event.preventDefault?.();
  return triggerPrimarySave();
 });
-$('playbackTab').onclick=()=>{if(!loaded||!hostConnected)return;return load('playback');};$('backendTab').onclick=()=>{if(!loaded||!hostConnected)return;return load('backend');};$('reload').onclick=()=>{if(!loaded)return bootstrap({manual:true});if(!hostConnected)return;return load();};
+$('playbackTab').onclick=()=>{if(!loaded||!hostConnected||id==='playback')return;return load('playback');};$('backendTab').onclick=()=>{if(!loaded||!hostConnected||id==='backend')return;return load('backend');};$('reload').onclick=()=>{if(!loaded)return bootstrap({manual:true});if(!hostConnected)return;return load();};
 if($('retryNow'))$('retryNow').onclick=()=>{if(!loaded||hostConnected||pollInFlight)return;return poll();};
 if($('faultRecoverBtn'))$('faultRecoverBtn').onclick=()=>{if(!hostConnected)return;return triggerFaultRecover();};
 if($('faultOpenLogBtn'))$('faultOpenLogBtn').onclick=()=>{if(!hostConnected)return;return triggerOpenLog();};
 $('toJson').onclick=()=>{if(!loaded||!working)return;try{$('rawConfig').value=JSON.stringify(collect(),null,2);rawDirty=false;updateActionButtons();message(t('config.result.syncedToJson'));}catch(error){applyValidationError(error);}};
 $('rawConfig').addEventListener('input',()=>{if(!loaded)return;rawDirty=true;markDirty();});
-$('fromJson').onclick=()=>{if(!loaded)return;try{const value=parseConfigJson($('rawConfig').value);working=prepare(value,id);rendererDrafts={};if(loaded?.repairError){delete loaded.repairError;delete loaded.repairErrorCode;}render();rawDirty=false;markDirty();updateActionButtons();message(t('config.result.appliedFromJson'));}catch(error){applyValidationError(error);}};
+$('fromJson').onclick=()=>{if(!loaded)return;try{applyRawJsonToForm({announce:true});}catch(error){applyValidationError(error);}};
 window.addEventListener('beforeunload',event=>{if(dirty){event.preventDefault();event.returnValue='';}});
 let pollStarted=false;
 function setHostOfflineStatus(){

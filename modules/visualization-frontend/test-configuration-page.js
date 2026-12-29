@@ -1162,7 +1162,9 @@ try{
  await element('confirmSavePreset').onclick();
  assert.equal(presetStore.get('Daytime 7.1.4').config.master,1);
  assert.equal(element('savePresetInline').hidden,false);
- assert.equal(element('result').dataset.error,'true');
+ assert.notEqual(element('result').dataset.error,'true','Declining preset overwrite must not flash an error banner in #result');
+ assert.notEqual(element('presetHint').dataset.tone,'error','Declining preset overwrite must not flash an error in #presetHint');
+ assert.notEqual(element('presetFeedback').dataset.tone,'error','Declining preset overwrite must not flash an error in #presetFeedback');
  answerDialog=()=>true;
  // Save As with a new unique name "Late-Night Limiter" succeeds.
  element('presetNameInput').value='Late-Night Limiter';
@@ -1355,13 +1357,15 @@ try{
  presetActivateMode='applied';
  await element('playbackTab').onclick();
  assert.ok(element('abTogglePreset').textContent.includes('Daytime 7.1.4'),'recordActivatedPreset must still run even when switching tabs mid-request');
- // applyLive with rawDirty surfaces applyRawFirst error and resets writeBusy without leaking into #presetFeedback.
- element('rawConfig').value='{"unsavedLive":true}';element('rawConfig').listeners.input();
+ // applyLive with invalid rawDirty surfaces parse error, keeps rawDirty, and resets writeBusy without leaking into #presetFeedback.
+ element('rawConfig').value='{invalidJson';element('rawConfig').listeners.input();
+ assert.equal(element('save').textContent,'Apply JSON & Apply Live');
+ assert.equal(element('dirtyState').textContent,'Unsaved JSON changes');
  await element('save').onclick();
  assert.equal(element('result').dataset.error,'true');
- assert.equal(element('result').textContent,'Apply your JSON edits to the form before saving.');
  assert.equal(element('presetFeedback').textContent,'','applyLive validation error must remain global and not populate #presetFeedback');
  assert.equal(element('save').disabled,false);
+ assert.equal(element('save').textContent,'Apply JSON & Apply Live','Invalid raw JSON keeps rawDirty true');
  await element('reload').onclick();
  element('presetSelect').value='Late-Night Limiter';element('presetSelect').listeners.change();
  // Overwrite selected preset requires explicit confirmation and cancels when dismissed.
@@ -1382,7 +1386,7 @@ try{
  element('importPresetFile').files=[{name:'daytime 7.1.4.json',text:async()=>JSON.stringify({...playback,master:0.33})}];
  await element('importPresetFile').listeners.change({target:element('importPresetFile')});
  assert.equal(presetStore.get('Daytime 7.1.4').config.master,1);
- assert.equal(element('result').dataset.error,'true');
+ assert.notEqual(element('result').dataset.error,'true','Declining duplicate import overwrite must not flash an error banner');
  answerDialog=()=>true;
  element('importPresetFile').files=[{name:'daytime 7.1.4.json',text:async()=>JSON.stringify({...playback,master:0.95})}];
  await element('importPresetFile').listeners.change({target:element('importPresetFile')});
@@ -1484,7 +1488,7 @@ try{
  };
  currentRevision='wasapi-live-base';activeConfigurationRevision=currentRevision;pendingConfigurationRevision=null;dspReloadError=null;
  await nextPoll();
- await element('playbackTab').onclick();
+ await element('reload').onclick();
  const endpointSelect=path=>element('fields').querySelectorAll('select').find(s=>s.dataset.endpointSelect===path);
  const endpointRefresh=path=>element('fields').querySelectorAll('button').find(b=>b.dataset.endpointRefresh===path);
  const endpointWarning=path=>input(path)?.parentElement?.querySelector('.field-warning');
@@ -3804,8 +3808,10 @@ console.log('PASS configuration page offline non-JSON 404 bootstrap and Retry co
 
   // 1. poll() offline-to-online recovery refreshes token in background without resetting working, dirty, or rawDirty.
   find('master').value='0.77';find('master').listeners.input();
-  el('rawConfig').value='{"unsaved":true}';el('rawConfig').listeners.input();
+  el('rawConfig').value='{invalidJson';el('rawConfig').listeners.input();
   assert.equal(el('dirtyState').dataset.tone,'dirty');
+  assert.equal(el('dirtyState').textContent,'Unsaved JSON changes');
+  assert.equal(el('save').textContent,'Apply JSON & Apply Live');
   hostOnline=false;
   await restartNextPoll();
   assert.equal(el('statusDot').dataset.state,'offline');
@@ -3816,7 +3822,8 @@ console.log('PASS configuration page offline non-JSON 404 bootstrap and Retry co
   assert.equal(bootstrapCalls,2,'poll() refreshes token from /api/web/bootstrap on offline-to-online recovery');
   assert.equal(find('master').value,'0.77','Background token refresh preserves unsaved form input');
   assert.equal(el('dirtyState').dataset.tone,'dirty','Background token refresh preserves dirty state');
-  // rawDirty must also still be preserved (submitting fails with applyRawFirst rather than silently saving).
+  assert.equal(el('save').textContent,'Apply JSON & Apply Live','Background token refresh preserves rawDirty CTA');
+  // rawDirty must also still be preserved (submitting fails on invalid raw JSON rather than silently saving form state).
   const writesBeforeRawCheck=writeCalls;
   await el('configForm').listeners.submit({preventDefault(){}});
   assert.equal(writeCalls,writesBeforeRawCheck,'rawDirty remained set across background token refresh');
@@ -4485,7 +4492,7 @@ console.log('PASS configuration page mid-session host restart token refresh, sin
 
   // 9. ZH localization renders localized headers and Clear Solo label.
   setLanguage('zh');
-  await el('playbackTab').onclick();
+  await el('reload').onclick();
   const headers=el('fields').querySelectorAll('.cal-toggle-col');
   assert.deepEqual(headers.map(h=>[h.textContent,h.title,h.attrs['aria-label']]),[
    ['S','独奏','独奏'],['M','静音','静音'],['Ø','极性','极性']
@@ -6105,6 +6112,285 @@ console.log('PASS cold-start exponential backoff, deduplicated offline UI, hidde
  }
 }
 console.log('PASS context-aware save bar, inline structural guidance, Chinese restart copy, concurrent save warning, and preset overwrite confirmation');
+
+// Auto-apply raw JSON on save/Ctrl+S/preset, quiet preset overwrite cancel, active-tab click guard,
+// clean-state undo restoration (calibration reset, EQ reset scope/all, EQ band delete), and EQ band delete undo.
+{
+ const previousLanguage=getLanguage();
+ setLanguage('en');
+ const map=new Map();
+ const el=id=>{if(!map.has(id))map.set(id,new Element());return map.get(id);};
+ el('configForm').append(el('fields'));
+ el('savePresetInline').hidden=true;
+ el('savePresetAs').setAttribute('aria-expanded','false');
+ const keydownListeners=[];
+ const jsonHeaders={get:k=>k.toLowerCase()==='content-type'?'application/json':null};
+ let curRev='rev-1';
+ let activeRev='rev-1';
+ let curSessionState='running';
+ let putPlaybackCalls=0,putBackendCalls=0,dspCalls=0,getPlaybackCalls=0,getBackendCalls=0;
+ let confirmPrompts=0;
+ const presets=new Map([['ExistingPreset',{name:'ExistingPreset',active:false,valid:true,liveCompatible:true,config:{master:1}}]]);
+ let cfg={
+  renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
+  bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
+  sampleRate:48000,bufferFrames:256,clockSync:false,prebufferFrames:512,drainTimeoutMs:200,master:1,
+  mediaFoundation:{enabled:false},positionMapping:{mode:'scaled',reference:1},
+  recording:{rawStreamStats:false,pcm:false,telemetrySnapshots:false},
+  outputProcessing:{
+   bypass:false,
+   trim:[0.5,...Array(11).fill(1)],
+   delayFrames:[48,...Array(11).fill(0)],
+   limiter:{enabled:false,ceiling:1,releaseMs:50,lookaheadFrames:0},
+   eq:{
+    enabled:true,
+    preampDb:-1.5,
+    globalBands:[
+     {enabled:true,type:'PK',frequencyHz:120,gainDb:-3,q:1.2},
+     {enabled:true,type:'PK',frequencyHz:1000,gainDb:2.5,q:1.8},
+     {enabled:true,type:'HS',frequencyHz:8000,gainDb:-1,q:0.71}
+    ],
+    channelBands:{
+     L:[{enabled:true,type:'PK',frequencyHz:250,gainDb:-2,q:2}]
+    }
+   }
+  }
+ };
+ let backendCfg={version:1,spatialFormat:'WindowsSonic',fullTiming:false};
+ const prior={document:globalThis.document,window:globalThis.window,fetch:globalThis.fetch,setTimeout:globalThis.setTimeout,clearTimeout:globalThis.clearTimeout,answerDialog};
+ globalThis.document={getElementById:el,createElement:tag=>new Element(tag),hidden:false};
+ globalThis.window={addEventListener(type,fn){if(type==='keydown')keydownListeners.push(fn);}};
+ globalThis.setTimeout=()=>1;
+ globalThis.clearTimeout=()=>{};
+ globalThis.fetch=async(url,options={})=>{
+  const method=(options.method??'GET').toUpperCase();
+  if(url.endsWith('/bootstrap'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({token:'tok-ux'})};
+  if(url.endsWith('/drivers'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({drivers:[{name:'Fixture ASIO',driver:'asio:{fixture}'},{name:'Other ASIO',driver:'asio:{other}'}]})};
+  if(url.endsWith('/endpoints'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({endpoints:[]})};
+  if(url.endsWith('/status'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({
+   fsa:{known:true,stale:false,message:'ok',endpoint:'ep'},
+   backend:{sessionState:curSessionState,config:structuredClone(backendCfg),session:{endpoint:'ep',playback:structuredClone(cfg)}},
+   activeConfigurationRevision:activeRev,pendingConfigurationRevision:null,dspReloadError:null
+  })};
+  if(url.endsWith('/presets')&&method==='GET'){
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({presets:[...presets.values()].map(({name,active,valid,liveCompatible})=>({name,active,valid,liveCompatible}))})};
+  }
+  if(url.includes('/presets/')&&method==='PUT'){
+   const name=decodeURIComponent(url.split('/presets/')[1]);
+   const body=JSON.parse(options.body);
+   if(presets.has(name)&&!body.overwrite){
+    return {ok:false,status:409,headers:jsonHeaders,json:async()=>({error:'PresetAlreadyExists',field:'name',expected:'Unique preset name or explicit overwrite=true'})};
+   }
+   presets.set(name,{name,active:false,valid:true,liveCompatible:true,config:structuredClone(body.config)});
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({name,config:body.config})};
+  }
+  if(url.endsWith('/config/playback')&&method==='GET'){
+   getPlaybackCalls++;
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/playback.json',revision:curRev,config:structuredClone(cfg),raw:JSON.stringify(cfg),validationError:null,validationErrorDetail:null,formDefaults:{pcmCapture:{},wasapiUpmix:{}}})};
+  }
+  if(url.endsWith('/config/backend')&&method==='GET'){
+   getBackendCalls++;
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'backend',exists:true,path:'D:/backend.json',revision:'rev-b1',config:structuredClone(backendCfg),raw:JSON.stringify(backendCfg),validationError:null,validationErrorDetail:null})};
+  }
+  if(url.endsWith('/dsp/apply')&&method==='POST'){
+   dspCalls++;
+   const body=JSON.parse(options.body);
+   cfg=body.config;
+   curRev='rev-live-'+dspCalls;
+   activeRev=curRev;
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/playback.json',revision:curRev,config:structuredClone(cfg),appliedLive:true,pendingLive:false,activeConfigurationRevision:activeRev})};
+  }
+  if(url.endsWith('/config/playback')&&method==='PUT'){
+   putPlaybackCalls++;
+   const body=JSON.parse(options.body);
+   cfg=body.config;
+   curRev='rev-put-'+putPlaybackCalls;
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/playback.json',revision:curRev,config:structuredClone(cfg)})};
+  }
+  if(url.endsWith('/config/backend')&&method==='PUT'){
+   putBackendCalls++;
+   const body=JSON.parse(options.body);
+   backendCfg=body.config;
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'backend',exists:true,path:'D:/backend.json',revision:'rev-b2',config:structuredClone(backendCfg)})};
+  }
+  throw Error(`Unexpected UX-friction fixture API ${method} ${url}`);
+ };
+ answerDialog=()=>{confirmPrompts++;return false;};
+ try{
+  await import(new URL('./configuration.js',import.meta.url).href+`?ux-friction=${Date.now()}`);
+  const byPath=p=>el('fields').querySelectorAll('[data-path]').find(n=>n.dataset.path===p);
+  const triggerCtrlS=async()=>{
+   let prevented=false;
+   for(const fn of keydownListeners)await fn({ctrlKey:true,metaKey:false,altKey:false,shiftKey:false,key:'s',preventDefault(){prevented=true;}});
+   return prevented;
+  };
+  const eqDelBtns=()=>el('fields').querySelectorAll('button').filter(b=>b.dataset.eqDelete!==undefined);
+  const eqFreqInputs=()=>el('fields').querySelectorAll('input').filter(i=>i.dataset.eqProp==='frequencyHz');
+  const eqResetScope=()=>el('fields').querySelectorAll('button').find(b=>b.dataset.eqResetScope==='true');
+  const eqResetAll=()=>el('fields').querySelectorAll('button').find(b=>b.dataset.eqResetAll==='true');
+  const calReset=()=>el('fields').querySelectorAll('button').find(b=>b.dataset.calReset==='true');
+
+  // 1. Editing #rawConfig updates CTA to "Apply JSON & Apply Live" and status to "Unsaved JSON changes";
+  //    clicking #save auto-applies valid JSON and applies live in one action.
+  assert.equal(el('save').disabled,true,'Starts clean with #save disabled');
+  el('rawConfig').value=JSON.stringify({...cfg,master:0.75},null,2);
+  el('rawConfig').listeners.input();
+  assert.equal(el('save').disabled,false);
+  assert.equal(el('save').textContent,'Apply JSON & Apply Live');
+  assert.equal(el('dirtyState').textContent,'Unsaved JSON changes');
+  await el('save').onclick();
+  assert.equal(dspCalls,1,'Valid raw JSON auto-applied and sent via POST dsp/apply');
+  assert.equal(cfg.master,0.75);
+  assert.equal(el('save').disabled,true,'Form returns to clean after one-click raw JSON live apply');
+
+  // 2. Ctrl+S with valid raw JSON that changes a structural field recalculates mode and routes to PUT config/playback.
+  el('rawConfig').value=JSON.stringify({...cfg,driver:'asio:{other}'},null,2);
+  el('rawConfig').listeners.input();
+  assert.equal(el('save').textContent,'Apply JSON & Apply Live');
+  await triggerCtrlS();
+  assert.equal(dspCalls,1,'Structural raw JSON edit did not hit POST dsp/apply');
+  assert.equal(putPlaybackCalls,1,'Structural raw JSON edit routed to PUT config/playback via Ctrl+S');
+  assert.equal(cfg.driver,'asio:{other}');
+  assert.equal(el('save').disabled,true);
+
+  // 3. Invalid raw JSON shows inline validation error and preserves rawDirty + draft text.
+  const brokenRaw='{"master": 0.5, broken}';
+  el('rawConfig').value=brokenRaw;
+  el('rawConfig').listeners.input();
+  await el('save').onclick();
+  assert.equal(el('result').dataset.error,'true');
+  assert.equal(el('rawConfig').value,brokenRaw,'Invalid raw JSON draft stays intact');
+  assert.equal(el('save').disabled,false,'Save stays enabled so user can fix invalid JSON');
+  assert.equal(el('save').textContent,'Apply JSON & Save','rawDirty stays true after parse failure');
+  assert.equal(putPlaybackCalls,1,'Invalid raw JSON makes zero write calls');
+  // Fixing the JSON back to active baseline driver + live master edit routes back to POST dsp/apply!
+  el('rawConfig').value=JSON.stringify({...cfg,driver:'asio:{fixture}',master:0.8},null,2);
+  el('rawConfig').listeners.input();
+  await el('save').onclick();
+  assert.equal(dspCalls,2,'Fixing structural diff in raw JSON routes back to live apply');
+  assert.equal(cfg.master,0.8);
+
+  // 4. savePreset() auto-applies valid raw JSON and declining overwrite produces zero error banners.
+  el('rawConfig').value=JSON.stringify({...cfg,master:0.62},null,2);
+  el('rawConfig').listeners.input();
+  el('savePresetAs').onclick();
+  el('presetNameInput').value='FromRawJson';
+  await el('confirmSavePreset').onclick();
+  assert.equal(presets.has('FromRawJson'),true,'savePreset auto-applied valid raw JSON');
+  assert.equal(presets.get('FromRawJson').config.master,0.62);
+  // Save As collision -> decline overwrite -> zero error banners, inline input stays ready.
+  el('savePresetAs').onclick();
+  el('presetNameInput').value='ExistingPreset';
+  const promptsBefore=confirmPrompts;
+  await el('confirmSavePreset').onclick();
+  assert.equal(confirmPrompts,promptsBefore+1,'Overwrite confirmation dialog was shown');
+  assert.equal(presets.get('ExistingPreset').config.master,1,'Existing preset untouched on cancel');
+  assert.equal(el('savePresetInline').hidden,false,'Preset name input stays open for a new name');
+  assert.notEqual(el('result').dataset.error,'true','Zero error banner in #result on overwrite cancel');
+  assert.notEqual(el('presetHint').dataset.tone,'error','Zero error banner in #presetHint on overwrite cancel');
+  assert.notEqual(el('presetFeedback').dataset.tone,'error','Zero error banner in #presetFeedback on overwrite cancel');
+
+  // 5. Clicking already-active tab when dirty or clean triggers zero confirm dialogs and zero api('config/...') calls.
+  const getsBeforeActiveDirty=getPlaybackCalls;
+  const promptsBeforeActiveDirty=confirmPrompts;
+  await el('playbackTab').onclick();
+  assert.equal(getPlaybackCalls,getsBeforeActiveDirty,'Active playbackTab click when dirty makes zero config GETs');
+  assert.equal(confirmPrompts,promptsBeforeActiveDirty,'Active playbackTab click when dirty opens zero confirm dialogs');
+  // Apply to make form clean, then click active playbackTab again.
+  await el('save').onclick();
+  assert.equal(el('save').disabled,true);
+  const getsBeforeActiveClean=getPlaybackCalls;
+  await el('playbackTab').onclick();
+  assert.equal(getPlaybackCalls,getsBeforeActiveClean,'Active playbackTab click when clean makes zero config GETs');
+  // Switch to backend tab, test active backendTab click (clean + dirty) and raw JSON save on backend.
+  await el('backendTab').onclick();
+  const backendGetsAfterSwitch=getBackendCalls;
+  await el('backendTab').onclick();
+  assert.equal(getBackendCalls,backendGetsAfterSwitch,'Active backendTab click when clean makes zero config GETs');
+  el('rawConfig').value=JSON.stringify({...backendCfg,fullTiming:true},null,2);
+  el('rawConfig').listeners.input();
+  assert.equal(el('save').textContent,'Apply JSON & Save');
+  const promptsBeforeBackendDirty=confirmPrompts;
+  await el('backendTab').onclick();
+  assert.equal(getBackendCalls,backendGetsAfterSwitch,'Active backendTab click when dirty makes zero config GETs');
+  assert.equal(confirmPrompts,promptsBeforeBackendDirty,'Active backendTab click when dirty opens zero confirm dialogs');
+  await el('save').onclick();
+  assert.equal(putBackendCalls,1,'Backend raw JSON auto-applied and saved');
+  assert.equal(backendCfg.fullTiming,true);
+  // Explicit Reload file still reloads on active tab.
+  await el('reload').onclick();
+  assert.equal(getBackendCalls,backendGetsAfterSwitch+1,'#reload still reloads active tab explicitly');
+
+  // 6. Undoing calibration reset, EQ reset scope, EQ reset all, and EQ band deletion from a CLEAN form restores clean state;
+  //    deleting an EQ band shows #undoAction and restores the exact band at its original index.
+  await el('playbackTab').onclick();
+  assert.equal(el('save').disabled,true,'Playback tab starts clean');
+  assert.equal(el('dirtyState').textContent,'');
+
+  // 6a. EQ band delete at index 1 (middle band: 1000 Hz) from clean form -> undo restores at index 1 + clean state.
+  assert.deepEqual(eqFreqInputs().map(i=>i.value),['120','1000','8000']);
+  eqDelBtns()[1].listeners.click();
+  assert.deepEqual(eqFreqInputs().map(i=>i.value),['120','8000'],'Middle band deleted');
+  assert.equal(el('undoAction').hidden,false,'#undoAction shown after EQ band delete');
+  assert.equal(el('result').textContent,'Deleted EQ band 2 on Global');
+  assert.equal(el('save').disabled,false,'Form dirty after band delete');
+  el('undoAction').onclick();
+  assert.deepEqual(eqFreqInputs().map(i=>i.value),['120','1000','8000'],'Undo restored exact band at original index 1');
+  assert.equal(el('dirtyState').textContent,'','Undoing band delete from clean form clears #dirtyState');
+  assert.equal(el('save').disabled,true,'Undoing band delete from clean form disables #save');
+  assert.equal(el('undoAction').hidden,true,'#undoAction hides after undo');
+
+  // 6b. EQ reset scope from clean form -> undo restores bands + clean state.
+  eqResetScope().listeners.click();
+  assert.equal(eqFreqInputs().length,0);
+  assert.equal(el('save').disabled,false);
+  assert.equal(el('undoAction').hidden,false);
+  el('undoAction').onclick();
+  assert.deepEqual(eqFreqInputs().map(i=>i.value),['120','1000','8000']);
+  assert.equal(el('dirtyState').textContent,'','Undoing EQ reset scope from clean form clears #dirtyState');
+  assert.equal(el('save').disabled,true,'Undoing EQ reset scope from clean form disables #save');
+
+  // 6c. EQ reset all from clean form -> undo restores bands + clean state.
+  eqResetAll().listeners.click();
+  assert.equal(eqFreqInputs().length,0);
+  assert.equal(el('save').disabled,false);
+  assert.equal(el('undoAction').hidden,false);
+  el('undoAction').onclick();
+  assert.deepEqual(eqFreqInputs().map(i=>i.value),['120','1000','8000']);
+  assert.equal(el('dirtyState').textContent,'','Undoing EQ reset all from clean form clears #dirtyState');
+  assert.equal(el('save').disabled,true,'Undoing EQ reset all from clean form disables #save');
+
+  // 6d. Calibration reset from clean form -> undo restores trim/delay + clean state.
+  calReset().listeners.click();
+  assert.equal(el('save').disabled,false);
+  assert.equal(el('undoAction').hidden,false);
+  el('undoAction').onclick();
+  assert.ok(Math.abs(byPath('outputProcessing.trim.0')._rawValue-0.5)<1e-6);
+  assert.equal(byPath('outputProcessing.delayFrames.0')._rawValue,48);
+  assert.equal(el('dirtyState').textContent,'','Undoing calibration reset from clean form clears #dirtyState');
+  assert.equal(el('save').disabled,true,'Undoing calibration reset from clean form disables #save');
+
+  // 6e. From a DIRTY form, undoing EQ band delete restores band while preserving dirty state.
+  byPath('master').value='-3';byPath('master').listeners.input();
+  assert.equal(el('save').disabled,false);
+  eqDelBtns()[0].listeners.click();
+  assert.equal(el('result').textContent,'Deleted EQ band 1 on Global');
+  assert.equal(el('undoAction').hidden,false);
+  el('undoAction').onclick();
+  assert.deepEqual(eqFreqInputs().map(i=>i.value),['120','1000','8000']);
+  assert.equal(el('dirtyState').dataset.tone,'dirty','Undoing band delete from dirty form keeps dirty state');
+  assert.equal(el('save').disabled,false,'Undoing band delete from dirty form keeps #save enabled');
+ }finally{
+  setLanguage(previousLanguage);
+  answerDialog=prior.answerDialog;
+  globalThis.document=prior.document;
+  globalThis.window=prior.window;
+  globalThis.fetch=prior.fetch;
+  globalThis.setTimeout=prior.setTimeout;
+  globalThis.clearTimeout=prior.clearTimeout;
+ }
+}
+console.log('PASS auto-apply raw JSON on save/Ctrl+S/preset, quiet preset overwrite cancel, active-tab click guard, clean-state undo restoration, and EQ band delete undo');
 
 // Parallel startup GET concurrency (verified deterministically via deferred() gates) and per-route failure semantics.
 {
