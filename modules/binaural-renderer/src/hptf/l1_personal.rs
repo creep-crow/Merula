@@ -264,8 +264,8 @@ fn target(grid: &[f32], rows: &[Vec<f32>], options: PersonalL1Options) -> Vec<f3
         .map(|i| {
             let envelope = envelopes[i];
             // A one-half octave moving average is the specified smooth E_1/2.
-            let mut smooth_sum = 0.;
-            let mut smooth_n = 0.;
+            let mut smooth_sum: f32 = 0.;
+            let mut smooth_n: f32 = 0.;
             for (j, &f) in grid.iter().enumerate() {
                 if (f / grid[i]).log2().abs() <= 0.25 {
                     smooth_sum += envelopes[j];

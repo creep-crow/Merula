@@ -1434,8 +1434,8 @@
       "path": "modules/binaural-renderer/src/hptf/l1_personal.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "ccd34032827cebe8fa4adbbb14e0b29339970057e8c4872ac9c4927e0a10898f",
-      "bytes": 15264
+      "sha256": "038fa4cbbc8587e2743b7bbede03cc359b214c2e8bca936db39ca91000a37656",
+      "bytes": 15274
     },
     {
       "path": "modules/binaural-renderer/src/hrtf.rs",
@@ -1623,8 +1623,8 @@
       "path": "modules/binaural-renderer/src/sofa_library.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "43d3b4f0952ac4265c56cf26641135df3200e5447eceed1ff9f7aa8be3184447",
-      "bytes": 39205
+      "sha256": "af55f2841c608258d070c415742b08667c41237711bf5ee342d08b1ff24defcf",
+      "bytes": 39213
     },
     {
       "path": "modules/binaural-renderer/src/solver.rs",
@@ -7489,7 +7489,7 @@
       "path": "modules/zig-scheduler/Test-WebHost.py",
       "sourcePath": "modules/zig-scheduler/Test-WebHost.py",
       "sourceSha256": "2af6aabba4ccd5f87bdf88f4d6da7adda11c8518ae42d781be52ee496a3c96ff",
-      "sha256": "22e61c1022dc5378a6bb35fa762086ae2263b56216b3db71045df582d32937e3",
+      "sha256": "156ff3bccfae86f88b8d7470b3877d19630bca717d7081b7415003769913e365",
       "bytes": 148727
     },
     {

@@ -269,7 +269,7 @@ pub fn inspect_bytes(path: String, bytes: &[u8]) -> Result<SofaLibraryEntry, Str
     if let Ok(room) = RoomProfile::from_bytes(bytes.to_vec()) {
         let p = room.metadata().provenance.clone();
         let prepared = crate::brir_profile::PreparedBrir::from_room(&room, None)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| format!("{error:?}"))?;
         let compensation = Some(format!("{:?}", prepared.compensation));
         let coverage = coverage_for_room(&room);
         let subject_id = subject_id(&p, SubjectKind::Room);
@@ -398,7 +398,7 @@ fn coverage_for_directions(dirs: &[[f32; 3]], rows: &[sofa::Measurement]) -> Cov
         elevations.push(d[2].clamp(-1.0, 1.0).asin().to_degrees());
     }
     az.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-    let mut largest = 0.;
+    let mut largest: f32 = 0.;
     if az.len() > 1 {
         for i in 0..az.len() {
             let next = if i + 1 < az.len() {
