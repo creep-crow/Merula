@@ -1504,8 +1504,8 @@
       "path": "modules/binaural-renderer/src/room.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "c8edfaea589d606c04a28f202a5a51f58f3b6f029e7154dc39d80fbeb342cd2f",
-      "bytes": 9808
+      "sha256": "0c829e591408b88f91862e83d8a331b6fed837c80d074b09b6df6fe9a6ed79ac",
+      "bytes": 9829
     },
     {
       "path": "modules/binaural-renderer/src/room/alignment.rs",

@@ -248,6 +248,7 @@ impl Room {
             .unwrap_or(0)
     }
 
+    #[inline(never)]
     pub fn add(&mut self, send: &[[f32; 4]], frames: &mut [[f32; 2]], pose: &HeadPose) {
         if !self.rendering() {
             return;
