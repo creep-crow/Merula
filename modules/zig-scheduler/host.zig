@@ -1382,7 +1382,7 @@ fn runSession(args: []const []const u8, root: []const u8, starting: *?[]const u8
         const binaspect_entry = binaural.TlvEntry{
             .tag = binaural.TlvTags.binaspect_enabled,
             .len = binaspect_payload.len,
-            .payload = &binaspect_payload,
+            .payload = binaspect_payload[0..].ptr,
         };
         const binaspect_entries = [_]binaural.TlvEntry{binaspect_entry};
         for (bridge.dspPipelines[0..bridge.dspPipelineCount]) |maybe_pipeline| {

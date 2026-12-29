@@ -12,5 +12,3 @@ scopedUndo(draft, 'asio.sampleRate', 48000);
 assert.equal(draft.get('asio.sampleRate'), 48000);
 assert.equal(isRevisionConflict({status:409}), true);
 console.log('PASS output draft isolation and conflict confirmation');
-
-

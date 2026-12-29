@@ -324,7 +324,7 @@ def _decode_binaspect(payload):
     mode, tap_point, flags, valid_ratio = struct.unpack_from("<IIII", payload, 32)
     pose_age = struct.unpack_from("<Q", payload, 48)[0]
     pose = struct.unpack_from("<7f", payload, 56)
-    trailer_offset = 2484 if version == 1 else 2492
+    trailer_offset = 2484
     if (
         not 0 < sequence < 2**53
         or not 0 <= frames < 2**53
@@ -336,13 +336,17 @@ def _decode_binaspect(payload):
         or valid_ratio > 65_535
     ):
         return None
-    if not all(math.isfinite(value) for value in pose) or any(
-        abs(value) > 1e6 for value in pose[4:]
-    ):
-        return None
-    quat_norm = sum(value * value for value in pose[:4])
-    if not 0.5 <= quat_norm <= 1.5:
-        return None
+    pose_valid = bool(flags & _BINASPECT_FLAG_POSE_VALID)
+    if pose_valid:
+        if not all(math.isfinite(value) for value in pose) or any(
+            abs(value) > 1e6 for value in pose[4:]
+        ):
+            return None
+        quat_norm = sum(value * value for value in pose[:4])
+        if not 0.5 <= quat_norm <= 1.5:
+            return None
+    elif not all(math.isfinite(value) for value in pose):
+        pose = (0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0)
     offset = 84
     itd = struct.unpack_from("<400H", payload, offset)
     offset += 800
@@ -359,7 +363,7 @@ def _decode_binaspect(payload):
         flags=flags,
         validRatioQ16=valid_ratio,
         poseAgeUs=pose_age,
-        poseValid=bool(flags & _BINASPECT_FLAG_POSE_VALID),
+        poseValid=pose_valid,
         poseStale=bool(flags & _BINASPECT_FLAG_POSE_STALE),
         directPoseQuat=list(pose[:4]),
         directPosePos=list(pose[4:]),
@@ -374,7 +378,7 @@ def _decode_binaspect(payload):
         "valid": sample["poseValid"],
     }
     if version == 2:
-        low, high, entropy, zero_lag = struct.unpack_from("<hhHh", payload, 2484)
+        low, high, entropy, zero_lag = struct.unpack_from("<hhHh", payload, 2492)
         sample.update(
             bandIcLowQ15=low,
             bandIcHighQ15=high,
