@@ -110,9 +110,6 @@ fn writeAtomic(path: []const u8, bytes: []const u8, comptime durable: bool) !voi
 pub fn write(path: []const u8, bytes: []const u8) !void {
     try writeAtomic(path, bytes, true);
 }
-pub fn writeUnderRoot(verified_root: []const u8, path: []const u8, bytes: []const u8) !void {
-    try writeAtomicUnderRoot(verified_root, path, bytes, true);
-}
 pub fn writeJson(path: []const u8, value: anytype) !void {
     const bytes = try json(value);
     defer a.free(bytes);
@@ -244,6 +241,47 @@ pub fn quote(args: []const []const u8) ![]u8 {
     }
     return text.toOwnedSlice();
 }
+fn spawnWithConfinedHandles(
+    token: c.HANDLE,
+    app_ptr: ?[*:0]const u16,
+    cmd_w: [:0]u16,
+    file: c.HANDLE,
+    attrs: *c.SECURITY_ATTRIBUTES,
+) !Process {
+    var extended = std.mem.zeroes(c.STARTUPINFOEXW);
+    extended.StartupInfo.cb = @sizeOf(c.STARTUPINFOEXW);
+    const startup = &extended.StartupInfo;
+    var info = std.mem.zeroes(c.PROCESS_INFORMATION);
+    const nul = try wide("NUL");
+    defer a.free(nul);
+    const input = c.CreateFileW(nul.ptr, c.GENERIC_READ, c.FILE_SHARE_READ | c.FILE_SHARE_WRITE, attrs, c.OPEN_EXISTING, 0, null);
+    if (input == c.INVALID_HANDLE_VALUE) return error.ChildInput;
+    defer _ = c.CloseHandle(input);
+    // Only these two handles belong to this child. Inheriting a caller's
+    // redirected pipe keeps a short-lived desktop control request open for
+    // the entire detached backend lifetime.
+    var attribute_bytes: usize = 0;
+    _ = c.InitializeProcThreadAttributeList(null, 1, 0, &attribute_bytes);
+    const attribute_storage = try a.alignedAlloc(u8, @alignOf(usize), attribute_bytes);
+    defer a.free(attribute_storage);
+    extended.lpAttributeList = @ptrCast(attribute_storage.ptr);
+    if (c.InitializeProcThreadAttributeList(extended.lpAttributeList, 1, 0, &attribute_bytes) == 0) return error.ChildAttributes;
+    defer c.DeleteProcThreadAttributeList(extended.lpAttributeList);
+    var handles = [_]c.HANDLE{ input, file };
+    if (c.UpdateProcThreadAttribute(extended.lpAttributeList, 0, c.PROC_THREAD_ATTRIBUTE_HANDLE_LIST, @ptrCast(&handles), @sizeOf(@TypeOf(handles)), null, null) == 0) return error.ChildAttributes;
+    startup.dwFlags = c.STARTF_USESTDHANDLES;
+    startup.hStdInput = input;
+    startup.hStdOutput = file;
+    startup.hStdError = file;
+    const creation_flags: c.DWORD = c.CREATE_NO_WINDOW | c.EXTENDED_STARTUPINFO_PRESENT;
+    const spawned = if (token != null)
+        c.CreateProcessAsUserW(token, app_ptr, cmd_w.ptr, null, null, 1, creation_flags, null, null, startup, &info)
+    else
+        c.CreateProcessW(app_ptr, cmd_w.ptr, null, null, 1, creation_flags, null, null, startup, &info);
+    if (spawned == 0) return error.ChildSpawn;
+    _ = c.CloseHandle(info.hThread);
+    return .{ .handle = info.hProcess, .pid = info.dwProcessId };
+}
 fn openChildLogHandle(log: ?[]const u8, attrs: *c.SECURITY_ATTRIBUTES, required_root: ?[]const u8) !c.HANDLE {
     if (log) |log_path| {
         if (std.fs.path.dirname(log_path)) |parent| {
@@ -288,40 +326,13 @@ pub fn spawnLogUnderRoot(args: []const []const u8, log: ?[]const u8, required_ro
     defer a.free(command);
     const w = try wide(command);
     defer a.free(w);
-    var extended = std.mem.zeroes(c.STARTUPINFOEXW);
-    extended.StartupInfo.cb = @sizeOf(c.STARTUPINFOEXW);
-    const startup = &extended.StartupInfo;
-    var info = std.mem.zeroes(c.PROCESS_INFORMATION);
     var attrs = std.mem.zeroes(c.SECURITY_ATTRIBUTES);
     attrs.nLength = @sizeOf(c.SECURITY_ATTRIBUTES);
     attrs.bInheritHandle = 1;
     const file = try openChildLogHandle(log, &attrs, required_root);
     defer _ = c.CloseHandle(file);
-    const nul = try wide("NUL");
-    defer a.free(nul);
-    const input = c.CreateFileW(nul.ptr, c.GENERIC_READ, c.FILE_SHARE_READ | c.FILE_SHARE_WRITE, &attrs, c.OPEN_EXISTING, 0, null);
-    if (input == c.INVALID_HANDLE_VALUE) return error.ChildInput;
-    defer _ = c.CloseHandle(input);
-    // Only these two handles belong to this child. Inheriting a caller's
-    // redirected pipe keeps a short-lived desktop control request open for
-    // the entire detached backend lifetime.
-    var attribute_bytes: usize = 0;
-    _ = c.InitializeProcThreadAttributeList(null, 1, 0, &attribute_bytes);
-    const attribute_storage = try a.alignedAlloc(u8, @alignOf(usize), attribute_bytes);
-    defer a.free(attribute_storage);
-    extended.lpAttributeList = @ptrCast(attribute_storage.ptr);
-    if (c.InitializeProcThreadAttributeList(extended.lpAttributeList, 1, 0, &attribute_bytes) == 0) return error.ChildAttributes;
-    defer c.DeleteProcThreadAttributeList(extended.lpAttributeList);
-    var handles = [_]c.HANDLE{ input, file };
-    if (c.UpdateProcThreadAttribute(extended.lpAttributeList, 0, c.PROC_THREAD_ATTRIBUTE_HANDLE_LIST, @ptrCast(&handles), @sizeOf(@TypeOf(handles)), null, null) == 0) return error.ChildAttributes;
-    startup.dwFlags = c.STARTF_USESTDHANDLES;
-    startup.hStdInput = input;
-    startup.hStdOutput = file;
-    startup.hStdError = file;
     const app_ptr: ?[*:0]const u16 = if (app_w) |val| val.ptr else null;
-    if (c.CreateProcessW(app_ptr, w.ptr, null, null, 1, c.CREATE_NO_WINDOW | c.EXTENDED_STARTUPINFO_PRESENT, null, null, startup, &info) == 0) return error.ChildSpawn;
-    _ = c.CloseHandle(info.hThread);
-    return .{ .handle = info.hProcess, .pid = info.dwProcessId };
+    return spawnWithConfinedHandles(null, app_ptr, w, file, &attrs);
 }
 pub fn spawnLog(args: []const []const u8, log: ?[]const u8) !Process {
     return spawnLogUnderRoot(args, log, null);
@@ -412,37 +423,12 @@ fn spawnLogWithRestrictedToken(token: c.HANDLE, args: []const []const u8, log: ?
     defer a.free(command);
     const cmd_w = try wide(command);
     defer a.free(cmd_w);
-    var extended = std.mem.zeroes(c.STARTUPINFOEXW);
-    extended.StartupInfo.cb = @sizeOf(c.STARTUPINFOEXW);
-    const startup = &extended.StartupInfo;
-    var info = std.mem.zeroes(c.PROCESS_INFORMATION);
     var attrs = std.mem.zeroes(c.SECURITY_ATTRIBUTES);
     attrs.nLength = @sizeOf(c.SECURITY_ATTRIBUTES);
     attrs.bInheritHandle = 1;
     const file = try openChildLogHandle(log, &attrs, required_root);
     defer _ = c.CloseHandle(file);
-    const nul = try wide("NUL");
-    defer a.free(nul);
-    const input = c.CreateFileW(nul.ptr, c.GENERIC_READ, c.FILE_SHARE_READ | c.FILE_SHARE_WRITE, &attrs, c.OPEN_EXISTING, 0, null);
-    if (input == c.INVALID_HANDLE_VALUE) return error.ChildInput;
-    defer _ = c.CloseHandle(input);
-    var attribute_bytes: usize = 0;
-    _ = c.InitializeProcThreadAttributeList(null, 1, 0, &attribute_bytes);
-    const attribute_storage = try a.alignedAlloc(u8, @alignOf(usize), attribute_bytes);
-    defer a.free(attribute_storage);
-    extended.lpAttributeList = @ptrCast(attribute_storage.ptr);
-    if (c.InitializeProcThreadAttributeList(extended.lpAttributeList, 1, 0, &attribute_bytes) == 0) return error.ChildAttributes;
-    defer c.DeleteProcThreadAttributeList(extended.lpAttributeList);
-    var handles = [_]c.HANDLE{ input, file };
-    if (c.UpdateProcThreadAttribute(extended.lpAttributeList, 0, c.PROC_THREAD_ATTRIBUTE_HANDLE_LIST, @ptrCast(&handles), @sizeOf(@TypeOf(handles)), null, null) == 0) return error.ChildAttributes;
-    startup.dwFlags = c.STARTF_USESTDHANDLES;
-    startup.hStdInput = input;
-    startup.hStdOutput = file;
-    startup.hStdError = file;
-    if (c.CreateProcessAsUserW(token, app_w.ptr, cmd_w.ptr, null, null, 1, c.CREATE_NO_WINDOW | c.EXTENDED_STARTUPINFO_PRESENT, null, null, startup, &info) == 0)
-        return error.ChildSpawn;
-    _ = c.CloseHandle(info.hThread);
-    return .{ .handle = info.hProcess, .pid = info.dwProcessId };
+    return spawnWithConfinedHandles(token, app_w.ptr, cmd_w, file, &attrs);
 }
 fn spawnDeElevatedViaShell(args: []const []const u8) !Process {
     var shell_pid: u32 = 0;
