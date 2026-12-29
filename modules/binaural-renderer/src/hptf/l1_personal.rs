@@ -202,9 +202,9 @@ fn aligned(curve: &FrequencyResponse) -> Result<Vec<f32>, PersonalCalibrationErr
     Ok(curve.db.iter().map(|x| x - offset).collect())
 }
 
-fn validate_side(
-    curves: &[FrequencyResponse],
-) -> Result<(Vec<f32>, Vec<Vec<f32>>, bool), PersonalCalibrationError> {
+type ResampledEar = (Vec<f32>, Vec<Vec<f32>>, bool);
+
+fn validate_side(curves: &[FrequencyResponse]) -> Result<ResampledEar, PersonalCalibrationError> {
     if curves.len() != 5 {
         return Err(PersonalCalibrationError::NeedFiveReseatings);
     }

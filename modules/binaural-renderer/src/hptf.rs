@@ -36,11 +36,7 @@ impl FrequencyResponse {
     }
 
     fn anchor(&self) -> Result<f32, CalibrationError> {
-        let first = self.frequencies_hz[0];
-        let last = *self.frequencies_hz.last().unwrap();
-        if (first..=last).contains(&ANCHOR_HZ) {
-            Ok(self.sample(ANCHOR_HZ))
-        } else if self
+        if self
             .frequencies_hz
             .iter()
             .any(|f| (*f - ANCHOR_HZ).abs() <= ANCHOR_TOLERANCE_HZ)
@@ -867,14 +863,19 @@ fn calibrate_5128_inner(
         {
             return Err(CalibrationError::InsufficientBand);
         }
-        sofa.anchor()?;
+        let first = sofa
+            .frequencies_hz
+            .first()
+            .copied()
+            .unwrap_or(f32::INFINITY);
+        let last = sofa.frequencies_hz.last().copied().unwrap_or(0.0);
+        if !(first..=last).contains(&ANCHOR_HZ) {
+            return Err(CalibrationError::MissingAnchor);
+        }
     }
     let anchor_p = input.headphone.anchor()?;
     let anchor_f = diffuse.anchor()?;
-    let anchor_c = sofa_common
-        .as_ref()
-        .map(FrequencyResponse::anchor)
-        .transpose()?;
+    let anchor_c = sofa_common.as_ref().map(|sofa| sofa.sample(ANCHOR_HZ));
     let mut raw_gain = Vec::with_capacity(input.headphone.frequencies_hz.len());
     let mut residual = sofa_common.as_ref().map(|_| Vec::new());
     for &hz in &input.headphone.frequencies_hz {

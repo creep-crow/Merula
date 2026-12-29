@@ -1427,15 +1427,15 @@
       "path": "modules/binaural-renderer/src/hptf.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "99503e8e36635fd8ab659337a1dc6edbc181ca854ac54a1cf9a7e3e41dad1ef8",
-      "bytes": 40403
+      "sha256": "8a5e14d1a43d4010cf263abb048e667c4f2d7097397ba2e2725ef0f9df361c87",
+      "bytes": 40470
     },
     {
       "path": "modules/binaural-renderer/src/hptf/l1_personal.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "038fa4cbbc8587e2743b7bbede03cc359b214c2e8bca936db39ca91000a37656",
-      "bytes": 15274
+      "sha256": "490bfb20a88985f0a964d5efb1f8f83aeb38e36cac19848ecc68d6bec37c947a",
+      "bytes": 15302
     },
     {
       "path": "modules/binaural-renderer/src/hrtf.rs",
