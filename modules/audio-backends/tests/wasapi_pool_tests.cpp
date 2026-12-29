@@ -2388,9 +2388,14 @@ void testSkewedClockUnderrunRecovery(double skewPpm) {
       published = true;
     }
     const uint64_t writtenNow = parseJsonUint64(getStatsJson(h.ctx), "writtenFrames");
+    // On the exact period where 48 kHz unity bypass switches to sinc
+    // resampling, the worker reserves HighQualitySinc::Radius(step) source
+    // lookahead frames, so that single period can emit fewer than kPeriod
+    // frames while the render ring remains well above the cushion floor.
+    const uint64_t lookaheadAllowance = spatial::HighQualitySinc::Radius(1.002) + 8ULL;
     const uint64_t minProduced =
-        published ? (std::max)(producedBefore + kPeriod - 8ULL, writtenNow + kPeriod)
-                  : (writtenNow + kPeriod);
+        published ? (std::max)(producedBefore + kPeriod - lookaheadAllowance, writtenNow + kPeriod * 4ULL)
+                  : (writtenNow + kPeriod * 4ULL);
     h.waitProducedAtLeast(minProduced, "Timed out waiting for phase 1 frames in skewed-clock underrun test");
   }
 
@@ -2427,7 +2432,7 @@ void testSkewedClockUnderrunRecovery(double skewPpm) {
              "resume cushion publish failed in skewed-clock underrun test");
       h.srcFrame += kPeriod;
     }
-    h.waitProducedAtLeast(writtenNow + kPeriod,
+    h.waitProducedAtLeast(writtenNow + kPeriod * 4ULL,
                           "Timed out waiting for resume cushion frames in skewed-clock underrun test");
   }
 
@@ -2447,9 +2452,10 @@ void testSkewedClockUnderrunRecovery(double skewPpm) {
       published = true;
     }
     const uint64_t writtenNow = parseJsonUint64(getStatsJson(h.ctx), "writtenFrames");
+    const uint64_t lookaheadAllowance = spatial::HighQualitySinc::Radius(1.002) + 8ULL;
     const uint64_t minProduced =
-        published ? (std::max)(producedBefore + kPeriod - 8ULL, writtenNow + kPeriod)
-                  : (writtenNow + kPeriod);
+        published ? (std::max)(producedBefore + kPeriod - lookaheadAllowance, writtenNow + kPeriod * 4ULL)
+                  : (writtenNow + kPeriod * 4ULL);
     h.waitProducedAtLeast(minProduced, "Timed out waiting for phase 3 frames in skewed-clock underrun test");
   }
 
@@ -2620,9 +2626,10 @@ void testDrainResumePartialTailSkewed(double skewPpm) {
       published = true;
     }
     const uint64_t writtenNow = parseJsonUint64(getStatsJson(h.ctx), "writtenFrames");
+    const uint64_t lookaheadAllowance = spatial::HighQualitySinc::Radius(1.002) + 8ULL;
     const uint64_t minProduced =
-        published ? (std::max)(producedBefore + kPeriod - 8ULL, writtenNow + kPeriod)
-                  : (writtenNow + kPeriod);
+        published ? (std::max)(producedBefore + kPeriod - lookaheadAllowance, writtenNow + kPeriod * 4ULL)
+                  : (writtenNow + kPeriod * 4ULL);
     h.waitProducedAtLeast(minProduced, "Timed out waiting for phase 1 frames in skewed drain-resume test");
   }
 
@@ -2685,7 +2692,7 @@ void testDrainResumePartialTailSkewed(double skewPpm) {
              "resume cushion publish failed in skewed drain-resume test");
       h.srcFrame += kPeriod;
     }
-    h.waitProducedAtLeast(writtenNow + kPeriod,
+    h.waitProducedAtLeast(writtenNow + kPeriod * 4ULL,
                           "Timed out waiting for resume cushion frames in skewed drain-resume test");
   }
 
@@ -2708,9 +2715,10 @@ void testDrainResumePartialTailSkewed(double skewPpm) {
     const std::string statsNow = getStatsJson(h.ctx);
     maxAbsPpm = (std::max)(maxAbsPpm, std::fabs(parseJsonDouble(statsNow, "clockPpm")));
     const uint64_t writtenNow = parseJsonUint64(statsNow, "writtenFrames");
+    const uint64_t lookaheadAllowance = spatial::HighQualitySinc::Radius(1.002) + 8ULL;
     const uint64_t minProduced =
-        published ? (std::max)(producedBefore + kPeriod - 8ULL, writtenNow + kPeriod)
-                  : (writtenNow + kPeriod);
+        published ? (std::max)(producedBefore + kPeriod - lookaheadAllowance, writtenNow + kPeriod * 4ULL)
+                  : (writtenNow + kPeriod * 4ULL);
     h.waitProducedAtLeast(minProduced, "Timed out waiting for phase 3 frames in skewed drain-resume test");
   }
 

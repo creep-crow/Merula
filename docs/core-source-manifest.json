@@ -1074,11 +1074,11 @@
     },
     {
       "path": "modules/audio-backends/tests/wasapi_pool_tests.cpp",
-      "sha256": "506984f883551b5368d7b448addb264814911f3921f15044cd7756bdfb3f6c85",
+      "sha256": "a35a8deafda175cc470a1ca84381cda796d51815e076861807f973c69738e6f1",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "size": 138493,
-      "bytes": 171697
+      "bytes": 169111
     },
     {
       "path": "modules/audio-backends/third_party/asio/LICENSE.txt",
@@ -1453,10 +1453,10 @@
     },
     {
       "path": "modules/binaural-renderer/src/mixer.rs",
-      "sha256": "90d0e892b749362708ed85b6a96c6c58d0cd22bfa0947f6d479da383777a3dd0",
+      "sha256": "c08e3893a726e7c1021de74f78e091017df7a83ca7abac22663265129f547ae5",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 12467
+      "bytes": 15284
     },
     {
       "path": "modules/binaural-renderer/src/nupols.rs",
@@ -1579,10 +1579,10 @@
     },
     {
       "path": "modules/binaural-renderer/src/sofa/container.rs",
-      "sha256": "f1de22bc386e6afcb9140a75281d70370d760b69f24f5c2ff355624b44681f56",
+      "sha256": "8b67bd64de0edcd5c50931604cba0756317820be0dba5b76f7a4de5b228a838f",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 19336
+      "bytes": 20133
     },
     {
       "path": "modules/binaural-renderer/src/sofa/geometry.rs",
@@ -1623,8 +1623,8 @@
       "path": "modules/binaural-renderer/src/transfer.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "cc2e58d1bef37e6c42c702c7f41334b8dbd49724e544000e9c9c2cfbc59b492b",
-      "bytes": 7582
+      "sha256": "9f52381fc8e0e75d8ef441c4a7f2eb442ae9053fe275f85db568f11028a10cc6",
+      "bytes": 7855
     },
     {
       "path": "modules/binaural-renderer/src/upsample.rs",
@@ -2558,8 +2558,8 @@
       "path": "modules/croksor/src/render/phase2_realtime.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "3d915bffe5327251da65ca6377108b4fa57c806a9fa683a3dd5f6e3e3f8cbf97",
-      "bytes": 18678
+      "sha256": "ef5dd2e81bc1c44cecd1bc8207e12d34611d495eb1593da3ebce6d1774e97cae",
+      "bytes": 18954
     },
     {
       "path": "modules/croksor/src/render/profile_exchange.rs",

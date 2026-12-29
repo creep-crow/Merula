@@ -248,10 +248,11 @@ impl Mixer {
         spatial: [f32; 2],
         room_power: f32,
     ) -> Self {
+        let adjusted_power = room_power_for(c, room_power);
         Self {
             measured_gain,
             spatial,
-            room_power: room_power_for(c, room_power),
+            room_power: adjusted_power,
             room_power_base: room_power,
             measured_warmup,
             warming: 0,
@@ -261,7 +262,7 @@ impl Mixer {
             origin: unit(c.mode),
             angle: 0.,
             fade: 0,
-            trim: gains(c, measured_gain, spatial, room_power).map(Ramp::new),
+            trim: gains(c, measured_gain, spatial, adjusted_power).map(Ramp::new),
             lfe: bass(c).map(Ramp::new),
         }
     }

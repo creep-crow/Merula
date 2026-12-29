@@ -227,22 +227,29 @@ fn g8_stage_has_concurrent_control_and_400hz_pose_writers() {
     });
 
     let all = packet(&[1; OBJECTS]);
+    let few = packet(&[1; 16]);
     let beds = packet(&b::BedChannel::BED_8144.map(|ch| ch as u32));
-    let sources = [(0, OBJECTS, all.as_slice(), 1), (1, 17, beds.as_slice(), 1)];
     let mut tap = telemetry::Control::objects(false).producer();
     let mut out = [0_f32; FRAMES * 2];
     let mut probe = Probe::new();
     let mut full = 0usize;
     let mut switches = 0usize;
     let mut previous_target = None;
-    // Probe::report has a fixed BLOCKS contract shared with the renderer
-    // integration test. Keep the concurrent control/pose run at the same
-    // measured length so its p99.9 and wait bitmap remain comparable.
+    // Probe::report has a fixed BLOCKS contract (1_000..BLOCKS full blocks)
+    // shared with the renderer integration test. Keep the concurrent
+    // control/pose run at the same measured length and vary object count
+    // periodically so its p99.9, full-block count, and wait bitmap stay valid.
     for i in 0..(WARMUP + BLOCKS) {
+        let (count, pcm) = if i % 16 == 0 {
+            (16, few.as_slice())
+        } else {
+            (OBJECTS, all.as_slice())
+        };
+        let sources = [(0, count, pcm, 1), (1, 17, beds.as_slice(), 1)];
         let target = [0, 16, 64][(i / 23) % 3];
         control_tx.send(target).unwrap();
         if i >= WARMUP {
-            full += 1;
+            full += usize::from(count == OBJECTS);
             if previous_target
                 .replace(target)
                 .is_some_and(|old| old != target)

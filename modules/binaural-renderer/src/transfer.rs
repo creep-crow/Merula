@@ -80,16 +80,11 @@ impl BinauralEngine {
                         Some(MeasuredRoomState::Scene(_))
                     )
             );
-        // A dormant-asset reload can arrive together with scalar edits.
-        // If the approved asset identity is the same, apply scalar edits
-        // through the active engine's ramps instead of forcing a correlated
-        // dual-engine fade. This remains safe while a mode ramp is already
-        // in progress because update_scalars preserves that ramp state.
-        if same_room
-            // A measured room still in silent predelay owns a warming
-            // history. Let the exchange transfer that engine with `UseNew`
-            // so its measured state is swapped into the new prepared bank.
-            && self.mixer.unheard_room_origin().is_none()
+        // Reopening the same assets during a mode change is a scalar edit.
+        // Keep the warmup and fade clocks instead of mixing correlated copies.
+        if self.mixer.fading()
+            && !replacement.mixer.fading()
+            && same_room
             && self.head.same_source(&replacement.head)
             && self.room.same_alignment(&replacement.room)
             && self.update_scalars(&replacement.config)
@@ -108,18 +103,35 @@ impl BinauralEngine {
         // new file arrives. Do not fade that superseded room into the old
         // side of the resource transition. Retarget from the actual mix,
         // preserving any room that has already contributed to the output.
-        if self.config.mode != replacement.config.mode
-            && let Some(origin) = self.mixer.unheard_room_origin()
-        {
+        if let Some(origin) = self.mixer.unheard_room_origin() {
             let active = self.mixer.active();
             self.config.mode = origin;
             self.mixer.update(&self.config);
             self.retire_inactive(active);
         }
-        if self.mixer.fading()
-            || replacement.mixer.fading()
-            || !same_audible_controls(&self.config, &replacement.config)
-        {
+        if self.mixer.fading() || replacement.mixer.fading() {
+            return ActiveTransfer::Fade;
+        }
+        // In steady state, an identical-asset reload accompanied by scalar
+        // edits can ramp in place rather than forcing a correlated dual-engine
+        // crossfade. Keep the steady-state equal-controls match below intact so
+        // warming-room reselection still returns `UseNew`.
+        if !same_audible_controls(&self.config, &replacement.config) {
+            if same_room
+                && self.head.same_source(&replacement.head)
+                && self.room.same_alignment(&replacement.room)
+                && self.update_scalars(&replacement.config)
+            {
+                swap(
+                    &mut self.config.hybrid.sofa_path,
+                    &mut replacement.config.hybrid.sofa_path,
+                );
+                swap(
+                    &mut self.config.brir.brir_path,
+                    &mut replacement.config.brir.brir_path,
+                );
+                return ActiveTransfer::KeepCurrent;
+            }
             return ActiveTransfer::Fade;
         }
         match self.config.mode {
