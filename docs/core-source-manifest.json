@@ -8032,8 +8032,8 @@
       "path": "tools/capture-profile/extract_images.py",
       "sourcePath": "tools/capture-profile/extract_images.py",
       "sourceSha256": "5f3e7c99a3db42801fd9115b7f8725e2b5887daa925b93bb40760dd13cfe0479",
-      "sha256": "ca7b6d86b2811ec2cb189b01973e82044c0420208ee6c2222de72420b2396c54",
-      "bytes": 16415
+      "sha256": "86ea09a777ed80b86c3f007d80b82dae3d435917e11fe6408980d976a999ac1b",
+      "bytes": 16539
     },
     {
       "path": "tools/capture-profile/gen_pcm_header.py",
@@ -8074,8 +8074,8 @@
       "path": "tools/capture-profile/test_extract.py",
       "sourcePath": "tools/capture-profile/test_extract.py",
       "sourceSha256": "8e8f3601cd592b834b03d849bdfcc80a8288e3a3a88f9dc0d34e1bd28f0bd9a5",
-      "sha256": "709b5f319711a7fb7894559eef036813afc74e742364c8323a288f6a0b14d0e8",
-      "bytes": 5703
+      "sha256": "8d9656156ff35ba1b152ca22c31eff891e066fa01590afd8abe076a5f8d7005e",
+      "bytes": 5794
     },
     {
       "path": "tools/capture-profile/test_fingerprint.py",
