@@ -81,6 +81,8 @@ P1 控制线程使用纯 Rust `netcdf-reader 0.13.1` 的 NetCDF-4 特性、`ruba
 2. 读取 `ListenerView:Type`、`ListenerUp`、`ListenerPosition`、`SourcePosition:Units` 和 `ReceiverPosition`。处理球面/笛卡尔、度/弧度（兼容单复数及缩写混合）、非零位置、耳序变化及 `ARI SOFA API <= 1.1.0` 历史耳序反转兼容。**严禁复现上游 `tears-adapter` 将 `ListenerUp` 硬编码为笛卡尔坐标的解析缺陷**，须按 AES69 规则尊重 `ListenerUp:Type` 或继承 `ListenerView:Type`。不能确定耳序或基向量退化时报告具体字段。`Data.Delay` 以采样数表示，3D 标准形状为 `I×R`、`M×R`，另兼容 `I×1`、`M×1`；支持负延迟统一因果共移与分数采样延迟（在 48 kHz 时间轴保留分数部分）；4D 按约定识别 `IRI/MRI/MRE` 或 `IRE/MRE`。`Data.SamplingRate` 按 I 或 M 读取。广播及重采样按各轴处理，额外延迟与 IR 中到达时间只合并一次。见[研究报告 §7.4](./RESEARCH-REPORT.md)。
 3. 在生成 DTF 和投影 HOA 之前共享一次转换。48 kHz 原样复制，44.1 与 96 kHz 复用 `rubato` 同步 FFT 计划，其余 8–192 kHz 的整数采样率用有界 Blackman–Harris 窗 sinc 表，避免逐行互质采样率造成计划膨胀。补偿转换引入的延迟，按采样率比缩放 `Data.Delay`，保留分数部分。用 750 Hz 二阶 Butterworth 加权互相关和 10 倍插值的相对 −20 dB 起点估计耳间差。低采样率脉冲在文件预算内留出两端保护区，减少截去前振铃引起的偏差。投影后再转换 SH-HRIR 仅属备选方案。
 4. 用球面 Voronoi 面积 $w_i$ 积分，$\sum_i w_i=4\pi$。公共幅度平方为 $|C(f)|^2=\sum_i w_i(|H_{Li}|^2+|H_{Ri}|^2)/(8\pi)$。设置谱底后求最小相位 CTF，再用 $D=H/C_\mathrm{min}$ 得到 DTF。去除纯延迟后以至少 8 倍窗长的 FFT 和同态倒谱提取最小相位核，保留独立 ITD。方向均衡与耳机校准分开。
+
+实现会同时保留未求逆的 `CommonTransferFunction`，其中 `magnitude` 是跨非负 FFT 频点的 $C(f)$，便于审计和外部校准。DTF 双耳核在写入前应用 `FRAC_1_SQRT_2`，即 −3.01 dB 的联合功率归一化，使 $|D_L|^2+|D_R|^2=1$。该值属于方向 DTF 的固定约定，不应再次叠加到耳机或 BRIR 补偿。
 5. 稀疏或缺底部圆锥的方向网格在离线阶段以刚球传递函数做 SUpDEq 预均衡、插值和还原。MCA（MC-TA）比较原始和插值的 ERB 带谱，软限幅后将最小相位对侧耳校正从 $f_A=N_\mathrm{max}c/(2\pi a)$ 上方约 1/3 倍频程内渐入。病态采样用正则化，并报告覆盖空洞、外推范围和对侧耳留出误差。
 6. 离线建立球面 Delaunay 三角网格和常数时间查表索引。运行时用包含目标方向的三角形做重心插值，检查凸权重、边界连续、极点与 ±180° 接缝。重合点、球冠缺口和退化三角形需要可复现的处理，不能任取最近三个点跨越空洞。
 
@@ -186,6 +188,8 @@ P1 控制线程使用纯 Rust `netcdf-reader 0.13.1` 的 NetCDF-4 特性、`ruba
 | 5128 自由场 SOFA $H_{5128}$ | 导出公共响应 $C$，核对 DF 并检验方向重建 | 核对测量头、耳道参考面、声源均衡、方向覆盖与版本。已去除公共响应的 DTF 无法直接恢复原始 DF |
 
 **变换。** 在原始测量网格、DTF 分解之前，按 §3.2 的球面权重对双耳线性功率求均值，再开方得到 $C$。沿用 [dtf.rs](../../modules/binaural-renderer/src/dtf.rs) 的双耳公共基准。避免直接平均 dB 或带相位的复响应。将 $P,F,C$ 转为 dB，在共同有效频带对齐频率，以 $N(x)=x(f)-x(1\,\mathrm{kHz})$ 消除常数电平差。
+
+`Profile::common_transfer_function()` 暴露该未求逆谱和联合功率比例，`measured_distances_m()`、`measured_kernels()` 与 `measured_total_itd()` 保留原始测量网格，便于独立固体角度积分复核。SOFA 的 AES69 provenance 字段会被保留。BRIR 元数据若明确写出耳机 EQ 或补偿则标记为 `BakedIn`，明确的 blocked-ear canal、eardrum、free-field 或 diffuse-field 参考面标记为 `Uncompensated`，其余保持 `Unknown`，从而避免重复校准。
 
 $$
 \Delta_{\mathrm{ref}}=N(F-C),\qquad

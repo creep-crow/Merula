@@ -224,6 +224,7 @@ pub(crate) struct Mixer {
     fade: usize,
     trim: [Ramp; 3],
     lfe: [Ramp; 3],
+    last_mode3_weight: [f32; 2],
 }
 impl Mixer {
     pub fn new(
@@ -264,6 +265,11 @@ impl Mixer {
             fade: 0,
             trim: gains(c, measured_gain, spatial, adjusted_power).map(Ramp::new),
             lfe: bass(c).map(Ramp::new),
+            last_mode3_weight: [if c.mode == BinauralMode::MeasuredControlRoomBrir {
+                1.
+            } else {
+                0.
+            }; 2],
         }
     }
     pub fn reset(&mut self, c: &BinauralConfig) {
@@ -359,6 +365,10 @@ impl Mixer {
     pub fn fading(&self) -> bool {
         self.fade != 0
     }
+
+    pub(crate) fn last_mode3_weight(&self) -> [f32; 2] {
+        self.last_mode3_weight
+    }
     // Keep the complete mixing step visible to the x64 render-stack audit.
     #[inline(never)]
     pub fn mix(
@@ -370,6 +380,7 @@ impl Mixer {
         left: &mut [f32],
         right: &mut [f32],
     ) {
+        let start_mode3 = self.current[2];
         let target = self.mode as usize;
         let norm = if self.fade > 0 {
             self.angle.sin().recip()
@@ -411,6 +422,7 @@ impl Mixer {
         for r in self.trim.iter_mut().chain(&mut self.lfe) {
             r.advance(dst.len());
         }
+        self.last_mode3_weight = [start_mode3, self.current[2]];
     }
 }
 

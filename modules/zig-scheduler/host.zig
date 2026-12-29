@@ -287,10 +287,13 @@ const Bridge = struct {
         // The bound device pipeline, unlike the display's selected source,
         // is stable for the lifetime of this bridge. Old DLLs have no meter.
         var levels = signal_levels.Meter{};
+        var binaspect = signal_levels.Binaspect{};
         if (self.dspPipelineCount == 1) {
             if (self.dspPipelines[0]) |sink| {
                 levels.query = sink.lib.lookup(signal_levels.Query, "nsp_pipeline_post_dsp_levels_v1");
                 levels.pipeline = sink.handle;
+                binaspect.query = sink.lib.lookup(signal_levels.BinaspectQuery, "nsp_pipeline_binaspect_read_v1");
+                binaspect.pipeline = sink.handle;
             }
         }
         while (!self.stop.load(.acquire)) {
@@ -458,6 +461,7 @@ const Bridge = struct {
                     nextReport = 0;
                 }
                 if (levels.read(self.packet[32..])) |payload| self.sendSummary(payload.len);
+                if (binaspect.read(self.packet[32..])) |payload| self.sendSummary(payload.len);
                 if (now >= nextReport) {
                     self.report(now) catch {};
                     nextReport = now + 1000;

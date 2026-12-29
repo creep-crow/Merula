@@ -298,6 +298,16 @@ pub const NativeV4 = extern struct {
         return cfg;
     }
 };
+pub const TlvEntry = extern struct {
+    tag: u32,
+    len: u32,
+    payload: ?[*]const u8,
+};
+pub const TlvTags = struct {
+    pub const base_config_v4: u32 = 0x80000001;
+    pub const binaspect_enabled: u32 = 0x00000002;
+    pub const hptf_compensation_policy: u32 = 0x80000003;
+};
 /// timestamp_ns uses QueryPerformanceCounter ticks converted to nanoseconds,
 /// in the same monotonic clock domain as Croksor's qpc_ns().
 pub const HeadPose = extern struct { quat_xyzw: [4]f32, pos_xyz_m: [3]f32, timestamp_ns: u64, flags: u32 };

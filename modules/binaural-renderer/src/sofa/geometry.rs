@@ -258,6 +258,15 @@ pub(super) fn read(
         let listener = listeners.at(m)?;
         let source = sources.at(m)?;
         let mut ears = [receivers.point(m, 0)?, receivers.point(m, 1)?];
+        if ears
+            .iter()
+            .all(|ear| ear.iter().all(|value| value.abs() <= 1e-6))
+            || (ears[0][1].abs() <= 1e-6 && ears[1][1].abs() <= 1e-6)
+        {
+            return Err(invalid(format!(
+                "Degenerate [0,0,0] / zero-separation ReceiverPosition ear coordinates at M={m}; ear positions must separate left +y and right -y"
+            )));
+        }
         let right_first = ears[0][1] < ears[1][1];
         if right_first {
             ears.swap(0, 1);

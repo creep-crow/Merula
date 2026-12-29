@@ -20,13 +20,22 @@ BINAURAL_EXPORTS = (
     "nsp_pipeline_set_head_pose",
     "nsp_pipeline_update_binaural_config",
     "nsp_pipeline_binaural_metrics",
+    "nsp_pipeline_prepare_binaural_ext_v1",
+    "nsp_pipeline_commit_binaural_ext_v1",
+    "nsp_pipeline_discard_binaural_ext_v1",
+    "nsp_hptf_snapshot_create",
+    "nsp_hptf_snapshot_prepare",
+    "nsp_hptf_snapshot_commit",
+    "nsp_hptf_snapshot_discard",
+    "nsp_hptf_snapshot_destroy",
+    "nsp_pipeline_binaspect_read_v1",
 )
 
 ZIG_TOKEN_PATTERN = re.compile(
     r"//[^\n]*|\\\\[^\n]*|'(?:\\.|[^'\\])*'|\"((?:\\.|[^\"\\])*)\""
 )
 CROKSOR_SYMBOL_PATTERN = re.compile(
-    r"^nsp_(?:pipeline|aoip|output_dsp|convolution|packet)_\w+$"
+    r"^nsp_(?:pipeline|aoip|output_dsp|convolution|hptf|packet)_\w+$"
 )
 OWNER_REQUIRED_LOOKUPS: dict[str, set[str]] = {
     "native.zig": set(BINAURAL_EXPORTS) - {"nsp_pipeline_update_binaural_config"},
@@ -250,7 +259,7 @@ class AbiExportsContractTests(unittest.TestCase):
         self.assertEqual(result["problems"], [])
         self.assertEqual(result["crateVersion"], "0.2.0")
         self.assertEqual(result["abiVersion"], 2)
-        self.assertEqual(result["coreExports"], 48)
+        self.assertEqual(result["coreExports"], 57)
         self.assertEqual(result["featureExports"].get("aoip-output"), 13)
         self.assertEqual(result["removedExports"], 12)
         manifest = MOD.load_manifest(MODULE_DIR)
@@ -275,14 +284,14 @@ class AbiExportsContractTests(unittest.TestCase):
         self.assertIn("nsp_aoip_standby_first_error_v1", aoip_exports)
         self.assertIn("nsp_aoip_standby_slow_flows_v1", aoip_exports)
         expected = MOD.expected_exports(manifest, ["aoip-output"])
-        self.assertEqual(len(expected), 61)
+        self.assertEqual(len(expected), 70)
         readme = (MODULE_DIR / "README.md").read_text(encoding="utf-8")
         supported = readme.partition("### Supported exports")[2].partition("\n### ")[0]
         self.assertCountEqual(re.findall(r"`(nsp_\w+)`", supported), expected)
 
     def test_coff_export_table_exact_match_passes(self) -> None:
         manifest = MOD.load_manifest(MODULE_DIR)
-        for features, count in [([], 48), (["aoip-output"], 61)]:
+        for features, count in [([], 57), (["aoip-output"], 70)]:
             with self.subTest(features=features):
                 expected = sorted(MOD.expected_exports(manifest, features))
                 self.assertEqual(len(expected), count)

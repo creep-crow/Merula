@@ -7,8 +7,8 @@ mod trim;
 
 use crate::{
     BedChannel, BinauralError, HeadPose, MAX_BED_CHANNELS, MAX_GAIN, MAX_SCENE_OBJECTS, SceneFrame,
-    audible_gain, brir_profile::PreparedBrir, flush_pcm, nupols::Nupols, pcm_threshold,
-    routing::bed_id, valid_pcm,
+    audible_gain, brir_profile::BrirCompensation, brir_profile::PreparedBrir, flush_pcm,
+    nupols::Nupols, pcm_threshold, routing::bed_id, valid_pcm,
 };
 use projection::{Pan, Projection};
 
@@ -134,6 +134,7 @@ pub struct BrirRoom {
     ramp: Vec<[f32; 2]>,
     trim: f32,
     onset: usize,
+    compensation: BrirCompensation,
 }
 
 impl BrirRoom {
@@ -148,6 +149,7 @@ impl BrirRoom {
             ));
         }
         let onset = profile.onset;
+        let compensation = profile.compensation;
         let (mut projection, ir) = Projection::prepare(profile)?;
         let filters = Nupols::new(&ir).map_err(invalid)?;
         if onset > filters.tail_frames() || projection.last_onset > filters.tail_frames() {
@@ -164,7 +166,12 @@ impl BrirRoom {
             ramp: vec![[0.; 2]; SLEW],
             trim,
             onset,
+            compensation,
         })
+    }
+
+    pub fn compensation(&self) -> BrirCompensation {
+        self.compensation
     }
 
     /// Maximum callback size. A shorter sub-block advances by its own length.

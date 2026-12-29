@@ -901,7 +901,9 @@ mod tests {
             for (&id, &w) in train.iter().zip(input.areas()) {
                 area[id] = w;
             }
-            let measured = crate::dtf::prepare(all, &area, &raw.ir, raw.taps, &raw.delays).unwrap();
+            let measured = crate::dtf::prepare(all, &area, &raw.ir, raw.taps, &raw.delays)
+                .unwrap()
+                .0;
             let mut table: Vec<_> = train.iter().map(|&i| measured[i]).collect();
             let info = refine(&mut dirs, &mut table, &input, raw.radius).unwrap();
             assert!(info.added > 0, "{label} {case} {info:?}");

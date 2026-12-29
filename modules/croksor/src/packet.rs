@@ -966,6 +966,8 @@ impl Stats {
 // ROAR is the backend; this integration currently exposes only its OLR mode.
 #[path = "render/backend.rs"]
 mod backend;
+#[path = "render/binaspect.rs"]
+mod binaspect;
 #[path = "render/binaural.rs"]
 mod binaural;
 #[path = "observability/post_dsp.rs"]
@@ -988,6 +990,7 @@ struct Pipeline {
     pool_sink: Arc<Mutex<Option<crate::output_pool::Sink>>>,
     live_dsp: Arc<Mutex<Option<Arc<crate::output_processing::LiveControl>>>>,
     live_conv: Arc<Mutex<Option<Arc<crate::convolution::ConvolutionLiveControl>>>>,
+    pub(crate) live_hptf: Arc<Mutex<Option<Arc<crate::convolution::ConvolutionLiveControl>>>>,
     test_signal: Arc<Mutex<Option<Arc<crate::output_processing::TestSignalControl>>>>,
     #[cfg(feature = "aoip-output")]
     aoip: Option<Arc<crate::output_pool::aoip_source::Metrics>>,
@@ -1702,6 +1705,7 @@ impl Pipeline {
             pool_sink,
             live_dsp: Arc::new(Mutex::new(None)),
             live_conv: Arc::new(Mutex::new(None)),
+            live_hptf: Arc::new(Mutex::new(None)),
             test_signal: Arc::new(Mutex::new(None)),
             #[cfg(feature = "aoip-output")]
             aoip: None,
@@ -2025,6 +2029,7 @@ pub unsafe extern "C" fn nsp_pipeline_set_native_pool_output_v2(
         processor.enable_live_control(p.unified);
         let live = processor.attach_live_control();
         let live_conv = processor.attach_live_convolution();
+        let live_hptf = processor.attach_live_hptf();
         let test_signal = processor.attach_test_signal_control();
         if p.unified
             && let Some(trace) = PcmTrace::from_sink(publish.unwrap(), context)
@@ -2033,6 +2038,7 @@ pub unsafe extern "C" fn nsp_pipeline_set_native_pool_output_v2(
         }
         *p.live_dsp.lock().unwrap() = Some(live);
         *p.live_conv.lock().unwrap() = Some(live_conv);
+        *p.live_hptf.lock().unwrap() = Some(live_hptf);
         *p.test_signal.lock().unwrap() = Some(test_signal);
         *pool = Some(crate::output_pool::Sink {
             lsac_eq,
@@ -2603,11 +2609,13 @@ pub unsafe extern "C" fn nsp_pipeline_set_aoip_output(
         let mut processor = crate::output_processing::Processor::new(dsp)?;
         let live = processor.attach_live_control();
         let live_conv = processor.attach_live_convolution();
+        let live_hptf = processor.attach_live_hptf();
         let test_signal = processor.attach_test_signal_control();
         let output = crate::output_pool::aoip::Output::start(network, dsp.channels as usize)?;
         p.aoip = Some(output.metrics());
         *p.live_dsp.lock().unwrap() = Some(live);
         *p.live_conv.lock().unwrap() = Some(live_conv);
+        *p.live_hptf.lock().unwrap() = Some(live_hptf);
         *p.test_signal.lock().unwrap() = Some(test_signal);
         *pool = Some(crate::output_pool::Sink {
             lsac_eq: None,
@@ -2645,6 +2653,7 @@ pub unsafe extern "C" fn nsp_pipeline_set_aoip_route(
         let mut processor = crate::output_processing::Processor::new(dsp)?;
         let live = processor.attach_live_control();
         let live_conv = processor.attach_live_convolution();
+        let live_hptf = processor.attach_live_hptf();
         let test_signal = processor.attach_test_signal_control();
         let output = unsafe {
             crate::output_pool::aoip::RoutedOutput::attach(
@@ -2657,6 +2666,7 @@ pub unsafe extern "C" fn nsp_pipeline_set_aoip_route(
         p.aoip = Some(output.metrics());
         *p.live_dsp.lock().unwrap() = Some(live);
         *p.live_conv.lock().unwrap() = Some(live_conv);
+        *p.live_hptf.lock().unwrap() = Some(live_hptf);
         *p.test_signal.lock().unwrap() = Some(test_signal);
         *pool = Some(crate::output_pool::Sink {
             lsac_eq: None,

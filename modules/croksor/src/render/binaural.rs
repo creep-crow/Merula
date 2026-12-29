@@ -5,7 +5,7 @@ use super::*;
 use crate::convolution::ConvolverBank;
 use crate::convolution::{StereoMatrixConvolver, parse_wav_bytes};
 use nsp_binaural::{self as b, Snapshot, profile_file::ProfileKind, room::MeasuredRoom};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 #[path = "profile_exchange.rs"]
 mod profile_exchange;
@@ -18,6 +18,27 @@ const NEAR_FIELD_DVF: usize = 17;
 const BANK_ID: usize = 18;
 const SETTINGS_WORDS: usize = 19;
 pub(super) type BinauralSettings = [u64; SETTINGS_WORDS];
+
+/// Versioned extension entries for the frozen NativeBinauralConfig ABI.
+///
+/// The base configuration remains byte-for-byte compatible through v4. New
+/// control-plane options are carried in this bounded TLV envelope instead of
+/// growing the public struct. Bit 31 marks an entry as required.
+#[repr(C)]
+pub struct NativeBinauralTlvEntry {
+    pub tag: u32,
+    pub len: u32,
+    pub payload: *const u8,
+}
+
+pub const TAG_BASE_CONFIG_V4: u32 = 0x8000_0001;
+pub const TAG_BINASPECT_ENABLED: u32 = 0x0000_0002;
+pub const TAG_HPTF_COMPENSATION_POLICY: u32 = 0x8000_0003;
+const TLV_REQUIRED: u32 = 0x8000_0000;
+const TLV_MAX_ENTRIES: u32 = 64;
+const TLV_MAX_PAYLOAD: u32 = 65_536;
+const ERR_UNKNOWN_REQUIRED_TLV: i32 = -110;
+const ERR_INVALID_TLV: i32 = -111;
 
 /// Version 1 is also the common prefix of the version 2 wire layout.
 #[repr(C)]
@@ -218,6 +239,9 @@ pub(super) struct BinauralLiveControl {
     has_room: AtomicBool,
     tracking: Option<u64>,
     profiles: ProfileExchange,
+    pub(super) binaspect_enabled: AtomicBool,
+    pub(super) hptf_compensation_policy: AtomicU32,
+    pub(super) binaspect: Arc<super::binaspect::Control>,
     #[cfg(test)]
     pose_trace: OnceLock<phase2_profiles::PoseTrace>,
 }
@@ -485,6 +509,9 @@ impl Stage {
             has_room: AtomicBool::new(!native.brir.is_null()),
             tracking,
             profiles: ProfileExchange::default(),
+            binaspect_enabled: AtomicBool::new(false),
+            hptf_compensation_policy: AtomicU32::new(0),
+            binaspect: super::binaspect::Control::new(),
             #[cfg(test)]
             pose_trace: OnceLock::new(),
         });
@@ -610,6 +637,12 @@ impl Stage {
         for (i, row) in out.chunks_exact_mut(2).enumerate() {
             row.copy_from_slice(&[pcm[i], pcm[480 + i]]);
         }
+        self.live
+            .binaspect
+            .set_enabled(self.live.binaspect_enabled.load(Ordering::Acquire));
+        self.live
+            .binaspect
+            .push(out, seq, self.last[0], self.engine.pose_timestamp_ns());
         let m = self.engine.metrics();
         let (ild, ic) = self
             .transition
@@ -669,9 +702,10 @@ impl Stage {
 /// reloads. Bit 2 identifies the P1 renderer and v2 headphone configuration.
 /// Bits 3, 4 and 5 enable timed tracking, multichannel rooms and v3 profile
 /// replacement respectively. Bit 6 adds the v4 measured-room decay trim.
+/// Bits 7, 8 and 9 advertise TLV extensions, HpTF snapshots and Binaspect.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsp_pipeline_binaural_capabilities() -> u32 {
-    0b111_1111
+    0x3ff
 }
 
 #[unsafe(no_mangle)]
@@ -770,6 +804,28 @@ pub unsafe extern "C" fn nsp_pipeline_set_head_pose(
         if (pose.timestamp_ns != 0 && pose.timestamp_ns > qpc_ns()) || !live.pose.publish(pose) {
             return -1;
         }
+        live.binaspect.set_pose(pose);
+        0
+    })
+    .unwrap_or(-1000)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsp_pipeline_binaspect_read_v1(
+    p: *mut c_void,
+    out: *mut super::binaspect::NativeBinaspectSnapshotV1,
+) -> i32 {
+    catch_unwind(|| {
+        let Some(live) = (unsafe { control(p) }) else {
+            return -1;
+        };
+        if out.is_null() || !out.is_aligned() {
+            return -1;
+        }
+        if !live.binaspect_enabled.load(Ordering::Acquire) {
+            return 1;
+        }
+        unsafe { out.write(live.binaspect.snapshot()) };
         0
     })
     .unwrap_or(-1000)
@@ -801,6 +857,320 @@ pub unsafe extern "C" fn nsp_pipeline_update_binaural_config(
         0
     })
     .unwrap_or(-1000)
+}
+
+struct PreparedBinauralExt {
+    output_updates: Arc<Mutex<()>>,
+    live: Arc<BinauralLiveControl>,
+    request: PreparedHeadphones,
+    binaspect_enabled: Option<bool>,
+    hptf_compensation_policy: Option<u32>,
+}
+
+unsafe fn prepare_binaural_ext(
+    p: *mut c_void,
+    entries: *const NativeBinauralTlvEntry,
+    entry_count: u32,
+    out_prepared: *mut *mut c_void,
+) -> i32 {
+    if p.is_null()
+        || !p.cast::<Pipeline>().is_aligned()
+        || (entry_count != 0 && (entries.is_null() || !entries.is_aligned()))
+        || entry_count > TLV_MAX_ENTRIES
+    {
+        return ERR_INVALID_TLV;
+    }
+    let pipeline = unsafe { &*p.cast::<Pipeline>() };
+    let Some(live) = pipeline.live_binaural.as_ref().cloned() else {
+        return -1;
+    };
+    let mut base: Option<*const NativeBinauralConfig> = None;
+    let mut binaspect_enabled = None;
+    let mut hptf_compensation_policy = None;
+    let mut seen = [0u32; TLV_MAX_ENTRIES as usize];
+    let mut seen_len = 0usize;
+    let items = if entry_count == 0 {
+        &[][..]
+    } else {
+        // SAFETY: null, alignment and bounded count were checked above. The
+        // caller retains ownership for the duration of this control call.
+        unsafe { slice::from_raw_parts(entries, entry_count as usize) }
+    };
+    for item in items {
+        if item.len > TLV_MAX_PAYLOAD || (item.len > 0 && item.payload.is_null()) {
+            return ERR_INVALID_TLV;
+        }
+        if item.len > 0 && !item.payload.is_aligned() {
+            return ERR_INVALID_TLV;
+        }
+        if seen[..seen_len].contains(&item.tag) {
+            return ERR_INVALID_TLV;
+        }
+        seen[seen_len] = item.tag;
+        seen_len += 1;
+        match item.tag {
+            TAG_BASE_CONFIG_V4 => {
+                if item.len < 8 || !item.payload.cast::<u32>().is_aligned() {
+                    return ERR_INVALID_TLV;
+                }
+                let header = unsafe { item.payload.cast::<[u32; 2]>().read_unaligned() };
+                if header[0] as usize != item.len {
+                    return ERR_INVALID_TLV;
+                }
+                base = Some(item.payload.cast());
+            }
+            TAG_BINASPECT_ENABLED => {
+                if item.len != 4 {
+                    return ERR_INVALID_TLV;
+                }
+                let value = unsafe { item.payload.cast::<u32>().read_unaligned() };
+                if value > 1 {
+                    return ERR_INVALID_TLV;
+                }
+                binaspect_enabled = Some(value != 0);
+            }
+            TAG_HPTF_COMPENSATION_POLICY => {
+                if item.len != 4 {
+                    return ERR_INVALID_TLV;
+                }
+                let value = unsafe { item.payload.cast::<u32>().read_unaligned() };
+                if value > 2 {
+                    return ERR_INVALID_TLV;
+                }
+                hptf_compensation_policy = Some(value);
+            }
+            _ if item.tag & TLV_REQUIRED != 0 => return ERR_UNKNOWN_REQUIRED_TLV,
+            _ => {}
+        }
+    }
+    let Some(base) = base else {
+        return ERR_INVALID_TLV;
+    };
+    let Some(request) = (unsafe { live.prepare_reload(base) }) else {
+        return -1;
+    };
+    let prepared = Box::new(PreparedBinauralExt {
+        output_updates: Arc::clone(&pipeline.output_updates),
+        live,
+        request,
+        binaspect_enabled,
+        hptf_compensation_policy,
+    });
+    unsafe { *out_prepared = Box::into_raw(prepared).cast() };
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsp_pipeline_prepare_binaural_ext_v1(
+    p: *mut c_void,
+    entries: *const NativeBinauralTlvEntry,
+    entry_count: u32,
+    out_prepared: *mut *mut c_void,
+) -> i32 {
+    if out_prepared.is_null() || !out_prepared.is_aligned() {
+        return ERR_INVALID_TLV;
+    }
+    unsafe { *out_prepared = std::ptr::null_mut() };
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        prepare_binaural_ext(p, entries, entry_count, out_prepared)
+    }))
+    .unwrap_or(ERR_INVALID_TLV)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsp_pipeline_commit_binaural_ext_v1(prepared: *mut c_void) -> i32 {
+    if prepared.is_null() || !prepared.cast::<PreparedBinauralExt>().is_aligned() {
+        return ERR_INVALID_TLV;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let prepared = unsafe { Box::from_raw(prepared.cast::<PreparedBinauralExt>()) };
+        let _update = prepared
+            .output_updates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !prepared.live.can_commit(&prepared.request) {
+            return ERR_INVALID_BINAURAL_CONFIG;
+        }
+        prepared.live.publish_reload(prepared.request);
+        if let Some(enabled) = prepared.binaspect_enabled {
+            prepared
+                .live
+                .binaspect_enabled
+                .store(enabled, Ordering::Release);
+        }
+        if let Some(policy) = prepared.hptf_compensation_policy {
+            prepared
+                .live
+                .hptf_compensation_policy
+                .store(policy, Ordering::Release);
+        }
+        0
+    }))
+    .unwrap_or(ERR_INVALID_TLV)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsp_pipeline_discard_binaural_ext_v1(prepared: *mut c_void) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !prepared.is_null() {
+            unsafe {
+                drop(Box::from_raw(prepared.cast::<PreparedBinauralExt>()));
+            }
+        }
+    }));
+}
+
+/// Immutable control-thread HpTF calibration snapshot. The bank is prepared
+/// once and can be cloned into multiple pipeline reloads without touching the
+/// audio callback.
+struct HptfSnapshot {
+    bank: Option<Box<crate::convolution::ConvolverBank>>,
+}
+
+struct PreparedHptf {
+    pool_sink: Arc<Mutex<Option<crate::output_pool::Sink>>>,
+    live_hptf: Arc<Mutex<Option<Arc<crate::convolution::ConvolutionLiveControl>>>>,
+    bank: Option<Box<crate::convolution::ConvolverBank>>,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsp_hptf_snapshot_create(
+    left_ir: *const f32,
+    right_ir: *const f32,
+    taps: u32,
+    sample_rate_hz: u32,
+    flags: u32,
+    out_snapshot: *mut *mut c_void,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if out_snapshot.is_null()
+            || !out_snapshot.is_aligned()
+            || sample_rate_hz != 48_000
+            || flags != 0
+            || taps > 65_536
+        {
+            return crate::convolution::ERR_INVALID_ARG;
+        }
+        unsafe { *out_snapshot = std::ptr::null_mut() };
+        let bank = if taps == 0 {
+            None
+        } else {
+            if left_ir.is_null()
+                || right_ir.is_null()
+                || !left_ir.is_aligned()
+                || !right_ir.is_aligned()
+            {
+                return crate::convolution::ERR_INVALID_ARG;
+            }
+            let left = unsafe { slice::from_raw_parts(left_ir, taps as usize) };
+            let right = unsafe { slice::from_raw_parts(right_ir, taps as usize) };
+            if left.iter().chain(right).any(|sample| !sample.is_finite()) {
+                return crate::convolution::ERR_INVALID_ARG;
+            }
+            let impulses = [Some(left), Some(right)];
+            match crate::convolution::ConvolverBank::from_impulses(&impulses, true, 0.0) {
+                Ok(bank) => Some(Box::new(bank)),
+                Err(error) => return error.code,
+            }
+        };
+        unsafe { *out_snapshot = Box::into_raw(Box::new(HptfSnapshot { bank })).cast() };
+        0
+    }))
+    .unwrap_or(crate::convolution::ERR_INVALID_ARG)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsp_hptf_snapshot_prepare(
+    p: *mut c_void,
+    snapshot: *const c_void,
+    out_prepared: *mut *mut c_void,
+) -> i32 {
+    if out_prepared.is_null() || !out_prepared.is_aligned() {
+        return crate::convolution::ERR_INVALID_ARG;
+    }
+    unsafe { *out_prepared = std::ptr::null_mut() };
+    catch_unwind(AssertUnwindSafe(|| {
+        if p.is_null()
+            || !p.cast::<Pipeline>().is_aligned()
+            || snapshot.is_null()
+            || !snapshot.cast::<HptfSnapshot>().is_aligned()
+        {
+            return crate::convolution::ERR_INVALID_ARG;
+        }
+        let pipeline = unsafe { &*p.cast::<Pipeline>() };
+        if pipeline.live_binaural.is_none() {
+            return crate::convolution::ERR_CHANNEL_MISMATCH;
+        }
+        let source = unsafe { &*snapshot.cast::<HptfSnapshot>() };
+        let bank = source
+            .bank
+            .as_ref()
+            .map(|bank| Box::new(bank.clone_fresh()));
+        unsafe {
+            *out_prepared = Box::into_raw(Box::new(PreparedHptf {
+                pool_sink: Arc::clone(&pipeline.pool_sink),
+                live_hptf: Arc::clone(&pipeline.live_hptf),
+                bank,
+            }))
+            .cast();
+        }
+        0
+    }))
+    .unwrap_or(crate::convolution::ERR_INVALID_ARG)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsp_hptf_snapshot_commit(prepared: *mut c_void) -> i32 {
+    if prepared.is_null() || !prepared.cast::<PreparedHptf>().is_aligned() {
+        return crate::convolution::ERR_INVALID_ARG;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let prepared = unsafe { Box::from_raw(prepared.cast::<PreparedHptf>()) };
+        let live = prepared
+            .live_hptf
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if let Some(live) = live {
+            if live.validate_update(prepared.bank.as_deref()).is_err() {
+                return crate::convolution::ERR_CHANNEL_MISMATCH;
+            }
+            live.publish_prepared(prepared.bank);
+            return 0;
+        }
+        let mut bank = prepared.bank;
+        let mut pool = prepared
+            .pool_sink
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(sink) = pool.as_mut()
+            && let Some(processor) = sink.native.as_mut()
+        {
+            processor.set_prepared_hptf(bank.take());
+            return 0;
+        }
+        drop(pool);
+        crate::convolution::ERR_CHANNEL_MISMATCH
+    }))
+    .unwrap_or(crate::convolution::ERR_INVALID_ARG)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsp_hptf_snapshot_discard(prepared: *mut c_void) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !prepared.is_null() && prepared.cast::<PreparedHptf>().is_aligned() {
+            unsafe { drop(Box::from_raw(prepared.cast::<PreparedHptf>())) };
+        }
+    }));
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsp_hptf_snapshot_destroy(snapshot: *mut c_void) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !snapshot.is_null() && snapshot.cast::<HptfSnapshot>().is_aligned() {
+            unsafe { drop(Box::from_raw(snapshot.cast::<HptfSnapshot>())) };
+        }
+    }));
 }
 
 #[repr(C)]

@@ -7,6 +7,7 @@ mod resample;
 #[cfg(test)]
 mod tests;
 
+pub use crate::dtf::CommonTransferFunction;
 pub use crate::upsample::Refinement;
 use crate::{
     BinauralError, HrtfProvider, SAMPLE_RATE_HZ,
@@ -48,6 +49,22 @@ pub struct Metadata {
     /// Common advance of the recording time origin in 48 kHz samples.
     /// Subtract this from a room delay to recover the signed file delay.
     pub delay_origin_shift_samples: f64,
+    pub provenance: Provenance,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Provenance {
+    pub title: Option<String>,
+    pub database_name: Option<String>,
+    pub listener_short_name: Option<String>,
+    pub listener_description: Option<String>,
+    pub receiver_description: Option<String>,
+    pub room_description: Option<String>,
+    pub license: Option<String>,
+    pub origin: Option<String>,
+    pub author_contact: Option<String>,
+    pub comment: Option<String>,
+    pub data_ir_units: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -142,6 +159,9 @@ pub struct Profile {
     // Includes the interaural group delay of the two minimum-phase FIRs.
     // Keep this compact for the bilateral path, which only needs delays.
     total_itd: Vec<f32>,
+    common_transfer_function: CommonTransferFunction,
+    measured_distances_m: Vec<f32>,
+    measured_count: usize,
     refinement: Refinement,
 }
 
@@ -241,7 +261,8 @@ impl Profile {
             ));
         }
         let measured_areas = mesh.areas().to_vec();
-        let mut kernels = crate::dtf::prepare(&directions, &measured_areas, &ir, taps, &delays)?;
+        let (mut kernels, common_transfer_function) =
+            crate::dtf::prepare(&directions, &measured_areas, &ir, taps, &delays)?;
         drop(ir);
         let measured = directions.len();
         let refinement = crate::upsample::refine(&mut directions, &mut kernels, &mesh, radius)?;
@@ -277,6 +298,9 @@ impl Profile {
             mesh,
             kernels,
             total_itd,
+            common_transfer_function,
+            measured_distances_m: distances,
+            measured_count: measured,
             refinement,
         })
     }
@@ -309,6 +333,22 @@ impl Profile {
     }
     pub fn reference_radius_m(&self) -> f32 {
         self.measured_radius.unwrap_or(NOMINAL_RADIUS)
+    }
+
+    pub fn common_transfer_function(&self) -> &CommonTransferFunction {
+        &self.common_transfer_function
+    }
+
+    pub fn measured_distances_m(&self) -> &[f32] {
+        &self.measured_distances_m
+    }
+
+    pub fn measured_kernels(&self) -> &[Kernel] {
+        &self.kernels[..self.measured_count]
+    }
+
+    pub fn measured_total_itd(&self) -> &[f32] {
+        &self.total_itd[..self.measured_count]
     }
 
     pub(crate) fn weights(&self, az: f32, el: f32) -> [(usize, f32); 3] {

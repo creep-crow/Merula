@@ -1,6 +1,6 @@
 //! NetCDF-4 variable and dimension validation. Never infer axes from lengths.
 use super::{
-    Measurement, Metadata, Result, geometry, invalid,
+    Measurement, Metadata, Provenance, Result, geometry, invalid,
     resample::{Converter, MAX_RATE, MIN_RATE, delay_samples, hrir_guard, output_frames},
 };
 use crate::profile_file::MAX_PROFILE_BYTES;
@@ -118,6 +118,25 @@ impl Reader {
 
     fn global(&self, name: &str) -> Result<String> {
         text(self.file.global_attribute(name).map_err(invalid)?)
+    }
+
+    fn optional_global(&self, name: &str) -> Option<String> {
+        self.file
+            .global_attribute(name)
+            .ok()
+            .and_then(|attribute| attribute.value.as_string())
+            .map(|value| value.trim_end_matches('\0').trim().to_owned())
+            .filter(|value| !value.is_empty())
+    }
+
+    fn optional_var_attr(&self, variable: &str, name: &str) -> Option<String> {
+        self.file
+            .variable(variable)
+            .ok()
+            .and_then(|var| var.attribute(name))
+            .and_then(|attribute| attribute.value.as_string())
+            .map(|value| value.trim_end_matches('\0').trim().to_owned())
+            .filter(|value| !value.is_empty())
     }
 
     pub fn legacy_ari(&self) -> bool {
@@ -249,6 +268,19 @@ impl Reader {
             emitters: self.e,
             input_frames: self.n,
             delay_origin_shift_samples: 0.,
+            provenance: Provenance {
+                title: self.optional_global("Title"),
+                database_name: self.optional_global("DatabaseName"),
+                listener_short_name: self.optional_global("ListenerShortName"),
+                listener_description: self.optional_global("ListenerDescription"),
+                receiver_description: self.optional_global("ReceiverDescription"),
+                room_description: self.optional_global("RoomDescription"),
+                license: self.optional_global("License"),
+                origin: self.optional_global("Origin"),
+                author_contact: self.optional_global("AuthorContact"),
+                comment: self.optional_global("Comment"),
+                data_ir_units: self.optional_var_attr("Data.IR", "Units"),
+            },
         })
     }
 

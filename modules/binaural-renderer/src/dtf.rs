@@ -14,6 +14,18 @@ use std::{
 const MAX_DELAY: f64 = 64.0;
 const OVERSAMPLE: usize = 10;
 
+/// Un-inverted diffuse-field common transfer function used to normalize DTFs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommonTransferFunction {
+    pub sample_rate_hz: u32,
+    pub fft_len: usize,
+    /// RMS magnitude spectrum C(f) over the non-negative FFT bins.
+    pub magnitude: Vec<f32>,
+    /// Joint binaural power scale. FRAC_1_SQRT_2 is -3.01 dB and keeps
+    /// |D_L|^2 + |D_R|^2 at unity after bilateral normalization.
+    pub joint_power_scale: f32,
+}
+
 fn invalid(reason: &str) -> BinauralError {
     BinauralError::SofaLoadFailed(reason.into())
 }
@@ -312,7 +324,7 @@ pub(crate) fn prepare(
     ir: &[f32],
     taps: usize,
     delays: &[[f32; 2]],
-) -> Result<Vec<Kernel>, BinauralError> {
+) -> Result<(Vec<Kernel>, CommonTransferFunction), BinauralError> {
     let rows = directions.len();
     if !(1..=8192).contains(&rows)
         || !(1..=4096).contains(&taps)
@@ -354,6 +366,7 @@ pub(crate) fn prepare(
         }
         measured.push(delay);
     }
+    let magnitude = common.iter().map(|power| power.sqrt() as f32).collect();
     let floor = common.iter().copied().fold(0.0, f64::max).sqrt() * 1e-6;
     for power in &mut common {
         *power = power.sqrt().max(floor).recip();
@@ -374,7 +387,15 @@ pub(crate) fn prepare(
         }
         kernels.push(kernel);
     }
-    Ok(kernels)
+    Ok((
+        kernels,
+        CommonTransferFunction {
+            sample_rate_hz: crate::SAMPLE_RATE_HZ,
+            fft_len: analysis.time.len(),
+            magnitude,
+            joint_power_scale: FRAC_1_SQRT_2 as f32,
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -397,7 +418,7 @@ mod tests {
         }
         let area = [PI as f32, (3.0 * PI) as f32];
         let delay = [[48., 49.375], [9.125, 9.]];
-        let kernels = prepare(&DIRS, &area, &ir, 32, &delay).unwrap();
+        let (kernels, _) = prepare(&DIRS, &area, &ir, 32, &delay).unwrap();
         let norm =
             (0.25_f32 * (0.75 * 0.75 + 0.25 * 0.25) + 0.75 * (0.125 * 0.125 + 0.5 * 0.5)).sqrt();
         for ((k, lag), levels) in kernels
@@ -414,13 +435,36 @@ mod tests {
     }
 
     #[test]
+    fn common_transfer_function_exposes_uninverted_rms_power() {
+        let taps = 32;
+        let mut ir = [0.0_f32; 4 * 32];
+        ir[0] = 0.75;
+        ir[taps + 1] = 0.5;
+        ir[2 * taps + 2] = 0.25;
+        ir[3 * taps + 3] = 0.125;
+        let weights = [1.0_f32, 3.0];
+        let (kernels, ctf) = prepare(&DIRS, &weights, &ir, taps, &[[0., 0.], [0., 0.]]).unwrap();
+        assert_eq!(kernels.len(), 2);
+        assert_eq!(ctf.sample_rate_hz, crate::SAMPLE_RATE_HZ);
+        assert_eq!(ctf.fft_len, ctf.magnitude.len().saturating_sub(1) * 2);
+        assert_eq!(ctf.joint_power_scale, FRAC_1_SQRT_2 as f32);
+        let expected_dc = ((weights[0] as f64 * (0.75_f64.powi(2) + 0.5_f64.powi(2))
+            + weights[1] as f64 * (0.25_f64.powi(2) + 0.125_f64.powi(2)))
+            / (2.0 * f64::from(weights[0] + weights[1])))
+        .sqrt() as f32;
+        assert!((ctf.magnitude[0] - expected_dc).abs() < 1e-6);
+    }
+
+    #[test]
     fn dispersive_ears_count_minimum_phase_delay_once() {
         // Complementary two-tap filters have constant joint power. Their
         // phase delay is frequency dependent, even at low frequencies.
         let mut ir = [0.0; 64];
         ir[3..5].copy_from_slice(&[1., -0.75]);
         ir[48..50].copy_from_slice(&[1., 0.75]);
-        let kernel = prepare(&DIRS[..1], &[1.0], &ir, 32, &[[0.5, 0.875]]).unwrap()[0];
+        let kernel = prepare(&DIRS[..1], &[1.0], &ir, 32, &[[0.5, 0.875]])
+            .unwrap()
+            .0[0];
         assert!((kernel.itd - 13.375).abs() < 1e-5);
         for hz in [31.5, 40., 50., 63., 100., 125., 250., 500., 1000., 1500.] {
             let omega = TAU * hz / 48_000.0;
@@ -477,7 +521,7 @@ mod tests {
     fn invalid_dimensions_silence_and_implausible_delays_fail_closed() {
         let invalid = |weights: &[f32], ir: &[f32], taps, delay| {
             assert!(matches!(
-                prepare(&DIRS[..1], weights, ir, taps, &[delay]),
+                prepare(&DIRS[..1], weights, ir, taps, &[delay]).map(|(k, _)| k),
                 Err(BinauralError::SofaLoadFailed(_))
             ));
         };

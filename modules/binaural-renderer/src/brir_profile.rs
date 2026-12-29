@@ -29,6 +29,21 @@ pub const IMPULCIFER_BEDS: [BedChannel; 7] = [
     BedChannel::SideRight,
 ];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReferencePlane {
+    FreeField,
+    DiffuseField,
+    BlockedEarCanal,
+    Eardrum,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrirCompensation {
+    Unknown,
+    Uncompensated(ReferencePlane),
+    BakedIn,
+}
+
 #[derive(Debug, Clone)]
 pub struct BrirEmitter {
     /// Unit vector in listener-relative Windows axes, right/up/back.
@@ -60,6 +75,75 @@ pub struct PreparedBrir {
     pub gain: f32,
     /// One optional fit for each stereo response, in emitter order.
     pub decay: Vec<Option<DecayEstimate>>,
+    pub compensation: BrirCompensation,
+}
+
+fn classify_provenance(provenance: &crate::sofa::Provenance) -> BrirCompensation {
+    let text = [
+        provenance.title.as_deref(),
+        provenance.database_name.as_deref(),
+        provenance.receiver_description.as_deref(),
+        provenance.room_description.as_deref(),
+        provenance.listener_description.as_deref(),
+        provenance.comment.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" ")
+    .to_ascii_lowercase();
+    let negated = ["uncompensated", "not compensated", "without headphone"]
+        .into_iter()
+        .any(|phrase| text.contains(phrase));
+    if !negated
+        && [
+            "headphone eq",
+            "headphone compensation",
+            "hp eq",
+            "hptf",
+            "compensated",
+            "equalized for",
+            "impulcifer",
+            "hesuvi",
+        ]
+        .into_iter()
+        .any(|phrase| text.contains(phrase))
+    {
+        return BrirCompensation::BakedIn;
+    }
+    if text.contains("blocked ear")
+        || text.contains("blocked-ear")
+        || text.contains("blocked canal")
+    {
+        return BrirCompensation::Uncompensated(ReferencePlane::BlockedEarCanal);
+    }
+    if ["eardrum", "drp", "tympanic", "5128"]
+        .into_iter()
+        .any(|phrase| text.contains(phrase))
+    {
+        return BrirCompensation::Uncompensated(ReferencePlane::Eardrum);
+    }
+    if text.contains("free field") || text.contains("free-field") {
+        return BrirCompensation::Uncompensated(ReferencePlane::FreeField);
+    }
+    if [
+        "diffuse field",
+        "diffuse-field",
+        "ku100",
+        "wdr",
+        "kemar",
+        "uncompensated",
+    ]
+    .into_iter()
+    .any(|phrase| text.contains(phrase))
+    {
+        return BrirCompensation::Uncompensated(ReferencePlane::DiffuseField);
+    }
+    BrirCompensation::Unknown
+}
+
+fn classify_sofa(room: &RoomProfile) -> BrirCompensation {
+    classify_provenance(&room.metadata().provenance)
 }
 
 fn invalid(reason: impl std::fmt::Display) -> BinauralError {
@@ -310,6 +394,7 @@ impl PreparedBrir {
         {
             return Err(invalid("Unsafe BRIR matrix gain"));
         }
+        let compensation = room.map_or(BrirCompensation::Unknown, classify_sofa);
         Ok(Self {
             emitters,
             measurements: Vec::new(),
@@ -320,6 +405,7 @@ impl PreparedBrir {
             origin_shift_samples: 0.,
             gain,
             decay,
+            compensation,
         })
     }
 }
@@ -327,4 +413,39 @@ impl PreparedBrir {
 /// An input is ready as soon as either ear has a credible direct arrival.
 pub(crate) fn column_arrival(ears: &[Vec<f32>; 2]) -> Option<usize> {
     ears.iter().filter_map(|ear| decay::arrival(ear)).min()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sofa::Provenance;
+
+    fn with_comment(comment: &str) -> Provenance {
+        Provenance {
+            comment: Some(comment.to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn compensation_classification_is_conservative() {
+        assert_eq!(
+            classify_provenance(&with_comment("WDR KU100 uncompensated diffuse field")),
+            BrirCompensation::Uncompensated(ReferencePlane::DiffuseField)
+        );
+        assert_eq!(
+            classify_provenance(&with_comment("headphone compensated Impulcifer")),
+            BrirCompensation::BakedIn
+        );
+        assert_eq!(
+            classify_provenance(&with_comment(
+                "without headphone compensation, blocked ear canal"
+            )),
+            BrirCompensation::Uncompensated(ReferencePlane::BlockedEarCanal)
+        );
+        assert_eq!(
+            classify_provenance(&Provenance::default()),
+            BrirCompensation::Unknown
+        );
+    }
 }

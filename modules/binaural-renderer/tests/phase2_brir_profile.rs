@@ -1,6 +1,6 @@
 use nsp_binaural::{
     BinauralError,
-    brir_profile::{BrirEmitter, PreparedBrir, is_multichannel_wav},
+    brir_profile::{BrirCompensation, BrirEmitter, PreparedBrir, is_multichannel_wav},
 };
 
 fn synthetic(left: Vec<f32>, right: Vec<f32>) -> BrirEmitter {
@@ -56,6 +56,7 @@ fn impulcifer_tracks_are_pairwise_directional_and_lfe_is_ignored() {
     bytes[44 + 6 * 4..44 + 7 * 4].copy_from_slice(&42_f32.to_le_bytes());
     assert!(is_multichannel_wav(&bytes));
     let p = PreparedBrir::from_bytes(bytes, None).unwrap();
+    assert_eq!(p.compensation, BrirCompensation::Unknown);
     assert!(p.wav_layout);
     assert_eq!(p.emitters.len(), 7);
     for (emitter, track) in p.emitters.iter().zip([0, 2, 4, 8, 10, 12, 14]) {

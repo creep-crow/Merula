@@ -302,6 +302,52 @@ def _new_lock():
 
 
 _LEVEL = struct.Struct("<4sIQQff")
+_BINASPECT_SIZE = 2492
+
+
+def _decode_binaspect(payload):
+    """Decode the authenticated NSPB v1 projection without retaining raw bytes."""
+    if len(payload) != _BINASPECT_SIZE or payload[:4] != b"NSPB":
+        return None
+    version = struct.unpack_from("<I", payload, 4)[0]
+    if version != 1:
+        return None
+    sequence, frames, dropped = struct.unpack_from("<QQQ", payload, 8)
+    mode, tap_point, flags, valid_ratio = struct.unpack_from("<IIII", payload, 32)
+    pose_age = struct.unpack_from("<Q", payload, 48)[0]
+    pose = struct.unpack_from("<7f", payload, 56)
+    if mode > 2 or tap_point > 8 or valid_ratio > 65_535:
+        return None
+    if not all(math.isfinite(value) for value in pose) or any(
+        abs(value) > 1e6 for value in pose[4:]
+    ):
+        return None
+    quat_norm = sum(value * value for value in pose[:4])
+    if not 0.5 <= quat_norm <= 1.5:
+        return None
+    offset = 84
+    itd = struct.unpack_from("<400H", payload, offset)
+    offset += 800
+    ild = struct.unpack_from("<400H", payload, offset)
+    offset += 800
+    spect = struct.unpack_from("<400h", payload, offset)
+    return dict(
+        sequence=sequence,
+        framesAnalyzed=frames,
+        droppedBlocks=dropped,
+        mode=mode,
+        tapPoint=tap_point,
+        flags=flags,
+        validRatioQ16=valid_ratio,
+        poseAgeUs=pose_age,
+        directPoseQuat=list(pose[:4]),
+        directPosePos=list(pose[4:]),
+        itdHist=list(itd),
+        ilrHist=list(ild),
+        itdSpectDiffQ8=list(spect),
+    )
+
+
 _ROUTE_FIELDS = frozenset(
     "version sequence rendererLayout deviceLayout adapter outputBackend rendererInstances "
     "unifiedSlotProfile unifiedPrimaryPolicy binauralSettings binauralMetrics unifiedInput".split()
@@ -444,8 +490,22 @@ class _SignalReports:
         self._pending = deque(maxlen=8)
         self._level = self._route = None
         self._level_at = self._route_at = 0
+        self._binaspect = None
+        self._binaspect_at = 0
 
     def accept(self, payload):
+        if payload[:4] == b"NSPB":
+            sample = _decode_binaspect(payload)
+            if sample is None:
+                return
+            with self._lock:
+                if (
+                    self._binaspect is None
+                    or sample["sequence"] > self._binaspect["sequence"]
+                ):
+                    self._binaspect = sample
+                    self._binaspect_at = self.clock()
+            return
         if payload[:4] == b"NSPR" and 4 < len(payload) <= 8192:
             with self._lock:
                 self._pending.append((self.clock(), payload[4:]))
@@ -502,6 +562,13 @@ class _SignalReports:
                     self._route if 0 <= now - self._route_at < 2.5 else None,
                     self._level if 0 <= now - self._level_at < 1 else None,
                 )
+
+    def binaspect(self):
+        with self._lock:
+            now = self.clock()
+            if self._binaspect is None or not 0 <= now - self._binaspect_at < 2.5:
+                return None
+            return self._binaspect.copy()
 
 
 def _device_status(report, backend, *, binaural=False):
@@ -776,6 +843,7 @@ def signal_path(directory, reports=None):
     # A full same-session host report contains additional counters. The
     # authenticated projection works when the runtime ACL hides that report.
     wire, level = reports.snapshot() if reports else (None, None)
+    binaspect = reports.binaspect() if reports else None
     if wire and not all(
         route.get(key) == wire[key]
         for key in (
@@ -926,6 +994,7 @@ def signal_path(directory, reports=None):
         ),
         mediaFoundation=mft,
         postDsp=level,
+        binaspect=binaspect,
         **_device_status(report, backend, binaural=route.get("adapter") == "Binaural"),
     )
     # A private or unrecognised file alone cannot establish a live route.
@@ -1394,7 +1463,7 @@ def run(
                         break
                     if len(data) >= 36 and hmac.compare_digest(data[:32], secret):
                         payload = data[32:]
-                        if payload[:4] in (b"NSPL", b"NSPR"):
+                        if payload[:4] in (b"NSPL", b"NSPR", b"NSPB"):
                             reports.accept(payload)
                             continue
                         if payload[:4] == b"NSPF":

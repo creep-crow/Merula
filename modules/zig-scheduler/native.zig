@@ -1080,6 +1080,45 @@ pub const Pipeline = struct {
         if (query(self.handle, &m) != 0) return error.BinauralMetricsUnavailable;
         return m;
     }
+    pub fn binauralCapabilities(self: *Pipeline) !u32 {
+        const query = try u.symbol(*const fn () callconv(.C) u32, &self.lib, "nsp_pipeline_binaural_capabilities");
+        return query();
+    }
+    pub fn prepareBinauralExtension(self: *Pipeline, entries: []const binaural.TlvEntry) !*anyopaque {
+        const prepare = try u.symbol(*const fn (?*anyopaque, [*]const binaural.TlvEntry, u32, *?*anyopaque) callconv(.C) c_int, &self.lib, "nsp_pipeline_prepare_binaural_ext_v1");
+        var out: ?*anyopaque = null;
+        if (prepare(self.handle, entries.ptr, @intCast(entries.len), &out) != 0) return error.BinauralExtensionUnavailable;
+        return out orelse error.BinauralExtensionUnavailable;
+    }
+    pub fn commitBinauralExtension(self: *Pipeline, prepared: *anyopaque) !void {
+        const commit = try u.symbol(*const fn (*anyopaque) callconv(.C) c_int, &self.lib, "nsp_pipeline_commit_binaural_ext_v1");
+        if (commit(prepared) != 0) return error.BinauralExtensionUnavailable;
+    }
+    pub fn discardBinauralExtension(self: *Pipeline, prepared: *anyopaque) void {
+        if (u.symbol(*const fn (*anyopaque) callconv(.C) void, &self.lib, "nsp_pipeline_discard_binaural_ext_v1") catch null) |discard| discard(prepared);
+    }
+    pub fn hptfSnapshotCreate(self: *Pipeline, left: ?[*]const f32, right: ?[*]const f32, taps: u32, out: *?*anyopaque) !void {
+        const create = try u.symbol(*const fn (?[*]const f32, ?[*]const f32, u32, u32, u32, *?*anyopaque) callconv(.C) c_int, &self.lib, "nsp_hptf_snapshot_create");
+        if (create(left, right, taps, 48_000, 0, out) != 0) return error.HptfUnavailable;
+    }
+    pub fn hptfSnapshotPrepare(self: *Pipeline, snapshot: *anyopaque, out: *?*anyopaque) !void {
+        const prepare = try u.symbol(*const fn (?*anyopaque, *const anyopaque, *?*anyopaque) callconv(.C) c_int, &self.lib, "nsp_hptf_snapshot_prepare");
+        if (prepare(self.handle, snapshot, out) != 0) return error.HptfUnavailable;
+    }
+    pub fn hptfSnapshotCommit(self: *Pipeline, prepared: *anyopaque) !void {
+        const commit = try u.symbol(*const fn (*anyopaque) callconv(.C) c_int, &self.lib, "nsp_hptf_snapshot_commit");
+        if (commit(prepared) != 0) return error.HptfUnavailable;
+    }
+    pub fn hptfSnapshotDiscard(self: *Pipeline, prepared: *anyopaque) void {
+        if (u.symbol(*const fn (*anyopaque) callconv(.C) void, &self.lib, "nsp_hptf_snapshot_discard") catch null) |discard| discard(prepared);
+    }
+    pub fn hptfSnapshotDestroy(self: *Pipeline, snapshot: *anyopaque) void {
+        if (u.symbol(*const fn (*anyopaque) callconv(.C) void, &self.lib, "nsp_hptf_snapshot_destroy") catch null) |destroy| destroy(snapshot);
+    }
+    pub fn binaspectRead(self: *Pipeline, out: *anyopaque) !c_int {
+        const read = try u.symbol(*const fn (?*anyopaque, *anyopaque) callconv(.C) c_int, &self.lib, "nsp_pipeline_binaspect_read_v1");
+        return read(self.handle, out);
+    }
     pub fn initUnified(dll: []const u8, path: []const u8, scaled: bool, reference: f64, config: @import("desktop_playback.zig").Config) !Pipeline {
         return initOptionsBass(dll, path, 64, scaled, reference, null, (try config.preset()).code, config.recording.pcm, config.filterFile(), config.virtualBass(), true, config.wasapiUpmix, config.unifiedSlotProfile, null);
     }

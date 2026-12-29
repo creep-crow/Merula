@@ -9303,6 +9303,16 @@ pub struct Processor {
     conv_xfade_left: u32,
     conv_dirty: bool,
     conv_pending_retire: bool,
+    // Dedicated stereo HpTF slot. It is intentionally separate from the
+    // user convolution bank so a calibration snapshot cannot clobber a FIR.
+    pub(crate) hptf_conv: Option<Box<crate::convolution::ConvolverBank>>,
+    pub(crate) hptf_prev: Option<Box<crate::convolution::ConvolverBank>>,
+    pub(crate) hptf_live: Option<std::sync::Arc<crate::convolution::ConvolutionLiveControl>>,
+    pub(crate) hptf_mix: f64,
+    pub(crate) target_hptf_mix: f64,
+    pub(crate) hptf_xfade_left: u32,
+    pub(crate) hptf_pending_retire: bool,
+    pub(crate) hptf_gate: [f32; 2],
     test_signal: Option<std::sync::Arc<TestSignalControl>>,
     test_signal_front: u8,
     test_gen: TestSignalGenerator,
@@ -9423,6 +9433,14 @@ impl Processor {
             conv_xfade_left: 0,
             conv_dirty: false,
             conv_pending_retire: false,
+            hptf_conv: None,
+            hptf_prev: None,
+            hptf_live: None,
+            hptf_mix: 0.,
+            target_hptf_mix: 0.,
+            hptf_xfade_left: 0,
+            hptf_pending_retire: false,
+            hptf_gate: [1., 1.],
             test_signal: None,
             test_signal_front: 0,
             test_gen: TestSignalGenerator::new(config.sample_rate),
@@ -9588,6 +9606,44 @@ impl Processor {
         self.conv_pending_retire = false;
     }
 
+    /// Control thread only: sets the dedicated stereo HpTF bank. The bank is
+    /// kept independent from the user FIR path and is published atomically by
+    /// the existing output-pool handoff.
+    pub(crate) fn set_prepared_hptf(
+        &mut self,
+        bank: Option<Box<crate::convolution::ConvolverBank>>,
+    ) {
+        self.hptf_conv = bank;
+        self.hptf_prev = None;
+        self.hptf_mix = if self.hptf_conv.as_ref().is_some_and(|b| b.enabled()) {
+            1.0
+        } else {
+            0.0
+        };
+        self.target_hptf_mix = self.hptf_mix;
+        self.hptf_xfade_left = 0;
+        self.hptf_pending_retire = false;
+    }
+
+    /// Control thread only: attaches a wait-free HpTF snapshot handoff.
+    pub(crate) fn attach_live_hptf(
+        &mut self,
+    ) -> std::sync::Arc<crate::convolution::ConvolutionLiveControl> {
+        if let Some(existing) = &self.hptf_live {
+            return std::sync::Arc::clone(existing);
+        }
+        let control = std::sync::Arc::new(crate::convolution::ConvolutionLiveControl::new(2));
+        self.hptf_live = Some(std::sync::Arc::clone(&control));
+        control
+    }
+
+    /// Block-level HpTF gate supplied by the binaural renderer. The values are
+    /// clamped here so downstream callers can interpolate safely in the audio
+    /// loop without additional validation.
+    pub(crate) fn set_hptf_gate(&mut self, gate: [f32; 2]) {
+        self.hptf_gate = [gate[0].clamp(0.0, 1.0), gate[1].clamp(0.0, 1.0)];
+    }
+
     /// Control thread only: attaches wait-free live convolution handoff handle.
     pub fn attach_live_convolution(
         &mut self,
@@ -9748,6 +9804,29 @@ impl Processor {
                 self.conv_pending_retire = true;
             }
         }
+    }
+
+    fn poll_live_hptf(&mut self) {
+        let Some(live) = self.hptf_live.as_ref() else {
+            return;
+        };
+        let Some(next) = live.poll() else {
+            return;
+        };
+        if let Some(old) = self.hptf_conv.take() {
+            live.retire(old);
+        }
+        self.hptf_prev = None;
+        self.hptf_conv = next;
+        self.hptf_mix = 0.0;
+        self.target_hptf_mix = self
+            .hptf_conv
+            .as_ref()
+            .is_some_and(|bank| bank.enabled())
+            .then_some(1.0)
+            .unwrap_or(0.0);
+        self.hptf_xfade_left = 0;
+        self.hptf_pending_retire = false;
     }
 
     /// Clears stale FIR convolution history and settles any in-progress bank swap
@@ -10200,6 +10279,7 @@ impl Processor {
             return Err("Input finished".into());
         }
         self.poll_live_config();
+        self.poll_live_hptf();
         self.poll_test_signal();
         let channels = self.channels();
         if !samples.len().is_multiple_of(channels) {
@@ -10497,6 +10577,28 @@ impl Processor {
             }
         }
     }
+
+    #[inline(always)]
+    fn process_hptf_frame(&mut self, frame: &mut [f32], position: usize, block_frames: usize) {
+        if frame.len() < 2 || (self.hptf_mix <= 0.0 && self.target_hptf_mix <= 0.0) {
+            return;
+        }
+        let t = position as f32 / block_frames.max(1) as f32;
+        let gate = self.hptf_gate[0] + (self.hptf_gate[1] - self.hptf_gate[0]) * t;
+        let mix = (self.hptf_mix as f32 * gate).clamp(0.0, 1.0);
+        if mix == 0.0 {
+            return;
+        }
+        let Some(bank) = self.hptf_conv.as_mut() else {
+            return;
+        };
+        let dry_l = frame[0];
+        let dry_r = frame[1];
+        let wet_l = bank.process_sample(0, dry_l);
+        let wet_r = bank.process_sample(1, dry_r);
+        frame[0] = dry_l.mul_add(1.0 - mix, wet_l * mix);
+        frame[1] = dry_r.mul_add(1.0 - mix, wet_r * mix);
+    }
     fn process_unchecked(&mut self, samples: &mut [f32]) {
         let channels = self.channels();
         let requested = if self.meter.is_some() {
@@ -10545,14 +10647,17 @@ impl Processor {
         let peaks_len = self.peaks.len();
         let bypass_step = 1.0 / XFADE_FRAMES as f64;
         let conv_step = 1.0 / XFADE_FRAMES as f64;
+        let hptf_step = 1.0 / XFADE_FRAMES as f64;
         let mut target_trim = [0.0_f64; 32];
         for (ch, slot) in target_trim.iter_mut().enumerate().take(channels) {
             *slot = self.config.effective_trim(ch);
         }
         let mut tile_boost_db = [0.0_f64; EQ_TILE_FRAMES];
 
-        for tile in samples.chunks_mut(EQ_TILE_FRAMES * channels) {
+        let block_frames = samples.len() / channels;
+        for (tile_index, tile) in samples.chunks_mut(EQ_TILE_FRAMES * channels).enumerate() {
             let tile_frames = tile.len() / channels;
+            let block_offset = tile_index * EQ_TILE_FRAMES;
             let tile_has_test = self.test_gen.is_active_or_ramping();
             let tile_needs_dry = self.bypass_mix != self.target_bypass_mix || self.bypass_mix > 0.0;
             if tile_has_test {
@@ -10763,6 +10868,19 @@ impl Processor {
                         conv_xfade_t,
                         boost,
                     },
+                );
+                if self.hptf_mix != self.target_hptf_mix {
+                    let delta = self.target_hptf_mix - self.hptf_mix;
+                    self.hptf_mix = if delta.abs() <= hptf_step {
+                        self.target_hptf_mix
+                    } else {
+                        self.hptf_mix + delta.clamp(-hptf_step, hptf_step)
+                    };
+                }
+                self.process_hptf_frame(
+                    &mut aligned[..channels],
+                    block_offset + f_idx,
+                    block_frames,
                 );
                 if use_delay_ring {
                     let write_base = delay_write * channels;

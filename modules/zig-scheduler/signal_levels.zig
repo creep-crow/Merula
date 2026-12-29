@@ -12,6 +12,91 @@ pub const Levels = extern struct {
 };
 pub const Query = *const fn (?*anyopaque, *Levels) callconv(.C) c_int;
 
+/// Output-only snapshot returned by the optional 10 Hz Binaspect ABI.
+/// Arrays are kept in the native layout so the bridge can copy them without
+/// allocating or taking a lock on the audio thread.
+pub const BinaspectSnapshot = extern struct {
+    size: u32,
+    version: u32,
+    sequence: u64,
+    mode: u32,
+    tap_point: u32,
+    flags: u32,
+    valid_ratio_q16: u32,
+    frames_analyzed: u64,
+    dropped_blocks: u64,
+    itd_hist: [400]u16,
+    ilr_hist: [400]u16,
+    itd_spect_diff_q8: [400]i16,
+    direct_pose_quat_xyzw: [4]f32,
+    direct_pose_pos_xyz_m: [3]f32,
+    pose_age_us: u64,
+};
+pub const BinaspectQuery = *const fn (?*anyopaque, *BinaspectSnapshot) callconv(.C) c_int;
+
+pub const Binaspect = struct {
+    query: ?BinaspectQuery = null,
+    pipeline: ?*anyopaque = null,
+    last_sequence: u64 = 0,
+
+    pub const wire_size = 2492;
+
+    pub fn read(self: *Binaspect, dest: []u8) ?[]const u8 {
+        const query = self.query orelse return null;
+        if (dest.len < wire_size) return null;
+        var sample: BinaspectSnapshot = undefined;
+        if (query(self.pipeline, &sample) != 0 or sample.size != @sizeOf(BinaspectSnapshot) or
+            sample.version != 1 or sample.sequence <= self.last_sequence or
+            sample.valid_ratio_q16 > 65_535 or sample.mode > 2 or sample.tap_point > 8 or
+            !validPose(sample.direct_pose_quat_xyzw, sample.direct_pose_pos_xyz_m)) return null;
+        @memcpy(dest[0..4], "NSPB");
+        std.mem.writeInt(u32, dest[4..8], 1, .little);
+        var at: usize = 8;
+        std.mem.writeInt(u64, dest[at .. at + 8], sample.sequence, .little);
+        at += 8;
+        std.mem.writeInt(u64, dest[at .. at + 8], sample.frames_analyzed, .little);
+        at += 8;
+        std.mem.writeInt(u64, dest[at .. at + 8], sample.dropped_blocks, .little);
+        at += 8;
+        for ([_]u32{ sample.mode, sample.tap_point, sample.flags, sample.valid_ratio_q16 }) |value| {
+            std.mem.writeInt(u32, dest[at .. at + 4], value, .little);
+            at += 4;
+        }
+        std.mem.writeInt(u64, dest[at .. at + 8], sample.pose_age_us, .little);
+        at += 8;
+        for (sample.direct_pose_quat_xyzw ++ sample.direct_pose_pos_xyz_m) |value| {
+            std.mem.writeInt(u32, dest[at .. at + 4], @bitCast(value), .little);
+            at += 4;
+        }
+        for (sample.itd_hist) |value| {
+            std.mem.writeInt(u16, dest[at .. at + 2], value, .little);
+            at += 2;
+        }
+        for (sample.ilr_hist) |value| {
+            std.mem.writeInt(u16, dest[at .. at + 2], value, .little);
+            at += 2;
+        }
+        for (sample.itd_spect_diff_q8) |value| {
+            std.mem.writeInt(i16, dest[at .. at + 2], value, .little);
+            at += 2;
+        }
+        std.mem.writeInt(u64, dest[at .. at + 8], 0, .little);
+        self.last_sequence = sample.sequence;
+        return dest[0..wire_size];
+    }
+
+    fn validPose(quat: [4]f32, pos: [3]f32) bool {
+        var norm: f32 = 0;
+        for (quat) |value| {
+            if (!std.math.isFinite(value)) return false;
+            norm += value * value;
+        }
+        if (!std.math.isFinite(norm) or norm < 0.5 or norm > 1.5) return false;
+        for (pos) |value| if (!std.math.isFinite(value) or @abs(value) > 1e6) return false;
+        return true;
+    }
+};
+
 /// A dedicated device sink has one writer. Never attribute a process-wide
 /// limiter observation to an arbitrary pipeline in a multi-source route.
 pub const Meter = struct {

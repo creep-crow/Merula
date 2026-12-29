@@ -38,13 +38,13 @@ renderer independently of ROAR OBR.
 
 ### Supported exports
 
-The DLL exposes 48 core symbols. Product builds enable `aoip-output` for a total of 61.
+The DLL exposes 57 core symbols. Product builds enable `aoip-output` for a total of 70.
 
 - **Output DSP (7):** `nsp_output_dsp_create`, `nsp_output_dsp_process`, `nsp_output_dsp_set_convolution`, `nsp_output_dsp_destroy`, `nsp_convolution_validate`, `nsp_convolution_snapshot_create`, `nsp_convolution_snapshot_destroy`
 - **Offline packet rendering (3):** `nsp_packet_create`, `nsp_packet_render`, `nsp_packet_destroy`
 - **Pipeline creation & lifecycle (11):** `nsp_pipeline_create`, `nsp_pipeline_create_with_position_mapping`, `nsp_pipeline_create_spatial`, `nsp_pipeline_create_layout`, `nsp_pipeline_create_live`, `nsp_pipeline_create_lsac_live`, `nsp_pipeline_create_unified_v2`, `nsp_pipeline_create_unified_v3`, `nsp_pipeline_progress`, `nsp_pipeline_finish`, `nsp_pipeline_destroy`
 - **Pipeline input & lane control (6):** `nsp_pipeline_submit`, `nsp_pipeline_submit_timed`, `nsp_pipeline_input`, `nsp_pipeline_submit_input_leased`, `nsp_pipeline_request_primary_lane`, `nsp_pipeline_unified_stats`
-- **Binaural headphones (5):** `nsp_pipeline_binaural_capabilities`, `nsp_pipeline_create_binaural_live`, `nsp_pipeline_set_head_pose`, `nsp_pipeline_update_binaural_config`, `nsp_pipeline_binaural_metrics`
+- **Binaural headphones:** the frozen `NativeBinauralConfig` v4 ABI remains unchanged. The core exports include `nsp_pipeline_binaural_capabilities`, `nsp_pipeline_create_binaural_live`, `nsp_pipeline_set_head_pose`, `nsp_pipeline_update_binaural_config`, `nsp_pipeline_binaural_metrics`, the v1 TLV extension (`nsp_pipeline_prepare_binaural_ext_v1`, `nsp_pipeline_commit_binaural_ext_v1`, `nsp_pipeline_discard_binaural_ext_v1`), HpTF snapshot v1 (`nsp_hptf_snapshot_create`, `nsp_hptf_snapshot_prepare`, `nsp_hptf_snapshot_commit`, `nsp_hptf_snapshot_discard`, `nsp_hptf_snapshot_destroy`) and the 10 Hz Binaspect reader (`nsp_pipeline_binaspect_read_v1`).
 - **Pipeline output & telemetry (16):** `nsp_pipeline_set_output_sink`, `nsp_pipeline_set_pool_output`, `nsp_pipeline_set_native_pool_output`, `nsp_pipeline_set_native_pool_output_v2`, `nsp_pipeline_update_output_dsp`, `nsp_pipeline_set_output_convolution`, `nsp_pipeline_prepare_output_reload`, `nsp_pipeline_commit_output_reload`, `nsp_pipeline_discard_output_reload`, `nsp_pipeline_set_test_signal`, `nsp_pipeline_set_hardware_volume_db`, `nsp_pipeline_telemetry_enable`, `nsp_pipeline_telemetry_read`, `nsp_pipeline_tap_read`, `nsp_pipeline_object_tap_read`, `nsp_pipeline_post_dsp_levels_v1`
 - **`aoip-output` feature exports (13, enabled in product builds):** `nsp_aoip_route_create`, `nsp_aoip_route_destroy`, `nsp_aoip_route_select`, `nsp_aoip_standby_create`, `nsp_aoip_standby_destroy`, `nsp_aoip_standby_status`, `nsp_aoip_standby_status_v2`, `nsp_aoip_standby_levels_v1`, `nsp_aoip_standby_first_error_v1`, `nsp_aoip_standby_slow_flows_v1`, `nsp_pipeline_set_aoip_output`, `nsp_pipeline_set_aoip_route`, `nsp_pipeline_aoip_fault`
 
@@ -65,7 +65,7 @@ Return value 0 indicates success. Missing exports on older DLLs, unavailable sna
 
 ### Binaural controls
 
-`nsp_pipeline_binaural_capabilities()` returns a 32-bit mask. Bit 0 indicates extended static beds and PCM support. Bit 1 enables coordinated output reloads and bit 2 identifies the P1 renderer and v2 headphone configuration. Check bit 2 before requesting P1 and bits 1 and 2 before a coordinated reload. Bit 3 enables timed tracking, bit 4 enables directional BRIRs, bit 5 enables live profile replacement and bit 6 enables measured decay trimming. Require the corresponding bit before requesting an extension. Treat a missing symbol as zero and ignore unknown bits.
+`nsp_pipeline_binaural_capabilities()` returns a 32-bit mask. Bits 0 through 6 retain their existing meanings. Bit 7 advertises the bounded TLV extension v1, bit 8 advertises the opaque stereo HpTF snapshot v1, and bit 9 advertises the 10 Hz Binaspect v1 channel. Require the corresponding bit before requesting an extension. Treat a missing symbol as zero and ignore unknown bits.
 
 `nsp_pipeline_create_binaural_live` creates a stereo renderer and returns a null handle on failure. Creation prepares the selected decoder and profiles on the control thread. The first call can take longer while preparing the default measured SADIE II H7 profile. A supplied local HRIR SOFA replaces H7. An invalid profile fails creation. Directional rooms accept `SingleRoomMIMOSRIR` SOFA and 32-bit Impulcifer (16 tracks) or HeSuVi (14 tracks) WAV. Four-channel 48 kHz WAV in LL, LR, RL, RR order retains the stereo matrix path. A pipeline closed before its first rendered block produces no renderer tail.
 

@@ -19,10 +19,10 @@
     },
     {
       "path": ".github/workflows/windows-build.yml",
-      "sha256": "8a05f552b6f837ab4d124d8a8909e29d7f1929938e911b98a8bfb3504ce1ee52",
+      "sha256": "afb337b6416e045dcb043f71cd3c2cb6523dfbad9076ee65187978a63a9d8847",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 21322
+      "bytes": 46875
     },
     {
       "path": ".github/workflows/windows-release.yml",
@@ -94,7 +94,7 @@
     },
     {
       "path": "NOTICE",
-      "sha256": "f8ea72256f59cf46accb546a8631ad0aabe9f809aaba9defd7fb426711683e1c",
+      "sha256": "6a5f43be7f82e577246a85735c2d86c24fa78ab6f38f862030e52a05fe59fbc0",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 1212
@@ -481,15 +481,15 @@
       "path": "docs/binaural/ARCHITECTURE.md",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "2a3a6176372fd37da90e40164dddbcd1d0bf8d75bf05462aef2652f853eea9a7",
-      "bytes": 64483
+      "sha256": "d0227ad9615a9b6cc49e7422ce83b3ea20b628e99dea5f4ddcdb1a71af69f8aa",
+      "bytes": 65339
     },
     {
       "path": "docs/binaural/FOUNDATION-HANDOFF.md",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "f04011292f86188d2b9b96e6e219372c5bed41c41cd000a0c772ae3c96c17990",
-      "bytes": 67170
+      "sha256": "51a37ba66bd2b7d8d028166fc893cc137f40aaf9c18ceff8b12dd5155a12b064",
+      "bytes": 67369
     },
     {
       "path": "docs/binaural/PHASE0-AUDIT-AND-SOTA-UPGRADE.md",
@@ -1259,8 +1259,8 @@
       "path": "modules/binaural-renderer/src/brir.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "acdfdeaec7a882c7ce7d44c88f44b10538fc60120c1a7477eaea3faf22d9cd9b",
-      "bytes": 8860
+      "sha256": "5008ab142767d9dd34f897abde760570ab308cf74e743f76623562ec917cade9",
+      "bytes": 12707
     },
     {
       "path": "modules/binaural-renderer/src/brir/projection.rs",
@@ -1280,8 +1280,8 @@
       "path": "modules/binaural-renderer/src/brir_profile.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "99794bf949dae4127752f1b9bb40f30f4d1f3f29fce5ab9139005ad9b3017449",
-      "bytes": 13383
+      "sha256": "35d476afd7a2c29aa22afb5f8d9320301f2aa80a29287f3291768dd5018cbe9d",
+      "bytes": 16827
     },
     {
       "path": "modules/binaural-renderer/src/brir_profile/decay.rs",
@@ -1327,10 +1327,10 @@
     },
     {
       "path": "modules/binaural-renderer/src/dtf.rs",
-      "sha256": "07b25c671c0f9c6ca29b1f548539551f2521a9a2709c24071f1d269635f28024",
+      "sha256": "f3a7769c4d2ed83585e49f7835eb37b3465cb6cc917a703d2b37b1065570e3a5",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 18504
+      "bytes": 20307
     },
     {
       "path": "modules/binaural-renderer/src/dvf.rs",
@@ -1434,8 +1434,8 @@
       "path": "modules/binaural-renderer/src/lib.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "11d8eea2f7656a3aad495c5a1105de34a665fbb3e60430b3dcbd88565cbcddbf",
-      "bytes": 39012
+      "sha256": "e5b2858cea656ee1334424f830352e3be9de09d19326530620f78d908f4484b9",
+      "bytes": 39983
     },
     {
       "path": "modules/binaural-renderer/src/mesh.rs",
@@ -1453,10 +1453,10 @@
     },
     {
       "path": "modules/binaural-renderer/src/mixer.rs",
-      "sha256": "c08e3893a726e7c1021de74f78e091017df7a83ca7abac22663265129f547ae5",
+      "sha256": "b0deaf8dfa4b3b62cc98ea07870bc8a3d2c9562c597464decbd3ddfde29a15a3",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 15284
+      "bytes": 15683
     },
     {
       "path": "modules/binaural-renderer/src/nupols.rs",
@@ -1574,22 +1574,22 @@
       "path": "modules/binaural-renderer/src/sofa.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "3434564b947846bd29d86ed51759473a2412ae299969135ff06e4979635ac2bc",
-      "bytes": 13243
+      "sha256": "c937cf1b97e9c1a2c300df30382000bc572f7f41dc4bf21010282d1b1fff7e8d",
+      "bytes": 14514
     },
     {
       "path": "modules/binaural-renderer/src/sofa/container.rs",
-      "sha256": "8b67bd64de0edcd5c50931604cba0756317820be0dba5b76f7a4de5b228a838f",
+      "sha256": "52e14f5cbd11dbf4792fc7316ca9c3bf24bb9dc10a2fc0ef999b43afc1381fb3",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 20133
+      "bytes": 21670
     },
     {
       "path": "modules/binaural-renderer/src/sofa/geometry.rs",
-      "sha256": "a0738b01f295f020b2932125573d016e1fcfdf8906ed7f286cbecaa32f55f14e",
+      "sha256": "3c9908933f14d15ece9d2e46850991ce403dfa50dd77e6fa39fc4b7152b8f0d9",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 10614
+      "bytes": 11012
     },
     {
       "path": "modules/binaural-renderer/src/sofa/resample.rs",
@@ -1600,10 +1600,10 @@
     },
     {
       "path": "modules/binaural-renderer/src/sofa/tests.rs",
-      "sha256": "8b716953cdb23c4dc1cb8ae83137c604ba4e349cc8d41f6e3a5196c6b692ffb8",
+      "sha256": "bde16b9a5b0f9de9ad6ec1a3091730678a500027cf954f793a9244ceb261886f",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 31439
+      "bytes": 31825
     },
     {
       "path": "modules/binaural-renderer/src/solver.rs",
@@ -1628,10 +1628,10 @@
     },
     {
       "path": "modules/binaural-renderer/src/upsample.rs",
-      "sha256": "0275c304ce05742f8ac8b2b72b1b2ad4cbf4a4cbd05a73676a9272b47fa59b83",
+      "sha256": "408fa3c1b252cac3a90b9b304dc0cac025548d13413a18f116a73e779b355aab",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 37157
+      "bytes": 37193
     },
     {
       "path": "modules/binaural-renderer/tests/data/MREN-IRE.sofa",
@@ -1833,8 +1833,8 @@
       "path": "modules/binaural-renderer/tests/phase2_brir_profile.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "d5cd3d5b111b0215383652ab1c973ccb01c2bd63b8d41413caa81277d15c454e",
-      "bytes": 17454
+      "sha256": "891ddaafab4d2189a91cab5624d1070a8ad3fe42822c0d4020001b4d1d1e5a01",
+      "bytes": 17531
     },
     {
       "path": "modules/binaural-renderer/tests/phase2_brir_scene.rs",
@@ -2129,10 +2129,10 @@
     },
     {
       "path": "modules/croksor/README.md",
-      "sha256": "5dce94d0e7269823024e391c0c0f7ab24e8b7c431bca188a1439876bba7c82f0",
+      "sha256": "7b2b4dd2644281211a600aa80e98456665f67392be6734ea368cdf1088d58d58",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 13904
+      "bytes": 14170
     },
     {
       "path": "modules/croksor/RoarSource.ps1",
@@ -2248,10 +2248,10 @@
     },
     {
       "path": "modules/croksor/abi-exports.json",
-      "sha256": "2a4ffd6caf9b3caaf24d20216e57ad27bd48bb866346211b7580d6f2b9d90c45",
+      "sha256": "652a0e3b29d5425c1a0e69d33f54810b2f380ad30f2e8386057f86085e8b9dd5",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 4707
+      "bytes": 5039
     },
     {
       "path": "modules/croksor/examples/dsp_fixture.rs",
@@ -2404,8 +2404,8 @@
       "path": "modules/croksor/src/dsp/output_processing.rs",
       "sourcePath": "modules/croksor/src/dsp/output_processing.rs",
       "sourceSha256": "42f77d7dd6d78f2c7e3d2f67e45161897e275bc92ca384e106ef44adebdb55c4",
-      "sha256": "14d7f8c6d817c867fd25ba3031fbea16deb4c7590cabffc83b2e9c5d39a73386",
-      "bytes": 506591
+      "sha256": "10e9b41650cd490231c151af1f0b82e74c0ada96c1762334933252c666c50edd",
+      "bytes": 511221
     },
     {
       "path": "modules/croksor/src/input/capture_input.rs",
@@ -2516,8 +2516,8 @@
       "path": "modules/croksor/src/packet.rs",
       "sourcePath": "modules/croksor/src/packet.rs",
       "sourceSha256": "4468f76c19224b6039b60787adb28e98a81d5e6ffd6b65879f8bb71c4d9ec59a",
-      "sha256": "72f736651591196a699ace909caa75eebcb063013e2d33932fed209a52aadb90",
-      "bytes": 264101
+      "sha256": "1044e6dbc708cad42a240ec27086f5c36701cf61d0c01d4d2bfe87427ecbe780",
+      "bytes": 265708
     },
     {
       "path": "modules/croksor/src/render/backend.rs",
@@ -2527,11 +2527,18 @@
       "bytes": 11158
     },
     {
+      "path": "modules/croksor/src/render/binaspect.rs",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "sha256": "ff9d992802413a85ba9bd28bef6d918398b009c9d93219def04df92cf1c2f7b8",
+      "bytes": 10054
+    },
+    {
       "path": "modules/croksor/src/render/binaural.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "69c217b5ee959d2dd39b88341f83da08fd83326381c9cd2c747ea0be5eae0d85",
-      "bytes": 70005
+      "sha256": "d67a127d58c1ed7249b47538426168b7c15b6dc8d1bdf5b73ffe80ee9b71edc3",
+      "bytes": 82691
     },
     {
       "path": "modules/croksor/src/render/layouts.rs",
@@ -2584,10 +2591,10 @@
     },
     {
       "path": "modules/croksor/test_abi_exports.py",
-      "sha256": "1fa8a8f14de143db8f2888590c14dd717ffa76969326b1f1df47268afe9802ad",
+      "sha256": "9ed4bb9b5514c7a36443d9b6b88317cb9ecb85923035a65ad3b61dce580d23f7",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 14158
+      "bytes": 14495
     },
     {
       "path": "modules/croksor/test_binaural_output.py",
@@ -6533,8 +6540,8 @@
       "path": "modules/telemetry/service.py",
       "sourcePath": "modules/telemetry/service.py",
       "sourceSha256": "85083c17a84ea87e851aa02ba69eb29b9f4fc034e80a8fd5c31922d1c1ba731e",
-      "sha256": "84fbf0380a4d8034db4079c60f52d9270707c09da1c2f62b641c0399bc34b534",
-      "bytes": 55847
+      "sha256": "c36d8de963b428d6b5a077755b157e959216b660e2ff4cc2b0c2da5bcad2cfd7",
+      "bytes": 58219
     },
     {
       "path": "modules/telemetry/soundscape.py",
@@ -6575,11 +6582,11 @@
       "path": "modules/telemetry/test_service.py",
       "sourcePath": "modules/telemetry/test_service.py",
       "sourceSha256": "543468ba0dbb02eda94868aade94d8288ed68681c051d82f8d5ff7bb691e5d21",
-      "sha256": "7cbf909408929c3f1c8455252efec6a4e462fb09198488923c93359395062a97",
+      "sha256": "04cc22482429ff571a5ce4ed7053b897ce7bad57ddfc6e7cdc8fb264ae5b9187",
       "adaptations": [
         "Point telemetry integration test at the current product bridge output"
       ],
-      "bytes": 124876
+      "bytes": 125868
     },
     {
       "path": "modules/telemetry/test_soundscape.py",
@@ -7495,8 +7502,8 @@
       "path": "modules/zig-scheduler/binaural.zig",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "7cce156a8e1eb28e978e6efbea564f96cd6aa1912c471ef0714883f6e1bf1513",
-      "bytes": 16279
+      "sha256": "423784e5bb35569d8e60d528dc774683af6654ddb0d2166ea8cdefe43e29328b",
+      "bytes": 16801
     },
     {
       "path": "modules/zig-scheduler/common.zig",
@@ -7572,8 +7579,8 @@
       "path": "modules/zig-scheduler/host.zig",
       "sourcePath": "modules/zig-scheduler/host.zig",
       "sourceSha256": "fd40873bcdf6a509b686c3a6f9440c1ca3b6cfa0b296d4302d990a744fb1ea90",
-      "sha256": "d34eed9a2af988acaf3b796dba35f0fc5999718b6635ed8995d398858aa17858",
-      "bytes": 130543
+      "sha256": "a370b622c80562c2596ab5b8def9ac7f69ff8995841d0cb1e030616d0c5c4785",
+      "bytes": 131099
     },
     {
       "path": "modules/zig-scheduler/host_teardown.zig",
@@ -7628,8 +7635,8 @@
       "path": "modules/zig-scheduler/native.zig",
       "sourcePath": "modules/zig-scheduler/native.zig",
       "sourceSha256": "f42bc29d5ee6e4faf188ed910c894614d2d6930f97696f1d6be3e7d9c2f499fa",
-      "sha256": "81461d3b7f519aecda592d0c781272129350ba6c9e0febea7f70dca4c45cd236",
-      "bytes": 82528
+      "sha256": "13c31e288ef321cd72a186a0d07331f5bb9fef9fcfeb4033069294b745b0a547",
+      "bytes": 85802
     },
     {
       "path": "modules/zig-scheduler/native_library.zig",
@@ -7865,10 +7872,10 @@
     },
     {
       "path": "modules/zig-scheduler/signal_levels.zig",
-      "sha256": "7cba719fba3afed4be27bc1ed600e66c17eed23f726f23feceb34dedc76dbc68",
+      "sha256": "ce56fbc72895a2ccdf0b263cb57393b50825e6100864f11cecd265accf038804",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 8023
+      "bytes": 11359
     },
     {
       "path": "modules/zig-scheduler/socket_io.zig",
@@ -8205,10 +8212,10 @@
     },
     {
       "path": "tools/ci/Package-Release.py",
-      "sha256": "42d0119c793d61f8803c6cd7ea0731b7ca2d542bff4ce74c2a7e6724f9f45530",
+      "sha256": "20626ca4898dbcd00f63d3d2b805e921cdb193c79c9bf1b7d45dc8533cfcea46",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 24525
+      "bytes": 24562
     },
     {
       "path": "tools/ci/Prepare-Windows.ps1",
@@ -8357,10 +8364,10 @@
     },
     {
       "path": "tools/ci/test_package_release.py",
-      "sha256": "854a8d1287b4867ea610d3e83301b776a8fa2957a00935ec47baa38decc29752",
+      "sha256": "4d883b187eb721720e19b6ffb9236908c5e4990866974f6ed149e686b2ab9eff",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 23146
+      "bytes": 24323
     },
     {
       "path": "tools/ci/test_phase2_contracts.py",

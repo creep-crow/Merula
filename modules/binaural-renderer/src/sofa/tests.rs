@@ -103,6 +103,13 @@ fn malformed_files_and_wrong_sample_rate_fail_closed() {
         changed(&[0., 0.0875, 0., 0., -0.0875, 0.], 1, -0.08),
         "ReceiverPosition",
     );
+    let degenerate = replace_numbers(CARDINAL, &[0., 0.0875, 0., 0., -0.0875, 0.], &[0.; 6]);
+    match Profile::from_bytes(degenerate) {
+        Err(BinauralError::SofaLoadFailed(reason)) => {
+            assert!(reason.contains("Degenerate [0,0,0]") && reason.contains("M=0"));
+        }
+        other => panic!("expected degenerate ReceiverPosition rejection, got {other:?}"),
+    }
     refused(
         changed(&[0., 0., 0., 1., 0., 0., 0., 0., 1.], 3, 0.),
         "ListenerView",

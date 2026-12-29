@@ -38,6 +38,15 @@ def _level(frames=4800, over=0, peak=0.5, maximum=0.75, version=1):
     return struct.pack("<4sIQQff", b"NSPL", version, frames, over, peak, maximum)
 
 
+def _binaspect(sequence=1, *, pose=(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0)):
+    packet = bytearray(telemetry_service._BINASPECT_SIZE)
+    struct.pack_into("<4sIQQQ", packet, 0, b"NSPB", 1, sequence, 4800, 0)
+    struct.pack_into("<IIIIQ", packet, 32, 1, 0, 1, 65535, 0)
+    struct.pack_into("<7f", packet, 56, *pose)
+    struct.pack_into("<400H", packet, 84, *([1] + [0] * 399))
+    return bytes(packet)
+
+
 def _tracking(**changes):
     return (
         dict(
@@ -91,6 +100,17 @@ def _route(sequence=1, **changes):
 
 
 class SignalReportTests(unittest.TestCase):
+    def test_binaspect_accepts_newer_sequence_and_rejects_bad_pose_or_length(self):
+        reports = telemetry_service._SignalReports(lambda: 10.0)
+        reports.accept(_binaspect())
+        self.assertEqual(reports.binaspect()["sequence"], 1)
+        reports.accept(_binaspect(1))
+        self.assertEqual(reports.binaspect()["sequence"], 1)
+        reports.accept(_binaspect(2, pose=(float("nan"), 0, 0, 1, 0, 0, 0)))
+        self.assertEqual(reports.binaspect()["sequence"], 1)
+        reports.accept(_binaspect(3)[:-1])
+        self.assertEqual(reports.binaspect()["sequence"], 1)
+
     def test_direct_udp_auth_fallback_without_disk_or_audio_and_snapshot_isolation(
         self,
     ):
