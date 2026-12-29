@@ -750,7 +750,8 @@
           "enum": [
             "applied",
             "ignored",
-            "not-applicable"
+            "not-applicable",
+            "mixed"
           ]
         },
         "objects": {
@@ -808,7 +809,8 @@
           "enum": [
             "applied",
             "ignored",
-            "not-applicable"
+            "not-applicable",
+            "mixed"
           ]
         },
         "objects": {
@@ -1028,6 +1030,20 @@
           },
           "minItems": 8,
           "maxItems": 8
+        },
+        "hoaInput": {
+          "enum": [
+            "0OA",
+            "1OA",
+            "2OA",
+            "3OA",
+            "4OA"
+          ]
+        },
+        "lastBlockFrames": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4096
         }
       },
       "required": [
@@ -1241,6 +1257,20 @@
           },
           "minItems": 8,
           "maxItems": 8
+        },
+        "hoaInput": {
+          "enum": [
+            "0OA",
+            "1OA",
+            "2OA",
+            "3OA",
+            "4OA"
+          ]
+        },
+        "lastBlockFrames": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4096
         }
       },
       "required": [
@@ -1501,6 +1531,9 @@
                   14,
                   16
                 ]
+              },
+              "binaspect": {
+                "type": "boolean"
               }
             },
             "required": [
@@ -1602,6 +1635,9 @@
           },
           "minItems": 1,
           "maxItems": 1
+        },
+        "binaspect": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -1841,6 +1877,244 @@
         "boundaryErrorUs",
         "coverage",
         "channels"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "schemaVersion": {
+          "enum": [
+            "0.3.0"
+          ]
+        },
+        "messageType": {
+          "enum": [
+            "binaspect"
+          ]
+        },
+        "dataOrigin": {
+          "enum": [
+            "simulated",
+            "measured"
+          ]
+        },
+        "routeId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "version": {
+          "enum": [
+            1,
+            2
+          ]
+        },
+        "sequence": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "framesAnalyzed": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "droppedBlocks": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "mode": {
+          "enum": [
+            0,
+            1,
+            2
+          ]
+        },
+        "tapPoint": {
+          "enum": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ]
+        },
+        "flags": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "validRatioQ16": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "poseAgeUs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "poseValid": {
+          "type": "boolean"
+        },
+        "poseStale": {
+          "type": "boolean"
+        },
+        "directPoseQuat": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 4,
+          "maxItems": 4
+        },
+        "directPosePos": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "itdHist": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 65535
+          },
+          "minItems": 400,
+          "maxItems": 400
+        },
+        "ilrHist": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 65535
+          },
+          "minItems": 400,
+          "maxItems": 400
+        },
+        "itdSpectDiffQ8": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": -32768,
+            "maximum": 32767
+          },
+          "minItems": 400,
+          "maxItems": 400
+        },
+        "bandIcLowQ15": {
+          "type": "integer",
+          "minimum": -32768,
+          "maximum": 32767
+        },
+        "bandIcHighQ15": {
+          "type": "integer",
+          "minimum": -32768,
+          "maximum": 32767
+        },
+        "spectralEntropyQ16": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "zeroLagIcQ15": {
+          "type": "integer",
+          "minimum": -32768,
+          "maximum": 32767
+        },
+        "peakWidthUs": {
+          "type": "number",
+          "minimum": 0
+        },
+        "directPose": {
+          "type": "object",
+          "properties": {
+            "quat": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 4,
+              "maxItems": 4
+            },
+            "position": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 3,
+              "maxItems": 3
+            },
+            "stale": {
+              "type": "boolean"
+            },
+            "valid": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "quat",
+            "position",
+            "stale",
+            "valid"
+          ],
+          "additionalProperties": false
+        },
+        "hoaInput": {
+          "enum": [
+            "0OA",
+            "1OA",
+            "2OA",
+            "3OA",
+            "4OA"
+          ]
+        },
+        "iamfIngress": {
+          "type": "object",
+          "properties": {
+            "state": {
+              "enum": [
+                "not-implemented"
+              ]
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "messageType",
+        "dataOrigin",
+        "routeId",
+        "sequence",
+        "framesAnalyzed",
+        "droppedBlocks",
+        "mode",
+        "tapPoint",
+        "flags",
+        "validRatioQ16",
+        "poseAgeUs",
+        "poseValid",
+        "poseStale",
+        "directPoseQuat",
+        "directPosePos",
+        "itdHist",
+        "ilrHist",
+        "itdSpectDiffQ8",
+        "directPose"
       ],
       "additionalProperties": false
     }

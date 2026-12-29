@@ -186,6 +186,14 @@ def nullable(value):
     return dict(anyOf=[value, dict(type="null")])
 
 
+def optional(schema, *names):
+    """Mark selected properties optional while retaining strict object keys."""
+    schema["required"] = [
+        name for name in schema.get("required", ()) if name not in names
+    ]
+    return schema
+
+
 def ref(name):
     return {"$ref": "#/$defs/" + name}
 
@@ -308,7 +316,7 @@ TAP = obj(
     coverage=ref("coverage"),
     droppedBlocks=UINT,
     snapshotComplete=BOOL,
-    gainMode=enum("applied", "ignored", "not-applicable"),
+    gainMode=enum("applied", "ignored", "not-applicable", "mixed"),
     objects=array(ref("object"), 160),
     channels=array(ref("channel"), 84),
 )
@@ -317,7 +325,7 @@ TAP_V03 = obj(
     coverage=ref("coverage"),
     droppedBlocks=UINT,
     snapshotComplete=BOOL,
-    gainMode=enum("applied", "ignored", "not-applicable"),
+    gainMode=enum("applied", "ignored", "not-applicable", "mixed"),
     objects=array(ref("objectV03"), 160),
     channels=array(ref("channelV03"), 84),
 )
@@ -349,6 +357,11 @@ SNAPSHOT = obj(
     events=array(ref("event"), 256),
 )
 SNAPSHOT["properties"]["pcmUpmixedBed"] = array(ref("channel"), 8, 8)
+optional(SNAPSHOT, "hoaInput", "lastBlockFrames")
+SNAPSHOT["properties"]["hoaInput"] = enum("0OA", "1OA", "2OA", "3OA", "4OA")
+SNAPSHOT["properties"]["lastBlockFrames"] = dict(
+    type="integer", minimum=1, maximum=4096
+)
 SNAPSHOT_V03 = obj(
     **{**ENVELOPE, "schemaVersion": enum("0.3.0")},
     messageType=enum("snapshot"),
@@ -356,6 +369,11 @@ SNAPSHOT_V03 = obj(
     events=array(ref("eventV03"), 256),
 )
 SNAPSHOT_V03["properties"]["pcmUpmixedBed"] = array(ref("channelV03"), 8, 8)
+optional(SNAPSHOT_V03, "hoaInput", "lastBlockFrames")
+SNAPSHOT_V03["properties"]["hoaInput"] = enum("0OA", "1OA", "2OA", "3OA", "4OA")
+SNAPSHOT_V03["properties"]["lastBlockFrames"] = dict(
+    type="integer", minimum=1, maximum=4096
+)
 LAYOUT = obj(
     schemaVersion=VERSIONS,
     messageType=enum("layout"),
@@ -402,12 +420,15 @@ CAPABILITIES = obj(
             control=enum(False),
             maxObjects=enum(160),
             maxChannels=enum(*sorted({len(p["channels"]) for p in OUTPUT_LAYOUTS})),
+            binaspect=BOOL,
         ),
         16,
     ),
     publishRatesHz=array(enum(1, 10, 20), 3, 1),
     historyWindowsSeconds=array(enum(600, 3600), 2, 1),
 )
+for _route in (CAPABILITIES["properties"]["routes"]["items"],):
+    optional(_route, "binaspect")
 SUBSCRIPTION = obj(
     schemaVersion=VERSIONS,
     messageType=enum("subscribe", "negotiated"),
@@ -415,7 +436,9 @@ SUBSCRIPTION = obj(
     mode=enum("sound-navigation", "sound-spectrum", "both"),
     publishRateHz=enum(1, 10, 20),
     bands=array(enum("all"), 1, 1),
+    binaspect=BOOL,
 )
+optional(SUBSCRIPTION, "binaspect")
 HISTORY = obj(
     schemaVersion=VERSIONS,
     messageType=enum("history"),
@@ -448,6 +471,63 @@ HISTORY = obj(
         2,
     ),
 )
+BINASPECT = obj(
+    schemaVersion=enum("0.3.0"),
+    messageType=enum("binaspect"),
+    dataOrigin=enum("simulated", "measured"),
+    routeId=ID,
+    version=enum(1, 2),
+    sequence=UINT,
+    framesAnalyzed=UINT,
+    droppedBlocks=UINT,
+    mode=enum(0, 1, 2),
+    tapPoint=enum(0, 1, 2, 3, 4, 5, 6, 7, 8),
+    flags=UINT,
+    validRatioQ16=dict(type="integer", minimum=0, maximum=65535),
+    poseAgeUs=UINT,
+    poseValid=BOOL,
+    poseStale=BOOL,
+    directPoseQuat=array(dict(type="number"), 4, 4),
+    directPosePos=array(dict(type="number"), 3, 3),
+    itdHist=array(dict(type="integer", minimum=0, maximum=65535), 400, 400),
+    ilrHist=array(dict(type="integer", minimum=0, maximum=65535), 400, 400),
+    itdSpectDiffQ8=array(dict(type="integer", minimum=-32768, maximum=32767), 400, 400),
+    bandIcLowQ15=dict(type="integer", minimum=-32768, maximum=32767),
+    bandIcHighQ15=dict(type="integer", minimum=-32768, maximum=32767),
+    spectralEntropyQ16=dict(type="integer", minimum=0, maximum=65535),
+    zeroLagIcQ15=dict(type="integer", minimum=-32768, maximum=32767),
+    peakWidthUs=dict(type="number", minimum=0),
+    directPose=dict(
+        type="object",
+        properties={
+            "quat": array(dict(type="number"), 4, 4),
+            "position": array(dict(type="number"), 3, 3),
+            "stale": BOOL,
+            "valid": BOOL,
+        },
+        required=["quat", "position", "stale", "valid"],
+        additionalProperties=False,
+    ),
+    hoaInput=enum("0OA", "1OA", "2OA", "3OA", "4OA"),
+    iamfIngress=dict(
+        type="object",
+        properties={"state": enum("not-implemented")},
+        required=["state"],
+        additionalProperties=False,
+    ),
+)
+optional(
+    BINASPECT,
+    "version",
+    "bandIcLowQ15",
+    "bandIcHighQ15",
+    "spectralEntropyQ16",
+    "zeroLagIcQ15",
+    "peakWidthUs",
+    "hoaInput",
+    "iamfIngress",
+)
+
 SCHEMA = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "title": "Merula visualization V0.1 (offline contract, modified by Merula on 2026-12-27)",
@@ -468,7 +548,15 @@ SCHEMA = {
         tap=TAP,
         tapV03=TAP_V03,
     ),
-    "oneOf": [SNAPSHOT, SNAPSHOT_V03, LAYOUT, CAPABILITIES, SUBSCRIPTION, HISTORY],
+    "oneOf": [
+        SNAPSHOT,
+        SNAPSHOT_V03,
+        LAYOUT,
+        CAPABILITIES,
+        SUBSCRIPTION,
+        HISTORY,
+        BINASPECT,
+    ],
 }
 
 
@@ -989,7 +1077,7 @@ def check_snapshot(m):
         require(
             tap["gainMode"] == "not-applicable"
             if name == "render-ready"
-            else tap["gainMode"] in ("applied", "ignored"),
+            else tap["gainMode"] in ("applied", "ignored", "mixed"),
             "gain mode/tap mismatch",
         )
         require(

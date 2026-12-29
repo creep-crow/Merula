@@ -304,25 +304,33 @@ def _new_lock():
 
 _LEVEL = struct.Struct("<4sIQQff")
 _BINASPECT_SIZE = 2492
+_BINASPECT_V2_SIZE = 2500
+_BINASPECT_FLAG_POSE_VALID = 0x01
+_BINASPECT_FLAG_POSE_STALE = 0x02
 
 
 def _decode_binaspect(payload):
-    """Decode the authenticated NSPB v1 projection without retaining raw bytes."""
-    if len(payload) != _BINASPECT_SIZE or payload[:4] != b"NSPB":
+    """Decode authenticated NSPB v1/v2 snapshots without retaining raw bytes."""
+    if (
+        len(payload) not in (_BINASPECT_SIZE, _BINASPECT_V2_SIZE)
+        or payload[:4] != b"NSPB"
+    ):
         return None
     version = struct.unpack_from("<I", payload, 4)[0]
-    if version != 1:
+    expected = 1 if len(payload) == _BINASPECT_SIZE else 2
+    if version != expected:
         return None
     sequence, frames, dropped = struct.unpack_from("<QQQ", payload, 8)
     mode, tap_point, flags, valid_ratio = struct.unpack_from("<IIII", payload, 32)
     pose_age = struct.unpack_from("<Q", payload, 48)[0]
     pose = struct.unpack_from("<7f", payload, 56)
+    trailer_offset = 2484 if version == 1 else 2492
     if (
         not 0 < sequence < 2**53
         or not 0 <= frames < 2**53
         or not 0 <= dropped < 2**53
         or not 0 <= pose_age < 2**53
-        or struct.unpack_from("<Q", payload, 2484)[0] != 0
+        or struct.unpack_from("<Q", payload, trailer_offset)[0] != 0
         or mode > 2
         or tap_point > 8
         or valid_ratio > 65_535
@@ -341,7 +349,8 @@ def _decode_binaspect(payload):
     ild = struct.unpack_from("<400H", payload, offset)
     offset += 800
     spect = struct.unpack_from("<400h", payload, offset)
-    return dict(
+    sample = dict(
+        version=version,
         sequence=sequence,
         framesAnalyzed=frames,
         droppedBlocks=dropped,
@@ -350,12 +359,40 @@ def _decode_binaspect(payload):
         flags=flags,
         validRatioQ16=valid_ratio,
         poseAgeUs=pose_age,
+        poseValid=bool(flags & _BINASPECT_FLAG_POSE_VALID),
+        poseStale=bool(flags & _BINASPECT_FLAG_POSE_STALE),
         directPoseQuat=list(pose[:4]),
         directPosePos=list(pose[4:]),
         itdHist=list(itd),
         ilrHist=list(ild),
         itdSpectDiffQ8=list(spect),
     )
+    sample["directPose"] = {
+        "quat": list(pose[:4]),
+        "position": list(pose[4:]),
+        "stale": sample["poseStale"],
+        "valid": sample["poseValid"],
+    }
+    if version == 2:
+        low, high, entropy, zero_lag = struct.unpack_from("<hhHh", payload, 2484)
+        sample.update(
+            bandIcLowQ15=low,
+            bandIcHighQ15=high,
+            spectralEntropyQ16=entropy,
+            zeroLagIcQ15=zero_lag,
+            peakWidthUs=_peak_width_us(sample["itdHist"]),
+        )
+    return sample
+
+
+def _peak_width_us(hist):
+    if not hist:
+        return 0.0
+    peak = max(hist)
+    if peak <= 0:
+        return 0.0
+    width = sum(value * 2 >= peak for value in hist)
+    return float(width * 4.4)
 
 
 _ROUTE_FIELDS = frozenset(
@@ -509,9 +546,23 @@ class _SignalReports:
             if sample is None:
                 return
             with self._lock:
+                previous = self._binaspect
+                pose_state = (
+                    sample.get("poseValid", False),
+                    sample.get("poseStale", False),
+                )
+                previous_state = (
+                    (previous.get("poseValid", False), previous.get("poseStale", False))
+                    if previous
+                    else None
+                )
                 if (
-                    self._binaspect is None
-                    or sample["sequence"] > self._binaspect["sequence"]
+                    previous is None
+                    or sample["sequence"] > previous["sequence"]
+                    or (
+                        sample["sequence"] == previous["sequence"]
+                        and pose_state != previous_state
+                    )
                 ):
                     self._binaspect = sample
                     self._binaspect_at = self.clock()
@@ -1005,13 +1056,23 @@ def signal_path(directory, reports=None):
         mediaFoundation=mft,
         postDsp=level,
         binaspect=binaspect,
+        hoaInput=(binaspect.get("hoaInput") if binaspect else None),
+        iamfIngress={"state": "not-implemented"},
         **_device_status(report, backend, binaural=route.get("adapter") == "Binaural"),
     )
     # A private or unrecognised file alone cannot establish a live route.
     if not any(
         value is not None
         for key, value in result.items()
-        if key not in ("output", "pcm", "mediaFoundation", "browserIdentity")
+        if key
+        not in (
+            "output",
+            "pcm",
+            "mediaFoundation",
+            "browserIdentity",
+            "iamfIngress",
+            "hoaInput",
+        )
     ) and not any(
         value is not None
         for key in ("output", "pcm", "mediaFoundation")
@@ -1184,6 +1245,13 @@ def run(
                 else:
                     self.reply(value)
                 return
+            if path.path == "/v1/routes/native-route/binaspect":
+                value = reports.binaspect()
+                if value is None:
+                    self.reply({"error": "not-found-or-not-ready"}, 404)
+                else:
+                    self.reply(value)
+                return
             try:
                 raw_body = None
                 value = None
@@ -1349,6 +1417,7 @@ def run(
                     self.send_frame(1, encode(response))
                     self.connection.settimeout(0.2)
                     last = None
+                    last_binaspect = None
                     deadline = 0
                     while True:
                         if time.monotonic() >= deadline:
@@ -1384,6 +1453,28 @@ def run(
                             if body is not None:
                                 self.send_frame(1, body, compressed=use_deflate)
                                 last = ident
+                            if request.get("binaspect"):
+                                sample = reports.binaspect()
+                                if sample is not None:
+                                    bkey = (
+                                        sample.get("sequence"),
+                                        sample.get("poseValid"),
+                                        sample.get("poseStale"),
+                                    )
+                                    if bkey != last_binaspect:
+                                        self.send_frame(
+                                            1,
+                                            encode(
+                                                dict(
+                                                    schemaVersion="0.3.0",
+                                                    messageType="binaspect",
+                                                    dataOrigin="measured",
+                                                    routeId=engine.route,
+                                                    **sample,
+                                                )
+                                            ),
+                                        )
+                                        last_binaspect = bkey
                             deadline = time.monotonic() + 1 / request["publishRateHz"]
                         if not ws_buffer:
                             if not select.select([self.connection], [], [], 0.02)[0]:
