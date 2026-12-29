@@ -9980,7 +9980,7 @@ impl Processor {
         let holding_full_bypass = self.bypass_mix == 1.0;
         let wet_limiter_was_running = self.config.limiter != 0 && !holding_full_bypass;
         let derived = DerivedOutputParams::from_config(
-            &next,
+            next,
             Some(LiveBufferLimits {
                 tp_history_len: self.tp_history.len(),
                 peaks_len: self.peaks.len(),
@@ -10146,8 +10146,8 @@ impl Processor {
             self.prime_limiter_state_from_pending(derived, next.ceiling, holding_full_bypass, true);
         }
 
-        if !self.config.eq_config_equal(&next) {
-            self.eq.update(&next, !holding_full_bypass);
+        if !self.config.eq_config_equal(next) {
+            self.eq.update(next, !holding_full_bypass);
         }
 
         self.max_delay = derived.max_delay;
