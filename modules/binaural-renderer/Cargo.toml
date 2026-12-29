@@ -16,3 +16,7 @@ nsp-profile-windows = { path = "profile-windows" }
 
 [profile.test]
 opt-level = 3
+
+[[bin]]
+name = "merula-binaural-inspect"
+path = "src/bin/merula_binaural_inspect.rs"
