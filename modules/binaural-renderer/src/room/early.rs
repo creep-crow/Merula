@@ -820,9 +820,11 @@ mod ray_table_tests {
     }
 
     #[test]
-    fn fixed_ray_table_handles_six_walls_for_max_scene() {
+    fn fixed_ray_table_handles_max_scene_keys() {
         let mut table = RayTable::new();
-        let count = MAX_SCENE_OBJECTS * WALLS;
+        // Early::emit stores one ray per (slot,generation) key. The six wall
+        // images are derived from that ray and never consume table slots.
+        let count = MAX_SCENE_OBJECTS;
         for i in 0..count {
             table.insert((i as u32, i as u64), ray(i));
         }

@@ -321,6 +321,11 @@ impl Reader {
         let mut ir = vec![0.; self.m * 2 * self.e * taps];
         let mut converter = Converter::default();
         let mut input = vec![0f32; self.n + 2 * guards.iter().copied().max().unwrap_or(0)];
+        // One bounded scratch output is reused for every ear and emitter.
+        // Its size is based on the lowest supported source rate, which has
+        // the largest 48 kHz output for a fixed padded input.
+        let max_guard = guards.iter().copied().max().unwrap_or(0);
+        let mut converted = vec![0f32; output_frames(self.n + 2 * max_guard, MIN_RATE)];
         let var = self.file.variable("Data.IR").map_err(invalid)?;
         let row_len = 2 * self.e * self.n;
         // Cap the usual temporary f64 slab at 8 MiB. A single longer row
@@ -354,7 +359,7 @@ impl Reader {
                 // A change of rate can put a previous row inside a guard.
                 channel[..pad].fill(0.);
                 channel[pad + self.n..].fill(0.);
-                let frames = output_frames(channel.len(), rate);
+                let frames = output_frames(self.n, rate);
                 for ear in 0..2 {
                     let r = ear ^ usize::from(measurement.reversed_ears);
                     let receiver = &row[r * self.e * self.n..(r + 1) * self.e * self.n];
@@ -372,7 +377,16 @@ impl Reader {
                         }
                         let slot = ((m * 2 + ear) * self.e + e) * taps;
                         let out = &mut ir[slot..slot + frames];
-                        converter.convert(channel, rate, out)?;
+                        let padded_frames = output_frames(channel.len(), rate);
+                        let guard_frames = ((pad as u64 * u64::from(crate::SAMPLE_RATE_HZ)
+                            + u64::from(rate / 2))
+                            / u64::from(rate)) as usize;
+                        converter.convert(channel, rate, &mut converted[..padded_frames])?;
+                        let end = guard_frames + frames;
+                        if end > padded_frames {
+                            return Err(invalid("Resampled HRIR guard exceeded output"));
+                        }
+                        out.copy_from_slice(&converted[guard_frames..end]);
                         if !out.iter().all(|x| x.is_finite())
                             || !out.iter().any(|x| x.abs() >= 1e-12)
                         {
@@ -449,12 +463,10 @@ pub(super) fn read(bytes: Vec<u8>, kind: Kind) -> Result<Asset> {
             }
         })
         .collect();
-    let taps = rates
-        .iter()
-        .zip(&guards)
-        .map(|(&rate, &guard)| output_frames(file.n + 2 * guard, rate))
-        .max()
-        .unwrap_or_default();
+    // Padding protects the converter's symmetric FIR support. Crop that
+    // padding after conversion so the prepared asset keeps the measured
+    // elapsed duration and the historical `N`-derived tap count.
+    let taps = frames.iter().copied().max().unwrap_or_default();
     let (measurements, relative_m) = geometry::read(&file, &rates, &frames, &metadata)?;
     let delays = file.delays(&mut metadata, &measurements)?;
     let ir = file.responses(&metadata, &measurements, &guards, taps)?;

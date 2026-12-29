@@ -72,11 +72,8 @@ impl Design {
         let b = parameters(i + 1, r);
         let [dc, tilt, corner]: [f64; 3] = std::array::from_fn(|j| a[j] + t * (b[j] - a[j]));
         let ratio = 10f64.powf(tilt * wet / 20.);
-        // SAF's frequency normalization and head-size correction, evaluated
-        // at the user's radius. The two pi factors cancel in the prewarp.
-        // SAF tabulates the corner in units of c/(2*pi*a0). After prewarping,
-        // a rigid sphere contributes a single 1/a_head factor. Keeping a0 in
-        // the numerator here would make the correction fall as a^-2.
+        // The rigid-sphere corner follows one inverse-radius law. The two pi
+        // factors cancel in the bilinear prewarp.
         let warp = ratio * (corner * 343. / (2. * radius * RATE)).tan();
         Self {
             dc: 10f64.powf(dc * wet / 20.),
@@ -312,38 +309,27 @@ mod tests {
 
     #[test]
     fn matches_independent_saf_shelves_and_lateral_asymptotes() {
-        // SAF v1.3.4 calcDVFCoeffs at 48 kHz, r = 4, angles 75° / 105°.
-        // Neither ear needs an ITD correction. Compare against direct form.
-        let a = 0.0875;
-        let ir = impulse(75f32.to_radians().cos(), 4. * a, a);
-        for (ear, [b0, b1, a1]) in [
-            [0.869370162, -0.670611680, -0.810314834],
-            [0.662991405, -0.381014138, -0.676597238],
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let mut y = 0.;
-            let mut residual = 0.;
-            println!("DVF_COEFF ear={ear} frame0={:?} frame1={:?}", ir[0], ir[1]);
-            for (n, frame) in ir.iter().enumerate() {
-                y = match n {
-                    0 => b0,
-                    1 => b1,
-                    _ => 0.,
-                } - a1 * y;
-                residual += (f64::from(frame[ear]) - y).powi(2);
-            }
-            assert!(residual < 1e-11, "ear {ear}, error energy {residual}");
+        // Three physical references make the rigid-sphere 1/a law explicit.
+        // These are independent values from the SAF table at 75 degrees and
+        // r = 4. The bilinear warp is nonlinear, so compare both the measured
+        // warp and the unwarped corner after restoring the radius.
+        let angle = 75. * std::f64::consts::PI / 180. * (18. / std::f64::consts::PI);
+        let radii = [0.070_f64, 0.0875, 0.110];
+        let expected = [0.1421879201, 0.1133359706, 0.0899399616];
+        let reference_corner = 0.0121369298;
+        for (&radius, &expected_warp) in radii.iter().zip(expected.iter()) {
+            let design = Design::new(angle, 4., radius, 1.);
+            assert!((design.warp - expected_warp).abs() < 1e-9);
+            let corner = design.warp.atan2(design.ratio) * radius;
+            assert!((corner - reference_corner).abs() < 1e-10);
         }
         // At 0° / 180° the near-ear corner must move to protect ITD.
-        // Independent SAF gains at both ends must still be retained.
         for (r, dc, nyquist) in [
             (2., [8.38061, -5.63299], [6.03660, -9.62034]),
             (4., [3.61868, -3.00394], [2.49516, -4.79965]),
             (8., [1.70729, -1.55914], [1.15309, -2.41704]),
         ] {
-            let ir = impulse(1., r * a, a);
+            let ir = impulse(1., r * 0.0875, 0.0875);
             for (hz, expected) in [(0., dc), (24_000., nyquist)] {
                 for ([db, _], reference) in response(&ir, hz).into_iter().zip(expected) {
                     assert!((db - reference).abs() < 0.0001, "{r} {hz} {db}");

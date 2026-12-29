@@ -390,11 +390,25 @@ fn phase2_profiles_full_retirement_slots_keep_ownership_until_control_reclaims()
     s.live.publish_reload(next);
     // Emulate a control thread being descheduled while the return queue is
     // full. Nothing may free either engine on the audio thread.
-    let occupied = s.live.profiles.retired.each_ref().map(|slot| {
-        let raw = Box::into_raw(replace(&s, 0.75, 0).bank.unwrap());
-        assert!(slot.swap(raw, Ordering::AcqRel).is_null());
-        raw
-    });
+    // Prepare both replacements before publishing either raw pointer. Each
+    // prepare call may reclaim completed slots, so storing one first would
+    // let the next preparation empty it and invalidate this full-queue test.
+    let banks = [
+        replace(&s, 0.75, 0).bank.unwrap(),
+        replace(&s, 0.75, 0).bank.unwrap(),
+    ];
+    let occupied: Vec<_> = s
+        .live
+        .profiles
+        .retired
+        .iter()
+        .zip(banks)
+        .map(|(slot, bank)| {
+            let raw = Box::into_raw(bank);
+            assert!(slot.swap(raw, Ordering::AcqRel).is_null());
+            raw
+        })
+        .collect();
     for seq in 1..=4 {
         output(&mut s, seq);
     }
@@ -437,8 +451,14 @@ fn phase2_profiles_cold_reselection_waits_for_a_retirement_slot() {
     s.live.publish_reload(replace(&s, -0.5, 2400));
     let pending = s.live.profiles.pending.load(Ordering::Acquire);
     assert!(!pending.is_null());
-    for slot in &s.live.profiles.retired {
-        let raw = Box::into_raw(replace(&s, 0.75, 0).bank.unwrap());
+    // As above, prepare both banks before filling the retirement array so the
+    // control-side reclaim in prepare_reload cannot clear an earlier slot.
+    let banks = [
+        replace(&s, 0.75, 0).bank.unwrap(),
+        replace(&s, 0.75, 0).bank.unwrap(),
+    ];
+    for (slot, bank) in s.live.profiles.retired.iter().zip(banks) {
+        let raw = Box::into_raw(bank);
         assert!(slot.swap(raw, Ordering::AcqRel).is_null());
     }
     // The pending pointer remains under control ownership until a return

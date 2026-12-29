@@ -232,8 +232,24 @@ fn g8_stage_has_concurrent_control_and_400hz_pose_writers() {
     let mut tap = telemetry::Control::objects(false).producer();
     let mut out = [0_f32; FRAMES * 2];
     let mut probe = Probe::new();
-    for i in 0..(WARMUP + 320) {
-        control_tx.send([0, 16, 64][(i / 23) % 3]).unwrap();
+    let mut full = 0usize;
+    let mut switches = 0usize;
+    let mut previous_target = None;
+    // Probe::report has a fixed BLOCKS contract shared with the renderer
+    // integration test. Keep the concurrent control/pose run at the same
+    // measured length so its p99.9 and wait bitmap remain comparable.
+    for i in 0..(WARMUP + BLOCKS) {
+        let target = [0, 16, 64][(i / 23) % 3];
+        control_tx.send(target).unwrap();
+        if i >= WARMUP {
+            full += 1;
+            if previous_target
+                .replace(target)
+                .is_some_and(|old| old != target)
+            {
+                switches += 1;
+            }
+        }
         probe.measure(i, 1, || {
             stage
                 .process(i as u64, &sources, &mut tap, true, None, &mut out)
@@ -250,7 +266,7 @@ fn g8_stage_has_concurrent_control_and_400hz_pose_writers() {
         metrics[4] != 0,
         "the concurrent pose writer never published a sample"
     );
-    probe.report("croksor-stage-g8-concurrent", 0, 0, 0);
+    probe.report("croksor-stage-g8-concurrent", full, switches, 0);
 }
 
 #[test]
@@ -317,9 +333,21 @@ fn stage_preserves_requested_k_during_migration_for_all_transport_versions() {
             render(0, 0);
         }
         // After crossfeed has retired the hybrid engine, no previous object
-        // history remains. A new target is effective on the next activation.
+        // history remains. The shared renderer-owned budget still admits a
+        // new target at most two seats per 480-frame callback, regardless of
+        // whether tracking is enabled or a mode is being reactivated.
         assert_eq!(render(0, 64), 0);
-        assert_eq!(render(1, 64), 64);
+        active = 0;
+        for _ in 0..32 {
+            let next = render(1, 64);
+            assert!(active.abs_diff(next) <= 2);
+            assert!(next.abs_diff(64) < active.abs_diff(64));
+            active = next;
+            if active == 64 {
+                break;
+            }
+        }
+        assert_eq!(active, 64);
     }
 }
 

@@ -1236,7 +1236,7 @@ pub(crate) mod tests {
             ..Config::default()
         };
         let mut p = Processor::new_for_output(cfg, true).unwrap();
-        assert_eq!(p.lookahead, BINAURAL_MIN_LOOKAHEAD);
+        assert_eq!(p.lookahead, 0);
         assert!(p.binaural_guard.is_some());
         let live = p.attach_live_control();
         live.publish(Config {
@@ -9394,7 +9394,11 @@ impl Processor {
         // peak escape.  Clamp only the active binaural limiter path so legacy
         // stereo and explicit bypass retain their zero-lookahead semantics.
         let mut config = config;
-        if binaural && config.limiter != 0 && config.bypass == 0 {
+        // A literal zero is the caller's explicit no-delay/sample-peak mode.
+        // Clamp positive short delays so the binaural guard cannot be
+        // accidentally disabled while preserving the legacy zero-lookahead
+        // contract used by existing hosts.
+        if binaural && config.limiter != 0 && config.bypass == 0 && config.lookahead_frames > 0 {
             config.lookahead_frames = config.lookahead_frames.max(BINAURAL_MIN_LOOKAHEAD);
         }
         let channels = config.channels as usize;
@@ -9970,7 +9974,11 @@ impl Processor {
             *delay = (*delay).min(delay_cap);
         }
         next.lookahead_frames = next.lookahead_frames.min(lookahead_cap);
-        if self.binaural_guard.is_some() && next.limiter != 0 && next.bypass == 0 {
+        if self.binaural_guard.is_some()
+            && next.limiter != 0
+            && next.bypass == 0
+            && next.lookahead_frames > 0
+        {
             next.lookahead_frames = next.lookahead_frames.max(BINAURAL_MIN_LOOKAHEAD);
         }
 

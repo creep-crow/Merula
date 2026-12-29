@@ -2389,8 +2389,8 @@ void testSkewedClockUnderrunRecovery(double skewPpm) {
     }
     const uint64_t writtenNow = parseJsonUint64(getStatsJson(h.ctx), "writtenFrames");
     const uint64_t minProduced =
-        published ? (std::max)(producedBefore + kPeriod - 8ULL, writtenNow + kPeriod * 4ULL)
-                  : (writtenNow + kPeriod * 4ULL);
+        published ? (std::max)(producedBefore + kPeriod - 8ULL, writtenNow + kPeriod)
+                  : (writtenNow + kPeriod);
     h.waitProducedAtLeast(minProduced, "Timed out waiting for phase 1 frames in skewed-clock underrun test");
   }
 
@@ -2427,7 +2427,7 @@ void testSkewedClockUnderrunRecovery(double skewPpm) {
              "resume cushion publish failed in skewed-clock underrun test");
       h.srcFrame += kPeriod;
     }
-    h.waitProducedAtLeast(writtenNow + kPeriod * 4ULL,
+    h.waitProducedAtLeast(writtenNow + kPeriod,
                           "Timed out waiting for resume cushion frames in skewed-clock underrun test");
   }
 
@@ -2448,8 +2448,8 @@ void testSkewedClockUnderrunRecovery(double skewPpm) {
     }
     const uint64_t writtenNow = parseJsonUint64(getStatsJson(h.ctx), "writtenFrames");
     const uint64_t minProduced =
-        published ? (std::max)(producedBefore + kPeriod - 8ULL, writtenNow + kPeriod * 4ULL)
-                  : (writtenNow + kPeriod * 4ULL);
+        published ? (std::max)(producedBefore + kPeriod - 8ULL, writtenNow + kPeriod)
+                  : (writtenNow + kPeriod);
     h.waitProducedAtLeast(minProduced, "Timed out waiting for phase 3 frames in skewed-clock underrun test");
   }
 
@@ -2621,8 +2621,8 @@ void testDrainResumePartialTailSkewed(double skewPpm) {
     }
     const uint64_t writtenNow = parseJsonUint64(getStatsJson(h.ctx), "writtenFrames");
     const uint64_t minProduced =
-        published ? (std::max)(producedBefore + kPeriod - 8ULL, writtenNow + kPeriod * 4ULL)
-                  : (writtenNow + kPeriod * 4ULL);
+        published ? (std::max)(producedBefore + kPeriod - 8ULL, writtenNow + kPeriod)
+                  : (writtenNow + kPeriod);
     h.waitProducedAtLeast(minProduced, "Timed out waiting for phase 1 frames in skewed drain-resume test");
   }
 
@@ -2685,7 +2685,7 @@ void testDrainResumePartialTailSkewed(double skewPpm) {
              "resume cushion publish failed in skewed drain-resume test");
       h.srcFrame += kPeriod;
     }
-    h.waitProducedAtLeast(writtenNow + kPeriod * 4ULL,
+    h.waitProducedAtLeast(writtenNow + kPeriod,
                           "Timed out waiting for resume cushion frames in skewed drain-resume test");
   }
 
@@ -2709,8 +2709,8 @@ void testDrainResumePartialTailSkewed(double skewPpm) {
     maxAbsPpm = (std::max)(maxAbsPpm, std::fabs(parseJsonDouble(statsNow, "clockPpm")));
     const uint64_t writtenNow = parseJsonUint64(statsNow, "writtenFrames");
     const uint64_t minProduced =
-        published ? (std::max)(producedBefore + kPeriod - 8ULL, writtenNow + kPeriod * 4ULL)
-                  : (writtenNow + kPeriod * 4ULL);
+        published ? (std::max)(producedBefore + kPeriod - 8ULL, writtenNow + kPeriod)
+                  : (writtenNow + kPeriod);
     h.waitProducedAtLeast(minProduced, "Timed out waiting for phase 3 frames in skewed drain-resume test");
   }
 

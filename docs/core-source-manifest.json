@@ -1074,11 +1074,11 @@
     },
     {
       "path": "modules/audio-backends/tests/wasapi_pool_tests.cpp",
-      "sha256": "a2a35add0dc99f396505ce61669b27fff25ff4a4bc1e64656c6b23366524334c",
+      "sha256": "506984f883551b5368d7b448addb264814911f3921f15044cd7756bdfb3f6c85",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "size": 138493,
-      "bytes": 164954
+      "bytes": 171697
     },
     {
       "path": "modules/audio-backends/third_party/asio/LICENSE.txt",
@@ -1322,8 +1322,8 @@
       "path": "modules/binaural-renderer/src/direct_path.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "010b3abd0331310622f52a80b309018d4193514b1153c7a0534072e7aa3c9dd3",
-      "bytes": 50243
+      "sha256": "b4085f91ceb9f7e2b27f20fb82c3bc5556ee6cca44c7dec5d4c7cec604a81cb7",
+      "bytes": 50382
     },
     {
       "path": "modules/binaural-renderer/src/dtf.rs",
@@ -1334,10 +1334,10 @@
     },
     {
       "path": "modules/binaural-renderer/src/dvf.rs",
-      "sha256": "50bd49d5626a949aa7287b778970f45d4dd9c3aa9892b9c8eeb258a74ad99d5d",
+      "sha256": "1fad3232334d9bdff95dcb648110e46caad0bda9bff1e5d56d91ea75be507e1b",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 18941
+      "bytes": 18804
     },
     {
       "path": "modules/binaural-renderer/src/glide.rs",
@@ -1504,8 +1504,8 @@
       "path": "modules/binaural-renderer/src/room/early.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "7ac3ade59707b5d8cb5864c86ce312002732ac5628f8d287a1ec459f9a68e257",
-      "bytes": 23953
+      "sha256": "c5b67943d04463dce40e5902ef3cba7afc7562e410fd7193c6b79dea4266cd50",
+      "bytes": 27235
     },
     {
       "path": "modules/binaural-renderer/src/room/late.rs",
@@ -1579,10 +1579,10 @@
     },
     {
       "path": "modules/binaural-renderer/src/sofa/container.rs",
-      "sha256": "88ad6192f857bb1b306280b729b52293cb7b8cff42b85a2ccd4d3048a58f6c3d",
+      "sha256": "f1de22bc386e6afcb9140a75281d70370d760b69f24f5c2ff355624b44681f56",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 17787
+      "bytes": 19336
     },
     {
       "path": "modules/binaural-renderer/src/sofa/geometry.rs",
@@ -1623,8 +1623,8 @@
       "path": "modules/binaural-renderer/src/transfer.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "686b2b341dd139091da876524732f45fb14eedb21d3be0c71889772e274cf9be",
-      "bytes": 6929
+      "sha256": "cc2e58d1bef37e6c42c702c7f41334b8dbd49724e544000e9c9c2cfbc59b492b",
+      "bytes": 7582
     },
     {
       "path": "modules/binaural-renderer/src/upsample.rs",
@@ -2404,8 +2404,8 @@
       "path": "modules/croksor/src/dsp/output_processing.rs",
       "sourcePath": "modules/croksor/src/dsp/output_processing.rs",
       "sourceSha256": "42f77d7dd6d78f2c7e3d2f67e45161897e275bc92ca384e106ef44adebdb55c4",
-      "sha256": "cbaeac0205672ce7323b5c70f3b910e5bc82f2b6268088a1a9ab7ee3288c3eef",
-      "bytes": 502872
+      "sha256": "14d7f8c6d817c867fd25ba3031fbea16deb4c7590cabffc83b2e9c5d39a73386",
+      "bytes": 506591
     },
     {
       "path": "modules/croksor/src/input/capture_input.rs",
@@ -2558,15 +2558,15 @@
       "path": "modules/croksor/src/render/phase2_realtime.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "6168a42c99969e6667acfa8868a28d0b082c716ed91425f444f4e5cd4754a0a0",
-      "bytes": 14668
+      "sha256": "3d915bffe5327251da65ca6377108b4fa57c806a9fa683a3dd5f6e3e3f8cbf97",
+      "bytes": 18678
     },
     {
       "path": "modules/croksor/src/render/profile_exchange.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "4306ab93da0e8db01633995c839ed80342297583395823f3b3c4f1b4ae70f040",
-      "bytes": 15100
+      "sha256": "ce921ceb948d508c0715dfbdde28fc57279c7d6a98835c057b2315396ea62158",
+      "bytes": 17164
     },
     {
       "path": "modules/croksor/src/render/spatial_input.rs",

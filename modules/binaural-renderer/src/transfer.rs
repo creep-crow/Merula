@@ -81,13 +81,15 @@ impl BinauralEngine {
                     )
             );
         // A dormant-asset reload can arrive together with scalar edits.
-        // If both engines are settled and the approved asset identity is the
-        // same, apply those edits through the active engine's ramps instead
-        // of forcing a correlated dual-engine fade. This also covers the
-        // steady-state path where neither engine is currently fading.
+        // If the approved asset identity is the same, apply scalar edits
+        // through the active engine's ramps instead of forcing a correlated
+        // dual-engine fade. This remains safe while a mode ramp is already
+        // in progress because update_scalars preserves that ramp state.
         if same_room
-            && !self.mixer.fading()
-            && !replacement.mixer.fading()
+            // A measured room still in silent predelay owns a warming
+            // history. Let the exchange transfer that engine with `UseNew`
+            // so its measured state is swapped into the new prepared bank.
+            && self.mixer.unheard_room_origin().is_none()
             && self.head.same_source(&replacement.head)
             && self.room.same_alignment(&replacement.room)
             && self.update_scalars(&replacement.config)
@@ -106,7 +108,9 @@ impl BinauralEngine {
         // new file arrives. Do not fade that superseded room into the old
         // side of the resource transition. Retarget from the actual mix,
         // preserving any room that has already contributed to the output.
-        if let Some(origin) = self.mixer.unheard_room_origin() {
+        if self.config.mode != replacement.config.mode
+            && let Some(origin) = self.mixer.unheard_room_origin()
+        {
             let active = self.mixer.active();
             self.config.mode = origin;
             self.mixer.update(&self.config);
