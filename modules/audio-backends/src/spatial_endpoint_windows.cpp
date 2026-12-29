@@ -9,7 +9,7 @@
 #include <wrl/wrappers/corewrappers.h>
 
 #include <atomic>
-#include <thread>
+#include <utility>
 
 namespace spatial {
 namespace {
@@ -110,9 +110,8 @@ class WindowsProvider final : public SpatialEndpointProvider {
   }
   ~WindowsProvider() override {
     disconnect();
-    // A delayed delivery can retain a COM reference after the host closes
-    // the DLL. Only in that case keep the callback code mapped. The event
-    // itself is freed by the final Release.
+    // Only a late COM delivery can outlive the worker's module reference.
+    // Keep the callback code mapped in that case until process exit.
     if (signal_.Reset() != 0) {
       HMODULE module = nullptr;
       GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
@@ -137,7 +136,15 @@ class WindowsProvider final : public SpatialEndpointProvider {
         disconnect();
       }
     }
-    out.maxDynamicObjectCount = objectCount(endpoint_);
+    // Activating ISpatialAudioClient can itself raise ConfigurationChanged.
+    // Cache even a failed count query. A missing WinRT format (fallback) is
+    // distinct from a successful empty format (spatial audio off).
+    if (!observed_ || lastFormat_ != out.activeSpatialAudioFormat) {
+      lastObjectCount_ = objectCount(endpoint_);
+      lastFormat_ = out.activeSpatialAudioFormat;
+      observed_ = true;
+    }
+    out.maxDynamicObjectCount = lastObjectCount_;
     return out.activeSpatialAudioFormat || out.maxDynamicObjectCount;
   }
 
@@ -152,6 +159,9 @@ class WindowsProvider final : public SpatialEndpointProvider {
   mutable ComPtr<DeviceConfiguration> config_;
   mutable EventRegistrationToken token_{};
   mutable bool subscribed_ = false;
+  mutable bool observed_ = false;
+  mutable std::optional<std::wstring> lastFormat_;
+  mutable std::optional<UINT32> lastObjectCount_;
 };
 
 struct Observation {
@@ -172,39 +182,35 @@ Observation observe(const SpatialEndpointStatus& status) noexcept {
   result.conflict = status.doubleSpatialization;
   return result;
 }
-}  // namespace
-
-struct SpatialEndpointMonitor::Impl {
-  const bool exclusive;
+struct MonitorState {
   const HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
   std::atomic<Observation> latest{};
-  std::thread worker;
-
-  explicit Impl(bool mode) : exclusive(mode) {}
-  ~Impl() {
-    if (stop) SetEvent(stop);
-    if (worker.joinable()) worker.join();
+  ~MonitorState() {
     if (stop) CloseHandle(stop);
   }
 
   void run(const std::wstring& endpoint) noexcept {
-    if (FAILED(RoInitialize(RO_INIT_MULTITHREADED))) return;
+    if (WaitForSingleObject(stop, 0) != WAIT_TIMEOUT || FAILED(RoInitialize(RO_INIT_MULTITHREADED)))
+      return;
     try {
       WindowsProvider provider(endpoint);
       SpatialEndpointGuard guard;
-      guard.setOutputPolicy(true, exclusive, false);
+      guard.setOutputPolicy(true, false, false);
       const auto generation = guard.select(endpoint);
       const HANDLE events[] = {stop, provider.event()};
-      do {
+      for (;;) {
         guard.refresh(provider, generation);
         latest.store(observe(guard.status()), std::memory_order_release);
-        // The timed refresh also covers drivers that do not send events.
         const DWORD result = WaitForMultipleObjects(events[1] ? 2 : 1, events, FALSE, 2000);
-        if (result == WAIT_FAILED) latest.store({}, std::memory_order_release);
-        if (result != WAIT_TIMEOUT && result != WAIT_OBJECT_0 + 1) break;
-        // Coalesce notification bursts without busy-looping against a
-        // device that fires a change during every spatial client activation.
-      } while (WaitForSingleObject(stop, 20) == WAIT_TIMEOUT);
+        if (result == WAIT_TIMEOUT) continue;
+        if (result == WAIT_FAILED)
+          latest.store({}, std::memory_order_release);
+        if (result != WAIT_OBJECT_0 + 1) break;
+        // Merge a burst into one read of the newest format. Never discard
+        // a real change because it arrived alongside our own activation.
+        if (WaitForSingleObject(stop, 75) != WAIT_TIMEOUT) break;
+        ResetEvent(events[1]);
+      }
     } catch (...) {
       latest.store({}, std::memory_order_release);
     }
@@ -212,16 +218,66 @@ struct SpatialEndpointMonitor::Impl {
   }
 };
 
-SpatialEndpointMonitor::SpatialEndpointMonitor(const std::wstring& endpoint, bool exclusive)
-    : impl_(std::make_unique<Impl>(exclusive)) {
-  if (impl_->stop)
-    impl_->worker = std::thread([p = impl_.get(), endpoint] { p->run(endpoint); });
+struct MonitorWorker {
+  std::shared_ptr<MonitorState> state;
+  std::wstring endpoint;
+  HMODULE module = nullptr;
+
+  MonitorWorker(std::shared_ptr<MonitorState> monitorState, std::wstring monitorEndpoint)
+      : state(std::move(monitorState)), endpoint(std::move(monitorEndpoint)) {}
+
+  static DWORD WINAPI start(void* context) noexcept {
+    auto* worker = static_cast<MonitorWorker*>(context);
+    const HMODULE module = worker->module;
+    worker->state->run(worker->endpoint);
+    delete worker;
+    // The host may already have unloaded its handle. Release the worker's
+    // reference only after C++ cleanup and without returning through the DLL.
+    FreeLibraryAndExitThread(module, 0);
+  }
+};
+}  // namespace
+
+struct SpatialEndpointMonitor::Impl {
+  const std::shared_ptr<MonitorState> state = std::make_shared<MonitorState>();
+  HANDLE worker = nullptr;
+
+  explicit Impl(const std::wstring& endpoint) {
+    if (!state->stop) return;
+    auto context = std::make_unique<MonitorWorker>(state, endpoint);
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                            reinterpret_cast<LPCWSTR>(&kChanged), &context->module))
+      return;
+    auto* job = context.release();
+    worker = CreateThread(nullptr, 0, MonitorWorker::start, job, 0, nullptr);
+    if (!worker) {
+      FreeLibrary(job->module);
+      delete job;
+    }
+  }
+  ~Impl() {
+    if (!worker) return;
+    SetEvent(state->stop);
+    // An Audiosrv call may stall. The worker owns its endpoint, stop event,
+    // snapshot and module reference until it can release them independently.
+    WaitForSingleObject(worker, 50);
+    CloseHandle(worker);
+  }
+};
+
+SpatialEndpointMonitor::SpatialEndpointMonitor(const std::wstring& endpoint, bool exclusive) {
+  // A spatial client can interfere with an exclusive stream. Skip even the
+  // observer thread in that mode, including all WinRT and object-count probes.
+  if (!exclusive) impl_ = std::make_unique<Impl>(endpoint);
 }
 SpatialEndpointMonitor::~SpatialEndpointMonitor() = default;
 
 NspWasapiSpatialStatus SpatialEndpointMonitor::status() const noexcept {
-  const auto current = impl_->latest.load(std::memory_order_acquire);
+  if (!impl_) {
+    return {sizeof(NspWasapiSpatialStatus), 1, 5, 0, 0, 0, 0, 1};
+  }
+  const auto current = impl_->state->latest.load(std::memory_order_acquire);
   return {sizeof(NspWasapiSpatialStatus), 1, current.format, current.count, current.valid,
-          current.mismatch, current.conflict, impl_->exclusive};
+          current.mismatch, current.conflict, 0};
 }
 }  // namespace spatial

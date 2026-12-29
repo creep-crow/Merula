@@ -24,6 +24,11 @@ const RESIDENCE: usize = CHANGE;
 // blocks, each of which can require many weak-ear pressure checks.
 const COMPETITION_PERIOD: usize = (2 * CHANGE).div_ceil(3);
 const DRAIN: usize = HISTORY + TAIL_FRAMES;
+// A direct/HOA handoff starts two voices per 480-frame transport packet.
+// Keep the accumulator in frame-scaled units so 120-frame tracking slices
+// and the 480-frame legacy callback have the same transition envelope.
+const DIRECT_BUDGET_STEP: usize = 2;
+const DIRECT_BUDGET_PACKET: usize = 480;
 const _: () = assert!(DRAIN >= glide::TAPS);
 const _: () = assert!(CHANGE <= RESIDENCE && SLOTS < u16::MAX as usize);
 
@@ -255,6 +260,70 @@ pub(crate) struct Routes {
     bus_in: Vec<f32>,
     bus_weight: Vec<f32>,
     work: Option<Box<glide::Work>>,
+    direct_budget: Option<DirectBudgetState>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DirectBudgetState {
+    current: usize,
+    target: usize,
+    // Fixed-point work, measured in `DIRECT_BUDGET_STEP * frames` units.
+    // One unit of K is released every 480 such units.
+    units: usize,
+    // A crossfade can render two route banks in one callback. Consume this
+    // latch in the next advance so that callback cannot start another cohort.
+    frozen: bool,
+}
+
+impl DirectBudgetState {
+    fn new(requested: usize) -> Self {
+        Self {
+            current: requested,
+            target: requested,
+            units: 0,
+            frozen: false,
+        }
+    }
+
+    fn advance(&mut self, requested: usize, frames: usize) -> usize {
+        if self.frozen {
+            self.frozen = false;
+            return self.current;
+        }
+        if requested != self.target {
+            self.target = requested;
+            self.units = 0;
+        }
+        if self.current == self.target {
+            return self.current;
+        }
+        self.units = self
+            .units
+            .saturating_add(frames.saturating_mul(DIRECT_BUDGET_STEP));
+        let steps = self.units / DIRECT_BUDGET_PACKET;
+        if steps == 0 {
+            return self.current;
+        }
+        self.units %= DIRECT_BUDGET_PACKET;
+        let delta = steps.min(self.current.abs_diff(self.target));
+        if self.target > self.current {
+            self.current += delta;
+        } else {
+            self.current -= delta;
+        }
+        self.current
+    }
+
+    #[inline]
+    fn freeze(&mut self) {
+        // A dual-engine transition renders two independent route banks in the
+        // same callback. Pin this bank for that callback so a settings edit
+        // cannot start a second cohort of A/B migrations while the other bank
+        // is still fading. The next ordinary block observes the requested
+        // target again and resumes the frame-scaled ramp.
+        self.units = 0;
+        self.frozen = true;
+    }
 }
 
 impl Routes {
@@ -303,6 +372,7 @@ impl Routes {
             direct_in: vec![0.; frames],
             bus_in: vec![0.; frames],
             bus_weight: vec![0.; frames],
+            direct_budget: None,
         }
     }
 
@@ -323,6 +393,7 @@ impl Routes {
         self.active.clear();
         self.previous_k = 0;
         self.competition_hold = 0;
+        self.direct_budget = None;
         self.pending[..self.pending_len].fill([0.; 2]);
         self.pending_len = 0;
     }
@@ -354,6 +425,23 @@ impl Routes {
 
     pub(crate) fn begin(&mut self) {
         self.next.clear();
+    }
+
+    /// Return the effective direct-object budget for this block. The limit is
+    /// intentionally owned by the renderer so timed and untimed callers share
+    /// the same K-step transition bound. A freshly created route adopts its
+    /// requested budget immediately, while later edits move by two seats per
+    /// 480 samples with a frame-scaled fixed-point accumulator.
+    pub(crate) fn effective_direct_budget(&mut self, requested: usize, frames: usize) -> usize {
+        self.direct_budget
+            .get_or_insert_with(|| DirectBudgetState::new(requested))
+            .advance(requested, frames)
+    }
+
+    pub(crate) fn freeze_direct_budget(&mut self) {
+        if let Some(budget) = &mut self.direct_budget {
+            budget.freeze();
+        }
     }
 
     pub(crate) fn register(&mut self, id: u32, generation: u64) -> Result<(), BinauralError> {
@@ -687,5 +775,40 @@ impl Routes {
                 s.voice = NONE;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod direct_budget_tests {
+    use super::{DIRECT_BUDGET_PACKET, DIRECT_BUDGET_STEP, DirectBudgetState};
+
+    #[test]
+    fn scales_two_seats_per_480_frames_across_tracking_slices() {
+        let mut budget = DirectBudgetState::new(64);
+        assert_eq!(budget.advance(0, 119), 64);
+        assert_eq!(budget.advance(0, 120), 64);
+        assert_eq!(budget.advance(0, 120), 63);
+        assert_eq!(budget.advance(0, 120), 63);
+        assert_eq!(budget.advance(0, 120), 62);
+        assert_eq!(DIRECT_BUDGET_STEP * DIRECT_BUDGET_PACKET, 960);
+    }
+
+    #[test]
+    fn changing_target_restarts_accumulator_and_reset_restarts_immediately() {
+        let mut budget = DirectBudgetState::new(16);
+        assert_eq!(budget.advance(64, 240), 17);
+        assert_eq!(budget.advance(64, 240), 18);
+        assert_eq!(budget.advance(0, 240), 17);
+        budget = DirectBudgetState::new(32);
+        assert_eq!(budget.advance(0, 480), 30);
+    }
+
+    #[test]
+    fn crossfade_freeze_is_consumed_once_then_ramp_resumes() {
+        let mut budget = DirectBudgetState::new(64);
+        assert_eq!(budget.advance(0, 480), 62);
+        budget.freeze();
+        assert_eq!(budget.advance(0, 480), 62);
+        assert_eq!(budget.advance(0, 480), 60);
     }
 }

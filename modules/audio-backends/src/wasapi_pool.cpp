@@ -718,8 +718,17 @@ struct WasapiPool {
       validBits.store(ep.validBits, std::memory_order_release);
       deviceFloat.store(ep.isFloat, std::memory_order_release);
       endpointSampleRate.store(ep.sampleRate, std::memory_order_release);
-      const double initialStep = ep.sampleRate == kSourceSampleRate ? 1.002 : double(kSourceSampleRate) / ep.sampleRate;
-      sourceLookahead.store(spatial::HighQualitySinc::Radius(initialStep), std::memory_order_relaxed);
+      // Exact 48 kHz starts in the copy path with no FIR holdback.  The
+      // worker switches to the sinc path as soon as the servo reports a
+      // non-unity step and then publishes the normal lookahead.  Other
+      // endpoint rates reserve their interpolation radius immediately.
+      const double initialStep = ep.sampleRate == kSourceSampleRate
+          ? 1.0
+          : double(kSourceSampleRate) / ep.sampleRate;
+      const unsigned initialLookahead = ep.sampleRate == kSourceSampleRate
+          ? 0U
+          : spatial::HighQualitySinc::Radius(initialStep);
+      sourceLookahead.store(initialLookahead, std::memory_order_release);
       devicePeriod.store(ep.devicePeriod, std::memory_order_release);
       streamLatency.store(ep.streamLatency, std::memory_order_release);
     } else {
@@ -809,8 +818,8 @@ struct WasapiPool {
         for (unsigned attempt = 0; attempt < 3; ++attempt) {
           const uint64_t seq = clockSeq.load(std::memory_order_acquire);
           if (seq & 1ULL) continue;
-          const uint64_t ns = clockNs.load(std::memory_order_relaxed);
-          const double consumed = clockConsumed.load(std::memory_order_relaxed);
+          const uint64_t ns = clockNs.load(std::memory_order_acquire);
+          const double consumed = clockConsumed.load(std::memory_order_acquire);
           if (seq != clockSeq.load(std::memory_order_acquire)) continue;
           const uint64_t latestGapEpoch = clockGapEpoch.load(std::memory_order_acquire);
           if (latestGapEpoch != gapEpoch) {
@@ -860,10 +869,8 @@ struct WasapiPool {
       const bool isDraining = draining.load(std::memory_order_acquire) && inputRing.available() == 0;
       const bool unityBypass =
           outRate == kSourceSampleRate && step == 1.0 && sourcePhase.fraction == 0;
-      // On the 48 kHz bypass reserve the full servo range so switching to
-      // fractional interpolation cannot starve the next period.
       const unsigned requiredLookahead =
-          spatial::HighQualitySincSession::Lookahead(unityBypass ? 1.002 : step);
+          spatial::HighQualitySincSession::Lookahead(step, unityBypass);
       sourceLookahead.store(requiredLookahead, std::memory_order_relaxed);
       const UINT32 cap = deviceFrames.load(std::memory_order_acquire);
       const uint64_t targetFill = std::clamp<uint64_t>(
@@ -1029,7 +1036,23 @@ struct WasapiPool {
         }
       }
       const UINT32 effectivePeriodFrames = (std::max)(requestedPeriodFrames, devicePeriodFrames);
-      const UINT32 prerollFrames = (std::min)(capacity, effectivePeriodFrames * 2U);
+      // Exclusive hardware capacity can be 128 frames while the producer still
+      // arrives in 10 ms / 480-frame blocks. Prime the software ring separately
+      // from the endpoint buffer so the first block cadence cannot underrun.
+      // Keep the render-thread gate no deeper than the worker's bounded
+      // source target.  A 441-frame period with an 882-frame endpoint used to
+      // wait for 3,528 frames while the worker intentionally stopped at 2,646,
+      // leaving exclusive streams stuck in phase 1 forever.
+      const UINT32 workerTargetFrames = static_cast<UINT32>(std::clamp<uint64_t>(
+          static_cast<uint64_t>((std::max)(capacity, requestedPeriodFrames)) * 3ULL,
+          1024ULL, 8192ULL));
+      const UINT32 exclusivePreroll = static_cast<UINT32>(std::clamp<uint64_t>(
+          (std::max)(static_cast<uint64_t>(capacity) * 4ULL,
+                    static_cast<uint64_t>(requestedPeriodFrames) * 2ULL),
+          1ULL, static_cast<uint64_t>(workerTargetFrames)));
+      const UINT32 prerollFrames = exclusive
+          ? (std::min)(static_cast<UINT32>(kRenderRingFrames), exclusivePreroll)
+          : (std::min)(capacity, effectivePeriodFrames * 2U);
       const UINT32 targetFillFrames = exclusive ? capacity : prerollFrames;
 
       // Active MMCSS "Pro Audio" render loop:
@@ -1198,8 +1221,8 @@ struct WasapiPool {
 
           if (sampleNs > 0) {
             clockSeq.fetch_add(1, std::memory_order_acq_rel);
-            clockNs.store(sampleNs, std::memory_order_relaxed);
-            clockConsumed.store(dacSource, std::memory_order_relaxed);
+            clockNs.store(sampleNs, std::memory_order_release);
+            clockConsumed.store(dacSource, std::memory_order_release);
             clockSeq.fetch_add(1, std::memory_order_release);
           }
         }

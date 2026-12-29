@@ -50,6 +50,9 @@ struct SpatialEndpointStatus {
   std::optional<std::uint32_t> maxDynamicObjectCount;
   bool countMismatch = false;
   bool doubleSpatialization = false;
+  // True for an unrecognized, GUID-shaped active format. OEM spatial APOs
+  // often ship a new GUID before the host knows its display subtype.
+  bool unknownSpatialFormat = false;
 
   bool warning() const noexcept { return action != SpatialEndpointAction::None; }
   bool operator==(const SpatialEndpointStatus&) const = default;

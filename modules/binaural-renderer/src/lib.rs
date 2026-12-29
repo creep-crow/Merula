@@ -460,6 +460,13 @@ impl BinauralEngine {
         self.metrics = Default::default();
     }
 
+    /// Pin the direct-object K ramp while this engine is rendered as one side
+    /// of a dual-engine profile transition. The next ordinary block resumes
+    /// the frame-scaled ramp toward the requested configuration value.
+    pub fn freeze_direct_budget(&mut self) {
+        self.routes.freeze_direct_budget();
+    }
+
     /// Apply scalar settings only. Omitted file paths mean keep the prepared
     /// assets. A different asset requires a new control-thread preparation.
     pub fn update(&mut self, c: &BinauralConfig) -> bool {
@@ -825,6 +832,12 @@ impl BinauralEngine {
         // Skip the per-source send entirely in a settled dry session.
         let wet = active[1] && self.room.rendering();
         let route_active = [stereo_active, active[1], wet];
+        // K-step throttling lives in the routing layer, and is advanced even
+        // while spatial rendering is temporarily inactive so a re-enabled
+        // session cannot start a burst of simultaneous A/B migrations.
+        let direct_limit = self
+            .routes
+            .effective_direct_budget(self.config.hybrid.max_direct_objects, scene.frames);
         if stereo_active {
             self.stereo.fill([0.; 2]);
         }
@@ -840,7 +853,7 @@ impl BinauralEngine {
             );
             self.routes.commit(
                 scene,
-                self.config.hybrid.max_direct_objects,
+                direct_limit,
                 &self.pose,
                 &mut self.bus,
                 &mut self.spatial,

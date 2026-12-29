@@ -31,6 +31,11 @@ SEED = 0x531A_0AC2
 MODE_EDITS = {9: 1, 19: 2, 20: 0, 32: 2, 42: 1, 53: 0}
 
 
+def attack_case_names():
+    """Stable evidence names for each attack programme and routing mode."""
+    return tuple(f"{attack}_{mode}" for attack in ATTACKS for mode in MODES)
+
+
 def digest(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -415,12 +420,22 @@ def run(args, result):
             result["cases"]["unlimited"]["rates"][rate]["dbtp"] > -1,
             "limiter not exercised",
         )
-    for name in ATTACKS:
-        pcm, _ = render(abi, room, list(attacks(name)), 0)
-        measure(meter, name, pcm, result)
+    # Exercise both limiter attack programmes through every routing mode.  The
+    # old probe only rendered mode 0, so a mode-specific peak regression could
+    # pass while the compatibility and BRIR paths remained untested.  Keep the
+    # historical mode-0 aliases below for consumers of older evidence files.
+    attack_cases = []
+    for attack in ATTACKS:
+        for mode, mode_name in enumerate(MODES):
+            case = f"{attack}_{mode_name}"
+            pcm, _ = render(abi, room, list(attacks(attack)), mode)
+            measure(meter, case, pcm, result)
+            attack_cases.append(case)
+        for mode_name in MODES[:1]:
+            result["cases"][attack] = result["cases"][f"{attack}_{mode_name}"]
     result["worst_dbtp"] = max(
         result["cases"][name]["rates"][rate]["dbtp"]
-        for name in (*MODES, "limited", *ATTACKS)
+        for name in (*MODES, "limited", *ATTACKS, *attack_cases)
         for rate in RECONSTRUCTION
     )
     if result["worst_dbtp"] > -1:

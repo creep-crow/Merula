@@ -368,6 +368,59 @@ void TestShortReopenTail(nsp_asio_config config) {
     driverRate = 48000;
 }
 
+void TestPacketPacedPrime(nsp_asio_config config) {
+    // Match the owner's automatic prime policy. The first driver callback
+    // can run immediately, and can beat a coincident 10 ms producer wake.
+    constexpr uint32_t packetFrames = 480;
+    constexpr uint64_t packetNs = 10'000'000;
+    const std::vector<float> packet(2 * packetFrames, .125f);
+    uint64_t starved = 0;
+    for (double rate : {44100., 48000., 96000.}) {
+        for (long size : {64L, 128L}) {
+            for (double drift : {0., -.001, .001}) {
+                config.device_sample_rate = rate;
+                config.device_buffer_frames = size;
+                config.flags = NSP_ASIO_BINAURAL_RATE | (drift ? NSP_ASIO_CLOCK_SYNC : 0u);
+                nsp_asio_handle h{};
+                Expect(nsp_asio_open(&config, &h) == 0 && nsp_asio_start(h) == 0,
+                       "Packet-paced ASIO setup failed");
+                const auto minimum = ReadStats(h).minimum_prime_frames;
+                Expect(minimum && minimum <= 2 * packetFrames, "ASIO prime stacked an extra source packet");
+                uint64_t submitted = 0;
+                auto feed = [&] {
+                    Expect(nsp_asio_submit(h, submitted, packet.data(), packetFrames) == 0,
+                           "Packet-paced ASIO submission failed");
+                    submitted += packetFrames;
+                };
+                while (submitted < minimum) feed();
+                Expect(nsp_asio_prime(h) == 0, "Packet-paced ASIO prime failed");
+                uint64_t nextPacket = packetNs;
+                const double deviceRate = rate * (1. + drift);
+                for (uint64_t tick = 0; tick * size < 2 * deviceRate; ++tick) {
+                    const uint64_t elapsed = std::llround(tick * size * 1e9 / deviceRate);
+                    if (elapsed > nextPacket) {
+                        feed();
+                        nextPacket += packetNs;
+                    }
+                    Expect(nsp_asio_service(h) == 0, "Packet-paced ASIO service failed");
+                    testClockNs = 1'000'000'000 + elapsed;
+                    current->Tick(tick & 1);
+                }
+                const auto after = ReadStats(h);
+                starved += after.starvation_frames;
+                std::cout << "ASIO 10 ms packets at " << rate << " Hz/" << size
+                          << ", " << drift * 1e6 << " ppm: prime=" << minimum
+                          << ", starved=" << after.starvation_frames << "\n";
+                Expect(nsp_asio_hold(h, 1) == 0 && nsp_asio_stop(h) == 0 && nsp_asio_close(&h) == 0,
+                       "Packet-paced ASIO cleanup failed");
+            }
+        }
+    }
+    testClockNs = 0;
+    driverRate = 48000;
+    Expect(opens == releases && !starved, "ASIO auto-prime starved on 10 ms source cadence");
+}
+
 void TestStereoClockDrift(nsp_asio_config config) {
     config.flags = NSP_ASIO_BINAURAL_RATE | NSP_ASIO_CLOCK_SYNC;
     preferred = 256;
@@ -498,6 +551,7 @@ int main(){
         TestStereoEof(config);
         TestStereoReopen(config);
         TestStereoClockDrift(config);
+        TestPacketPacedPrime(config);
         TestShortReopenTail(config);
         LogStage("asio-c-api", "stage 2/8: 12-channel 7.1.4 480-frame continuity, prime, drain, and cleanup");
         // NSP's existing writer hands off 480-frame, 12-channel interleaved PCM.

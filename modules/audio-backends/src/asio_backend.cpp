@@ -468,7 +468,12 @@ struct AsioRenderer::Impl {
 #ifdef SPATIAL_AUDIO_ASIO_TESTING
             if(const auto simulated=TestAsioClockNs())clockStamp=simulated;
 #endif
-            clockNs.store(clockStamp,std::memory_order_relaxed);clockConsumed.store(position / kSourceStep,std::memory_order_relaxed);
+            // Publish the payload words with release semantics before
+            // closing the even sequence value. This keeps the seqlock
+            // payload ordering explicit on C++20 implementations where a
+            // relaxed atomic payload could otherwise be reordered.
+            clockNs.store(clockStamp,std::memory_order_release);
+            clockConsumed.store(position / kSourceStep,std::memory_order_release);
             clockSequence.fetch_add(1,std::memory_order_release);
         }
         if (realStarvation && trackStarvation) starved.fetch_add(missing, std::memory_order_relaxed);
@@ -521,7 +526,8 @@ struct AsioRenderer::Impl {
                 for(unsigned attempt=0;attempt<3;++attempt){
                     const auto sequence=clockSequence.load(std::memory_order_acquire);
                     if(sequence&1)continue;
-                    const auto stamp=clockNs.load(std::memory_order_relaxed);const auto frame=clockConsumed.load(std::memory_order_relaxed);
+                    const auto stamp=clockNs.load(std::memory_order_acquire);
+                    const auto frame=clockConsumed.load(std::memory_order_acquire);
                     if(sequence!=clockSequence.load(std::memory_order_acquire))continue;
                     const auto latestGapEpoch=clockGapEpoch.load(std::memory_order_acquire);
                     if(latestGapEpoch!=gapEpoch){

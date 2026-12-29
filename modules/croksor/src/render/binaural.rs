@@ -10,9 +10,6 @@ use std::sync::atomic::AtomicBool;
 #[path = "profile_exchange.rs"]
 mod profile_exchange;
 use profile_exchange::{ProfileExchange, Replacement, Transition};
-#[path = "direct_budget.rs"]
-mod direct_budget;
-use direct_budget::DirectBudget;
 
 const DECODER: usize = 16;
 const NEAR_FIELD_DVF: usize = 17;
@@ -232,6 +229,11 @@ pub(super) struct PreparedHeadphones {
 }
 
 impl BinauralLiveControl {
+    /// Reclaim retired profile engines on a non-real-time control caller.
+    pub(super) fn reclaim(&self) {
+        self.profiles.reclaim();
+    }
+
     #[cfg(test)]
     pub(super) unsafe fn prepare_settings(
         &self,
@@ -245,6 +247,7 @@ impl BinauralLiveControl {
         &self,
         native: *const NativeBinauralConfig,
     ) -> Option<PreparedHeadphones> {
+        self.reclaim();
         let n = unsafe { NativeBinauralConfig::read_checked(native) }?;
         if n.words[DECODER] != self.decoder || n.flags == TRACKING {
             return None;
@@ -305,6 +308,7 @@ impl BinauralLiveControl {
 
     // Only control-thread writers can contend. The renderer reads once per block.
     pub(super) fn publish_settings(&self, words: BinauralSettings) {
+        self.reclaim();
         while !self.settings.publish(words) {
             thread::yield_now();
         }
@@ -453,7 +457,6 @@ pub(super) struct Stage {
     pub(super) live: Arc<BinauralLiveControl>,
     engine: Box<b::BinauralEngine>,
     transition: Transition,
-    budget: DirectBudget,
     lanes: StageLaneState,
     planar: Vec<f32>,
     objects: ObjectScratch,
@@ -496,7 +499,6 @@ impl Stage {
             }),
             engine,
             transition: Transition::new(block_size(tracking), room),
-            budget: DirectBudget::new(last[2] as usize),
             live,
             lanes: Default::default(),
             planar: vec![0.; 960],
@@ -516,7 +518,6 @@ impl Stage {
             return err("Expected 480 stereo frames");
         }
         let frames = block_size(self.live.tracking);
-        let budget = &mut self.budget;
         let last = &mut self.last;
         let planar = &mut self.planar[..];
         let engine = &mut self.engine;
@@ -534,31 +535,23 @@ impl Stage {
             // asset nor advance the requested direct-object limit.
             let old_bank = last[BANK_ID];
             transition.poll(&live.profiles, engine, last, discontinuity);
-            if old_bank != last[BANK_ID] {
-                *budget = DirectBudget::new(last[2] as usize);
-            }
+            let bank_changed = old_bank != last[BANK_ID];
             let w = live
                 .settings
                 .read()
                 .filter(|w| w[BANK_ID] == last[BANK_ID])
                 .unwrap_or(*last);
-            let metrics = engine.metrics();
-            let active = if discontinuity {
-                0
-            } else {
-                (metrics.active_direct_objects + metrics.overflow_hoa_objects) as usize
-            };
-            let next = budget.advance(w[2] as usize, active, live.tracking.is_some());
-            if w != *last || next != *budget {
+            // K-step throttling is owned by nsp-binaural::Routes and is shared
+            // by tracking and untimed paths. A second stage-local budget would
+            // double-throttle profile edits and desynchronise a crossfade.
+            if w != *last || bank_changed {
                 let mut cfg = config(w);
                 cfg.block_frames = frames;
-                cfg.hybrid.max_direct_objects = next.effective();
                 if engine.update(&cfg) {
                     if w[0] != last[0] {
                         transition.retarget_cold(&live.profiles, engine);
                     }
                     *last = w;
-                    *budget = next;
                 }
             }
             let (left, right) = planar.split_at_mut(480);
@@ -842,7 +835,11 @@ pub unsafe extern "C" fn nsp_pipeline_binaural_metrics(
         if out.is_null() || !out.is_aligned() {
             return -1;
         }
-        let Some(w) = (unsafe { control(p) }).and_then(|c| c.metrics.read()) else {
+        let Some(live) = (unsafe { control(p) }) else {
+            return -1;
+        };
+        live.reclaim();
+        let Some(w) = live.metrics.read() else {
             return -1;
         };
         if w == NO_METRICS {

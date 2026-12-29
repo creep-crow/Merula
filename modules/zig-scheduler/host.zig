@@ -598,14 +598,18 @@ const Bridge = struct {
         } else if (profile.object.get("brirFile")) |room| {
             if (room == .null) self.committed_decay_trim = @as(?f32, null);
         }
-        const dvf = u.field(profile, "nearFieldDvf");
-        self.committed_dvf = if (dvf == .bool) dvf.bool else (binaural.Settings{}).nearFieldDvf;
+        // Omitted scalar fields preserve the last committed value. A live
+        // profile edit commonly changes only the room file or decay trim.
+        if (profile.object.get("nearFieldDvf")) |dvf| {
+            if (dvf == .bool) self.committed_dvf = dvf.bool;
+        }
     }
     fn currentBinauralConfig(self: *const Bridge) ?binaural.Settings {
         var settings = self.startup_binaural orelse return null;
         settings.sofaFile = self.committed_sofa.current(settings.sofaFile);
         settings.brirFile = self.committed_brir.current(settings.brirFile);
         if (self.committed_decay_trim) |trim| settings.decayTrimS = trim;
+        if (self.committed_dvf) |dvf| settings.nearFieldDvf = dvf;
         return settings;
     }
     fn currentBinauralSettings(self: *const Bridge) ?BinauralSettingsReport {
@@ -613,7 +617,7 @@ const Bridge = struct {
         // Report the committed profile category. Never publish a local path.
         return .{
             .decoder = @tagName(settings.decoder),
-            .nearFieldDvf = self.committed_dvf orelse settings.nearFieldDvf,
+            .nearFieldDvf = settings.nearFieldDvf,
             .profile = if (settings.sofaFile == null) "sadie-h7" else "user-sofa",
         };
     }
@@ -2240,7 +2244,8 @@ test "routing exposes only committed DVF and the profile identifier" {
     );
     defer defaults.deinit();
     bridge.recordBinauralCommit(defaults.value);
-    try std.testing.expect(bridge.currentBinauralSettings().?.nearFieldDvf);
+    try std.testing.expect(!bridge.currentBinauralSettings().?.nearFieldDvf);
+    try std.testing.expect(!bridge.currentBinauralConfig().?.nearFieldDvf);
     {
         const replacement = try u.parse(
             \\{"binaural":{"sofaFile":"D:/second.sofa","brirFile":"D:/hall.sofa","decayTrimS":0.25}}

@@ -1152,7 +1152,13 @@ void HighQualitySincSession::Reset() noexcept {
     if (state_) state_->ResetHistory();
 }
 
-unsigned HighQualitySincSession::Lookahead(double step) noexcept {
+unsigned HighQualitySincSession::Lookahead(double step, bool unityBypass) noexcept {
+    // Exact 48 kHz unity bypass copies source frames directly. It has no FIR
+    // future-tap dependency, so retaining the historical 143/144-frame
+    // holdback would add latency and can starve a 128-frame exclusive endpoint.
+    // A fractional servo step still takes the FIR path and keeps its normal
+    // lookahead even when the nominal endpoint rate is 48 kHz.
+    if (unityBypass && step == 1.0) return 0;
     if (!std::isfinite(step) || step <= 0.0) return HighQualitySinc::Radius(1.0);
     if (step > kTwoStageMinStep && step <= kTwoStageMaxStep) {
         // Stage 2 (192 taps -> radius 96 at intermediate rate) + Stage 1 half-band radius 15.

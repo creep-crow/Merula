@@ -4,6 +4,7 @@ from importlib.util import module_from_spec, spec_from_file_location
 import io
 from pathlib import Path
 import unittest
+from unittest import mock
 
 
 spec = spec_from_file_location(
@@ -81,6 +82,39 @@ class TimingTests(unittest.TestCase):
         self.assertEqual(timing.exit_status([within]), 0)
         self.assertEqual(timing.exit_status([within, trace(2_000_000, 0)]), 1)
         self.assertEqual(timing.exit_status([trace(1_999_999, 8_000_001), within]), 1)
+
+    def test_mid_run_wall_clock_step_is_throttled(self):
+        rows = [
+            row(index, 1_000_000 if index < 50 else 1_500_000) for index in range(100)
+        ]
+        report = timing.summarize(rows, blocks=100, moving=False, paced=False)
+        self.assertTrue(report["throttled"])
+        self.assertEqual(report["status"], "THROTTLED/INVALID")
+        self.assertEqual(report["throttle_window_blocks"], 20)
+        self.assertGreaterEqual(report["throttle_split_block"], 40)
+        self.assertLessEqual(report["throttle_split_block"], 50)
+        self.assertAlmostEqual(report["throttle_ratio"], 1.5)
+        self.assertEqual(timing.exit_status([report]), 1)
+
+    def test_single_wall_clock_outlier_does_not_trigger_regime(self):
+        values = [1_000_000] * 100
+        values[50] = 50_000_000
+        report = timing.summarize(
+            [row(index, value) for index, value in enumerate(values)],
+            blocks=100,
+            moving=False,
+            paced=False,
+        )
+        self.assertFalse(report["throttled"])
+        self.assertEqual(report["status"], "VALID")
+
+    def test_power_scheme_failure_is_recorded_as_unknown(self):
+        with mock.patch.object(
+            timing.subprocess,
+            "run",
+            side_effect=FileNotFoundError,
+        ):
+            self.assertIsNone(timing.active_power_scheme())
 
     def test_rejects_missing_invalid_or_inconsistent_rows(self):
         for rows, moving in [

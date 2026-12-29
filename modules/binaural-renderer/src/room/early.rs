@@ -4,10 +4,8 @@
 //! an old reflection. The listener-side delay is steered at reception.
 use super::clean;
 use crate::{
-    HeadPose, HybridSpatialConfig, MAX_SCENE_OBJECTS, SAMPLE_RATE_HZ, SPATIAL_SCALE,
-    direct_path::REFERENCE_DELAY,
+    HeadPose, HybridSpatialConfig, SAMPLE_RATE_HZ, SPATIAL_SCALE, direct_path::REFERENCE_DELAY,
 };
-use std::collections::HashMap;
 
 const WALLS: usize = 6;
 const FRAMES_PER_M: f64 = SAMPLE_RATE_HZ as f64 / 343.;
@@ -28,6 +26,7 @@ const BED_BIAS: f64 = 0.8;
 const SIDES: [f64; 2] = [1., -1.];
 type Point = [f64; 3];
 type Key = (u32, u64);
+const RAY_TABLE_CAPACITY: usize = 2048;
 
 fn axis(wall: usize) -> (usize, f64) {
     (wall / 2, SIDES[wall % 2])
@@ -122,6 +121,97 @@ impl Ray {
                 level * ((1. - 0.55 * ear * lateral) / (1. - 0.55 * ear * nominal)).sqrt(),
             )
         })
+    }
+}
+
+// Scene validation bounds the number of live rays. A fixed open-addressed
+// table keeps route lookup and replacement allocation-free on the callback.
+#[derive(Clone, Copy)]
+struct RaySlot {
+    key: Key,
+    ray: Ray,
+    occupied: bool,
+}
+
+impl RaySlot {
+    const EMPTY: Self = Self {
+        key: (0, 0),
+        ray: Ray {
+            source: [0.; 3],
+            listener: [0.; 3],
+            right: [0.; 3],
+            radius: 0.,
+            direct: 0.,
+            size: [0.; 3],
+        },
+        occupied: false,
+    };
+}
+
+struct RayTable {
+    slots: Box<[RaySlot; RAY_TABLE_CAPACITY]>,
+    touched: Box<[u16; RAY_TABLE_CAPACITY]>,
+    len: usize,
+}
+
+impl RayTable {
+    fn new() -> Self {
+        Self {
+            slots: Box::new([RaySlot::EMPTY; RAY_TABLE_CAPACITY]),
+            touched: Box::new([0; RAY_TABLE_CAPACITY]),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn hash(key: Key) -> usize {
+        let x = key.0.wrapping_mul(0x9e37_79b9) ^ (key.1 as u32).wrapping_mul(0x85eb_ca6b);
+        (x ^ (x >> 16)) as usize & (RAY_TABLE_CAPACITY - 1)
+    }
+
+    fn clear(&mut self) {
+        for &index in &self.touched[..self.len] {
+            self.slots[index as usize].occupied = false;
+        }
+        self.len = 0;
+    }
+
+    fn get(&self, key: Key) -> Option<Ray> {
+        let mut index = Self::hash(key);
+        for _ in 0..RAY_TABLE_CAPACITY {
+            let slot = self.slots[index];
+            if !slot.occupied {
+                return None;
+            }
+            if slot.key == key {
+                return Some(slot.ray);
+            }
+            index = (index + 1) & (RAY_TABLE_CAPACITY - 1);
+        }
+        None
+    }
+
+    fn insert(&mut self, key: Key, ray: Ray) {
+        let mut index = Self::hash(key);
+        for _ in 0..RAY_TABLE_CAPACITY {
+            let slot = &mut self.slots[index];
+            if !slot.occupied {
+                if self.len == RAY_TABLE_CAPACITY {
+                    return;
+                }
+                slot.key = key;
+                slot.ray = ray;
+                slot.occupied = true;
+                self.touched[self.len] = index as u16;
+                self.len += 1;
+                return;
+            }
+            if slot.key == key {
+                slot.ray = ray;
+                return;
+            }
+            index = (index + 1) & (RAY_TABLE_CAPACITY - 1);
+        }
     }
 }
 
@@ -523,11 +613,44 @@ pub(super) struct Early {
     lines: Vec<Incident>,
     dispatch: nsp_vector::Dispatch,
     waves: [Vec<f32>; 2],
-    previous: HashMap<Key, Ray>,
-    current: HashMap<Key, Ray>,
+    previous: RayTable,
+    current: RayTable,
     pos: usize,
     pending: usize,
     pub(super) radius: f64,
+}
+
+#[cfg(test)]
+mod ray_table_tests {
+    use super::*;
+    use crate::MAX_SCENE_OBJECTS;
+
+    fn ray(seed: usize) -> Ray {
+        let x = seed as f64;
+        Ray {
+            source: [x, 0., 0.],
+            listener: [0., x, 0.],
+            right: [0., 0., 1.],
+            radius: 0.0875,
+            direct: x,
+            size: [4., 5., 3.],
+        }
+    }
+
+    #[test]
+    fn fixed_ray_table_handles_six_walls_for_max_scene() {
+        let mut table = RayTable::new();
+        let count = MAX_SCENE_OBJECTS * WALLS;
+        for i in 0..count {
+            table.insert((i as u32, i as u64), ray(i));
+        }
+        assert_eq!(table.len, count);
+        for i in 0..count {
+            assert_eq!(table.get((i as u32, i as u64)).unwrap().source[0], i as f64);
+        }
+        table.clear();
+        assert_eq!(table.len, 0);
+    }
 }
 impl Early {
     pub(super) fn new(radius: f32) -> Self {
@@ -535,8 +658,8 @@ impl Early {
             lines: (0..WALLS).map(|_| Incident::new()).collect(),
             dispatch: nsp_vector::Dispatch::default(),
             waves: std::array::from_fn(|_| vec![0.; 4096]),
-            previous: HashMap::with_capacity(MAX_SCENE_OBJECTS),
-            current: HashMap::with_capacity(MAX_SCENE_OBJECTS),
+            previous: RayTable::new(),
+            current: RayTable::new(),
             pos: 0,
             pending: 0,
             radius: f64::from(radius),
@@ -583,7 +706,7 @@ impl Early {
         pose: &HeadPose,
     ) {
         let ray = Ray::new(shape, position, pose, self.radius);
-        let previous = self.previous.get(&key).copied().filter(|old| *old != ray);
+        let previous = self.previous.get(key).filter(|old| *old != ray);
         self.current.insert(key, ray);
         let [start, step] = ramp.map(|x| x / SPATIAL_SCALE);
         let [outgoing, incoming] = &mut self.waves;

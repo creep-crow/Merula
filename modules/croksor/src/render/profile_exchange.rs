@@ -15,7 +15,11 @@ impl RoomKey {
         use std::hash::{DefaultHasher, Hasher};
         let mut hash = DefaultHasher::new();
         hash.write(bytes);
-        Self(hash.finish(), bytes.len(), trim.map(f32::to_bits))
+        // Treat the two IEEE representations of zero as one room identity.
+        // A scalar update can otherwise spuriously replace an otherwise
+        // identical prepared engine when the host serializes `-0.0`.
+        let trim = trim.map(|value| if value == 0.0 { 0.0 } else { value }.to_bits());
+        Self(hash.finish(), bytes.len(), trim)
     }
 }
 
@@ -93,7 +97,9 @@ impl ProfileExchange {
             .find(|slot| slot.load(Ordering::Acquire).is_null())
     }
 
-    fn reclaim(&self) {
+    /// Reclaim engines retired by the audio renderer. Control callers should
+    /// invoke this opportunistically after publishing or preparing updates.
+    pub(super) fn reclaim(&self) {
         for slot in &self.retired {
             drop(Self::take(slot));
         }
@@ -291,6 +297,13 @@ impl Transition {
         timing: Option<(u64, u64)>,
     ) -> Result<(), b::BinauralError> {
         let (left, right) = output;
+        // Defer K changes on both banks until this is a single-engine path again.
+        if self.fading()
+            && let Some(old) = self.previous.as_mut()
+        {
+            engine.freeze_direct_budget();
+            old.engine.freeze_direct_budget();
+        }
         render_frame(engine, frame, left, right, timing)?;
         if !self.fading() {
             if timing.is_some() || self.meter.is_some() {
@@ -360,6 +373,13 @@ fn render_frame(
 
 #[cfg(test)]
 #[test]
+fn room_key_normalizes_negative_zero_trim() {
+    assert!(RoomKey::new(b"room", Some(-0.0)) == RoomKey::new(b"room", Some(0.0)));
+    assert!(RoomKey::new(b"room", Some(0.0)) != RoomKey::new(b"room", None));
+}
+
+#[cfg(test)]
+#[test]
 fn phase2_profiles_full_retirement_slots_keep_ownership_until_control_reclaims() {
     use super::phase2_profiles::{output, replace, stage};
     use crate::unified_input::allocations;
@@ -392,6 +412,16 @@ fn phase2_profiles_full_retirement_slots_keep_ownership_until_control_reclaims()
     assert!(s.transition.previous.is_none());
     assert!(!exchange.retired[0].load(Ordering::Acquire).is_null());
     exchange.reclaim();
+    // A control-side idle reclaim must promptly take ownership back from the
+    // renderer without waiting for another audio block. Every retirement slot
+    // is empty immediately after the call, proving the retired engine can be
+    // dropped off the real-time thread.
+    assert!(
+        exchange
+            .retired
+            .iter()
+            .all(|slot| slot.load(Ordering::Acquire).is_null())
+    );
 }
 
 #[cfg(test)]

@@ -11,7 +11,6 @@ use crate::{
     routing::bed_id, valid_pcm,
 };
 use projection::{Pan, Projection};
-use std::collections::HashMap;
 
 fn invalid(reason: impl std::fmt::Display) -> BinauralError {
     BinauralError::BrirLoadFailed(reason.to_string())
@@ -19,7 +18,109 @@ fn invalid(reason: impl std::fmt::Display) -> BinauralError {
 
 // Slew from the last direction over at most one 400 Hz pose interval.
 const SLEW: usize = crate::POSE_STEP_FRAMES;
-type Routes = HashMap<u32, (u64, Pan)>;
+// The route set is bounded by the validated scene limit. Keep it in a fixed
+// open-addressed table so a callback never reaches HashMap::reserve_rehash.
+const ROUTE_TABLE_CAPACITY: usize = 2048;
+
+#[derive(Clone, Copy)]
+struct RouteSlot {
+    id: u32,
+    generation: u64,
+    pan: Pan,
+    occupied: bool,
+}
+
+impl RouteSlot {
+    const EMPTY: Self = Self {
+        id: 0,
+        generation: 0,
+        pan: Pan {
+            weights: [(0, 0.); 4],
+            len: 0,
+        },
+        occupied: false,
+    };
+}
+
+struct Routes {
+    slots: Box<[RouteSlot; ROUTE_TABLE_CAPACITY]>,
+    touched: Box<[u16; ROUTE_TABLE_CAPACITY]>,
+    len: usize,
+}
+
+impl Routes {
+    fn new() -> Self {
+        Self {
+            slots: Box::new([RouteSlot::EMPTY; ROUTE_TABLE_CAPACITY]),
+            touched: Box::new([0; ROUTE_TABLE_CAPACITY]),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn hash(id: u32) -> usize {
+        // A multiplicative mix keeps the public u31 id space well distributed
+        // without depending on a process-randomized hasher.
+        let x = id.wrapping_mul(0x9e37_79b9);
+        (x ^ (x >> 16)) as usize & (ROUTE_TABLE_CAPACITY - 1)
+    }
+
+    fn find_index(&self, id: u32) -> Option<usize> {
+        let mut index = Self::hash(id);
+        for _ in 0..ROUTE_TABLE_CAPACITY {
+            let slot = self.slots[index];
+            if !slot.occupied {
+                return None;
+            }
+            if slot.id == id {
+                return Some(index);
+            }
+            index = (index + 1) & (ROUTE_TABLE_CAPACITY - 1);
+        }
+        None
+    }
+
+    fn clear(&mut self) {
+        for &index in &self.touched[..self.len] {
+            self.slots[index as usize].occupied = false;
+        }
+        self.len = 0;
+    }
+
+    fn insert(&mut self, id: u32, generation: u64, pan: Pan) -> Option<(u64, Pan)> {
+        let mut index = Self::hash(id);
+        for _ in 0..ROUTE_TABLE_CAPACITY {
+            let slot = &mut self.slots[index];
+            if !slot.occupied {
+                if self.len == ROUTE_TABLE_CAPACITY {
+                    return None;
+                }
+                slot.id = id;
+                slot.generation = generation;
+                slot.pan = pan;
+                slot.occupied = true;
+                self.touched[self.len] = index as u16;
+                self.len += 1;
+                return None;
+            }
+            if slot.id == id {
+                let old = (slot.generation, slot.pan);
+                slot.generation = generation;
+                slot.pan = pan;
+                return Some(old);
+            }
+            index = (index + 1) & (ROUTE_TABLE_CAPACITY - 1);
+        }
+        None
+    }
+
+    fn get(&self, id: u32) -> Option<(u64, Pan)> {
+        self.find_index(id).map(|index| {
+            let slot = self.slots[index];
+            (slot.generation, slot.pan)
+        })
+    }
+}
 
 /// Control-thread prepared virtual speakers, scratch and partition history.
 /// Standalone output is the measured response including the common gain
@@ -58,8 +159,8 @@ impl BrirRoom {
             projection,
             filters,
             planes,
-            routes: Routes::with_capacity(MAX_SCENE_OBJECTS + MAX_BED_CHANNELS),
-            next: Routes::with_capacity(MAX_SCENE_OBJECTS + MAX_BED_CHANNELS),
+            routes: Routes::new(),
+            next: Routes::new(),
             ramp: vec![[0.; 2]; SLEW],
             trim,
             onset,
@@ -189,7 +290,7 @@ impl BrirRoom {
         gain: f32,
         discontinuity: bool,
     ) -> bool {
-        if self.next.insert(slot, (generation, target)).is_some() {
+        if self.next.insert(slot, generation, target).is_some() {
             return false;
         }
         let gain = audible_gain(gain);
@@ -199,11 +300,10 @@ impl BrirRoom {
         let floor = pcm_threshold(gain);
         let mut start = 0;
         if !discontinuity
-            && let Some((last, previous)) = self.routes.get(&slot)
-            && *last == generation
-            && *previous != target
+            && let Some((last, previous)) = self.routes.get(slot)
+            && last == generation
+            && previous != target
         {
-            let previous = *previous;
             // The same speaker may occur in both bases. Account for its
             // cross term to keep the projected source at unit power.
             let dot = previous.similarity(&target);
@@ -249,4 +349,37 @@ fn valid_pose(pose: &HeadPose) -> bool {
             .pos_xyz_m
             .iter()
             .all(|x| f64::from(x.abs()) <= crate::pose::MAX_COORD_M)
+}
+
+#[cfg(test)]
+mod route_table_tests {
+    use super::*;
+
+    fn pan(row: usize) -> Pan {
+        Pan {
+            weights: [(row, 1.), (0, 0.), (0, 0.), (0, 0.)],
+            len: 1,
+        }
+    }
+
+    #[test]
+    fn fixed_route_table_survives_supported_scene_and_collisions() {
+        let mut routes = Routes::new();
+        for id in 0..MAX_SCENE_OBJECTS as u32 {
+            assert!(
+                routes
+                    .insert(id.wrapping_mul(2049), id as u64, pan(id as usize))
+                    .is_none()
+            );
+        }
+        assert_eq!(routes.len, MAX_SCENE_OBJECTS);
+        for id in 0..MAX_SCENE_OBJECTS as u32 {
+            let got = routes.get(id.wrapping_mul(2049)).unwrap();
+            assert_eq!(got.0, id as u64);
+            assert_eq!(got.1.weights[0].0, id as usize);
+        }
+        routes.clear();
+        assert_eq!(routes.len, 0);
+        assert!(routes.get(0).is_none());
+    }
 }

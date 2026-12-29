@@ -76,6 +76,22 @@ class Phase2PipelineTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             pipeline.stats([-1])
 
+    def test_pose_age_summary_has_deterministic_p95_and_max_guards(self):
+        ages = list(range(1_001, 1_101))
+        summary = pipeline.pose_age_summary(ages)
+        self.assertEqual(summary["count"], 100)
+        self.assertEqual(summary["p95_us"], 1_095)
+        self.assertEqual(summary["max_us"], 1_100)
+        with self.assertRaises(RuntimeError):
+            # Six high observations place the deterministic ceil(p95) sample
+            # above the limit instead of leaving it at index 94 in the low
+            # bucket.
+            pipeline.pose_age_summary(
+                [1_000] * 94 + [pipeline.POSE_AGE_P95_MAX_US + 1] * 6
+            )
+        with self.assertRaises(RuntimeError):
+            pipeline.pose_age_summary([1_000, pipeline.POSE_AGE_MAX_US + 1])
+
 
 class Phase2EvidenceTests(unittest.TestCase):
     G8 = {
@@ -126,6 +142,8 @@ class Phase2EvidenceTests(unittest.TestCase):
                 "manifest-after",
             ],
         )
+        deadlines = next(item for item in timed if item.name == "deadlines")
+        self.assertIn("--release", deadlines.command)
 
     def test_verdict_never_upgrades_missing_or_blocked(self):
         self.assertEqual(phase2.verdict([]), phase2.MISSING)
@@ -286,6 +304,19 @@ class Phase2EvidenceTests(unittest.TestCase):
                 path.write_text(json.dumps(valid | changes), encoding="utf-8")
                 with self.subTest(changes=changes), self.assertRaises(ValueError):
                     phase2.check_results("loudness", "", out)
+
+    def test_g7_attack_programmes_cover_all_routing_modes(self):
+        self.assertEqual(
+            meter.attack_case_names(),
+            (
+                "stepped_sine_crossfeed",
+                "stepped_sine_hybrid",
+                "stepped_sine_brir",
+                "broadband_crossfeed",
+                "broadband_hybrid",
+                "broadband_brir",
+            ),
+        )
 
     def test_focused_success_cannot_certify_hardware_or_overwrite_previous_run(self):
         with tempfile.TemporaryDirectory() as tmp:

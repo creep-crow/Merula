@@ -226,14 +226,14 @@ pub const Backend = struct {
         }
         try self.check(self.stats_fn(self.handle, &stats));
         const timing = stream.timing();
-        // Device minimum covers ring/SRC needs. Reserve the next 480-frame
-        // source delivery too, so a recovered stream need not arrive just in
-        // time for every callback. Explicit thresholds retain their meaning.
+        // Device minimum covers ring/SRC needs. The native backend already
+        // reports its complete software prebuffer requirement, so do not add a
+        // second 480-frame source-block reserve here.
         // Waiting and held callbacks cannot free queue space. A driver reset
         // may change the minimum, so reject an unreachable target explicitly.
         if (!self.device_eof and stats.minimum_prime_frames > source_high_water) return error.AsioPrebufferTooLarge;
         const prebuffer = if (self.limits.prebuffer_frames == 0)
-            @min(stats.minimum_prime_frames +| Stream.frames, source_high_water)
+            @min(stats.minimum_prime_frames, source_high_water)
         else
             @max(stats.minimum_prime_frames, self.limits.prebuffer_frames);
         const ready = stats.buffered_source_frames >= prebuffer or self.device_eof;

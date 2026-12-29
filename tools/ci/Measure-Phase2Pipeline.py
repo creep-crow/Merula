@@ -27,6 +27,12 @@ N = 480
 PERIOD = 10_000_000
 STEP = PERIOD // 4
 DLL = ROOT / "build/nsp-product/runtime/release/nsp_croksor.dll"
+# The age is measured from the native render timestamp to the metrics query.
+# Keep a p95 guard below one 10 ms packet and a hard ceiling below the 15 ms
+# tracking budget.  These are deliberately independent of timestamp matching:
+# a pose can be inside the query interval while still being unacceptably stale.
+POSE_AGE_P95_MAX_US = 12_000
+POSE_AGE_MAX_US = 15_000
 
 
 class Head(C.Structure):
@@ -79,6 +85,28 @@ def matched_pose(stamps, start, end, age):
     first = bisect.bisect_right(stamps, start - (age + 1) * 1000)
     limit = bisect.bisect_right(stamps, end - (age * 1000 if age > 1 else 0))
     return range(first, limit)
+
+
+def pose_age_summary(ages):
+    """Return deterministic p95/max age values and enforce the latency budget."""
+    values = sorted(int(age) for age in ages)
+    require(values and all(age > 0 for age in values), "missing or invalid pose ages")
+    p95 = values[math.ceil(len(values) * 0.95) - 1]
+    summary = {
+        "count": len(values),
+        "p50_us": values[(len(values) * 50 - 1) // 100],
+        "p95_us": p95,
+        "max_us": values[-1],
+    }
+    require(
+        p95 <= POSE_AGE_P95_MAX_US,
+        f"pose age p95 {p95} us exceeds {POSE_AGE_P95_MAX_US} us",
+    )
+    require(
+        values[-1] <= POSE_AGE_MAX_US,
+        f"pose age max {values[-1]} us exceeds {POSE_AGE_MAX_US} us",
+    )
+    return summary
 
 
 def observed_change(metrics, block, mode):
@@ -424,10 +452,12 @@ def analyze(args, result, native, callbacks, poses, submissions, metrics, lookah
     )
     stamps = [row[2] for row in poses]
     valid, matched, unique = 0, 0, set()
+    observed_ages = []
     for _, _, start, end, rc, *_, age in metrics:
         if rc or not age:
             continue
         valid += 1
+        observed_ages.append(age)
         matches = matched_pose(stamps, start, end, age)
         if matches:
             matched += 1
@@ -437,6 +467,11 @@ def analyze(args, result, native, callbacks, poses, submissions, metrics, lookah
         valid > len(metrics) // 2 and valid == matched and len(unique) > total // 2,
         f"pose/age evidence inconclusive {valid}/{matched}/{len(unique)}",
     )
+    try:
+        pose_age = pose_age_summary(observed_ages)
+    except RuntimeError as exc:
+        check(False, str(exc))
+        pose_age = {"count": len(observed_ages), "p95_us": None, "max_us": None}
     fades = []
     for b, mode in result["change_blocks"].items():
         seen, settled = observed_change(metrics, b, mode)
@@ -487,6 +522,7 @@ def analyze(args, result, native, callbacks, poses, submissions, metrics, lookah
         valid_pose_ages=valid,
         matched_pose_ages=matched,
         distinct_unambiguous_poses=len(unique),
+        pose_age_us=pose_age,
         start_delay=stats([submissions[i][2] - submissions[i][1] for i in active]),
         submit_to_callback=stats([callbacks[i][0] - submissions[i][2] for i in active]),
         target_start_to_callback=schedule,

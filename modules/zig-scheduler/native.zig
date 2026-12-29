@@ -1367,9 +1367,12 @@ pub const Pipeline = struct {
             if (desktop.wasapi) |device| device.periodFrames else 0
         else
             desktop.bufferFrames;
-        if (desktop.requestedDeviceSampleRate()) |rate| {
-            if (std.math.isFinite(rate) and rate > 0) seconds += @as(f64, @floatFromInt(frames)) / rate;
-        }
+        // Shared WASAPI follows the system mix and therefore has no requested
+        // rate. Its negotiated period is still part of the prediction horizon,
+        // so use the renderer's source rate as the conservative conversion
+        // basis until the device clock snapshot is available.
+        const rate = desktop.requestedDeviceSampleRate() orelse @as(f64, stream.source_rate);
+        if (std.math.isFinite(rate) and rate > 0) seconds += @as(f64, @floatFromInt(frames)) / rate;
         return @intFromFloat(@round(@min(seconds * std.time.us_per_s, 15_000)));
     }
 

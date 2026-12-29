@@ -80,11 +80,14 @@ impl BinauralEngine {
                         Some(MeasuredRoomState::Scene(_))
                     )
             );
-        // Reopening the same assets during a mode change is a scalar edit.
-        // Keep the warmup and fade clocks instead of mixing correlated copies.
-        if self.mixer.fading()
+        // A dormant-asset reload can arrive together with scalar edits.
+        // If both engines are settled and the approved asset identity is the
+        // same, apply those edits through the active engine's ramps instead
+        // of forcing a correlated dual-engine fade. This also covers the
+        // steady-state path where neither engine is currently fading.
+        if same_room
+            && !self.mixer.fading()
             && !replacement.mixer.fading()
-            && same_room
             && self.head.same_source(&replacement.head)
             && self.room.same_alignment(&replacement.room)
             && self.update_scalars(&replacement.config)

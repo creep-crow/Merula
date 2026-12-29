@@ -14,6 +14,13 @@ struct FileStandardInfo {
     directory: u8,
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct FileAttributeTagInfo {
+    file_attributes: u32,
+    reparse_tag: u32,
+}
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetDriveTypeW(root: *const u16) -> u32;
@@ -27,7 +34,7 @@ unsafe extern "system" {
     fn GetFileInformationByHandleEx(
         handle: *mut c_void,
         class: i32,
-        output: *mut FileStandardInfo,
+        output: *mut c_void,
         size: u32,
     ) -> i32;
 }
@@ -70,6 +77,49 @@ pub fn is_local_drive(letter: u8) -> bool {
     matches!(kind, 2 | 3 | 5 | 6) // removable, fixed, CD-ROM, RAM disk
 }
 
+const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
+const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+// The CLOUD family uses bits 12..15 for its variant.  The low reparse-tag
+// value remains 0x1A, so these are not a numerically contiguous range.
+const IO_REPARSE_TAG_CLOUD: u32 = 0x9000_001A;
+const IO_REPARSE_TAG_CLOUD_MASK: u32 = 0x0000_F000;
+
+fn is_cloud_reparse_tag(tag: u32) -> bool {
+    tag & !IO_REPARSE_TAG_CLOUD_MASK == IO_REPARSE_TAG_CLOUD
+}
+
+/// Accept a hydrated OneDrive KFM cloud reparse point while rejecting links,
+/// mount points, unknown tags, and placeholders that still need hydration.
+/// The caller opens the handle with FILE_FLAG_OPEN_REPARSE_POINT, so this
+/// query only inspects the already-approved handle and never follows a link.
+pub fn is_hydrated_cloud_file(file: &File) -> io::Result<bool> {
+    const FILE_ATTRIBUTE_TAG_INFO: i32 = 9;
+    let mut info = FileAttributeTagInfo::default();
+    // SAFETY: file owns the handle, and the output buffer has the exact
+    // FILE_ATTRIBUTE_TAG_INFO layout required by the selected class.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FILE_ATTRIBUTE_TAG_INFO,
+            (&mut info as *mut FileAttributeTagInfo).cast(),
+            size_of::<FileAttributeTagInfo>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let attrs = info.file_attributes;
+    Ok(attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        && attrs
+            & (FILE_ATTRIBUTE_OFFLINE
+                | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+                | FILE_ATTRIBUTE_RECALL_ON_OPEN)
+            == 0
+        && is_cloud_reparse_tag(info.reparse_tag))
+}
+
 /// Return the normalized DOS name of a regular, single-link file. Never reopen by name.
 pub fn single_link_path(file: &File) -> io::Result<String> {
     const FILE_STANDARD_INFO: i32 = 1;
@@ -80,7 +130,7 @@ pub fn single_link_path(file: &File) -> io::Result<String> {
         GetFileInformationByHandleEx(
             file.as_raw_handle(),
             FILE_STANDARD_INFO,
-            &mut info,
+            (&mut info as *mut FileStandardInfo).cast(),
             size_of::<FileStandardInfo>() as u32,
         )
     } == 0
@@ -115,4 +165,25 @@ pub fn single_link_path(file: &File) -> io::Result<String> {
         ));
     }
     String::from_utf16(&path[..len]).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_cloud_reparse_tag;
+
+    #[test]
+    fn recognizes_only_documented_cloud_reparse_tags() {
+        assert!(is_cloud_reparse_tag(0x9000_001A));
+        assert!(is_cloud_reparse_tag(0x9000_F01A));
+        for tag in [
+            0xA000_0003,
+            0xA000_000C,
+            0x9000_0019,
+            0x9000_001B,
+            0x9001_001A,
+            0x1234_5678,
+        ] {
+            assert!(!is_cloud_reparse_tag(tag), "{tag:#x}");
+        }
+    }
 }

@@ -129,6 +129,10 @@ void missingAndConflictingEvidence() {
   const auto ambiguous = observe({true, kZero, 9});
   expect(ambiguous.state == SpatialEndpointState::Unknown && ambiguous.countMismatch &&
              !ambiguous.warning(), "mismatched off observation was treated as conclusive");
+  const auto oem = observe({true, L"{01234567-89AB-CDEF-0123-456789ABCDEF}", 4});
+  expect(oem.state == SpatialEndpointState::Unknown && oem.doubleSpatialization &&
+             oem.action == SpatialEndpointAction::Warn,
+         "unknown active GUID with dynamic objects must warn about double spatialization");
   for (auto count : {0u, 16u}) {
     auto onlyCount = observe({true, std::nullopt, count});
     expect(onlyCount.state == SpatialEndpointState::Unknown && !onlyCount.warning() &&
@@ -138,7 +142,9 @@ void missingAndConflictingEvidence() {
                      L"{4444ACB0-8DC0-4C2C-A0D8-2C76DB470F86", L"future-format",
                      L"{A289735D-FA3E-4E35-9D7D-B6F896ACB2E8}"}) {
     const auto unknown = observe({true, value, 12});
-    expect(unknown.state == SpatialEndpointState::Unknown && !unknown.warning() &&
+    const bool guid = std::wstring_view(value).size() == 38;
+    expect(unknown.state == SpatialEndpointState::Unknown &&
+               unknown.warning() == guid && unknown.doubleSpatialization == guid &&
                !unknown.countMismatch, "unrecognized format inferred from count, text or prefix");
   }
   expect(observe({}).state == SpatialEndpointState::Unavailable, "unavailable API reported as off");

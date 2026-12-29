@@ -6,6 +6,36 @@ pub(crate) const FADE: usize = SAMPLE_RATE_HZ as usize / 50;
 // The host can disable gain matching. Reserve room for the +6 dB ceiling
 // and the other inputs during a mode transition even in that case.
 pub(crate) const ROOM_OUTPUT_LIMIT: f32 = f32::MAX / 8.;
+const ROOM_REFERENCE_DIMS: [f32; 3] = [4.2, 5.0, 2.8];
+const ROOM_WALL_LEVEL: f32 = 0.265;
+const ROOM_LATE_POWER: f32 = 0.049;
+
+/// Estimate the uncorrelated room return power for the current geometry and
+/// front direct-to-reverberant protection. Keeping this calculation beside
+/// the mixer ensures scalar edits cannot leave a stale equal-loudness trim.
+fn room_power_for(c: &BinauralConfig, base_power: f32) -> f32 {
+    let reference_walls: f32 = ROOM_REFERENCE_DIMS
+        .into_iter()
+        .map(|distance| 4.0 * (ROOM_WALL_LEVEL / distance).powi(2))
+        .sum();
+    let walls: f32 = c
+        .hybrid
+        .room_dims_m
+        .into_iter()
+        .map(|distance| 4.0 * (ROOM_WALL_LEVEL / distance.max(1.0e-3)).powi(2))
+        .sum();
+    let base_geometry = (base_power - ROOM_LATE_POWER).max(0.0);
+    let geometry_scale = if reference_walls > 0.0 {
+        walls / reference_walls
+    } else {
+        1.0
+    };
+    // The reference profile is calibrated at the default 3 dB protection.
+    // More front protection attenuates the direct source and therefore raises
+    // the relative room return power by the corresponding energy ratio.
+    let drr_scale = 10.0_f32.powf((c.hybrid.drr_front_protect_db - 3.0) / 10.0);
+    (ROOM_LATE_POWER + base_geometry * geometry_scale) * drr_scale
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct Ramp {
@@ -183,6 +213,7 @@ pub(crate) struct Mixer {
     measured_gain: f32,
     spatial: [f32; 2],
     room_power: f32,
+    room_power_base: f32,
     measured_warmup: usize,
     warming: usize,
     mode: BinauralMode,
@@ -220,7 +251,8 @@ impl Mixer {
         Self {
             measured_gain,
             spatial,
-            room_power,
+            room_power: room_power_for(c, room_power),
+            room_power_base: room_power,
             measured_warmup,
             warming: 0,
             mode: c.mode,
@@ -239,15 +271,16 @@ impl Mixer {
             self.measured_gain,
             self.measured_warmup,
             self.spatial,
-            self.room_power,
+            self.room_power_base,
         );
     }
 
     /// A selected room fit changes the static reference, not the
     /// instantaneous level of a programme or its tail.
     pub(super) fn set_room_power(&mut self, c: &BinauralConfig, power: f32, active: bool) {
-        self.room_power = power;
-        let hybrid = gains(c, self.measured_gain, self.spatial, power)[1];
+        self.room_power_base = power;
+        self.room_power = room_power_for(c, power);
+        let hybrid = gains(c, self.measured_gain, self.spatial, self.room_power)[1];
         if active {
             self.trim[1].set(hybrid);
         } else {
@@ -265,6 +298,12 @@ impl Mixer {
     }
 
     pub fn update(&mut self, c: &BinauralConfig) {
+        let next_power = room_power_for(c, self.room_power_base);
+        if (next_power - self.room_power).abs() > f32::EPSILON {
+            self.room_power = next_power;
+            let hybrid = gains(c, self.measured_gain, self.spatial, next_power)[1];
+            self.trim[1].set(hybrid);
+        }
         if self.mode != c.mode {
             // A dormant convolver has no history. Keep the old mode audible
             // while filling a long predelay, then start the 20 ms transition.
@@ -371,5 +410,35 @@ impl Mixer {
         for r in self.trim.iter_mut().chain(&mut self.lfe) {
             r.advance(dst.len());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn room_power_tracks_geometry_and_drr_protection() {
+        let mut c = BinauralConfig::reference();
+        let base = crate::room::reference_power();
+        let reference = room_power_for(&c, base);
+        c.hybrid.room_dims_m = [1.0; 3];
+        let close_walls = room_power_for(&c, base);
+        assert!(close_walls > reference);
+        c.hybrid.drr_front_protect_db += 6.0;
+        let protected = room_power_for(&c, base);
+        assert!(protected > close_walls);
+    }
+
+    #[test]
+    fn update_retargets_room_trim_without_replacing_mixer() {
+        let c = BinauralConfig::reference();
+        let mut mixer = Mixer::new(&c, 1.0, 0, [1.0, 1.0]);
+        let old_power = mixer.room_power;
+        let mut next = c.clone();
+        next.hybrid.room_dims_m = [1.0; 3];
+        mixer.update(&next);
+        assert!(mixer.room_power > old_power);
+        assert!(mixer.trim[1].value(0).is_finite());
     }
 }

@@ -5,7 +5,8 @@ binaural Backend dispatches and their first-party callees. Include the BRIR
 trait callbacks and the realfft wrappers for HOA, A/B handoff and all three
 NUPOLS tiers. The scope ends at external runtime, OS and RustFFT calls.
 This is a static bound on the selected compiled frames. It excludes ingress
-polling, thread startup above the trampoline and the separate writer thread.
+polling and thread startup above the trampoline. The output-pool writer chain
+is checked separately, including the live DSP configuration handoff.
 """
 
 import argparse
@@ -122,6 +123,9 @@ BILATERAL_FIR = "nsp_binaural::hoa_fir::add_bilateral"
 SHARED_FIR = "nsp_binaural::hoa_fir::add_shared"
 FORWARD = "<realfft::RealToComplexEven<f32> as realfft::RealToComplex<f32>>::process_with_scratch"
 INVERSE = "<realfft::ComplexToRealEven<f32> as realfft::ComplexToReal<f32>>::process_with_scratch"
+WRITER = "output_pool::Sink>::process"
+OUTPUT_PROCESSOR = "output_processing::Processor>::process"
+BANNED_SYNC = ("AcquireSRWLock", "WaitOnAddress", "SwitchToThread", "Sleep")
 # Static call sites, not loop trip counts. The two handoff helpers are
 # shared by both ears. Keep the HOA and handoff slice contracts separate.
 REALFFT_LAYOUTS = {
@@ -276,7 +280,7 @@ def check_vector_paths(graph, names):
 
 def first_party(name):
     return name.lstrip("<").startswith(
-        ("nsp_binaural::", "nsp_croksor::", "nsp_vector::")
+        ("nsp_binaural::", "nsp_croksor::", "nsp_vector::", "rustfft::")
     ) or (
         "nsp_binaural::" in name
         and ("::try_map::" in name or name.startswith("<hashbrown::"))
@@ -735,6 +739,10 @@ def check(symbols, records, rdata=None, *, require_phase2=False):
         for target in direct:
             require(target in symbols, f"unresolved branch {target:#x} in {fn.name}")
             name = symbols[target].name
+            if any(token in name for token in BANNED_SYNC):
+                raise ValueError(
+                    f"banned blocking sync symbol reachable from render entry: {name}"
+                )
             require("sort_unstable" not in name, f"unbounded sort in {fn.name}")
             if caller == GUARD + "start":
                 require(
@@ -1128,9 +1136,72 @@ def check(symbols, records, rdata=None, *, require_phase2=False):
     )
     print(
         f"Combined {total} B, required < {LIMIT} B. Excludes ingress polling, "
-        "writer, external runtime, OS and RustFFT frames. Includes realfft wrappers."
+        "external runtime and OS frames. Includes realfft and RustFFT frames."
     )
     require(total < LIMIT, "combined render-worker stack exceeds the budget")
+
+    def check_reachable_entry(root, label):
+        local_graph = {root: set()}
+        local_frames = {}
+        pending = [root]
+        while pending:
+            addr = pending.pop()
+            if addr in local_frames:
+                continue
+            function = symbols[addr]
+            local_frames[addr], branches = inspect_frame(
+                addr, function, records.get(addr)
+            )
+            require(
+                local_frames[addr] < LIMIT,
+                f"{label} frame {function.name} is {local_frames[addr]} bytes",
+            )
+            children = set()
+            for branch in branches:
+                if branch.target is None:
+                    continue
+                require(
+                    branch.target in symbols,
+                    f"unresolved {label} branch {branch.target:#x}",
+                )
+                child_name = symbols[branch.target].name
+                if any(token in child_name for token in BANNED_SYNC):
+                    raise ValueError(
+                        f"banned blocking sync symbol reachable from {label}: {child_name}"
+                    )
+                if first_party(child_name) or child_name in (FORWARD, INVERSE):
+                    children.add(branch.target)
+            local_graph[addr] = children
+            pending.extend(children)
+        subtotal, local_path = longest_path(local_graph, local_frames, root)
+        print(f"{label} hot chain {subtotal} B")
+        print(
+            "Largest "
+            + label
+            + " chain "
+            + " -> ".join(f"{symbols[i].name} ({local_frames[i]})" for i in local_path)
+        )
+        require(subtotal < LIMIT, f"{label} hot chain exceeds the budget")
+        return subtotal
+
+    writer_hits = [
+        addr for addr, fn in symbols.items() if WRITER in logical_name(fn.name)
+    ]
+    if writer_hits:
+        require(
+            len(writer_hits) == 1,
+            f"expected one output writer entry, found {len(writer_hits)}",
+        )
+        check_reachable_entry(writer_hits[0], "output writer")
+        processor_hits = [
+            addr
+            for addr, fn in symbols.items()
+            if OUTPUT_PROCESSOR in logical_name(fn.name)
+        ]
+        require(processor_hits, "output writer does not expose Processor::process")
+        print(f"output_processing::Processor::process symbols {len(processor_hits)}")
+    elif require_phase2:
+        raise ValueError("missing output writer hot entry")
     return total
 
 

@@ -15,6 +15,13 @@ import sys
 
 PERIOD_NS = 10_000_000
 LIMIT_NS = 2_000_000
+# A thermal/power change is considered actionable only when the wall-clock
+# cost remains at least 35% higher across two adjacent, robust windows.  The
+# window is deliberately bounded so a long matrix can still identify a
+# change in the middle of the run rather than only comparing its endpoints.
+THROTTLE_RATIO = 1.35
+THROTTLE_MIN_WINDOW = 20
+THROTTLE_MAX_WINDOW = 200
 SCENES = {
     "steady": ["--static", "--fixed-head"],
     "turn": ["--static"],
@@ -22,6 +29,86 @@ SCENES = {
     "moving": [],
 }
 MODES = [("BiMagLs", 3), ("MagLsPc", 4), ("BiMagLs", 4), ("MagLsPc", 3)]
+
+
+def active_power_scheme():
+    """Return the active Windows power-scheme line when available."""
+    try:
+        completed = subprocess.run(
+            ["powercfg", "/getactivescheme"],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    line = completed.stdout.strip().splitlines()
+    return line[-1] if completed.returncode == 0 and line else None
+
+
+def median(values):
+    ordered = sorted(values)
+    return (
+        ordered[len(ordered) // 2]
+        if len(ordered) % 2
+        else (ordered[len(ordered) // 2 - 1] + ordered[len(ordered) // 2]) / 2
+    )
+
+
+def detect_wall_clock_regime(ns):
+    """Find a sustained upward wall-clock step in a timing trace.
+
+    ``thread_cycles`` comes from ``QueryThreadCycleTime`` and is commonly
+    backed by invariant TSC on current Intel hybrid systems.  It therefore
+    cannot by itself reveal a frequency reduction.  This detector uses the
+    elapsed wall-clock samples and compares adjacent robust (median) windows
+    at every possible split, including the middle of a run.  A single outlier
+    cannot satisfy the windowed threshold.
+    """
+    count = len(ns)
+    if count < 2 * THROTTLE_MIN_WINDOW:
+        return {
+            "window_blocks": 0,
+            "split_block": None,
+            "before_median_ns": None,
+            "after_median_ns": None,
+            "ratio": 1.0,
+            "throttled": False,
+        }
+    window = max(THROTTLE_MIN_WINDOW, min(THROTTLE_MAX_WINDOW, count // 10))
+    best = None
+    # Adjacent windows intentionally overlap neither side.  This makes the
+    # split block useful evidence in reports and avoids hiding a mid-run step
+    # behind the first/last sample aggregates.
+    for split in range(window, count - window + 1):
+        before = median(ns[split - window : split])
+        after = median(ns[split : split + window])
+        if before <= 0:
+            continue
+        ratio = after / before
+        candidate = (ratio, split, before, after)
+        if best is None or candidate[0] > best[0]:
+            best = candidate
+    if best is None:
+        return {
+            "window_blocks": window,
+            "split_block": None,
+            "before_median_ns": None,
+            "after_median_ns": None,
+            "ratio": 1.0,
+            "throttled": False,
+        }
+    ratio, split, before, after = best
+    return {
+        "window_blocks": window,
+        "split_block": split,
+        "before_median_ns": before,
+        "after_median_ns": after,
+        "ratio": ratio,
+        "throttled": ratio >= THROTTLE_RATIO,
+    }
 
 
 @contextmanager
@@ -82,6 +169,10 @@ def summarize(rows, *, blocks, moving, paced):
     if moving != (changes > 0):
         raise ValueError("unexpected routing activity")
     order = sorted(ns)
+    regime = detect_wall_clock_regime(ns)
+    report_window = max(10, blocks // 10)
+    early_median = median(ns[:report_window])
+    late_median = median(ns[-report_window:])
     result = {
         "blocks": blocks,
         "migrations": changes,
@@ -93,6 +184,15 @@ def summarize(rows, *, blocks, moving, paced):
         "mean_cycles": sum(cycles) / blocks,
         "ge_2ms": sum(t >= LIMIT_NS for t in ns),
         "ge_10ms": sum(t >= PERIOD_NS for t in ns),
+        "early_median_ns": early_median,
+        "late_median_ns": late_median,
+        "throttle_ratio": regime["ratio"],
+        "throttle_window_blocks": regime["window_blocks"],
+        "throttle_split_block": regime["split_block"],
+        "throttle_before_median_ns": regime["before_median_ns"],
+        "throttle_after_median_ns": regime["after_median_ns"],
+        "throttled": regime["throttled"],
+        "status": "THROTTLED/INVALID" if regime["throttled"] else "VALID",
     }
     for name, p in (("p50", 500), ("p95", 950), ("p99", 990), ("p999", 999)):
         result[f"{name}_ns"] = order[(p * blocks + 999) // 1000 - 1]
@@ -207,7 +307,12 @@ def run_case(exe, args, scene, decoder, order):
 
 def exit_status(results):
     """A late wakeup can miss the period even when rendering finishes in budget."""
-    return int(any(r["ge_2ms"] or r.get("missed_periods", 0) for r in results))
+    return int(
+        any(
+            r["ge_2ms"] or r.get("missed_periods", 0) or r.get("throttled", False)
+            for r in results
+        )
+    )
 
 
 def main():
@@ -230,6 +335,7 @@ def main():
         parser.error("point --exe at the release build of measure_spatial.exe")
     args.output.mkdir(parents=True, exist_ok=False)
     digest = hashlib.sha256(exe.read_bytes()).hexdigest()
+    power_scheme_start = active_power_scheme()
     metadata = {
         "sha256": digest,
         "cpu": args.cpu,
@@ -240,6 +346,18 @@ def main():
         "warmup": 256,
         "blocks": args.blocks,
         "limit_ns": LIMIT_NS,
+        # Keep the single-value key for consumers of older evidence files.
+        "active_power_scheme": power_scheme_start,
+        "active_power_scheme_start": power_scheme_start,
+        "thread_cycle_clock": (
+            "QueryThreadCycleTime may use invariant TSC on Intel hybrid CPUs; "
+            "thermal detection uses elapsed wall-clock samples"
+        ),
+        "wall_clock_regime_detector": {
+            "ratio_threshold": THROTTLE_RATIO,
+            "minimum_window_blocks": THROTTLE_MIN_WINDOW,
+            "maximum_window_blocks": THROTTLE_MAX_WINDOW,
+        },
     }
     (args.output / "run.json").write_text(
         json.dumps(metadata, indent=2), encoding="utf-8"
@@ -266,8 +384,21 @@ def main():
         writer = csv.DictWriter(output, fieldnames=list(results[0]))
         writer.writeheader()
         writer.writerows(results)
+    metadata["active_power_scheme_end"] = active_power_scheme()
+    metadata["power_scheme_changed"] = (
+        metadata["active_power_scheme_start"] != metadata["active_power_scheme_end"]
+    )
+    (args.output / "run.json").write_text(
+        json.dumps(metadata, indent=2), encoding="utf-8"
+    )
     misses = sum(row["ge_2ms"] for row in results)
+    throttled = sum(row["throttled"] for row in results)
     print(f"{misses} of {len(results) * args.blocks} blocks at or above 2 ms")
+    if throttled:
+        print(
+            "THROTTLED/INVALID: "
+            f"{throttled} cases showed a sustained wall-clock regime step"
+        )
     if args.paced:
         missed = sum(row["missed_periods"] for row in results)
         print(f"{missed} blocks missed their 10 ms period including start delay")

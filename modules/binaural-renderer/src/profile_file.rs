@@ -146,6 +146,7 @@ fn same_profile_name(expected: &str, normalized: &str, short: &str) -> bool {
 #[cfg(windows)]
 fn open_profile(path: &str) -> io::Result<File> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    const FILE_LIST_DIRECTORY: u32 = 0x0001;
     const FILE_READ_ATTRIBUTES: u32 = 0x80;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
@@ -167,12 +168,15 @@ fn open_profile(path: &str) -> io::Result<File> {
         expected.push('\\');
         expected.push_str(part);
         let dir = File::options()
-            .access_mode(FILE_READ_ATTRIBUTES)
+            .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
             .open(&expected)?;
         let info = dir.metadata()?;
-        if !info.is_dir() || info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        if !info.is_dir()
+            || (info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                && !nsp_profile_windows::is_hydrated_cloud_file(&dir)?)
+        {
             return Err(unsafe_path());
         }
         parents.push(dir);
@@ -184,7 +188,10 @@ fn open_profile(path: &str) -> io::Result<File> {
         .share_mode(FILE_SHARE_READ)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(&expected)?;
-    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+    let attrs = file.metadata()?.file_attributes();
+    if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        && !nsp_profile_windows::is_hydrated_cloud_file(&file)?
+    {
         return Err(unsafe_path());
     }
     let actual = nsp_profile_windows::single_link_path(&file)?;

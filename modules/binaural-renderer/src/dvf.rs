@@ -1,7 +1,7 @@
 //! First-order distance variation for an isolated Path A voice at 48 kHz.
 //!
 //! S. Spagnol, E. Tavazzi & F. Avanzini, Applied Acoustics 115 (2017),
-//! 61–73, doi:10.1016/j.apacoust.2016.08.015. The input has already passed
+//! 61-73, doi:10.1016/j.apacoust.2016.08.015. The input has already passed
 //! through the far-field HRTF, including its ITD. No propagation delay,
 //! inverse-distance gain or cross-ear mixing is added here.
 
@@ -10,7 +10,6 @@
 pub(crate) const TAIL_FRAMES: usize = 1024;
 const RAMP: usize = 240; // 5 ms, independent of callback size
 const RATE: f64 = 48_000.0;
-const REFERENCE_RADIUS: f64 = 0.0875;
 
 // Table 1, transposed from SAF v1.3.4 saf_utility_dvf.c.
 // Copyright 2020-2021 Michael McCrea, Leo McCormack (ISC).
@@ -75,7 +74,10 @@ impl Design {
         let ratio = 10f64.powf(tilt * wet / 20.);
         // SAF's frequency normalization and head-size correction, evaluated
         // at the user's radius. The two pi factors cancel in the prewarp.
-        let warp = ratio * (corner * 343. * REFERENCE_RADIUS / (2. * radius * radius * RATE)).tan();
+        // SAF tabulates the corner in units of c/(2*pi*a0). After prewarping,
+        // a rigid sphere contributes a single 1/a_head factor. Keeping a0 in
+        // the numerator here would make the correction fall as a^-2.
+        let warp = ratio * (corner * 343. / (2. * radius * RATE)).tan();
         Self {
             dc: 10f64.powf(dc * wet / 20.),
             ratio,
@@ -312,7 +314,7 @@ mod tests {
     fn matches_independent_saf_shelves_and_lateral_asymptotes() {
         // SAF v1.3.4 calcDVFCoeffs at 48 kHz, r = 4, angles 75° / 105°.
         // Neither ear needs an ITD correction. Compare against direct form.
-        let a = 0.09096;
+        let a = 0.0875;
         let ir = impulse(75f32.to_radians().cos(), 4. * a, a);
         for (ear, [b0, b1, a1]) in [
             [0.869370162, -0.670611680, -0.810314834],
@@ -323,6 +325,7 @@ mod tests {
         {
             let mut y = 0.;
             let mut residual = 0.;
+            println!("DVF_COEFF ear={ear} frame0={:?} frame1={:?}", ir[0], ir[1]);
             for (n, frame) in ir.iter().enumerate() {
                 y = match n {
                     0 => b0,

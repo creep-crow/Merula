@@ -640,6 +640,61 @@ console.log('PASS binaural profile safety, stereo DSP field attribution and defa
 
 {
  const base=prepare({renderer:'binaural',outputBackend:'asio'},'playback');
+ const check=(field,value,expectedField=`binaural.${field}`)=>{
+  const config=structuredClone(base);
+  if(field.includes('.')){
+   const [group,key]=field.split('.');
+   config.binaural[group]??={};
+   config.binaural[group][key]=value;
+  }else config.binaural[field]=value;
+  const error=binauralErrors(config)[0];
+  assert.equal(error?.field,expectedField,`${field}=${value}`);
+  assert.equal(error?.code,'InvalidBinauralConfig');
+ };
+ for(const [field,invalid] of [
+  ['equalLoudnessMatch',1],['equalLoudnessMatch','true'],
+  ['externalization',-0.01],['externalization',1.01],['externalization','0.5'],
+  ['rt60MidS',0.09],['rt60MidS',0.81],['rt60MidS',false],
+  ['drrFrontProtectDb',-1],['drrFrontProtectDb',24.01],['drrFrontProtectDb','3'],
+  ['lfeGainDb',-24.01],['lfeGainDb',10.01],['lfeGainDb',null],
+  ['crossfeed.angleDeg',14.9],['crossfeed.angleDeg',45.1],
+  ['crossfeed.feedDb',-12.1],['crossfeed.feedDb',0.1],
+  ['crossfeed.lowpassHz',399],['crossfeed.lowpassHz',1501],
+  ['crossfeed.itdUs',-1],['crossfeed.itdUs',401],
+ ])check(field,invalid);
+ for(const [index,value] of [[0,0.99],[1,30.01],[2,NaN]]){
+  const config=structuredClone(base);
+  config.binaural.roomDimsM[index]=value;
+  assert.equal(binauralErrors(config)[0]?.field,`binaural.roomDimsM.${index}`);
+ }
+ for(const dims of [[1,1,1],[30,30,30]]){
+  const config=structuredClone(base);
+  config.binaural.roomDimsM=dims;
+  assert.deepEqual(binauralErrors(config),[]);
+ }
+ for(const dims of [[1,2],[1,2,3,4],{},'1,2,3']){
+  const config=structuredClone(base);
+  config.binaural.roomDimsM=dims;
+  assert.equal(binauralErrors(config)[0]?.field,'binaural.roomDimsM');
+ }
+ for(const [field,value] of [['externalization',0],['externalization',1],['rt60MidS',0.1],['rt60MidS',0.8],['drrFrontProtectDb',0],['drrFrontProtectDb',24],['lfeGainDb',-24],['lfeGainDb',10],['crossfeed.angleDeg',15],['crossfeed.angleDeg',45],['crossfeed.feedDb',-12],['crossfeed.feedDb',0],['crossfeed.lowpassHz',400],['crossfeed.lowpassHz',1500],['crossfeed.itdUs',0],['crossfeed.itdUs',400]]){
+  const config=structuredClone(base);
+  const [group,key]=field.split('.');
+  if(key)config.binaural[group][key]=value;
+  else config.binaural[group]=value;
+  assert.deepEqual(binauralErrors(config),[],field);
+ }
+ for(const [legacy,legacyValue] of [['notebookFilterFile','C:/studio/old.nbf'],['notebookVirtualBass',{}]]){
+  const config=structuredClone(base);
+  config[legacy]=legacyValue;
+  assert.equal(binauralErrors(config)[0]?.field,legacy);
+  assert.equal(binauralErrors(config)[0]?.code,'BinauralConflictsWithLsac');
+ }
+ console.log('PASS binaural scalar, room, crossfeed and legacy-conflict validation');
+}
+
+{
+ const base=prepare({renderer:'binaural',outputBackend:'asio'},'playback');
  assert.equal(base.binaural.decayTrimS,null);
  const limited=structuredClone(base);
  limited.binaural.decayTrimS=0.23;

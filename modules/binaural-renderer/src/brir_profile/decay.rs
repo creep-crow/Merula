@@ -186,8 +186,13 @@ pub(super) fn shape(
         0
     };
     let mut total = energy[..start].iter().sum::<f64>();
+    // A zero-second user trim means "fade out at the fitted intersection".
+    // Keep the reciprocal finite so this remains a normal bounded ramp in
+    // debug and release builds rather than relying on an infinity -> zero
+    // floating-point conversion.
     let ratio = trim.filter(|t| f64::from(*t) < fit.rt60_s).map_or(1., |t| {
-        let extra = f64::from(t.abs()).recip() - 1. / fit.rt60_s;
+        let trim_s = f64::from(t.abs()).max(1. / FS as f64);
+        let extra = trim_s.recip() - 1. / fit.rt60_s;
         10_f64.powf(-3. * extra / FS as f64)
     });
     let mut weight = 1.;

@@ -223,6 +223,32 @@ enum Work {
     Inverse(usize),
 }
 
+#[cfg(test)]
+mod schedule_tests {
+    use super::*;
+
+    #[test]
+    fn middle_inverse_is_not_in_last_slot_of_late_cycle() {
+        let ir = vec![[vec![0.125; 8193], vec![0.0625; 8193]]; 16];
+        let tier = Tier::<MID>::new(&ir, 2 * MID, 2 * TAIL).unwrap().unwrap();
+        let last_slot = MID / HEAD - 1;
+        let jobs = &tier.jobs[tier.offsets[last_slot]..tier.offsets[last_slot + 1]];
+        assert!(
+            jobs.is_empty(),
+            "middle tier must finish before late slot 63"
+        );
+        let prior = &tier.jobs[tier.offsets[last_slot - 1]..tier.offsets[last_slot]];
+        assert_eq!(
+            prior
+                .iter()
+                .filter(|job| matches!(job, Work::Inverse(_)))
+                .count(),
+            2,
+            "both middle inverses must complete in slot 6"
+        );
+    }
+}
+
 struct Input {
     // The active FFT window is [previous | newest]. Capture into the
     // third slot until the last scheduled transform has consumed its pair.
@@ -347,13 +373,35 @@ impl<const B: usize> Tier<B> {
             Work::Product { .. } => 1,
             _ => 4,
         };
-        let total: usize = jobs.iter().map(weight).sum();
+        // The 512-frame inverse is the last job in its tier.  If it remains
+        // in the final (slot 7) bucket it lands on the same 4,096-frame phase
+        // as the late tier's slot-63 work.  Reserve that bucket and finish
+        // the middle tier one head earlier.  Products still precede the
+        // inverse because the job order is unchanged, while slot 7 is an
+        // intentionally empty deadline margin.
+        let stagger_middle_inverse = B == MID;
+        let schedule_slots = if stagger_middle_inverse {
+            (B / HEAD).saturating_sub(1)
+        } else {
+            B / HEAD
+        };
+        let total: usize = jobs
+            .iter()
+            .filter(|job| !stagger_middle_inverse || !matches!(job, Work::Inverse(_)))
+            .map(weight)
+            .sum();
         let mut offsets = vec![0; B / HEAD + 1];
         let mut units = 0;
         for job in &jobs {
-            let slot = units * (B / HEAD) / total;
+            let slot = if stagger_middle_inverse && matches!(job, Work::Inverse(_)) {
+                schedule_slots.saturating_sub(1)
+            } else {
+                units * schedule_slots / total
+            };
             offsets[slot + 1] += 1;
-            units += weight(job);
+            if !stagger_middle_inverse || !matches!(job, Work::Inverse(_)) {
+                units += weight(job);
+            }
         }
         for slot in 1..offsets.len() {
             offsets[slot] += offsets[slot - 1];
@@ -450,29 +498,51 @@ impl<const B: usize> Tier<B> {
     }
 
     fn execute(&mut self, slot: usize) -> bool {
-        for j in self.offsets[slot]..self.offsets[slot + 1] {
+        let mut j = self.offsets[slot];
+        let end = self.offsets[slot + 1];
+        while j < end {
             match self.jobs[j] {
                 Work::Forward(channel) => {
                     if self.masks[self.newest] & (1 << channel) != 0 && !self.forward(channel) {
                         return false;
                     }
+                    j += 1;
                 }
-                Work::Product { channel, lag } => {
-                    if lag >= self.valid {
-                        continue;
+                Work::Product { .. } => {
+                    // Products are independent SIMD work.  Keep one
+                    // dispatch boundary around the complete run instead of
+                    // paying the scheduler overhead once per channel/lag.
+                    let products = j;
+                    while j < end && matches!(self.jobs[j], Work::Product { .. }) {
+                        j += 1;
                     }
-                    let row = &self.inputs[channel];
-                    let mut index = self.newest + lag;
-                    if index >= self.parts {
-                        index -= self.parts;
-                    }
-                    if self.masks[index] & (1 << channel) == 0 {
-                        continue;
-                    }
-                    let x = &row.history[index * Self::WIDTH..(index + 1) * Self::WIDTH];
+                    let jobs = &self.jobs[products..j];
+                    let valid = self.valid;
+                    let newest = self.newest;
+                    let parts = self.parts;
+                    let inputs = &self.inputs;
+                    let masks = &self.masks;
+                    let sums = &mut self.sums;
                     self.dispatch.run(|| {
-                        for (sum, h) in self.sums.iter_mut().zip(&row.filters) {
-                            mac(sum, x, &h[lag * Self::WIDTH..(lag + 1) * Self::WIDTH]);
+                        for job in jobs {
+                            let Work::Product { channel, lag } = *job else {
+                                continue;
+                            };
+                            if lag >= valid {
+                                continue;
+                            }
+                            let row = &inputs[channel];
+                            let mut index = newest + lag;
+                            if index >= parts {
+                                index -= parts;
+                            }
+                            if masks[index] & (1 << channel) == 0 {
+                                continue;
+                            }
+                            let x = &row.history[index * Self::WIDTH..(index + 1) * Self::WIDTH];
+                            for (sum, h) in sums.iter_mut().zip(&row.filters) {
+                                mac(sum, x, &h[lag * Self::WIDTH..(lag + 1) * Self::WIDTH]);
+                            }
                         }
                     });
                 }
@@ -480,6 +550,7 @@ impl<const B: usize> Tier<B> {
                     if !self.inverse(ear) {
                         return false;
                     }
+                    j += 1;
                 }
             }
         }

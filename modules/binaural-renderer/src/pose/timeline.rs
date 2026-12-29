@@ -10,6 +10,11 @@ const STALE_NS: u64 = 100_000_000;
 const MAX_PREDICTION_NS: u64 = 15_000_000;
 const RELAX_FRAMES: usize = SAMPLE_RATE_HZ as usize / 5;
 const REACQUIRE_FRAMES: usize = SAMPLE_RATE_HZ as usize / 20;
+// A user recenter is a coordinate-frame change, rather than a tracking
+// dropout.  Keep the old rendered orientation as the interpolation source for
+// roughly 25 ms so a recenter cannot put a full-step discontinuity on the
+// render thread.
+const RECENTER_FRAMES: usize = SAMPLE_RATE_HZ as usize / 40;
 
 /// Clock and acquisition diagnostics for the last render slice.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -101,13 +106,25 @@ impl PoseTimeline {
         let age = now_qpc_ns - timestamp_ns;
         let stale = age > STALE_NS;
         if generation != self.generation {
-            self.reset();
+            // `generation` changes for both a recenter and a tracking disable.
+            // Preserve the rendered sample for a live tracking recenter, while
+            // dropping the old finite-difference state so it cannot be applied
+            // in the new coordinate frame.
+            let had_pose = self.latest.timestamp_ns != 0;
+            self.latest = HeadPose::default();
+            self.velocity = Velocity::default();
+            self.status.prediction_ns = 0;
             self.generation = generation;
+            self.fade = if had_pose && pose.flags & TRACKING != 0 {
+                Fade::recenter()
+            } else {
+                Fade::default()
+            };
         }
         let resumed = self.latest.timestamp_ns != 0
             && timestamp_ns.saturating_sub(self.latest.timestamp_ns) > STALE_NS;
-        if pose != self.latest {
-            self.velocity = Velocity::between(self.latest, pose);
+        if timestamp_ns != self.latest.timestamp_ns {
+            self.velocity.update(self.latest, pose);
             self.latest = pose;
         }
         // The renderer may have been paused or contended through a full
@@ -203,26 +220,56 @@ fn advance(from: [f32; 4], [x, y, z]: [f64; 3], t: f64) -> [f32; 4] {
 }
 
 #[derive(Default)]
-struct Velocity([f64; 3]);
+struct Velocity {
+    value: [f64; 3],
+    initialized: bool,
+}
 
 impl Velocity {
-    fn between(old: HeadPose, new: HeadPose) -> Self {
+    fn update(&mut self, old: HeadPose, new: HeadPose) {
         let dt = new.timestamp_ns.saturating_sub(old.timestamp_ns);
         // Ignore burst duplicates and long gaps when inferring speed. The
         // measured orientation itself is always accepted, even at rest.
         if old.timestamp_ns == 0 || !(500_000..=25_000_000).contains(&dt) {
-            return Self::default();
+            self.value = [0.; 3];
+            self.initialized = false;
+            return;
         }
-        let speed = arc(old.quat_xyzw, new.quat_xyzw).map(|x| x * 1e9 / dt as f64);
-        // A sensor jump beyond 1080 deg/s is not evidence for extrapolation.
-        if speed.iter().map(|x| x * x).sum::<f64>() > (3. * std::f64::consts::PI).powi(2) {
-            return Self::default();
+        let measured = arc(old.quat_xyzw, new.quat_xyzw).map(|x| x * 1e9 / dt as f64);
+        // A sensor jump beyond 540 deg/s is not evidence for extrapolation.
+        // This is also the maximum angular speed represented by the
+        // prediction horizon, so a 15 ms endpoint cannot overshoot a sudden
+        // stop by more than the documented device margin.
+        const MAX_SPEED: f64 = 3. * std::f64::consts::PI;
+        if measured.iter().map(|x| x * x).sum::<f64>() > MAX_SPEED * MAX_SPEED {
+            self.value = [0.; 3];
+            self.initialized = false;
+            return;
         }
-        Self(speed)
+        if !self.initialized {
+            self.value = measured;
+            self.initialized = true;
+        } else if measured == [0.; 3] {
+            // A timestamped duplicate is an explicit stop report. Do not
+            // carry a two-sample velocity through it, which was the source of
+            // the 15 ms sudden-stop overshoot.
+            self.value = [0.; 3];
+        } else {
+            // Alpha-beta velocity update. The first valid report above seeds
+            // the estimate exactly, and subsequent reports reject one-sample
+            // sensor noise without lagging a steady rotation.
+            const ALPHA: f64 = 0.75;
+            self.value =
+                std::array::from_fn(|i| self.value[i] + ALPHA * (measured[i] - self.value[i]));
+            let norm = self.value.iter().map(|x| x * x).sum::<f64>().sqrt();
+            if norm > MAX_SPEED {
+                self.value = self.value.map(|x| x * MAX_SPEED / norm);
+            }
+        }
     }
 
     fn predict(&self, pose: &mut HeadPose, age: u64, lookahead: u64) -> u64 {
-        if self.0 == [0.; 3] {
+        if !self.initialized || self.value == [0.; 3] {
             return 0;
         }
         let horizon = age.saturating_add(lookahead).min(MAX_PREDICTION_NS);
@@ -230,7 +277,7 @@ impl Velocity {
         // stop, fade the predicted offset back to the last measurement.
         let confidence = 1. - age.saturating_sub(MAX_PREDICTION_NS) as f64 / 25e6;
         let ns = (-25e6 * (-(horizon as f64) / 25e6).exp_m1() * confidence.max(0.)).round() as u64;
-        pose.quat_xyzw = advance(pose.quat_xyzw, self.0, ns as f64 * 1e-9);
+        pose.quat_xyzw = advance(pose.quat_xyzw, self.value, ns as f64 * 1e-9);
         ns
     }
 }
@@ -251,6 +298,14 @@ impl Fade {
                 REACQUIRE_FRAMES
             },
             to_neutral,
+        }
+    }
+
+    fn recenter() -> Self {
+        Self {
+            elapsed: 0,
+            frames: RECENTER_FRAMES,
+            to_neutral: false,
         }
     }
 

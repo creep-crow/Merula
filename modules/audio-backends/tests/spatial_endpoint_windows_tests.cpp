@@ -52,6 +52,8 @@ struct Endpoint {
   std::atomic<bool> wrongId{false};
   std::atomic<bool> noEvents{false};
   std::atomic<unsigned> reads{0}, adds{0}, removes{0};
+  std::atomic<unsigned> objectReads{0};
+  std::atomic<bool> blockReads{false}, releaseReads{false}, notifyOnAdd{false};
 
   ComPtr<ConfigurationChanged> capture() {
     std::lock_guard hold(lock);
@@ -92,6 +94,9 @@ struct FakeConfig final : Stub<DeviceConfiguration, FakeConfig> {
   HRESULT STDMETHODCALLTYPE UnusedSetDefault(HSTRING, IInspectable**) override { std::abort(); }
   HRESULT STDMETHODCALLTYPE get_ActiveSpatialAudioFormat(HSTRING* format) override {
     ++source.reads;
+    if (source.blockReads) {
+      while (!source.releaseReads) Sleep(1);
+    }
     const auto* value = source.format.load();
     if (!value) return E_FAIL;
     return WindowsCreateString(value, static_cast<UINT32>(std::wcslen(value)), format);
@@ -105,6 +110,7 @@ struct FakeConfig final : Stub<DeviceConfiguration, FakeConfig> {
            "handler rejected the WinRT delegate IID");
     token->value = 42;
     ++source.adds;
+    if (source.notifyOnAdd) callback->Invoke(nullptr, nullptr);
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE remove_ConfigurationChanged(EventRegistrationToken token) override {
@@ -135,6 +141,10 @@ void await(const SpatialEndpointMonitor& monitor, UINT32 format, int count, bool
         s.countMismatch == mismatch) return;
     Sleep(1);
   } while (GetTickCount64() < deadline);
+  const auto actual = monitor.status();
+  std::fprintf(stderr, "expected f=%u c=%d x=%d m=%d actual f=%u c=%u v=%u x=%u m=%u\n",
+               format, count, conflict, mismatch, actual.format, actual.maxDynamicObjects,
+               actual.countValid, actual.exclusive, actual.countMismatch);
   expect(false, "no matching endpoint snapshot");
 }
 }  // namespace
@@ -148,6 +158,7 @@ HRESULT WINAPI testFactory(HSTRING classId, REFIID id, void** factory) {
 }
 std::optional<UINT32> testObjectCount(const std::wstring& endpoint) {
   expect(endpoint == kId, "Win32 lookup did not receive raw endpoint ID");
+  ++source.objectReads;
   const auto count = source.count.load();
   if (count < 0) return std::nullopt;
   return static_cast<UINT32>(count);
@@ -159,6 +170,10 @@ int main() {
   {
     SpatialEndpointMonitor shared(kId, false);
     await(shared, 2, 16, true);
+    const auto objectReads = source.objectReads.load();
+    Sleep(2200);
+    expect(source.objectReads == objectReads,
+           "unchanged format reactivated the spatial client on timer refresh");
     source.change(kAtmos, 0);
     await(shared, 3, 0, true, false, true);
     source.change(kDts, -1);
@@ -183,30 +198,26 @@ int main() {
   source.format = kSonic;
   {
     SpatialEndpointMonitor exclusive(kId, true);
-    await(exclusive, 2, 16, false, true);
+    // Exclusive output bypasses Windows spatial activation completely. It
+    // reports an unavailable endpoint and must not subscribe to callbacks.
+    await(exclusive, 5, -1, false, true);
+    expect(source.adds == 1 && source.removes == 1,
+           "exclusive monitor activated the spatial client");
     expect(late.Get() && late->Invoke(nullptr, nullptr) == S_OK, "stale delivery unsafe");
     late.Reset();
-    source.change(kAtmosSpeakers, 16);
-    await(exclusive, 6, 16, false, true);
-    source.change(kAtmosHome, 0);
-    await(exclusive, 7, 0, false, true, true);
-    source.change(kDtsUltra, -1);
-    await(exclusive, 8, -1, false, true);
-    source.change(kDtsHome, 24);
-    await(exclusive, 9, 24, false, true);
-    source.change(kDts, 24);
-    await(exclusive, 4, 24, false, true);
   }
-  expect(source.adds == 2 && source.removes == 2, "teardown leaked event handler");
+  expect(source.adds == 1 && source.removes == 1, "teardown leaked event handler");
   source.wrongId = true;
   const auto reads = source.reads.load();
   {
     SpatialEndpointMonitor wrong(kId, false);
     await(wrong, 0, 24, false);
-    expect(source.reads == reads && source.adds == 2, "wrong device format consumed");
+    expect(source.reads == reads && source.adds == 1, "wrong device format consumed");
   }
   source.wrongId = false;
   source.noEvents = true;
+  source.format = kDts;
+  source.count = 24;
   {
     SpatialEndpointMonitor polled(kId, false);
     await(polled, 4, 24, true);
@@ -214,5 +225,35 @@ int main() {
     source.format = L"";
     await(polled, 1, 0, false, false, false, 5000);
   }
+  source.noEvents = false;
+  source.format = kSonic;
+  source.count = 24;
+  source.notifyOnAdd = true;
+  source.releaseReads = false;
+  {
+    SpatialEndpointMonitor debounced(kId, false);
+    await(debounced, 2, 24, true);
+    const auto objectReads = source.objectReads.load();
+    Sleep(120);
+    expect(source.objectReads == objectReads,
+           "self-triggered ConfigurationChanged was not debounced");
+  }
+  source.notifyOnAdd = false;
+  source.blockReads = true;
+  source.releaseReads = false;
+  const auto teardownStart = GetTickCount64();
+  const auto readsBeforeBlocked = source.reads.load();
+  {
+    SpatialEndpointMonitor blocked(kId, false);
+    const auto deadline = GetTickCount64() + 1000;
+    while (source.reads.load() == readsBeforeBlocked && GetTickCount64() < deadline) Sleep(1);
+  }
+  const auto teardownMs = GetTickCount64() - teardownStart;
+  expect(teardownMs < 900, "spatial monitor teardown blocked the host thread");
+  source.releaseReads = true;
+  const auto releaseDeadline = GetTickCount64() + 2000;
+  while (source.removes.load() < source.adds.load() && GetTickCount64() < releaseDeadline)
+    Sleep(1);
+  source.blockReads = false;
   std::puts("PASS: selected endpoint, event refresh, revocation, stale delivery, polling fallback");
 }

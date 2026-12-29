@@ -358,6 +358,10 @@ export function binauralErrors(value){
  if(value.outputLayout!=='7.1.4')problem('outputLayout','BinauralRequiresStereo');
  if(!['olr','custom'].includes(value.channelOrder))problem('channelOrder','BinauralRequiresStereo');
  if(value.lsac?.enabled)problem('lsac.enabled','BinauralConflictsWithLsac');
+ // Legacy notebook fields conflict with an active binaural renderer. Keep
+ // the field attribution aligned with the native WebHost error detail.
+ if(value.notebookFilterFile!=null)problem('notebookFilterFile','BinauralConflictsWithLsac');
+ else if(value.notebookVirtualBass!=null)problem('notebookVirtualBass','BinauralConflictsWithLsac');
  if(value.outputBackend!=='wasapi'&&value.outputProcessing?.loudness)problem('outputProcessing.loudness','LoudnessRequiresWasapi');
  for(const path of stereoDspMaps){
   for(const ch of Object.keys(getPath(value,path)??{})){
@@ -372,6 +376,41 @@ export function binauralErrors(value){
   if(!Number.isFinite(settings.headRadiusMm)||settings.headRadiusMm<70||settings.headRadiusMm>110)problem('binaural.headRadiusMm','InvalidBinauralConfig','70–110 mm');
   if(!Number.isInteger(settings.maxDirectObjects)||settings.maxDirectObjects<0||settings.maxDirectObjects>64)problem('binaural.maxDirectObjects','InvalidBinauralConfig','0–64');
   if(![3,4].includes(settings.hoaOrder))problem('binaural.hoaOrder','InvalidBinauralConfig','3 | 4');
+  if(settings.equalLoudnessMatch!==undefined&&typeof settings.equalLoudnessMatch!=='boolean')problem('binaural.equalLoudnessMatch','InvalidBinauralConfig','true | false');
+  const boundedNumber=(field,min,max,expected)=>{
+   const candidate=settings[field];
+   if(candidate!==undefined&&(!Number.isFinite(candidate)||candidate<min||candidate>max))problem('binaural.'+field,'InvalidBinauralConfig',expected);
+  };
+  boundedNumber('externalization',0,1,'0..1');
+  boundedNumber('rt60MidS',0.1,0.8,'0.1..0.8');
+  boundedNumber('drrFrontProtectDb',0,24,'0..24');
+  boundedNumber('lfeGainDb',-24,10,'-24..10');
+  if(settings.roomDimsM!==undefined){
+   if(!Array.isArray(settings.roomDimsM)||settings.roomDimsM.length!==3){
+    problem('binaural.roomDimsM','InvalidBinauralConfig','three values in 1..30 m');
+   }else{
+    settings.roomDimsM.forEach((dimension,index)=>{
+     if(!Number.isFinite(dimension)||dimension<1||dimension>30)problem(`binaural.roomDimsM.${index}`,'InvalidBinauralConfig','1..30');
+    });
+   }
+  }
+  if(settings.crossfeed!==undefined){
+   if(!settings.crossfeed||typeof settings.crossfeed!=='object'||Array.isArray(settings.crossfeed)){
+    problem('binaural.crossfeed','InvalidBinauralConfig','object');
+   }else{
+    const crossfeedBounds=[
+     ['angleDeg',15,45,'15..45'],
+     ['feedDb',-12,0,'-12..0'],
+     ['lowpassHz',400,1500,'400..1500'],
+     ['itdUs',0,400,'0..400'],
+    ];
+    for(const [field,min,max,expected] of crossfeedBounds){
+     const candidate=settings.crossfeed[field];
+     if(candidate!==undefined&&(!Number.isFinite(candidate)||candidate<min||candidate>max))
+      problem(`binaural.crossfeed.${field}`,'InvalidBinauralConfig',expected);
+    }
+   }
+  }
   const trim=settings.decayTrimS;
   if(trim!=null&&(!Number.isFinite(trim)||trim<0||trim>3.4028234663852886e38||!settings.brirFile)){
    problem('binaural.decayTrimS','InvalidBinauralConfig',t('config.err.binauralDecayTrim'));

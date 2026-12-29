@@ -3,8 +3,10 @@ use crate::hrtf::{Kernel, TAPS};
 
 /// Time origin shared with the HOA decoder, in 48 kHz samples.
 pub const REFERENCE_DELAY: usize = 48;
-/// Reserve at least 1/16 sample above the third-order stability boundary.
-pub(super) const MIN_DELAY: f32 = 2. + 1. / 16.;
+/// Reserve half a sample above the third-order stability boundary.
+/// This keeps every fractional delay in D in [2.5, 3.5), where the
+/// third-order Thiran recurrence remains comfortably bounded.
+pub(super) const MIN_DELAY: f32 = 2.5;
 /// Maximum legal absolute R-L delay in samples after scaling the head radius.
 pub const MAX_ITD: f32 = 2. * (REFERENCE_DELAY as f32 - MIN_DELAY);
 /// Covers the longest propagation delay (94 samples), all 128 taps and
@@ -125,7 +127,7 @@ impl<const N: usize> DelayRamp<N> {
         let final_offset = (0.5 * end_itd).clamp(-limit, limit);
         let step = (final_offset - initial) / frames.max(1) as f32;
         // Bound the motion in a coefficient ramp to 1/8 sample. Both
-        // endpoints have D in [2.0625, 3.0625), where the feedback L1 norm
+        // endpoints have D in [2.5, 3.5), where the feedback L1 norm
         // is below one. Linear interpolation preserves that stability bound.
         let span = if step.abs() <= 1. / (8. * N as f32) {
             N

@@ -122,7 +122,12 @@ def checks(stages, output, env, timing, cpu=None):
             ]
             yield Check(stage, "phase2_profiles", command, (clang,))
         if stage == "P2.5" and timing:
-            command = rust("binaural-renderer") + ["--test", "phase2_nupols", "--"]
+            command = rust("binaural-renderer") + [
+                "--release",
+                "--test",
+                "phase2_nupols",
+                "--",
+            ]
             command += [
                 "--ignored",
                 "--nocapture",
@@ -327,6 +332,23 @@ def check_results(name, log, output):
         spread = report["spread_lu"]
         modes = ("crossfeed", "hybrid", "brir")
         cases = (*modes, "limited", "unlimited", "stepped_sine", "broadband")
+        attack_modes = tuple(
+            f"{attack}_{mode}"
+            for attack in ("stepped_sine", "broadband")
+            for mode in modes
+        )
+        present = set(report["cases"])
+        # New evidence records every attack in every routing mode.  Accept
+        # legacy summaries with only the mode-0 aliases so old reports remain
+        # readable, but reject a partially upgraded six-case report.
+        if present.intersection(attack_modes) and not set(attack_modes).issubset(
+            present
+        ):
+            raise ValueError("G7 attack coverage is incomplete")
+        validated_cases = (
+            *cases,
+            *(attack_modes if set(attack_modes).issubset(present) else ()),
+        )
         if (
             report["passed"] is not True
             or report["errors"] != []
@@ -343,7 +365,7 @@ def check_results(name, log, output):
         peaks = []
         for rate, measured in spread.items():
             levels = []
-            for case in cases:
+            for case in validated_cases:
                 row = report["cases"][case]["rates"][rate]
                 if row["reconstruction_hz"] < 192000 or not math.isfinite(row["dbtp"]):
                     raise ValueError("invalid G7 rate or peak")

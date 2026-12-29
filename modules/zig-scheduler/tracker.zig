@@ -27,7 +27,9 @@ pub fn requestTimeUs() u64 {
 /// Use the camera view (left, up, back) for translations. Intrinsic yaw,
 /// pitch and roll become rotations around up, right and front respectively.
 /// Axis bits 0, 1 and 2 reverse the corresponding Euler angle *before*
-/// composition. Normalization and the rig's recenter state belong to Rust.
+/// composition. OpenTrack's positive roll is right-ear-down in Merula's RFU
+/// frame, hence the default roll has the same sign as +Y. Normalization and
+/// the rig's recenter state belong to Rust.
 fn openTrack(bytes: []const u8, invert: u8, timestamp_ns: u64) ?Pose {
     if (bytes.len != 48 or invert > 7 or timestamp_ns == 0) return null;
     var data: [6]f64 = undefined;
@@ -40,7 +42,7 @@ fn openTrack(bytes: []const u8, invert: u8, timestamp_ns: u64) ?Pose {
     const half_rad = std.math.pi / 360.0;
     const yaw = (if (invert & 1 == 0) -data[3] else data[3]) * half_rad;
     const pitch = (if (invert & 2 == 0) data[4] else -data[4]) * half_rad;
-    const roll = (if (invert & 4 == 0) -data[5] else data[5]) * half_rad;
+    const roll = (if (invert & 4 == 0) data[5] else -data[5]) * half_rad;
     const sy, const cy = .{ @sin(yaw), @cos(yaw) };
     const sp, const cp = .{ @sin(pitch), @cos(pitch) };
     const sr, const cr = .{ @sin(roll), @cos(roll) };
@@ -75,6 +77,7 @@ const Fault = enum(u64) { none, socket, device, publish, noData, stale };
 const Counters = struct {
     received: u64 = 0,
     rejected: u64 = 0,
+    ignored: u64 = 0,
     published: u64 = 0,
     last_ns: u64 = 0,
     fault: Fault = .none,
@@ -89,7 +92,7 @@ const Counters = struct {
             .received = self.received,
             .rejected = self.rejected,
             .published = self.published,
-            .dropped = self.received - self.rejected - self.published,
+            .dropped = self.received -| self.rejected -| self.published -| self.ignored,
             .ageUs = if (self.last_ns == 0) null else elapsed / std.time.ns_per_us,
         };
     }
@@ -205,7 +208,12 @@ const Receiver = struct {
                 counters.rejected += 1;
             }
         }
-        return null;
+        // A saturated queue must still publish the newest valid sample from
+        // this bounded batch. Clear the pending slot so the next pass drains
+        // fresh input instead of publishing the same pose twice.
+        const latest = self.pending;
+        self.pending = null;
+        return latest;
     }
 };
 
@@ -290,16 +298,22 @@ pub const Session = struct {
     fn forward(self: *Session, counters: *Counters, sample: Pose) void {
         var pose = sample;
         const request = self.recenter_request.load(.acquire);
+        var recenter = false;
         if (request > self.recenter_seen and request <= pose.timestamp_ns / std.time.ns_per_us) {
             // Never recenter on a disconnected device's first return. A
             // stale or failed command cannot affect subsequent movement.
-            self.recenter_seen = request;
             if (requestTimeUs() -| request <= recenter_lifetime_us and counters.last_ns != 0 and
                 pose.timestamp_ns -| counters.last_ns <= stale_ns)
+            {
                 pose.flags |= 4;
+                recenter = true;
+            }
         }
         if (self.apply(pose)) {
-            if (pose.flags & 4 != 0) self.recenter_applied.store(request, .release);
+            if (recenter) {
+                self.recenter_seen = request;
+                self.recenter_applied.store(request, .release);
+            }
             counters.published += 1;
             counters.last_ns = pose.timestamp_ns;
             counters.fault = .none;
@@ -324,26 +338,24 @@ pub const Session = struct {
     fn device(self: *Session, counters: *Counters, comptime Reader: type, identifier: anytype) !void {
         var reader = try Reader.init(identifier);
         defer reader.deinit();
-        // A per-session timer avoids changing the system timer resolution.
-        const access = c.SYNCHRONIZE | c.TIMER_MODIFY_STATE;
-        const timer = c.CreateWaitableTimerExW(null, null, c.CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, access) orelse
-            c.CreateWaitableTimerExW(null, null, 0, access) orelse return error.TrackerTimer;
-        defer _ = c.CloseHandle(timer);
-        const due: i64 = -10_000;
-        if (c.SetWaitableTimer(timer, @ptrCast(&due), 1, null, null, c.FALSE) == 0) return error.TrackerTimer;
         counters.fault = .none;
         self.status.write(counters.*);
         const before = counters.*;
         while (!self.stopping.isSet()) {
-            switch (c.WaitForSingleObject(timer, 20)) {
-                c.WAIT_TIMEOUT => continue,
-                c.WAIT_OBJECT_0 => {},
-                else => return error.TrackerTimer,
+            // MIDI waits on its callback message queue. CDC waits on the
+            // receive queue and yields for the same bounded interval when it
+            // is empty. No 1 ms waitable-timer spin is needed.
+            if (comptime @hasDecl(Reader, "wait")) {
+                if (!try reader.wait()) {
+                    self.stopping.timedWait(20 * std.time.ns_per_ms) catch {};
+                    continue;
+                }
             }
             const pose = try reader.read(qpcNs());
             if (counters.received == before.received + reader.stats.received) continue;
             counters.received = before.received + reader.stats.received;
             counters.rejected = before.rejected + reader.stats.rejected + reader.stats.stale;
+            counters.ignored = before.ignored + reader.stats.ignored;
             if (pose) |sample| self.forward(counters, sample);
             self.status.write(counters.*);
         }
@@ -418,7 +430,7 @@ test "tracker reports no data until a QPC sample is published" {
 
 test "OpenTrack inversion mask applies to intrinsic yaw, pitch and roll without a dead zone" {
     for (0..8) |bits| {
-        for ([_]usize{ 2, 0, 1 }, [_]f32{ -1, 1, -1 }, 0..) |component, sign, axis| {
+        for ([_]usize{ 2, 0, 1 }, [_]f32{ -1, 1, 1 }, 0..) |component, sign, axis| {
             var values = [_]f64{0} ** 6;
             values[axis + 3] = 90;
             const q = openTrack(&testPacket(values), @intCast(bits), 1000).?.quat_xyzw;
@@ -555,7 +567,7 @@ test "recenter pulses exactly one fresh frame across pipelines, ignoring stale a
     try std.testing.expect(counters.fault == .publish and session.recentered() == now);
     right.fail = false;
     session.forward(&counters, openTrack(&packet, 0, initial_ns + stale_ns + 4000).?);
-    try std.testing.expect(left.last.flags == 3 and right.last.flags == 3 and session.recentered() == now);
+    try std.testing.expect(left.last.flags == 7 and right.last.flags == 7 and session.recentered() == now + 3);
 }
 
 test "tracker worker starts neutral, consumes real OSC loopback packets and joins before target release" {

@@ -708,9 +708,11 @@ pub extern "C" fn nsp_packet_create(
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsp_packet_destroy(p: *mut c_void) {
-    if !p.is_null() {
-        drop(unsafe { Box::from_raw(p as *mut Engine) });
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !p.is_null() {
+            drop(unsafe { Box::from_raw(p as *mut Engine) });
+        }
+    }));
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsp_packet_render(
@@ -2335,37 +2337,42 @@ pub unsafe extern "C" fn nsp_convolution_snapshot_create(
     out_max_taps: *mut u32,
     out_snapshot: *mut *mut c_void,
 ) -> i32 {
-    if config.is_null()
-        || out_snapshot.is_null()
-        || channels == 0
-        || channels as usize > crate::convolution::MAX_CONVOLUTION_CHANNELS
-    {
-        return crate::convolution::ERR_INVALID_ARG;
-    }
-    let bank = match unsafe { build_convolution_bank(config, channels as usize) } {
-        Ok(bank) => bank,
-        Err(e) => return e.code,
-    };
-    let max_taps = bank.as_ref().map_or(0, |b| b.max_taps() as u32);
-    let snapshot = Box::new(ConvolutionSnapshot {
-        channels: channels as usize,
-        bank,
-    });
-    if !out_max_taps.is_null() {
-        unsafe { *out_max_taps = max_taps };
-    }
-    unsafe { *out_snapshot = Box::into_raw(snapshot).cast() };
-    0
+    catch_unwind(AssertUnwindSafe(|| {
+        if config.is_null()
+            || out_snapshot.is_null()
+            || channels == 0
+            || channels as usize > crate::convolution::MAX_CONVOLUTION_CHANNELS
+        {
+            return crate::convolution::ERR_INVALID_ARG;
+        }
+        let bank = match unsafe { build_convolution_bank(config, channels as usize) } {
+            Ok(bank) => bank,
+            Err(e) => return e.code,
+        };
+        let max_taps = bank.as_ref().map_or(0, |b| b.max_taps() as u32);
+        let snapshot = Box::new(ConvolutionSnapshot {
+            channels: channels as usize,
+            bank,
+        });
+        if !out_max_taps.is_null() {
+            unsafe { *out_max_taps = max_taps };
+        }
+        unsafe { *out_snapshot = Box::into_raw(snapshot).cast() };
+        0
+    }))
+    .unwrap_or(crate::convolution::ERR_INVALID_ARG)
 }
 
 /// Control caller only: destroys a snapshot created by `nsp_convolution_snapshot_create`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsp_convolution_snapshot_destroy(snapshot: *mut c_void) {
-    if !snapshot.is_null() {
-        unsafe {
-            drop(Box::from_raw(snapshot.cast::<ConvolutionSnapshot>()));
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !snapshot.is_null() {
+            unsafe {
+                drop(Box::from_raw(snapshot.cast::<ConvolutionSnapshot>()));
+            }
         }
-    }
+    }));
 }
 
 /// Control caller only. Validate the v3 DSP config or v4 mixed envelope and
@@ -2532,11 +2539,13 @@ pub unsafe extern "C" fn nsp_pipeline_commit_output_reload(prepared: *mut c_void
 /// Control caller only: discards a prepared reload without publishing any change.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsp_pipeline_discard_output_reload(prepared: *mut c_void) {
-    if !prepared.is_null() {
-        unsafe {
-            drop(Box::from_raw(prepared.cast::<PreparedOutputReload>()));
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !prepared.is_null() {
+            unsafe {
+                drop(Box::from_raw(prepared.cast::<PreparedOutputReload>()));
+            }
         }
-    }
+    }));
 }
 
 /// Control caller only: validates and pushes a transient speaker test signal
@@ -2837,7 +2846,10 @@ pub unsafe extern "C" fn nsp_pipeline_submit(
     data: *const u8,
     len: usize,
 ) -> i32 {
-    unsafe { submit_packet(p, 0, seq, count, data, len, 0, 0, false) }
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        submit_packet(p, 0, seq, count, data, len, 0, 0, false)
+    }))
+    .unwrap_or(-1000)
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsp_pipeline_submit_timed(
@@ -2848,24 +2860,30 @@ pub unsafe extern "C" fn nsp_pipeline_submit_timed(
     len: usize,
     capture_ns: u64,
 ) -> i32 {
-    if capture_ns == 0 || capture_ns > qpc_ns() {
-        return -1;
-    }
-    unsafe { submit_packet(p, 0, seq, count, data, len, capture_ns, 0, false) }
+    catch_unwind(AssertUnwindSafe(|| {
+        if capture_ns == 0 || capture_ns > qpc_ns() {
+            return -1;
+        }
+        unsafe { submit_packet(p, 0, seq, count, data, len, capture_ns, 0, false) }
+    }))
+    .unwrap_or(-1000)
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsp_pipeline_input(p: *mut c_void, lane: u32) -> *mut c_void {
-    if p.is_null() || lane as usize >= crate::unified_input::LANES {
-        return std::ptr::null_mut();
-    }
-    let pipeline = unsafe { &*p.cast::<Pipeline>() };
-    if !pipeline.unified {
-        return std::ptr::null_mut();
-    }
-    std::ptr::from_ref(&pipeline.inputs[lane as usize])
-        .cast_mut()
-        .cast()
+    catch_unwind(AssertUnwindSafe(|| {
+        if p.is_null() || lane as usize >= crate::unified_input::LANES {
+            return std::ptr::null_mut();
+        }
+        let pipeline = unsafe { &*p.cast::<Pipeline>() };
+        if !pipeline.unified {
+            return std::ptr::null_mut();
+        }
+        std::ptr::from_ref(&pipeline.inputs[lane as usize])
+            .cast_mut()
+            .cast()
+    }))
+    .unwrap_or(std::ptr::null_mut())
 }
 
 #[unsafe(no_mangle)]
@@ -2878,22 +2896,25 @@ pub unsafe extern "C" fn nsp_pipeline_submit_input_leased(
     capture_ns: u64,
     source_lease: u64,
 ) -> i32 {
-    let (lease, discontinuity) = unpack_source_lease(source_lease);
-    if lease == 0 {
-        return -1;
-    }
-    unsafe {
-        submit_input(
-            input,
-            seq,
-            count,
-            data,
-            len,
-            capture_ns,
-            lease,
-            discontinuity,
-        )
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let (lease, discontinuity) = unpack_source_lease(source_lease);
+        if lease == 0 {
+            return -1;
+        }
+        unsafe {
+            submit_input(
+                input,
+                seq,
+                count,
+                data,
+                len,
+                capture_ns,
+                lease,
+                discontinuity,
+            )
+        }
+    }))
+    .unwrap_or(-1000)
 }
 
 unsafe fn submit_input(
@@ -2927,20 +2948,23 @@ unsafe fn submit_input(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsp_pipeline_request_primary_lane(p: *mut c_void, lane: i32) -> i32 {
-    let request = match lane {
-        -1 => crate::unified_input::PRIMARY_DISABLE,
-        lane if (0..crate::unified_input::PCM as i32).contains(&lane) => lane as usize,
-        _ => return -1,
-    };
-    let Some(pipeline) = (unsafe { p.cast::<Pipeline>().as_ref() }) else {
-        return -1;
-    };
-    let Some(wake) = &pipeline.render_wake else {
-        return -1;
-    };
-    pipeline.primary_request.store(request, Ordering::Release);
-    wake.notify();
-    0
+    catch_unwind(AssertUnwindSafe(|| {
+        let request = match lane {
+            -1 => crate::unified_input::PRIMARY_DISABLE,
+            lane if (0..crate::unified_input::PCM as i32).contains(&lane) => lane as usize,
+            _ => return -1,
+        };
+        let Some(pipeline) = (unsafe { p.cast::<Pipeline>().as_ref() }) else {
+            return -1;
+        };
+        let Some(wake) = &pipeline.render_wake else {
+            return -1;
+        };
+        pipeline.primary_request.store(request, Ordering::Release);
+        wake.notify();
+        0
+    }))
+    .unwrap_or(-1000)
 }
 
 #[unsafe(no_mangle)]
@@ -2949,6 +2973,7 @@ pub unsafe extern "C" fn nsp_pipeline_unified_stats(
     output: *mut u8,
     len: usize,
 ) -> usize {
+    catch_unwind(AssertUnwindSafe(|| {
     if p.is_null() || output.is_null() {
         return 0;
     }
@@ -3050,6 +3075,8 @@ pub unsafe extern "C" fn nsp_pipeline_unified_stats(
     }
     unsafe { std::ptr::copy_nonoverlapping(report.as_ptr(), output, report.len()) };
     report.len()
+    }))
+    .unwrap_or(0)
 }
 
 unsafe fn submit_packet(
@@ -3169,12 +3196,14 @@ pub unsafe extern "C" fn nsp_pipeline_finish(p: *mut c_void, out: *mut u8, len: 
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsp_pipeline_destroy(p: *mut c_void) {
-    if !p.is_null() {
-        let mut p = unsafe { Box::from_raw(p as *mut Pipeline) };
-        if p.worker.is_some() {
-            p.finish();
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !p.is_null() {
+            let mut p = unsafe { Box::from_raw(p as *mut Pipeline) };
+            if p.worker.is_some() {
+                p.finish();
+            }
         }
-    }
+    }));
 }
 
 /// Additive layout-aware creation. Legacy exports retain exactly 7.1.4.

@@ -769,8 +769,14 @@ fn external_wdr_room_reproduces_retained_directions_in_both_ears() {
         end + advance
     );
     assert_eq!(coverage, [32 * 12, 328 * 12]);
-    // The retained positions implement the reference filters. The other
-    // 328 positions only characterize interpolation; the headless sinc
-    // bound is inapplicable to this measured listener and room.
+    // The retained positions implement the reference filters. Keep an
+    // explicit ceiling for the interpolated directions as well. This catches
+    // a regression where an interpolated WDR column is silently amplified
+    // while the retained columns remain bit-for-bit correct.
     assert!(rms[0] < 1e-4);
+    assert!(
+        rms[1] < 0.03,
+        "interpolated WDR signed-IC RMS exceeded the regression ceiling: {}",
+        rms[1]
+    );
 }

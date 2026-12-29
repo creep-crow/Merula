@@ -11,7 +11,14 @@ use nsp_binaural::{
     HeadPose, ObjectSlice, POSE_STEP_FRAMES, SceneFrame, brir::BrirRoom,
     brir_profile::PreparedBrir, cartesian,
 };
-use std::sync::Arc;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    thread,
+    time::Duration,
+};
 
 #[path = "support/allocations.rs"]
 mod allocations;
@@ -37,6 +44,40 @@ fn g8_engine_has_no_render_heap_activity_or_synchronization_waits() {
         "fixture must reach the largest tier"
     );
     let mut engine = BinauralEngine::with_brir(cfg.clone(), slot.clone(), room).unwrap();
+
+    // Keep the control and tracking producers independent from the render
+    // thread. The render loop still owns `engine`, while these writers exercise
+    // the same atomics and seqlock slot used by the product host.
+    let stop = Arc::new(AtomicBool::new(false));
+    let pose_stop = Arc::clone(&stop);
+    let pose_slot = Arc::clone(&slot);
+    let pose_writer = thread::spawn(move || {
+        let mut tick = 0_u64;
+        while !pose_stop.load(Ordering::Relaxed) {
+            let phase = tick as f32 * 0.018;
+            let (s, c) = phase.sin_cos();
+            let _ = pose_slot.publish(HeadPose {
+                quat_xyzw: [0., 0., s, c],
+                pos_xyz_m: [0.1 * s, 0.05 * c, 0.],
+                flags: 3,
+                timestamp_ns: 2_000_000_000 + tick * 2_500_000,
+            });
+            tick = tick.wrapping_add(1);
+            thread::sleep(Duration::from_micros(2_500));
+        }
+    });
+    let control_request = Arc::new(AtomicUsize::new(16));
+    let control_stop = Arc::clone(&stop);
+    let control_request_writer = Arc::clone(&control_request);
+    let control_writer = thread::spawn(move || {
+        let values = [0, 16, 64];
+        let mut tick = 0_usize;
+        while !control_stop.load(Ordering::Relaxed) {
+            control_request_writer.store(values[tick % values.len()], Ordering::Release);
+            tick = tick.wrapping_add(1);
+            thread::sleep(Duration::from_millis(2));
+        }
+    });
 
     let mut seed = 13_u32;
     let pcm: Vec<[f32; STEP]> = (0..OBJECTS + 17)
@@ -78,7 +119,9 @@ fn g8_engine_has_no_render_heap_activity_or_synchronization_waits() {
         let mode = modes[(i / 49) % modes.len()];
         switches += usize::from(i >= WARMUP && mode != cfg.mode);
         cfg.mode = mode;
-        cfg.hybrid.max_direct_objects = [0, 16, 64][(i / 11) % 3];
+        // The value is written concurrently by the control producer. Keep a
+        // deterministic fallback for the short interval before its first tick.
+        cfg.hybrid.max_direct_objects = control_request.load(Ordering::Acquire);
         cfg.hybrid.hoa_order = [3, 4][(i / 7) % 2];
         cfg.hybrid.head_radius_m = [0.070, 0.110][(i / 9) % 2];
         cfg.hybrid.externalization = [0., 0.65, 1.][(i / 17) % 3];
@@ -149,6 +192,9 @@ fn g8_engine_has_no_render_heap_activity_or_synchronization_waits() {
             }
         }
     }
+    stop.store(true, Ordering::Release);
+    pose_writer.join().expect("pose writer panicked");
+    control_writer.join().expect("control writer panicked");
     assert!(mode_steady.into_iter().all(|n| n > 250));
     assert!(stale > 0 && fading > 0);
     probe.report("binaural-engine-4x120", full, switches, 0);

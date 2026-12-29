@@ -1250,6 +1250,7 @@ fn parseLiveBinaural(arena: std.mem.Allocator, request: std.json.Value, current:
     // A null field in the full controller snapshot explicitly clears it.
     if (!value.object.contains("sofaFile")) next.sofaFile = active.sofaFile;
     if (!value.object.contains("brirFile")) next.brirFile = active.brirFile;
+    if (!value.object.contains("nearFieldDvf")) next.nearFieldDvf = active.nearFieldDvf;
     if (!value.object.contains("decayTrimS") and next.brirFile != null) next.decayTrimS = active.decayTrimS;
     try next.validate();
     if (active.decoder != next.decoder or !active.headTracking.eql(next.headTracking))

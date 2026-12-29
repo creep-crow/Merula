@@ -43,6 +43,7 @@ pub fn decodeDecayTrim(value: std.json.Value) error{InvalidBinauralConfig}!?f32 
         .null => return null,
         .integer => |n| @floatFromInt(n),
         .float => |n| n,
+        .number_string => |text| std.fmt.parseFloat(f64, text) catch return error.InvalidBinauralConfig,
         else => return error.InvalidBinauralConfig,
     };
     if (!std.math.isFinite(seconds) or seconds < 0 or seconds > std.math.floatMax(f32))
@@ -131,8 +132,6 @@ pub const HeadTracking = struct {
             return .{ .field = "binaural.headTracking.serialPort", .expected = "1..4096 for USB-IMU" };
         if (self.source == .midi and self.midiDevice == null)
             return .{ .field = "binaural.headTracking.midiDevice", .expected = "Select a WinMM MIDI device interface" };
-        if (self.source != .opentrack and self.invertAxes != 0)
-            return .{ .field = "binaural.headTracking.invertAxes", .expected = "0 for this tracker source" };
         return null;
     }
 };
@@ -242,9 +241,15 @@ pub const Settings = struct {
     /// prefix remains byte-for-byte compatible with `Native`.
     pub fn nativeV3(self: Settings) NativeV3 {
         var base = self.native();
+        if (!self.headTracking.enabled) {
+            // Keep the v2 prefix valid when this helper is used by callers
+            // that do not negotiate timed tracking. The enclosing storage is
+            // still NativeV3, but no consumer may inspect its extension.
+            return .{ .base = base, .flags = 0, .prediction_us = 0 };
+        }
         base.size = @sizeOf(NativeV3);
         base.version = 3;
-        return .{ .base = base, .flags = if (self.headTracking.enabled) 1 else 0, .prediction_us = 15_000 };
+        return .{ .base = base, .flags = 1, .prediction_us = 15_000 };
     }
 };
 
@@ -274,7 +279,7 @@ pub const Native = extern struct {
 pub const NativeV3 = extern struct {
     base: Native,
     flags: u32 = 0,
-    prediction_us: u32 = 15_000,
+    prediction_us: u32 = 0,
 };
 /// Inner headphone ABI only. The coordinated output envelope keeps its
 /// independent version number and points to the same prefix as before.

@@ -4,6 +4,7 @@ const ctl = @import("output_control.zig");
 const asio = @import("asio_control.zig");
 const playback = @import("output_playback.zig");
 const expect = std.testing.expect;
+const expectEqual = std.testing.expectEqual;
 const Context = struct {
     entered: std.Thread.ResetEvent = .{},
     release: std.Thread.ResetEvent = .{},
@@ -495,6 +496,21 @@ test "ASIO event wait is bounded, uses one wait per live pump and stops at EOF" 
     try expect(!backend.usesCallbackWait() and backend.state == .done);
     try backend.pump();
     try expect(fake.wait_calls == 3 and fake.service_calls == 2);
+}
+
+test "ASIO auto prebuffer uses native minimum without an extra source block" {
+    const stream = try asio.Stream.create(std.testing.allocator);
+    defer stream.destroy();
+    try stream.configure(.{ .channels = 2 });
+    var leases = StereoLeases{};
+    var fake = FakeAsio{ .minimum_prime_frames = 256 };
+    var backend = try fake.initBackend(stream);
+    backend.state = .waiting;
+    try leases.push(stream, 0, 480, false);
+    try backend.pump();
+    const snapshot = stream.snapshot();
+    try expectEqual(@as(u32, 256), snapshot.prebuffer_frames);
+    try expect(backend.state == .playing);
 }
 
 test "ASIO event service failure releases queued leases and never falls back to a second call" {

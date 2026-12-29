@@ -182,6 +182,79 @@ void testLockFreeRtRender(uint32_t periodFrames) {
   expect(overflow == 0, "Unexpected overflow during RT stress");
 }
 
+// Drive the mock device and publisher from the same wall-clock epoch. This
+// keeps the 10 ms vs 2.667 ms ordering deterministic even when Windows rounds a
+// relative timer up. Device time starts only after the first hardware write.
+void testExclusivePaced480Producer128Consumer() {
+  auto& cfg = wasapi_mock::config();
+  cfg.reset();
+  constexpr UINT32 packet = 480;
+  constexpr UINT32 period = 128;
+  constexpr uint64_t duration = 2 * 48000;
+  cfg.periodFrames = cfg.bufferFrames = period;
+  cfg.fastSimMode = true;
+  cfg.simPeriodBudget.store(0, std::memory_order_release);
+  void* ctx = nsp_wasapi_open_v3(L"{mock-endpoint}", 1, period, 48000);
+  expect(ctx != nullptr, "open_v3 failed for paced 480->128 exclusive test");
+
+  TokenCounter tokens;
+  std::vector<float> block;
+  const auto start = std::chrono::steady_clock::now();
+  const auto pace = [&](uint64_t frame) {
+    std::this_thread::sleep_until(start + std::chrono::nanoseconds(frame * 1000000000ULL / 48000));
+  };
+  uint64_t produced = 0, periods = 0, underruns = 0, previousSilence = 0;
+  uint64_t nextPeriod = 0;
+  double maxPpm = 0, maxPhaseMs = 0;
+  while (produced < duration || (nextPeriod && nextPeriod < duration)) {
+    // Let a coincident device event run before the next producer packet.
+    if (nextPeriod && nextPeriod <= produced) {
+      pace(nextPeriod);
+      cfg.grantSimPeriods(1);
+      ++periods;
+      awaitMock([&] { return cfg.releaseBufferCalls.load(std::memory_order_acquire) == periods + 1; },
+                "Paced 128-frame callback stalled");
+      const auto stats = getStatsJson(ctx);
+      const auto silence = parseJsonUint64(stats, "silenceFrames");
+      if (silence > previousSilence) ++underruns;
+      previousSilence = silence;
+      maxPpm = (std::max)(maxPpm, std::abs(parseJsonDouble(stats, "clockPpm")));
+      maxPhaseMs = (std::max)(maxPhaseMs, std::abs(parseJsonDouble(stats, "clockPhaseMs")));
+      nextPeriod += period;
+      continue;
+    }
+
+    pace(produced);
+    fillSineBlock(block, produced, packet);
+    expect(nsp_wasapi_publish(ctx, produced, block.data(), packet, 2, 0, &tokens, releaseCallback) == 0,
+           "Paced 480-frame publish failed");
+    const auto packets = produced / packet + 1;
+    awaitMock([&] { return cfg.resamplerIdleConsumedBlocks.load(std::memory_order_acquire) >= packets; },
+              "Paced input stalled in resampler");
+    if (!nextPeriod) {
+      // No simulated callbacks or advance credit while the device is stopped.
+      pace(produced + period);
+      if (cfg.deviceStarted.load(std::memory_order_acquire)) nextPeriod = produced + period;
+      expect(nextPeriod || packets < 3, "Exclusive startup exceeded three source packets");
+    }
+    produced += packet;
+  }
+
+  const auto stats = getStatsJson(ctx);
+  nsp_wasapi_close(ctx);
+  std::cout << "[Paced 480->128 exclusive] produced=" << produced
+            << " callbacks=" << periods + 1 << " underruns=" << underruns
+            << " silenceFrames=" << previousSilence << " maxPpm=" << maxPpm
+            << " maxPhaseMs=" << maxPhaseMs << "\n";
+  expect(underruns == 0 && previousSilence == 0, "10 ms-paced packets caused exclusive underruns");
+  expect(periods >= 740 && parseJsonUint64(stats, "writtenFrames") == (periods + 1) * period,
+         "Paced exclusive playback lost hardware periods");
+  expect(parseJsonUint64(stats, "overflow") == 0 && parseJsonUint64(stats, "recoveries") == 0 &&
+             parseJsonUint64(stats, "clockResets") == 0 && maxPpm < 1 && maxPhaseMs < .01,
+         "Paced exclusive playback lost clock lock");
+  expect(tokens.releases == duration / packet, "Paced playback leaked a producer packet");
+}
+
 // Criterion 2: 60 simulated seconds with +/-100 ppm endpoint skew.
 void testSampleRateAndClockSkew(uint32_t endpointRate, uint32_t periodFrames, double skewPpm,
                                 bool exclusive = false) {
@@ -766,7 +839,7 @@ void testV3DurationAndImpulses(UINT32 rate, bool exclusive, UINT32 frames) {
   void* ctx = nsp_wasapi_open_v3(L"mock", exclusive, cfg.periodFrames, rate);
   expect(ctx && cfg.initRate == rate, "v3 exact-rate initialization failed");
   const auto open = getStatsJson(ctx);
-  const auto lookahead = rate == 44100 ? 156u : (rate == 48000 ? 144u : 143u);
+  const auto lookahead = rate == 44100 ? 156u : (rate == 48000 ? 0u : 143u);
   expect(parseJsonUint64(open, "sourceSampleRate") == 48000 &&
              parseJsonUint64(open, "resamplerLookaheadSourceFrames") == lookahead &&
              parseJsonUint64(open, "requestedDeviceSampleRate") == rate &&
@@ -1574,9 +1647,8 @@ void testUnityBypass48kHz() {
   }
 }
 
-// Verify 48 kHz unity bypass preserves sinc lookahead during non-draining playback so that
-// minimal-prefill continuous input transitions cleanly to HighQualitySinc on the first
-// non-zero clock correction with zero underrun and smooth waveform continuity.
+// Verify 48 kHz unity bypass has no artificial holdback while transitioning cleanly
+// to HighQualitySinc on the first non-zero clock correction.
 void testUnityBypassToSincTransitionMinimalPrefill(double skewPpm) {
   auto& cfg = wasapi_mock::config();
   cfg.reset();
@@ -1606,8 +1678,7 @@ void testUnityBypassToSincTransitionMinimalPrefill(double skewPpm) {
   };
 
   // Prefill only two 480-frame blocks (960 frames == bufferFrames == prerollFrames).
-  // With lookahead preserved for subsequent sinc switching, the resampler must NOT exhaust
-  // all 960 frames or prematurely start playback with zero lookahead.
+  // Exact unity bypass has no artificial lookahead and may start immediately.
   for (int i = 0; i < 2; ++i) {
     fillSineBlock(block, srcFrame, 480);
     expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), 480, 2, 0, &tokens, releaseCallback) == 0,
@@ -1616,11 +1687,11 @@ void testUnityBypassToSincTransitionMinimalPrefill(double skewPpm) {
   }
   waitResamplerCaughtUp("Timed out waiting for resampler to consume initial 2-block prefill");
   std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  expect(!cfg.deviceStarted.load(std::memory_order_acquire),
-         "Device started after 960 frames without retaining sinc lookahead margin");
+  expect(cfg.deviceStarted.load(std::memory_order_acquire),
+         "Device failed to start after 960 unity-bypass frames");
 
-  // Publish the minimal 3rd 480-frame block (1440 frames total >= 960 preroll + 144 lookahead)
-  // so preroll completes while preserving sinc lookahead.
+  // Publish a third block before the first simulated period so the transition
+  // has normal producer cadence headroom.
   fillSineBlock(block, srcFrame, 480);
   expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), 480, 2, 0, &tokens, releaseCallback) == 0,
          "3rd prefill block publish failed");
@@ -3240,6 +3311,7 @@ int main() {
   testOversizedSharedBufferPrerollAndRecovery(1440, 128, 480);
   testOversizedSharedBufferDrainBeforeStart();
   testExclusiveControlFullCapacityWrite();
+  testExclusivePaced480Producer128Consumer();
   testGapSilenceHeadroomPreservesUnreadAudio();
   testUnityBypass48kHz();
   testUnityBypassToSincTransitionMinimalPrefill(100.0);

@@ -1227,6 +1227,38 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn binaural_limiter_clamps_short_live_lookahead_to_guard_floor() {
+        let cfg = Config {
+            channels: 2,
+            limiter: 1,
+            bypass: 0,
+            lookahead_frames: 0,
+            ..Config::default()
+        };
+        let mut p = Processor::new_for_output(cfg, true).unwrap();
+        assert_eq!(p.lookahead, BINAURAL_MIN_LOOKAHEAD);
+        assert!(p.binaural_guard.is_some());
+        let live = p.attach_live_control();
+        live.publish(Config {
+            lookahead_frames: 3,
+            ..cfg
+        })
+        .unwrap();
+        p.process(&mut vec![0.1_f32; 2 * 480]).unwrap();
+        assert_eq!(p.lookahead, BINAURAL_MIN_LOOKAHEAD);
+        assert!(p.use_true_peak);
+
+        // Explicit bypass keeps the legacy zero-delay path intact.
+        let bypass = Config {
+            bypass: 1,
+            lookahead_frames: 0,
+            ..cfg
+        };
+        let dry = Processor::new_for_output(bypass, true).unwrap();
+        assert_eq!(dry.lookahead, 0);
+    }
+
+    #[test]
     fn binaural_peak_guard_ring_buffer_and_gating_match_reference_gain_decisions() {
         fn ref_phase_bound<const N: usize>(x: &[f64], h: &[f64; N], m: usize) -> f64 {
             let mut prefix = [0.; N];
@@ -8814,6 +8846,28 @@ impl<T: Copy + Send> TripleBuffer<T> {
         // SAFETY: `*front` is now exclusively owned by the audio thread.
         Some(unsafe { *self.slots[*front as usize].get() })
     }
+
+    #[inline]
+    fn poll_into(&self, front: &mut u8, destination: &mut T) -> bool {
+        if (self.middle.load(std::sync::atomic::Ordering::Acquire) & LIVE_DIRTY_BIT) == 0 {
+            return false;
+        }
+        let previous = self
+            .middle
+            .swap(*front, std::sync::atomic::Ordering::AcqRel);
+        *front = previous & LIVE_INDEX_MASK;
+        // SAFETY: `*front` is now exclusively owned by the audio thread.
+        // Copy directly into the caller-owned slot. This avoids returning a large
+        // `Config` by value from the writer hot path.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.slots[*front as usize].get(),
+                destination as *mut T,
+                1,
+            );
+        }
+        true
+    }
 }
 
 /// Wait-free triple-buffered parameter handoff from control thread to audio thread.
@@ -8851,8 +8905,8 @@ impl LiveControl {
     }
 
     #[inline]
-    fn poll(&self, front: &mut u8) -> Option<Config> {
-        self.buffer.poll(front)
+    fn poll_into(&self, front: &mut u8, destination: &mut Config) -> bool {
+        self.buffer.poll_into(front, destination)
     }
 }
 
@@ -9279,7 +9333,10 @@ pub struct Processor {
     window_frames: u64,
     limited_frames: u64,
     window_min_envelope: f64,
-    config: Config,
+    // Keep the large ABI config off the writer stack. Live updates are copied
+    // into the reusable `live_next` box and then swapped with this box.
+    config: Box<Config>,
+    live_next: Option<Box<Config>>,
     eq: Box<EqState>,
     eq_tile: Box<[f64]>,
     conv_tile: Box<[f32]>,
@@ -9331,6 +9388,15 @@ impl Processor {
 
     pub(crate) fn new_for_output(config: Config, binaural: bool) -> Result<Self, String> {
         config.validate()?;
+        // The binaural FIR sidechain needs the full 38-tap attack window plus
+        // its 8-frame smoothing margin.  Accepting a shorter live value would
+        // silently disable BinauralPeakGuard and reintroduce an inter-sample
+        // peak escape.  Clamp only the active binaural limiter path so legacy
+        // stereo and explicit bypass retain their zero-lookahead semantics.
+        let mut config = config;
+        if binaural && config.limiter != 0 && config.bypass == 0 {
+            config.lookahead_frames = config.lookahead_frames.max(BINAURAL_MIN_LOOKAHEAD);
+        }
         let channels = config.channels as usize;
         if binaural && channels != 2 {
             return Err("Binaural output requires stereo".into());
@@ -9387,7 +9453,8 @@ impl Processor {
             eq_tile: vec![0.0_f64; EQ_TILE_FRAMES * channels].into_boxed_slice(),
             conv_tile: vec![0.0_f32; EQ_TILE_FRAMES * channels].into_boxed_slice(),
             dry_tile: vec![0.0_f32; EQ_TILE_FRAMES * channels].into_boxed_slice(),
-            config,
+            config: Box::new(config),
+            live_next: None,
             delay: vec![
                 0.;
                 if derived.max_delay == 0 {
@@ -9472,7 +9539,10 @@ impl Processor {
         if let Some(guard) = self.binaural_guard.as_mut() {
             guard.fade_buf.resize(smooth_needed, 1.);
         }
-        let control = std::sync::Arc::new(LiveControl::new(self.config));
+        if self.live_next.is_none() {
+            self.live_next = Some(Box::new(*self.config));
+        }
+        let control = std::sync::Arc::new(LiveControl::new(*self.config));
         self.live = Some(std::sync::Arc::clone(&control));
         self.live_front = 0;
         control
@@ -9737,10 +9807,19 @@ impl Processor {
         let Some(live) = self.live.as_ref() else {
             return;
         };
-        let Some(next) = live.poll(&mut self.live_front) else {
+        let Some(mut next) = self.live_next.take() else {
             return;
         };
-        self.apply_live_config(next);
+        if !live.poll_into(&mut self.live_front, &mut next) {
+            self.live_next = Some(next);
+            return;
+        }
+        self.apply_live_config(&mut next);
+        // Reuse the old config allocation for the next handoff. Swapping boxes
+        // keeps the 17 KiB ABI value out of the writer stack and avoids any
+        // hot-path allocation or deallocation.
+        std::mem::swap(&mut self.config, &mut next);
+        self.live_next = Some(next);
     }
 
     fn prime_limiter_state_from_pending(
@@ -9875,7 +9954,7 @@ impl Processor {
         }
     }
 
-    fn apply_live_config(&mut self, mut next: Config) {
+    fn apply_live_config(&mut self, next: &mut Config) {
         let channels = self.channels();
         let delay_cap = if self.delay.is_empty() {
             0
@@ -9891,6 +9970,9 @@ impl Processor {
             *delay = (*delay).min(delay_cap);
         }
         next.lookahead_frames = next.lookahead_frames.min(lookahead_cap);
+        if self.binaural_guard.is_some() && next.limiter != 0 && next.bypass == 0 {
+            next.lookahead_frames = next.lookahead_frames.max(BINAURAL_MIN_LOOKAHEAD);
+        }
 
         let was_bypassed = self.config.bypass != 0;
         let now_bypassed = next.bypass != 0;
@@ -10074,11 +10156,10 @@ impl Processor {
         self.peak_window = derived.peak_window;
         self.smooth_len = derived.smooth_len;
         self.release = derived.release;
-        self.config = next;
         if let Some(m) = self.meter.as_ref() {
             m.update_config(
-                self.config.master,
-                self.config.ceiling,
+                next.master,
+                next.ceiling,
                 self.lookahead,
                 self.use_true_peak,
             );

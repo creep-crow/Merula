@@ -57,8 +57,9 @@ mod dispatch {
     }
 
     // KWAIT_REASON: UserRequest, WrUserRequest, WrKeyedEvent, WrResource,
-    // WrPushLock, WrMutex, WrFastMutex, WrGuardedMutex, WrAlertByThreadId.
-    // Includes event/futex waits, not just explicitly named kernel mutexes.
+    // WrPushLock, WrMutex, WrFastMutex, WrGuardedMutex, WrAlertByThreadId,
+    // plus the user-mode yield and delay reasons. Includes event/futex waits,
+    // scheduler yields and sleeps, not just explicitly named kernel mutexes.
     const SYNCHRONIZATION: u64 = (1 << 6)
         | (1 << 13)
         | (1 << 21)
@@ -67,7 +68,12 @@ mod dispatch {
         | (1 << 29)
         | (1 << 34)
         | (1 << 35)
-        | (1 << 37);
+        | (1 << 37)
+        // DelayExecution = 4, WrDelayExecution = 11,
+        // WrYieldExecution = 33.
+        | (1 << 4)
+        | (1 << 11)
+        | (1 << 33);
     const DISPATCH: u32 = 1;
 
     struct Profile(Handle);

@@ -44,9 +44,20 @@ const mim_long_data = 0x3c4;
 const mim_long_error = 0x3c6;
 const mhdr_done = 1;
 const mhdr_inqueue = 4;
+const midi_out_default: u32 = 0xffff_ffff;
 
 const Operation = *const fn (usize) callconv(WINAPI) u32;
 const BufferOperation = *const fn (usize, *Header, u32) callconv(WINAPI) u32;
+const OutHeader = extern struct {
+    data: [*]u8 align(1),
+    length: u32 align(1),
+    recorded: u32 align(1) = 0,
+    user: usize align(1) = 0,
+    flags: u32 align(1) = 0,
+    next: ?*OutHeader align(1) = null,
+    reserved: usize align(1) = 0,
+};
+const OutBufferOperation = *const fn (usize, *OutHeader, u32) callconv(WINAPI) u32;
 const Api = struct {
     midiInGetNumDevs: *const fn () callconv(WINAPI) u32,
     midiInGetDevCapsW: *const fn (usize, *Caps, u32) callconv(WINAPI) u32,
@@ -60,6 +71,14 @@ const Api = struct {
     midiInStop: Operation,
     midiInReset: Operation,
     midiInClose: Operation,
+    // Optional because some minimal WinMM shims expose input only. Sensor
+    // enable is best effort and never prevents opening the selected input.
+    midiOutOpen: ?*const fn (*usize, u32, usize, usize, u32) callconv(WINAPI) u32 = null,
+    midiOutPrepareHeader: ?OutBufferOperation = null,
+    midiOutUnprepareHeader: ?OutBufferOperation = null,
+    midiOutLongMsg: ?OutBufferOperation = null,
+    midiOutReset: ?Operation = null,
+    midiOutClose: ?Operation = null,
 };
 
 const Library = struct {
@@ -71,7 +90,14 @@ const Library = struct {
         var dll = std.DynLib{ .inner = .{ .dll = @ptrCast(handle) } };
         errdefer dll.close();
         var api: Api = undefined;
-        inline for (std.meta.fields(Api)) |field| @field(api, field.name) = try u.symbol(field.type, &dll, field.name);
+        inline for (std.meta.fields(Api)) |field| {
+            if (comptime std.mem.startsWith(u8, field.name, "midiOut")) {
+                const optional = @typeInfo(field.type).Optional;
+                @field(api, field.name) = u.symbol(optional.child, &dll, field.name) catch null;
+            } else {
+                @field(api, field.name) = try u.symbol(field.type, &dll, field.name);
+            }
+        }
         return .{ .dll = dll, .api = api };
     }
 
@@ -273,6 +299,7 @@ const Port = struct {
             try self.queue(&buffer.header);
         }
         if (api.midiInStart(handle) != 0) return error.MidiStart;
+        sendSensorEnable(api);
     }
 
     fn release(self: *Port) bool {
@@ -295,6 +322,28 @@ const Port = struct {
         return true;
     }
 };
+
+fn sendSensorEnable(api: Api) void {
+    const open = api.midiOutOpen orelse return;
+    const prepare = api.midiOutPrepareHeader orelse return;
+    const send = api.midiOutLongMsg orelse return;
+    const unprepare = api.midiOutUnprepareHeader orelse return;
+    const close = api.midiOutClose orelse return;
+    var handle: usize = 0;
+    if (open(&handle, midi_out_default, 0, 0, 0) != 0 or handle == 0) return;
+    defer _ = close(handle);
+    var bytes = [_]u8{ 0xf0, 0x00, 0x21, 0x42, 0x00, 0x00, 0x48, 0x01, 0x05, 0xf7 };
+    var header = OutHeader{ .data = &bytes, .length = bytes.len };
+    if (prepare(handle, &header, @sizeOf(OutHeader)) != 0) return;
+    defer _ = unprepare(handle, &header, @sizeOf(OutHeader));
+    if (send(handle, &header, @sizeOf(OutHeader)) != 0) return;
+    // This is an optional device hint. Give WinMM a short bounded window to
+    // complete the transfer, then close even when the output is busy.
+    const deadline = c.GetTickCount64() + 50;
+    const flags: *volatile u32 = @ptrCast(@alignCast(&header.flags));
+    while (flags.* & mhdr_done == 0 and c.GetTickCount64() < deadline) c.Sleep(1);
+    if (api.midiOutReset) |reset| _ = reset(handle);
+}
 
 // A failed reset or close must not cause a use-after-free or an unbounded
 // allocation on every reconnect. Retry that cleanup before the next open.
@@ -373,6 +422,17 @@ pub const Reader = struct {
         return null;
     }
 
+    /// WinMM posts completion messages to this thread because the input was
+    /// opened with CALLBACK_THREAD. Let the scheduler sleep until either a
+    /// message arrives or the bounded 20 ms cadence expires.
+    pub fn wait(self: *Reader) !bool {
+        _ = self;
+        const result = c.MsgWaitForMultipleObjectsEx(0, null, 20, c.QS_ALLINPUT, c.MWMO_INPUTAVAILABLE);
+        if (result == c.WAIT_TIMEOUT) return false;
+        if (result == c.WAIT_OBJECT_0) return true;
+        return error.MidiWait;
+    }
+
     pub fn read(self: *Reader, timestamp_ns: u64) !?HeadPose {
         if (timestamp_ns -| self.checked_ns >= std.time.ns_per_s) {
             try self.port.checkIdentity(self.port.path[0..self.port.path_len]);
@@ -386,8 +446,10 @@ pub const Reader = struct {
             if (msg.message != mim_long_data and msg.message != mim_long_error) continue;
             if (try self.complete(msg, c.GetTickCount(), timestamp_ns)) |pose| newest = pose;
         }
-        // Timeout and shutdown remain bounded even on a flooded queue.
-        return null;
+        // Timeout and shutdown remain bounded even on a flooded queue. A
+        // saturated queue still returns the newest valid pose seen in this
+        // bounded batch instead of discarding it at the 128-message limit.
+        return newest;
     }
 };
 

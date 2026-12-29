@@ -32,6 +32,26 @@ bool activeFormat(SpatialEndpointState state) noexcept {
          state == SpatialEndpointState::DTSXForHomeTheater;
 }
 
+bool unknownGuid(std::wstring_view value) noexcept {
+  if (value.size() == 38 && value.front() == L'{' && value.back() == L'}')
+    value = value.substr(1, 36);
+  if (value.size() != 36) return false;
+  constexpr int hyphens[] = {8, 13, 18, 23};
+  for (std::size_t i = 0; i < value.size(); ++i) {
+    bool separator = false;
+    for (const int position : hyphens) separator |= static_cast<int>(i) == position;
+    if (separator) {
+      if (value[i] != L'-') return false;
+      continue;
+    }
+    const wchar_t c = value[i];
+    if (!((c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f') ||
+          (c >= L'A' && c <= L'F')))
+      return false;
+  }
+  return value != L"00000000-0000-0000-0000-000000000000";
+}
+
 }  // namespace
 
 SpatialEndpointState SpatialEndpointGuard::classify(std::wstring_view value) noexcept {
@@ -79,6 +99,8 @@ bool SpatialEndpointGuard::refresh(std::wstring_view endpointId,
     return true;
   }
   status_.state = classify(*reading.activeSpatialAudioFormat);
+  status_.unknownSpatialFormat = status_.state == SpatialEndpointState::Unknown &&
+                                 unknownGuid(*reading.activeSpatialAudioFormat);
   if (reading.maxDynamicObjectCount) {
     const bool hasObjects = *reading.maxDynamicObjectCount != 0;
     if (status_.state == SpatialEndpointState::Off && hasObjects) {
@@ -120,7 +142,14 @@ void SpatialEndpointGuard::setOutputPolicy(bool binauralOutput,
 
 void SpatialEndpointGuard::recomputeAction() noexcept {
   status_.action = SpatialEndpointAction::None;
-  status_.doubleSpatialization = binauralOutput_ && !exclusive_ && activeFormat(status_.state);
+  // Unknown OEM/Win11 spatial formats can still be active when dynamic
+  // objects are reported. Treat that combination as a conflict so callers
+  // surface a warning instead of silently double-processing the stream.
+  const bool unknownActive = status_.unknownSpatialFormat &&
+                             status_.maxDynamicObjectCount &&
+                             *status_.maxDynamicObjectCount > 0;
+  status_.doubleSpatialization = binauralOutput_ && !exclusive_ &&
+                                 (activeFormat(status_.state) || unknownActive);
   if (!status_.doubleSpatialization) return;
   // Speaker and home theater processing can affect a shared binaural stream,
   // but only a corroborated headphone format may request automatic bypass.

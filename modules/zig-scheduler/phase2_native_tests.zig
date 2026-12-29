@@ -36,6 +36,9 @@ test "P2 native creation preserves the v2 layout until tracking is requested" {
     try expect(@offsetOf(hp.NativeV3, "flags") == 96 and @offsetOf(hp.NativeV3, "prediction_us") == 100);
     var desktop = trackedDesktop();
     desktop.binaural.?.headTracking.enabled = false;
+    const disabled = desktop.binaural.?.nativeV3();
+    try expect(disabled.base.version == 2 and disabled.base.size == @sizeOf(hp.Native));
+    try expect(disabled.flags == 0 and disabled.prediction_us == 0);
     desktop.binaural.?.decoder = .@"magls-pc";
     desktop.binaural.?.nearFieldDvf = false;
     desktop.binaural.?.sofaFile = "C:/room/ears.sofa";
@@ -77,7 +80,7 @@ test "P2 native prediction uses source and device clocks separately and caps lon
     desktop.wasapi.?.mode = "shared";
     desktop.sampleRate = 48000;
     const system_mix = try Pipeline.binauralCreationConfig(caps, &desktop);
-    try expect(checkV3(&system_mix.base.base, 1, 1000));
+    try expect(checkV3(&system_mix.base.base, 1, 5000));
     desktop.outputBackend = "asio";
     desktop.outputProcessing = .{ .limiter = .{ .enabled = false } };
     desktop.sampleRate = 44100;
@@ -181,6 +184,10 @@ test "P2 native decay rejects invalid JSON before narrowing and preserves option
     try expect(try hp.decodeDecayTrim(.null) == null);
     try expect(try hp.decodeDecayTrim(.{ .integer = 0 }) == 0);
     try expect(try hp.decodeDecayTrim(.{ .float = 0.125 }) == 0.125);
+    try expect(try hp.decodeDecayTrim(.{ .number_string = "0.25" }) == 0.25);
+    try expectError(error.InvalidBinauralConfig, hp.decodeDecayTrim(.{ .number_string = "nan" }));
+    try expectError(error.InvalidBinauralConfig, hp.decodeDecayTrim(.{ .number_string = "-1e-60" }));
+    try expectError(error.InvalidBinauralConfig, hp.decodeDecayTrim(.{ .number_string = "1e60" }));
 }
 
 // A half-second impulse response with 0.4 s decay and a low stationary

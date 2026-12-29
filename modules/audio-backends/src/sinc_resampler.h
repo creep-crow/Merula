@@ -79,7 +79,11 @@ public:
 
     // Maximum input lookahead frames required by this session for a given step.
     // Always <= HighQualitySinc::Radius(step).
-    static unsigned Lookahead(double step) noexcept;
+    // Return the source-frame holdback needed by the FIR path. Exact 48 kHz
+    // unity bypass can opt out because it copies samples directly, while
+    // callers that do not know the active path retain the historical bound.
+    static unsigned Lookahead(double step, bool unityBypass) noexcept;
+    static unsigned Lookahead(double step) noexcept { return Lookahead(step, false); }
 
     void SampleContiguous(
         double position,

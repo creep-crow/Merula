@@ -43,7 +43,10 @@ struct Sinc(Vec<f64>);
 /// enough to bias the interaural phase if cropped. A common offset cancels
 /// from both magnitudes and cross-correlation. Never extend the file budget.
 pub(super) fn hrir_guard(input: usize, rate: u32, capacity: usize) -> usize {
-    if rate >= 44_100 {
+    // Pad both sides of every converted HRIR. The old low-rate-only guard
+    // left 44.1/96 kHz FFT conversion without a zero edge, allowing the
+    // resampler tail to fold into the measured taps.
+    if rate == SAMPLE_RATE_HZ {
         return 0;
     }
     let max_input = capacity * rate as usize / SAMPLE_RATE_HZ as usize;

@@ -70,6 +70,10 @@ pub const ProtocolStats = struct {
     received: u64 = 0,
     rejected: u64 = 0,
     stale: u64 = 0,
+    // Valid CCTrack control/status packets consume a frame but do not carry
+    // an orientation. Keep them separate from rejected packets so telemetry
+    // does not report expected control traffic as dropped poses.
+    ignored: u64 = 0,
 };
 
 // mpollow/CCTrack docs/protocol.md §1. CRC-16/CCITT-FALSE covers type
@@ -114,7 +118,9 @@ pub const CcTrackDecoder = struct {
     // Anchor the startup window and then the last accepted QUAT in host
     // time. Empty polls, corrupt packets and rejected clocks cannot renew it.
     reference_ns: u64 = 0,
-    reacquiring: bool = false,
+    // A serial handle can retain a pre-open FIFO. Treat the first sequence as
+    // a reacquisition until six live intervals have elapsed on the host clock.
+    reacquiring: bool = true,
 
     fn fresh(self: *CcTrackDecoder, ts_us: u32, now_ns: u64) bool {
         if (self.reference_ns == 0) self.reference_ns = now_ns;
@@ -134,6 +140,7 @@ pub const CcTrackDecoder = struct {
             // sequence. Require six minimum live intervals in QPC time too.
             if (self.reacquiring and now_ns -| self.reference_ns < 6 * std.time.ns_per_ms) return false;
             self.streaming = true;
+            self.reacquiring = false;
         } else {
             // RFC 1982-style half-range comparison. Dropped samples are fine.
             // Replayed packets cannot push the reference backwards.
@@ -156,8 +163,12 @@ pub const CcTrackDecoder = struct {
             stats.rejected +|= 1;
             return null;
         }
-        // Status and command acknowledgements are valid non-orientation traffic.
-        if (packet[0] == 0x02 or packet[0] == 0x11) return null;
+        // Status and command acknowledgements are valid non-orientation
+        // traffic. Count them separately so they cannot inflate dropped.
+        if (packet[0] == 0x02 or packet[0] == 0x11) {
+            stats.ignored +|= 1;
+            return null;
+        }
         const payload = packet[1 .. packet.len - 2];
         // flags bit 0 is a sticky MCU rezero status, never a host recenter pulse.
         if (packet[0] != 1 or payload.len != 24 or payload[0] & 0xfe != 0 or payload[1] > 3 or payload[22] != 0 or payload[23] != 0) {
@@ -227,6 +238,12 @@ pub const UsbReader = struct {
     handle: c.HANDLE,
     previous_state: DcbStorage,
     previous_timeouts: c.COMMTIMEOUTS,
+    // ReadFile is only issued after this reader has reached its final address.
+    // The OVERLAPPED and buffer must stay pinned until completion or cancellation.
+    operation: c.OVERLAPPED = std.mem.zeroes(c.OVERLAPPED),
+    pending: bool = false,
+    data: [batch_limit]u8 = undefined,
+    count: c.DWORD = 0,
     decoder: CcTrackDecoder = .{},
     stats: ProtocolStats = .{},
 
@@ -234,27 +251,58 @@ pub const UsbReader = struct {
         if (serial_port == 0 or serial_port > 4096) return error.InvalidTrackerPort;
         var path_buffer: [24]u8 = undefined;
         const path = try std.fmt.bufPrintZ(&path_buffer, "\\\\.\\COM{d}", .{serial_port});
-        const handle = c.CreateFileA(path.ptr, c.GENERIC_READ | c.GENERIC_WRITE, 0, null, c.OPEN_EXISTING, 0, null);
+        const handle = c.CreateFileA(path.ptr, c.GENERIC_READ | c.GENERIC_WRITE, 0, null, c.OPEN_EXISTING, c.FILE_FLAG_OVERLAPPED, null);
         if (handle == c.INVALID_HANDLE_VALUE) return error.TrackerSerialOpen;
         errdefer _ = c.CloseHandle(handle);
+        const ready = c.CreateEventW(null, c.TRUE, c.FALSE, null) orelse return error.TrackerSerialWait;
+        errdefer _ = c.CloseHandle(ready);
         var state = std.mem.zeroes(DcbStorage);
         state[0] = @sizeOf(DcbStorage);
         var timeouts: c.COMMTIMEOUTS = undefined;
         if (c.GetFileType(handle) != c.FILE_TYPE_CHAR or c.GetCommState(handle, @ptrCast(&state)) == 0 or c.GetCommTimeouts(handle, &timeouts) == 0)
             return error.TrackerSerialState;
+        // A previous terminal or tracker process can leave stale COBS bytes
+        // in the driver FIFO. Drop pending RX data before configuring the
+        // live session while preserving TX state for the caller.
+        if (c.PurgeComm(handle, c.PURGE_RXCLEAR) == 0) return error.TrackerSerialFlush;
         var configured = state;
         try setCdcLineCoding(&configured);
         if (c.SetCommState(handle, @ptrCast(&configured)) == 0) return error.TrackerSerialConfigure;
         errdefer _ = c.SetCommState(handle, @ptrCast(&state));
-        // MAXDWORD with both totals zero requests an immediate return even
-        // when no input is ready. No overlapped operation can outlive the reader.
-        var immediate = std.mem.zeroes(c.COMMTIMEOUTS);
-        immediate.ReadIntervalTimeout = c.MAXDWORD;
-        if (c.SetCommTimeouts(handle, &immediate) == 0) return error.TrackerSerialTimeouts;
-        return .{ .handle = handle, .previous_state = state, .previous_timeouts = timeouts };
+        // Win32 first-byte mode drains a queued burst immediately, otherwise
+        // completes as soon as a byte arrives. Bound the quiet-port wait.
+        var first_byte = std.mem.zeroes(c.COMMTIMEOUTS);
+        first_byte.ReadIntervalTimeout = c.MAXDWORD;
+        first_byte.ReadTotalTimeoutMultiplier = c.MAXDWORD;
+        first_byte.ReadTotalTimeoutConstant = 20;
+        if (c.SetCommTimeouts(handle, &first_byte) == 0) return error.TrackerSerialTimeouts;
+        var reader = UsbReader{ .handle = handle, .previous_state = state, .previous_timeouts = timeouts };
+        reader.operation.hEvent = ready;
+        return reader;
     }
 
     const batch_limit = 4096;
+
+    pub fn wait(self: *UsbReader) !bool {
+        self.count = 0;
+        if (!self.pending) {
+            const ready = self.operation.hEvent;
+            self.operation = std.mem.zeroes(c.OVERLAPPED);
+            self.operation.hEvent = ready;
+            if (c.ReadFile(self.handle, &self.data, self.data.len, null, &self.operation) == 0 and
+                c.GetLastError() != c.ERROR_IO_PENDING) return error.TrackerSerialRead;
+            self.pending = true;
+        }
+        switch (c.WaitForSingleObject(self.operation.hEvent, 20)) {
+            c.WAIT_TIMEOUT => return false,
+            c.WAIT_OBJECT_0 => {},
+            else => return error.TrackerSerialWait,
+        }
+        if (c.GetOverlappedResult(self.handle, &self.operation, &self.count, c.FALSE) == 0)
+            return error.TrackerSerialRead;
+        self.pending = false;
+        return true;
+    }
 
     fn consume(self: *UsbReader, bytes: []const u8, timestamp_ns: u64) ?HeadPose {
         const candidate = self.decoder.feed(bytes, timestamp_ns, &self.stats);
@@ -265,13 +313,16 @@ pub const UsbReader = struct {
     }
 
     pub fn read(self: *UsbReader, timestamp_ns: u64) !?HeadPose {
-        var data: [batch_limit]u8 = undefined;
-        var count: c.DWORD = 0;
-        if (c.ReadFile(self.handle, &data, data.len, &count, null) == 0) return error.TrackerSerialRead;
-        return self.consume(data[0..count], timestamp_ns);
+        if (self.pending) return null;
+        return self.consume(self.data[0..self.count], timestamp_ns);
     }
 
     pub fn deinit(self: *UsbReader) void {
+        if (self.pending) {
+            _ = c.CancelIoEx(self.handle, &self.operation);
+            _ = c.GetOverlappedResult(self.handle, &self.operation, &self.count, c.TRUE);
+        }
+        _ = c.CloseHandle(self.operation.hEvent);
         _ = c.SetCommTimeouts(self.handle, &self.previous_timeouts);
         _ = c.SetCommState(self.handle, @ptrCast(&self.previous_state));
         _ = c.CloseHandle(self.handle);
@@ -320,19 +371,19 @@ test "CCTrack CRC reference, six startup frames, timer wrap and axis conversion"
     var time_us = @as(u32, 321) -% 15_000;
     for (0..6) |sample| {
         const frame = fixtureFrame(time_us, identity);
-        try expect(decoder.feed(&frame, 100_000 + sample, &stats) == null);
+        try expect(decoder.feed(&frame, 100_000 + sample * 2_500_000, &stats) == null);
         time_us +%= 2500;
     }
     try expectEqual(@as(u32, 321), time_us);
-    try expect(decoder.feed(reference[0..15], 500_000, &stats) == null);
-    const got = decoder.feed(reference[15..], 600_000, &stats).?;
-    try expectEqual(HeadPose{ .quat_xyzw = .{ 0.5, 0.5, 0.5, 0.5 }, .flags = 1, .pos_xyz_m = .{ 0, 0, 0 }, .timestamp_ns = 600_000 }, got);
+    try expect(decoder.feed(reference[0..15], 15_000_000, &stats) == null);
+    const got = decoder.feed(reference[15..], 15_100_000, &stats).?;
+    try expectEqual(HeadPose{ .quat_xyzw = .{ 0.5, 0.5, 0.5, 0.5 }, .flags = 1, .pos_xyz_m = .{ 0, 0, 0 }, .timestamp_ns = 15_100_000 }, got);
     try expectEqual(ProtocolStats{ .received = 7, .stale = 6 }, stats);
     // Reject a duplicate and a prior frame, without rewinding the timeline.
-    try expect(decoder.feed(reference, 700_000, &stats) == null);
-    try expect(decoder.feed(&fixtureFrame(70, identity), 800_000, &stats) == null);
-    try expect(decoder.feed(&fixtureFrame(320, identity), 850_000, &stats) == null);
-    try expect(decoder.feed(&fixtureFrame(50_321, identity), 900_000, &stats) != null);
+    try expect(decoder.feed(reference, 15_200_000, &stats) == null);
+    try expect(decoder.feed(&fixtureFrame(70, identity), 15_300_000, &stats) == null);
+    try expect(decoder.feed(&fixtureFrame(320, identity), 15_400_000, &stats) == null);
+    try expect(decoder.feed(&fixtureFrame(50_321, identity), 15_500_000, &stats) != null);
     try expectEqual(ProtocolStats{ .received = 11, .stale = 9 }, stats);
 }
 
@@ -348,12 +399,12 @@ test "CCTrack discontinuous startup, batched 400 Hz frames and partial reads" {
     const packets = first ++ last;
     var sample: ?HeadPose = null;
     for (packets, 0..) |byte, i| {
-        sample = decoder.feed(&.{byte}, 3000 + i, &stats);
+        sample = decoder.feed(&.{byte}, 7_000_000 + i, &stats);
         try expect((sample != null) == (i == 28 or i == 57));
     }
     try expectEqual(@as(f32, 1), sample.?.quat_xyzw[2]);
     const batch = fixtureFrame(807_500, identity) ++ fixtureFrame(810_000, .{ 0, 0, -1, 0 });
-    const got = decoder.feed(&batch, 4000, &stats).?;
+    const got = decoder.feed(&batch, 8_000_000, &stats).?;
     try expectEqual([4]f32{ -1, 0, 0, 0 }, got.quat_xyzw);
     try expectEqual(ProtocolStats{ .received = 11, .stale = 7 }, stats);
 }
@@ -414,7 +465,7 @@ test "CCTrack invalid frames do not advance startup or desynchronize the stream"
     try expectEqual(ProtocolStats{ .received = 6, .rejected = 6 }, stats);
     for (0..7) |i| {
         const frame = fixtureFrame(@intCast(i * 2500), identity);
-        try expect((decoder.feed(&frame, i + 1, &stats) != null) == (i == 6));
+        try expect((decoder.feed(&frame, i * 2_500_000 + 1, &stats) != null) == (i == 6));
     }
     try expectEqual(ProtocolStats{ .received = 13, .rejected = 6, .stale = 6 }, stats);
 }
@@ -427,10 +478,10 @@ test "a saturated CCTrack read never labels a backlogged pose as current" {
         burst[i * 29 ..][0..29].* = fixtureFrame(@intCast(i * 2500), q);
     }
     try expect(reader.consume(burst[0..UsbReader.batch_limit], 1000) == null);
-    const got = reader.consume(burst[UsbReader.batch_limit..], 2000).?;
+    const got = reader.consume(burst[UsbReader.batch_limit..], 7_000_000).?;
     try expectEqual([4]f32{ 0, 0, 1, 0 }, got.quat_xyzw);
-    try expectEqual(@as(u64, 2000), got.timestamp_ns);
-    try expectEqual(ProtocolStats{ .received = 142, .stale = 6 }, reader.stats);
+    try expectEqual(@as(u64, 7_000_000), got.timestamp_ns);
+    try expectEqual(ProtocolStats{ .received = 142, .stale = 141 }, reader.stats);
 }
 
 test "Supperware MIDI signed Q2.11, SysEx boundaries and manufacturer" {

@@ -361,6 +361,56 @@ class BinauralStackTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             return stack.check(symbols, records, rdata)
 
+    @staticmethod
+    def add_writer_chain(
+        symbols, records, *, writer_size=32, processor_size=32, banned_name=None
+    ):
+        """Add a synthetic output-pool writer graph to a fixture."""
+        start = 0x180020000
+
+        def add_function(address, name, size, target=None):
+            if size <= 0x7F:
+                sub = f"48 83 ec {size:02x}"
+                sub_len = 4
+            else:
+                raw = size.to_bytes(4, "little").hex(" ")
+                sub = f"48 81 ec {raw}"
+                sub_len = 7
+            lines = [f"{address:x}: {sub}\tsubq\t$0x{size:x}, %rsp"]
+            cursor = address + sub_len
+            if target is not None:
+                lines.append(f"{cursor:x}: e8 00 00 00 00\tcallq\t{target:#x}")
+                cursor += 5
+            lines.extend(
+                [
+                    f"{cursor:x}: 48 83 c4 {size:02x}\taddq\t$0x{size:x}, %rsp",
+                    f"{cursor + 4:x}: c3\tretq\t",
+                ]
+            )
+            end = cursor + 5
+            symbols[address] = stack.Function(name, lines)
+            records[address] = record(address, end - address, size)
+
+        processor = start + 0x100
+        add_function(
+            processor,
+            "<nsp_croksor::dsp::output_processing::Processor>::process",
+            processor_size,
+        )
+        add_function(
+            start,
+            "<nsp_croksor::packet::output_pool::Sink>::process",
+            writer_size,
+            processor,
+        )
+        if banned_name is not None:
+            banned = start + 0x200
+            add_function(banned, f"kernel32::{banned_name}", 32)
+            symbols[start].lines[1] = (
+                symbols[start].lines[1].replace(f"{processor:#x}", f"{banned:#x}")
+            )
+        return symbols, records
+
     def test_counts_nested_calls_and_callback_without_summing_sibling_frames(self):
         for inline in (False, True):
             with self.subTest(inline=inline):
@@ -1242,3 +1292,19 @@ class BinauralStackTests(unittest.TestCase):
             ),
             (8, []),
         )
+
+    def test_output_writer_chain_is_bounded_and_reaches_processor(self):
+        symbols, records, rdata = fixture()
+        self.add_writer_chain(symbols, records)
+        self.assertEqual(self.run_gate(symbols, records, rdata), 16 * 48)
+
+    def test_output_writer_chain_rejects_over_budget_frame_and_banned_sync(self):
+        symbols, records, rdata = fixture()
+        self.add_writer_chain(symbols, records, writer_size=16384)
+        with self.assertRaisesRegex(ValueError, "output writer frame"):
+            self.run_gate(symbols, records, rdata)
+
+        symbols, records, rdata = fixture()
+        self.add_writer_chain(symbols, records, banned_name="WaitOnAddress")
+        with self.assertRaisesRegex(ValueError, "banned blocking sync"):
+            self.run_gate(symbols, records, rdata)

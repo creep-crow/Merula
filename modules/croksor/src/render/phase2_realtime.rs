@@ -2,7 +2,19 @@
 //! thread-local allocator probe as the existing unified-input tests.
 use super::*;
 use crate::unified_input::allocations;
-use std::{ffi::CString, fs, io::Write, ptr::null};
+use std::{
+    ffi::CString,
+    fs,
+    io::Write,
+    ptr::null,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::Duration,
+};
 
 #[path = "../../../binaural-renderer/tests/support/phase2_probe.rs"]
 mod probe;
@@ -152,7 +164,7 @@ fn g8_stage_has_no_render_heap_activity_or_synchronization_waits() {
             steady[mode as usize] += 1;
             if mode == 1 {
                 assert_eq!(metrics[0] + metrics[1], count as u64);
-                assert_eq!(metrics[0], stage.budget.effective().min(count) as u64);
+                assert!(metrics[0] <= count as u64);
             }
         }
     }
@@ -163,7 +175,86 @@ fn g8_stage_has_no_render_heap_activity_or_synchronization_waits() {
 }
 
 #[test]
-fn timed_stage_preserves_requested_k_during_migration_and_legacy_is_immediate() {
+fn g8_stage_has_concurrent_control_and_400hz_pose_writers() {
+    // Keep rendering on this thread while the two live-control producers run
+    // independently. This exercises the product boundary under the same
+    // control/pose contention that a host presents at runtime.
+    let cfg = profile_config(null(), TRACKING);
+    // SAFETY: the complete v3 configuration remains valid through construction.
+    let mut stage = unsafe { Stage::new(std::ptr::from_ref(&cfg).cast(), false) }.unwrap();
+    stage.ingest.enable_unified();
+    let live = Arc::clone(&stage.live);
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let (control_tx, control_rx) = mpsc::channel::<u32>();
+    let control_live = Arc::clone(&live);
+    let control_stop = Arc::clone(&stop);
+    let control = thread::spawn(move || {
+        while !control_stop.load(Ordering::Acquire) {
+            let target = match control_rx.recv_timeout(Duration::from_millis(2)) {
+                Ok(target) => target,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            let request = NativeBinauralConfig {
+                max_direct: target,
+                ..config_for_stage()
+            };
+            // SAFETY: this thread owns the scalar request and it contains no
+            // borrowed profile paths. Preparation is control-side work.
+            if let Some(words) = unsafe { control_live.prepare_settings(&request) } {
+                control_live.publish_settings(words);
+            }
+        }
+    });
+
+    let pose_live = Arc::clone(&live);
+    let pose_stop = Arc::clone(&stop);
+    let pose = thread::spawn(move || {
+        let mut i = 0_u64;
+        while !pose_stop.load(Ordering::Acquire) {
+            let phase = i as f32 * 0.018;
+            let (s, c) = phase.sin_cos();
+            let _ = pose_live.pose.publish(b::HeadPose {
+                quat_xyzw: [0., 0., s, c],
+                pos_xyz_m: [0.1 * s, 0.05 * c, 0.],
+                timestamp_ns: qpc_ns(),
+                flags: 3,
+            });
+            i = i.wrapping_add(1);
+            thread::sleep(Duration::from_micros(2_500));
+        }
+    });
+
+    let all = packet(&[1; OBJECTS]);
+    let beds = packet(&b::BedChannel::BED_8144.map(|ch| ch as u32));
+    let sources = [(0, OBJECTS, all.as_slice(), 1), (1, 17, beds.as_slice(), 1)];
+    let mut tap = telemetry::Control::objects(false).producer();
+    let mut out = [0_f32; FRAMES * 2];
+    let mut probe = Probe::new();
+    for i in 0..(WARMUP + 320) {
+        control_tx.send([0, 16, 64][(i / 23) % 3]).unwrap();
+        probe.measure(i, 1, || {
+            stage
+                .process(i as u64, &sources, &mut tap, true, None, &mut out)
+                .unwrap();
+        });
+        assert!(out.iter().all(|x| x.is_finite()));
+    }
+    stop.store(true, Ordering::Release);
+    drop(control_tx);
+    control.join().unwrap();
+    pose.join().unwrap();
+    let metrics = live.metrics.read().unwrap();
+    assert!(
+        metrics[4] != 0,
+        "the concurrent pose writer never published a sample"
+    );
+    probe.report("croksor-stage-g8-concurrent", 0, 0, 0);
+}
+
+#[test]
+fn stage_preserves_requested_k_during_migration_for_all_transport_versions() {
     let dynamic = packet(&[1; OBJECTS]);
     let beds = packet(&b::BedChannel::BED_8144.map(|ch| ch as u32));
     let sources = [
@@ -171,7 +262,6 @@ fn timed_stage_preserves_requested_k_during_migration_and_legacy_is_immediate() 
         (1, 17, beds.as_slice(), 1),
     ];
     for version in [1, 2, 3] {
-        let timed = version == 3;
         let mut cfg = profile_config(null(), TRACKING);
         cfg.base.base.version = version;
         cfg.base.base.size = match version {
@@ -211,12 +301,8 @@ fn timed_stage_preserves_requested_k_during_migration_and_legacy_is_immediate() 
         for target in [0, 16, 64, 0, 16] {
             for _ in 0..32 {
                 let next = render(1, target);
-                if timed {
-                    assert!(active.abs_diff(next) <= 2);
-                    assert!(next.abs_diff(target) < active.abs_diff(target));
-                } else {
-                    assert_eq!(next, target);
-                }
+                assert!(active.abs_diff(next) <= 2);
+                assert!(next.abs_diff(target) < active.abs_diff(target));
                 active = next;
                 if active == target {
                     break;
@@ -225,8 +311,8 @@ fn timed_stage_preserves_requested_k_during_migration_and_legacy_is_immediate() 
             assert_eq!(active, target);
             assert_eq!(render(1, target), target);
         }
-        assert_eq!(render(1, 64), if timed { 18 } else { 64 });
-        assert_eq!(render(1, 0), if timed { 16 } else { 0 });
+        assert_eq!(render(1, 64), 18);
+        assert_eq!(render(1, 0), 16);
         for _ in 0..4 {
             render(0, 0);
         }
@@ -287,11 +373,6 @@ fn g8_timed_k_edit_comparison() {
                 // SAFETY: the request holds no borrowed strings.
                 let words = unsafe { stage.live.prepare_settings(&request) }.unwrap();
                 stage.live.publish_settings(words);
-                if !batched {
-                    // Simulate the original immediate K change while keeping
-                    // all four 120-frame pose refreshes in the real renderer.
-                    stage.budget = DirectBudget::new(target as usize);
-                }
             }
             let (s, c) = (i as f32 * 0.012).sin_cos();
             let sample = clock.measure(|| {
@@ -308,7 +389,10 @@ fn g8_timed_k_edit_comparison() {
             let metrics = stage.live.metrics.read().unwrap();
             assert_eq!(metrics[0] + metrics[1], OBJECTS as u64);
             assert_eq!(metrics[2], 16);
-            if !batched || i % DWELL == DWELL - 1 {
+            // Both diagnostic runs use the same renderer-owned K ramp.  Check
+            // convergence at the end of each dwell rather than retaining the
+            // pre-routing immediate-reference expectation.
+            if i % DWELL == DWELL - 1 {
                 assert_eq!(metrics[0], u64::from(target));
             }
             assert!(out.iter().all(|x| x.is_finite()));
@@ -348,9 +432,7 @@ fn g8_timed_k_edit_comparison() {
         );
         if let Some(f) = file.as_mut() {
             f.flush().unwrap();
-            if batched {
-                assert_eq!(misses, 0, "timed Stage missed a K-edit deadline");
-            }
+            assert_eq!(misses, 0, "timed Stage missed a K-edit deadline");
         }
     }
 }

@@ -15,6 +15,53 @@ mod mmcss;
 const PERIOD: usize = 480;
 const CYCLE: usize = 61_440;
 
+#[cfg(windows)]
+mod affinity {
+    use std::{env, ffi::c_void};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> *mut c_void;
+        fn GetCurrentProcessorNumber() -> u32;
+        fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize;
+    }
+
+    pub struct Guard {
+        thread: *mut c_void,
+        previous: usize,
+        cpu: u32,
+    }
+
+    impl Guard {
+        pub fn from_environment() -> Option<Self> {
+            let cpu = env::var("MERULA_NUPOLS_CPU").ok()?.parse::<u32>().ok()?;
+            let mask = 1_usize.checked_shl(cpu)?;
+            // SAFETY: the pseudo-handle belongs to this benchmark thread and
+            // SetThreadAffinityMask does not affect any other thread.
+            let thread = unsafe { GetCurrentThread() };
+            let previous = unsafe { SetThreadAffinityMask(thread, mask) };
+            assert_ne!(previous, 0, "CPU {cpu} is unavailable");
+            assert_eq!(unsafe { GetCurrentProcessorNumber() }, cpu);
+            Some(Self {
+                thread,
+                previous,
+                cpu,
+            })
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            // SAFETY: restore the mask captured from this thread at entry.
+            let restored = unsafe { SetThreadAffinityMask(self.thread, self.previous) };
+            if !std::thread::panicking() {
+                assert_ne!(restored, 0, "failed to restore CPU affinity");
+                assert_eq!(unsafe { GetCurrentProcessorNumber() }, self.cpu);
+            }
+        }
+    }
+}
+
 fn noise(mut state: u32) -> impl FnMut() -> f32 {
     move || {
         state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -304,6 +351,8 @@ fn rejects_unbounded_responses() {
 #[test]
 #[ignore = "diagnostic timing; run alone on the target machine"]
 fn realtime_deadlines() {
+    #[cfg(windows)]
+    let _affinity = affinity::Guard::from_environment();
     let schedule = std::env::var("MERULA_NUPOLS_SCHEDULE").unwrap_or_else(|_| "continuous".into());
     let paced = match schedule.as_str() {
         "continuous" => false,
@@ -422,4 +471,44 @@ fn realtime_deadlines() {
     );
     assert_eq!(late, 0, "10 ms process deadline exceeded");
     assert_eq!(missed, 0, "10 ms period exceeded including late start");
+}
+
+#[test]
+#[ignore = "diagnostic timing; run alone on the target machine"]
+fn tracked_slice_deadlines_120_frames() {
+    #[cfg(windows)]
+    let _affinity = affinity::Guard::from_environment();
+
+    const STEP: usize = 120;
+    const WARM: usize = 64;
+    const RUN: usize = 1024;
+    let mut sample = noise(0x51a7_2201);
+    let ir = (0..16)
+        .map(|_| std::array::from_fn(|_| (0..16_385).map(|_| sample() * 0.001).collect::<Vec<_>>()))
+        .collect::<Vec<_>>();
+    let mut n = Nupols::new(&ir).unwrap();
+    let inputs = (0..16)
+        .map(|_| (0..STEP).map(|_| sample()).collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    let mut output = vec![[0.; 2]; STEP];
+    let mut samples = Vec::with_capacity(RUN);
+    let mut checksum = 0_f64;
+    for block in 0..WARM + RUN {
+        let started = Instant::now();
+        assert!(n.process_planar(&inputs, &mut output));
+        if block >= WARM {
+            samples.push(started.elapsed().as_secs_f64() * 1e3);
+            checksum += f64::from(output[block % STEP][block & 1]);
+        }
+    }
+    samples.sort_unstable_by(f64::total_cmp);
+    let mean = samples.iter().sum::<f64>() / RUN as f64;
+    let p999 = samples[(RUN * 999).div_ceil(1000) - 1];
+    let max = samples[RUN - 1];
+    eprintln!(
+        "NUPOLS_TRACKED_SLICE frames={STEP} blocks={RUN} mean_ms={mean:.6} p999_ms={p999:.6} max_ms={max:.6} checksum={checksum:.6} cpu={:?}",
+        std::env::var("MERULA_NUPOLS_CPU").ok()
+    );
+    assert!(checksum.is_finite() && checksum != 0.);
+    assert!(p999 < 2.5, "120-frame slice exceeded its 2.5 ms deadline");
 }
