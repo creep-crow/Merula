@@ -177,6 +177,13 @@ const displayNumber=(value,precision=2)=>Number.isFinite(value)?value.toFixed(pr
 const upmixDirections = Object.fromEntries(Object.entries({FL:-30,FR:30,C:0,SL:-90,SR:90,BL:-150,BR:150}).map(([channel,az])=>[
   channel,[1.12*Math.sin(az*rad),0,-1.12*Math.cos(az*rad)]
 ]));
+const passiveReferenceChannels=[
+  ['FL',-30,0],['FR',30,0],['C',0,0],['SL',-90,0],['SR',90,0],['BL',-150,0],['BR',150,0],
+  ['TFL',-30,45],['TFR',30,45],['TBL',-150,45],['TBR',150,45],
+].map(([channelId,az,el])=>{
+  const ce=Math.cos(el*rad);
+  return {channelId,direction:[ce*Math.sin(az*rad),Math.sin(el*rad),-ce*Math.cos(az*rad)]};
+});
 const savedListenerHeight=()=>{try{const raw=localStorage.getItem('merula.listenerHeight')??localStorage.getItem('merula.toiletHeight');const value=Number(raw);return raw!==null&&Number.isFinite(value)?clamp(value,-.2,.55):.2;}catch{return .2;}};
 const readDefaultView=()=>{try{const value=JSON.parse(localStorage.getItem('merula.defaultView'));
   const height=value?.listenerHeight??value?.toiletHeight;
@@ -240,7 +247,18 @@ function setPaused(paused){
   }):null;
   syncPause();
 }
-let schema, validate, seed, demoStart=performance.now(), lastDemo=0, lastStatus=0, socket=null, socketGeneration=0, historyGeneration=0, negotiated=false, selectorSignature='';
+let schema, schemaReady=null, validate, seed, demoStart=performance.now(), lastDemo=0, lastStatus=0, socket=null, socketGeneration=0, historyGeneration=0, negotiated=false, selectorSignature='';
+function ensureValidator(){
+  if(validate)return Promise.resolve(validate);
+  if(!schemaReady){
+    schemaReady=fetchJSON('schema.json').then(loaded=>{
+      schema=loaded;
+      validate=createValidator(schema);
+      return validate;
+    });
+  }
+  return schemaReady;
+}
 let replay=null,replayGeneration=0,replayManifest=null,hiddenReplayPlaying=false;
 let replayScrubbing=false,replayResumeAfterScrub=false;
 const notice = text => {
@@ -1154,7 +1172,7 @@ function draw(now){
   if(!m){
     // The loaded layout is a passive reference while waiting for the first
     // snapshot. There is no inferred energy, LFE direction or sample value.
-    for(const channel of state.layout?.channels??[]){
+    for(const channel of state.layout?.channels??passiveReferenceChannels){
       if(channel.channelId!=='LFE'&&channel.direction)stage.marker(channel.channelId,channel.direction,null,1);
     }
     stage.paint();
@@ -1556,7 +1574,7 @@ function resetSource(source){setPaused(false);hoverKey=null;lastSpectrumSignatur
 if($('resetClip'))$('resetClip').onclick=()=>{state.channelLatches.clear();pausedFrame?.channelLatches.clear();updateUI();};
 for(const [value,label]of Object.entries(scenarios)){const option=document.createElement('option');option.value=value;option.textContent=label;$('scenario').append(option);}
 $('scenario').onchange=()=>{scenario=$('scenario').value;$('demo').click();};
-async function enterDemoMode(){resetSource('demo');state.layout=await fetchJSON('fixtures/layout.json');demoStart=performance.now();demoTick=0;lastDemo=0;simulate(demoStart);}
+async function enterDemoMode(){resetSource('demo');const [loadedLayout,loadedSeed]=await Promise.all([fetchJSON('fixtures/layout.json'),seed?Promise.resolve(seed):fetchJSON('fixtures/silence.json'),ensureValidator()]);if(state.source!=='demo')return;seed=loadedSeed;state.layout=loadedLayout;demoStart=performance.now();demoTick=0;lastDemo=0;simulate(demoStart);}
 $('demo').onclick=enterDemoMode;
 function openDemo(){
   if(!$('connection').hidden)showSources(false,false);
@@ -1591,6 +1609,7 @@ async function getHistory(seconds){
     else if(state.source==='import'&&state.history?.requestedWindowSeconds===seconds)data=state.history;
     else throw Error(t('app.error.importHistoryFirst'));
     if(request!==historyGeneration)return;
+    if(!validate){await ensureValidator();if(request!==historyGeneration)return;}
     validate(data);
     assert(data.messageType==='history'&&data.requestedWindowSeconds===seconds,t('app.error.historyWindowMismatch'));
     if(state.source==='socket')assert(historyMatchesSnapshot(data,state.snapshot)&&historyMatchesSnapshot(data,presented().snapshot),t('app.error.historyConfigMismatch'));
@@ -1632,7 +1651,7 @@ async function loadReplay(){
     if(generation!==replayGeneration)return;
     assert(response.ok,t('app.error.replayNotFound'));const manifest=await response.json();if(generation!==replayGeneration)return;
     assert(manifest.dataOrigin==='measured'&&manifest.playbackKind==='recorded-source-offline-rerender',t('app.error.replayOriginMismatch'));
-    assert(responseLayout.ok,t('app.error.replayLayoutMissing'));const loadedLayout=validate(await responseLayout.json());if(generation!==replayGeneration)return;
+    assert(responseLayout.ok,t('app.error.replayLayoutMissing'));const rawLayout=await responseLayout.json();if(generation!==replayGeneration)return;const loadedLayout=(await ensureValidator())(rawLayout);if(generation!==replayGeneration)return;
     let overlay=frame=>frame;
     if(voiceProbe){
       assert(labelsResponse.ok,t('app.error.voiceLabelsMissing'));
@@ -1952,24 +1971,36 @@ async function connectLive({fromReconnect=false}={}){
     const response=await fetch(http,{signal:AbortSignal.timeout(5000)});
     if(generation!==socketGeneration)return;
     if(!response.ok){const err=Error(`HTTP ${response.status}`);err.kind='http';err.status=response.status;throw err;}
-    const caps=validate(await response.json());
+    const rawCaps=await response.json();
+    if(generation!==socketGeneration)return;
+    const caps=(await ensureValidator())(rawCaps);
     if(generation!==socketGeneration)return;
     assert(caps.messageType==='capabilities'&&caps.routes.length,t('app.error.noRoutes'));
-    const route=caps.routes[0];http.pathname=`/v1/routes/${encodeURIComponent(route.routeId)}/layout`;
-    const lr=await fetch(http,{signal:AbortSignal.timeout(5000)});
-    if(generation!==socketGeneration)return;
-    if(!lr.ok){const err=Error(`HTTP ${lr.status}`);err.kind='http';err.status=lr.status;throw err;}
-    const loadedLayout=validate(await lr.json());
-    if(generation!==socketGeneration)return;
-    state.layout=loadedLayout;
+    const route=caps.routes[0];
+    const layoutUrl=new URL(http);
+    layoutUrl.pathname=`/v1/routes/${encodeURIComponent(route.routeId)}/layout`;
+    const layoutPromise=fetch(layoutUrl,{signal:AbortSignal.timeout(5000)});
+    let layoutLoaded=false;
     socket=new WebSocket(url);syncConnectButton();
     watchSignalPath(http, generation);
-    socket.onopen=()=>{if(generation!==socketGeneration)return;resetReconnectState();state.connectionState='connected';state.error='';socket.send(JSON.stringify({schemaVersion:caps.schemaVersion,messageType:'subscribe',routeId:route.routeId,mode:route.soundNavigation&&route.soundSpectrum?'both':route.soundNavigation?'sound-navigation':'sound-spectrum',publishRateHz:caps.publishRatesHz.includes(10)?10:caps.publishRatesHz[0],bands:['all']}));notice(t('app.notice.connectedWaiting'));updateUI();};
-    socket.onmessage=e=>{if(generation!==socketGeneration)return;try{assert(typeof e.data==='string'&&e.data.length<2*1024*1024,t('app.error.messageTooLarge'));accept(JSON.parse(e.data));}catch(err){state.error=t('app.error.dataRejected',{error:err.message});notice(state.error);}};
+    socket.onopen=()=>{if(generation!==socketGeneration)return;clearReconnectTimers();retryingInFlight=false;if(layoutLoaded)resetReconnectState();state.connectionState='connected';state.error='';socket.send(JSON.stringify({schemaVersion:caps.schemaVersion,messageType:'subscribe',routeId:route.routeId,mode:route.soundNavigation&&route.soundSpectrum?'both':route.soundNavigation?'sound-navigation':'sound-spectrum',publishRateHz:caps.publishRatesHz.includes(10)?10:caps.publishRatesHz[0],bands:['all']}));notice(t('app.notice.connectedWaiting'));updateUI();};
+    socket.onmessage=e=>{if(generation!==socketGeneration)return;const handle=()=>{if(generation!==socketGeneration)return;try{assert(typeof e.data==='string'&&e.data.length<2*1024*1024,t('app.error.messageTooLarge'));accept(JSON.parse(e.data));}catch(err){state.error=t('app.error.dataRejected',{error:err.message});notice(state.error);}};if(validate)handle();else ensureValidator().then(handle,err=>{if(generation===socketGeneration){state.error=t('app.error.dataRejected',{error:err.message});notice(state.error);}});};
     socket.onclose=()=>{if(generation!==socketGeneration)return;disconnect();state.connectionState='disconnected';retryingInFlight=false;state.error=t('app.notice.serviceDisconnected');const outcome=scheduleReconnect();updateUI();if(outcome==='paused'){hasAnnouncedDisconnect=true;notice(t('app.liveBar.pausedDetail',{error:state.error,max:MAX_RECONNECT_ATTEMPTS}));}else if(!hasAnnouncedDisconnect){hasAnnouncedDisconnect=true;notice(outcome==='scheduled'?t('app.notice.disconnectedReconnecting'):t('app.notice.serviceDisconnected'));}};
     socket.onerror=()=>{if(generation!==socketGeneration)return;if(!hasAnnouncedDisconnect){hasAnnouncedDisconnect=true;notice(t('app.notice.connectError'));}};
+    const lr=await layoutPromise;
+    if(generation!==socketGeneration)return;
+    if(!lr.ok){const err=Error(`HTTP ${lr.status}`);err.kind='http';err.status=lr.status;throw err;}
+    const rawLayout=await lr.json();
+    if(generation!==socketGeneration)return;
+    const loadedLayout=(await ensureValidator())(rawLayout);
+    if(generation!==socketGeneration)return;
+    layoutLoaded=true;
+    if(socket?.readyState===WebSocket.OPEN)resetReconnectState();
+    state.layout=loadedLayout;
+    updateUI();
   }catch(e){
     if(generation!==null&&generation!==socketGeneration)return;
+    if(generation!==null)disconnect();
     retryingInFlight=false;
     state.connectionState='disconnected';
     state.error=formatLiveError(e);
@@ -1995,20 +2026,34 @@ $('endpoint').addEventListener('input',()=>{
 });
 $('endpoint').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();connectLive();}});
 $('file').onchange=async e=>{try{
-  const messages=[];for(const file of e.target.files){assert(file.size<=2*1024*1024,t('app.error.fileTooLarge'));messages.push(validate(JSON.parse(await file.text())));}
+  const validateFn=await ensureValidator();
+  const messages=[];for(const file of e.target.files){assert(file.size<=2*1024*1024,t('app.error.fileTooLarge'));messages.push(validateFn(JSON.parse(await file.text())));}
   assert(messages.every(m=>['layout','snapshot','history'].includes(m.messageType)),t('app.error.unsupportedFileType'));
     if(messages.some(m=>m.messageType!=='layout'))resetSource('import');for(const type of ['layout','snapshot','history'])for(const m of messages.filter(x=>x.messageType===type)){if(type==='history'){state.window=m.requestedWindowSeconds;state.history=m;}else accept(m,{validated:true});}
   syncHistoryWindow(state.window);updateUI();
 }catch(err){notice(t('app.error.importFailed',{error:err.message}));}finally{e.target.value='';}};
-async function init(){try{let layoutData;[schema,seed,layoutData]=await Promise.all([fetchJSON('schema.json'),fetchJSON('fixtures/silence.json'),fetchJSON('fixtures/layout.json')]);validate=createValidator(schema);state.layout=validate(layoutData);}catch(e){notice(t('app.error.initFailed',{error:e.message}));return;}
+async function init(){
   const query = new URLSearchParams(location.search);
   try{const saved=JSON.parse(localStorage.getItem('merula.liveConnection'));if(typeof saved?.endpoint==='string'&&saved.endpoint.trim())$('endpoint').value=saved.endpoint.trim();}catch{}
   if(query.get('mode')==='spectrum')setMode('spectrum');
   if(query.get('dev')==='1'){replayAvailabilityProbed=true;$('loadReplay').hidden=false;}
+  const replayRequested=query.get('replay')==='wwise-minute';
   const demoRequested=location.hash==='#demo'||query.get('demo')==='1';
-  if(query.get('replay')==='wwise-minute')await loadReplay();
-  else if(demoRequested)await enterDemoMode();
-  else connectLive();
+  const validatorPromise=ensureValidator();
+  if(replayRequested){
+    try{await validatorPromise;}catch(e){notice(t('app.error.initFailed',{error:e.message}));return;}
+    await loadReplay();
+  }else if(demoRequested){
+    try{
+      let layoutData;
+      [,seed,layoutData]=await Promise.all([validatorPromise,fetchJSON('fixtures/silence.json'),fetchJSON('fixtures/layout.json')]);
+      state.layout=validate(layoutData);
+    }catch(e){notice(t('app.error.initFailed',{error:e.message}));return;}
+    await enterDemoMode();
+  }else{
+    connectLive();
+    try{await validatorPromise;}catch(e){liveWanted=false;resetReconnectState();disconnect();notice(t('app.error.initFailed',{error:e.message}));return;}
+  }
   const frameMs=1000/30;
   let nextDraw=0;
   function loop(now){

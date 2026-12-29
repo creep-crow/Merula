@@ -470,20 +470,32 @@ for(const entry of [{search:'?demo=1',hash:''},{search:'',hash:'#demo'}]){
     },
   });
   try{
-    // A is now waiting on delayedLayoutA. Switch to B (6-channel 5.1 layout) via Reconnect.
+    // A opens its WebSocket concurrently while waiting on delayedLayoutA.
+    assert.equal(session.sockets.length,1,'connection A opens WebSocket concurrently with delayed layout');
+    assert.equal(session.sockets[0].url,'ws://127.0.0.1:8866/v1/telemetry');
+    assert.equal(session.sockets[0].closed,false);
+
+    // Switch to B (6-channel 5.1 layout) via Reconnect while A's layout is still delayed.
     session.getEl('endpoint').value='ws://127.0.0.1:9999/v1/telemetry';
     session.getEl('liveReconnect').click();
     await flushMicrotasks();
-    assert.equal(session.sockets.length,1);
-    assert.equal(session.sockets[0].url,'ws://127.0.0.1:9999/v1/telemetry');
+    assert.equal(session.sockets.length,2,'switching to B opens a second WebSocket after closing A');
+    assert.equal(session.sockets[0].closed,true,'switching to B closes stale connection A socket');
+    assert.equal(session.sockets[1].url,'ws://127.0.0.1:9999/v1/telemetry');
+    assert.equal(session.sockets[1].closed,false,'connection B is open');
+    const openSockets=session.sockets.filter(ws=>!ws.closed);
+    assert.equal(openSockets.length,1,'connection B is the sole open socket');
+    assert.equal(openSockets[0].url,'ws://127.0.0.1:9999/v1/telemetry');
     assert.equal(session.getEl('liveStatus').textContent,'已连接');
     assert.equal(session.getEl('channelCaption').textContent,'6 声道','connected to B with 6-channel layout');
 
     // Now resolve A's delayed 12-channel layout response.
     delayedLayoutA.resolve({ok:true,status:200,json:async()=>structuredClone(layout714Json)});
     await flushMicrotasks();
-    assert.equal(session.sockets.length,1,'stale A does not open a second WebSocket');
-    assert.equal(session.sockets[0].url,'ws://127.0.0.1:9999/v1/telemetry','WebSocket remains pointed at B');
+    assert.equal(session.sockets.length,2,'stale A does not open another WebSocket');
+    const openAfterStale=session.sockets.filter(ws=>!ws.closed);
+    assert.equal(openAfterStale.length,1,'connection B remains the sole open socket after stale A layout resolves');
+    assert.equal(openAfterStale[0].url,'ws://127.0.0.1:9999/v1/telemetry','WebSocket remains pointed at B');
     assert.equal(session.getEl('channelCaption').textContent,'6 声道','stale A layout does not overwrite B layout');
     assert.equal(session.getEl('liveStatus').textContent,'已连接');
 
@@ -1622,4 +1634,367 @@ for(const expected of [
   }
 }
 
-console.log('PASS live-default telemetry, unified / routing, lazy replay GET probe, Zig static HEAD/query contract, consistent #connect, generation race guards, bounded backoff, cancelable retries, offline overlay, channel meter peak/clip latches, paused history layouts, responsive Observatory layout contracts, parallel init/loadReplay fetches, and 10 Hz DOM-cache/scroll-sync regression benchmark');
+// Pipelined live init() concurrency, zero unused demo fixture transfers, and schema validator gating.
+{
+  const schemaGate=deferred();
+  const capsGate=deferred();
+  let inFlight=0,maxInFlight=0;
+  const seenUrls=[];
+  const sockets=[];
+  class GateWebSocket {
+    static CONNECTING=0;
+    static OPEN=1;
+    static CLOSING=2;
+    static CLOSED=3;
+    constructor(url){
+      this.url=String(url);
+      this.readyState=GateWebSocket.CONNECTING;
+      this.sent=[];
+      this.closed=false;
+      sockets.push(this);
+      queueMicrotask(()=>{
+        if(this.closed)return;
+        this.readyState=GateWebSocket.OPEN;
+        this.onopen?.();
+      });
+    }
+    send(data){this.sent.push(data);}
+    close(){this.closed=true;this.readyState=GateWebSocket.CLOSED;}
+  }
+  const session=await runAppHarness({
+    search:'',
+    hash:'',
+    locale:'en',
+    WebSocket:GateWebSocket,
+    fetchHandler:async(url)=>{
+      if(url==='http://127.0.0.1:8866/v1/capabilities'){
+        inFlight++;
+        maxInFlight=Math.max(maxInFlight,inFlight);
+        try{
+          await capsGate.promise;
+          return {ok:true,status:200,json:async()=>makeCaps('native-route')};
+        }finally{inFlight--;}
+      }
+      if(url==='http://127.0.0.1:8866/v1/routes/native-route/layout'){
+        return {ok:true,status:200,json:async()=>structuredClone(layout714Json)};
+      }
+      if(url.endsWith('/signal-path'))return {ok:false,status:404,json:async()=>null};
+      return {ok:false,status:404,json:async()=>({})};
+    },
+    beforeImport(){
+      const baseFetch=globalThis.fetch;
+      globalThis.fetch=async(input,init)=>{
+        const url=String(input);
+        seenUrls.push(url);
+        if(url==='/contracts/visualization/v0/schema.json'){
+          inFlight++;
+          maxInFlight=Math.max(maxInFlight,inFlight);
+          try{
+            await schemaGate.promise;
+            return await baseFetch(input,init);
+          }finally{inFlight--;}
+        }
+        return baseFetch(input,init);
+      };
+    },
+  });
+  try{
+    assert.equal(inFlight,2,'live init() holds schema.json and /v1/capabilities in flight simultaneously');
+    assert.equal(maxInFlight,2,'live init() dispatches schema.json and /v1/capabilities concurrently');
+    assert.ok(!seenUrls.includes('/contracts/visualization/v0/fixtures/silence.json'),'live init() does not request fixtures/silence.json');
+    assert.ok(!seenUrls.includes('/contracts/visualization/v0/fixtures/layout.json'),'live init() does not request fixtures/layout.json');
+
+    // Resolve /v1/capabilities BEFORE schema.json: connectLive() must wait for schema validator before validating caps or opening WS.
+    capsGate.resolve();
+    await flushMicrotasks();
+    assert.equal(sockets.length,0,'connectLive() waits for schema.json validator before validating capabilities and opening WebSocket');
+    assert.ok(!seenUrls.includes('http://127.0.0.1:8866/v1/routes/native-route/layout'),'connectLive() waits for schema.json validator before requesting /layout');
+
+    // Now resolve schema.json: validation completes and live connect finishes cleanly.
+    schemaGate.resolve();
+    await flushMicrotasks();
+    assert.equal(inFlight,0,'both startup requests settle');
+    assert.equal(sockets.length,1,'WebSocket opens once schema.json resolves');
+    assert.equal(session.getEl('liveStatus').textContent,'Connected');
+    assert.equal(session.getEl('layoutLabel').textContent,'7.1.4 reference');
+    assert.ok(!seenUrls.includes('/contracts/visualization/v0/fixtures/silence.json'),'still zero fetches of fixtures/silence.json after live connect');
+    assert.ok(!seenUrls.includes('/contracts/visualization/v0/fixtures/layout.json'),'still zero fetches of fixtures/layout.json after live connect');
+  }finally{
+    capsGate.resolve();
+    schemaGate.resolve();
+    session.cleanup();
+  }
+}
+
+// Pipelined connectLive() holds /layout, WebSocket creation, and /signal-path in flight concurrently, and accepts snapshots before /layout resolves.
+{
+  const layoutGate=deferred();
+  const signalPathGate=deferred();
+  let layoutInFlight=0,signalPathInFlight=0,maxParallelAfterCaps=0;
+  const sockets=[];
+  const session=await runAppSession({
+    search:'',
+    hash:'',
+    locale:'en',
+    autoOpenSocket:false,
+    onSocket(ws){
+      sockets.push(ws);
+      maxParallelAfterCaps=Math.max(maxParallelAfterCaps,layoutInFlight+signalPathInFlight+sockets.length);
+    },
+    fetchHandler:async(url)=>{
+      if(url==='http://127.0.0.1:8866/v1/capabilities')return {ok:true,status:200,json:async()=>makeCaps('native-route')};
+      if(url==='http://127.0.0.1:8866/v1/routes/native-route/layout'){
+        layoutInFlight++;
+        maxParallelAfterCaps=Math.max(maxParallelAfterCaps,layoutInFlight+signalPathInFlight+sockets.length);
+        try{return await layoutGate.promise;}
+        finally{layoutInFlight--;}
+      }
+      if(url==='http://127.0.0.1:8866/v1/routes/native-route/signal-path'){
+        signalPathInFlight++;
+        maxParallelAfterCaps=Math.max(maxParallelAfterCaps,layoutInFlight+signalPathInFlight+sockets.length);
+        try{return await signalPathGate.promise;}
+        finally{signalPathInFlight--;}
+      }
+      throw new Error(`Unexpected fetch ${url}`);
+    },
+  });
+  try{
+    assert.equal(layoutInFlight,1,'/layout is in flight immediately after /v1/capabilities validates');
+    assert.equal(sockets.length,1,'WebSocket is created immediately after /v1/capabilities validates');
+    assert.equal(signalPathInFlight,1,'/signal-path is in flight immediately after /v1/capabilities validates');
+    assert.equal(maxParallelAfterCaps,3,'/layout, WebSocket creation, and /signal-path are held in flight concurrently');
+
+    // Open WebSocket and deliver negotiated + snapshot BEFORE /layout resolves.
+    const ws=sockets[0];
+    ws.readyState=1;
+    ws.onopen();
+    assert.equal(ws.sent.length,1,'subscribe is sent on WebSocket open before /layout resolves');
+    ws.onmessage({data:JSON.stringify({
+      schemaVersion:'0.1.0',
+      messageType:'negotiated',
+      routeId:'native-route',
+      mode:'both',
+      publishRateHz:10,
+      bands:['all'],
+    })});
+    const earlySnap=structuredClone(silenceJson);
+    earlySnap.routeId='native-route';
+    earlySnap.telemetrySeq=1;
+    ws.onmessage({data:JSON.stringify(earlySnap)});
+    assert.equal(session.getEl('liveStatus').textContent,'Connected','snapshot accepted cleanly while state.layout is still null');
+    assert.equal(session.getEl('layoutLabel').textContent,'Unknown layout · Channel table','layoutLabel is unknown before parallel /layout resolves');
+
+    // Now resolve /layout and /signal-path.
+    layoutGate.resolve({ok:true,status:200,json:async()=>({...structuredClone(layout714Json),routeId:'native-route'})});
+    signalPathGate.resolve({ok:false,status:404,json:async()=>null});
+    await flushMicrotasks();
+    assert.equal(layoutInFlight,0);
+    assert.equal(signalPathInFlight,0);
+    assert.equal(session.getEl('layoutLabel').textContent,'7.1.4 · Ideal','UI updates layoutLabel when parallel /layout resolves');
+  }finally{
+    layoutGate.resolve({ok:false,status:500,json:async()=>({})});
+    signalPathGate.resolve({ok:false,status:404,json:async()=>null});
+    session.cleanup();
+  }
+}
+
+// Parallel /layout failure while generation === socketGeneration closes active socket and schedules reconnect.
+{
+  const layoutGate=deferred();
+  const session=await runAppSession({
+    search:'',
+    hash:'',
+    locale:'en',
+    fetchHandler:async(url)=>{
+      if(url==='http://127.0.0.1:8866/v1/capabilities')return {ok:true,status:200,json:async()=>makeCaps('native-route')};
+      if(url==='http://127.0.0.1:8866/v1/routes/native-route/layout')return layoutGate.promise;
+      if(url.endsWith('/signal-path'))return {ok:false,status:404,json:async()=>null};
+      throw new Error(`Unexpected fetch ${url}`);
+    },
+  });
+  try{
+    assert.equal(session.sockets.length,1,'WebSocket opened concurrently with /layout');
+    assert.equal(session.sockets[0].closed,false,'WebSocket is open before /layout fails');
+    assert.equal(session.getEl('liveStatus').textContent,'Connected');
+
+    layoutGate.resolve({ok:false,status:503,json:async()=>({error:'unavailable'})});
+    await flushMicrotasks();
+    assert.equal(session.sockets[0].closed,true,'failed parallel /layout disconnects the active WebSocket');
+    assert.equal(session.getEl('liveStatus').textContent,'Disconnected','failed parallel /layout transitions UI to Disconnected');
+    assert.equal(session.timers.size,1,'failed parallel /layout schedules reconnect via scheduleReconnect()');
+  }finally{
+    layoutGate.resolve({ok:false,status:503,json:async()=>({})});
+    session.cleanup();
+  }
+}
+
+// Regression: switching from default live startup to demo mode lazy-loads fixtures/silence.json and fixtures/layout.json in parallel and runs simulate().
+{
+  const demoUrls=[
+    '/contracts/visualization/v0/fixtures/silence.json',
+    '/contracts/visualization/v0/fixtures/layout.json',
+  ];
+  const demoGates=Object.fromEntries(demoUrls.map(url=>[url,deferred()]));
+  const seenUrls=[];
+  let demoInFlight=0,demoMaxInFlight=0;
+  const session=await runAppHarness({
+    search:'',
+    hash:'',
+    locale:'en',
+    fetchHandler:async(url)=>{
+      if(url.endsWith('/v1/capabilities'))throw new TypeError('Failed to fetch');
+      return {ok:false,status:404,json:async()=>({})};
+    },
+    beforeImport(){
+      const baseFetch=globalThis.fetch;
+      globalThis.fetch=async(input,init)=>{
+        const url=String(input);
+        seenUrls.push(url);
+        if(url in demoGates){
+          demoInFlight++;
+          demoMaxInFlight=Math.max(demoMaxInFlight,demoInFlight);
+          try{
+            await demoGates[url].promise;
+            return await baseFetch(input,init);
+          }finally{demoInFlight--;}
+        }
+        return baseFetch(input,init);
+      };
+    },
+  });
+  try{
+    assert.ok(!seenUrls.includes('/contracts/visualization/v0/fixtures/silence.json'),'default live startup skips fixtures/silence.json');
+    assert.ok(!seenUrls.includes('/contracts/visualization/v0/fixtures/layout.json'),'default live startup skips fixtures/layout.json');
+
+    // Switch to demo mode via #liveSwitchDemo.
+    session.getEl('liveSwitchDemo').click();
+    await flushMicrotasks(2);
+    assert.equal(demoInFlight,2,'enterDemoMode() holds fixtures/silence.json and fixtures/layout.json in flight concurrently');
+    assert.equal(demoMaxInFlight,2,'enterDemoMode() lazy-loads fixtures/silence.json in parallel with fixtures/layout.json');
+
+    for(const url of demoUrls)demoGates[url].resolve();
+    await flushMicrotasks();
+    assert.equal(demoInFlight,0,'demo fixture fetches settle');
+    assert.equal(session.getEl('navigationControls').hidden,false,'demo mode reveals #navigationControls');
+    assert.equal(session.getEl('layoutLabel').textContent,'7.1.4 · Ideal','demo mode applies lazy-loaded layout');
+    assert.ok(Number(session.getEl('objectCount').textContent)>0,'simulate() runs without errors and populates demo objects');
+  }finally{
+    for(const url of demoUrls)demoGates[url].resolve();
+    session.cleanup();
+  }
+}
+
+// Simulated RTT phase benchmark harness: initial live startup completes in 3 RTTs (down from 5) and live reconnect in 3 RTTs (down from 4).
+{
+  const pendingPhaseCallbacks=[];
+  const seenUrls=[];
+  const enqueueRtt=fn=>{pendingPhaseCallbacks.push(fn);};
+  const stepRtt=async()=>{
+    const batch=pendingPhaseCallbacks.splice(0,pendingPhaseCallbacks.length);
+    if(!batch.length)return false;
+    for(const fn of batch)fn();
+    await flushMicrotasks(12);
+    return true;
+  };
+  let seqCounter=0;
+  class RttWebSocket {
+    static CONNECTING=0;
+    static OPEN=1;
+    static CLOSING=2;
+    static CLOSED=3;
+    constructor(url){
+      this.url=String(url);
+      this.readyState=RttWebSocket.CONNECTING;
+      this.sent=[];
+      this.closed=false;
+      enqueueRtt(()=>{
+        if(this.closed)return;
+        this.readyState=RttWebSocket.OPEN;
+        this.onopen?.();
+      });
+    }
+    send(data){
+      this.sent.push(data);
+      const parsed=JSON.parse(data);
+      if(parsed.messageType==='subscribe'){
+        enqueueRtt(()=>{
+          if(this.closed)return;
+          this.onmessage?.({data:JSON.stringify({
+            schemaVersion:'0.1.0',
+            messageType:'negotiated',
+            routeId:parsed.routeId,
+            mode:parsed.mode,
+            publishRateHz:parsed.publishRateHz,
+            bands:parsed.bands,
+          })});
+          const snap=structuredClone(silenceJson);
+          snap.routeId=parsed.routeId;
+          snap.telemetrySeq=++seqCounter;
+          snap.sourceSequenceRange={start:seqCounter*5,endExclusive:(seqCounter+1)*5};
+          snap.audioSampleRange={start:seqCounter*2400,endExclusive:(seqCounter+1)*2400};
+          snap.sourceTimeUs=seqCounter*50000;
+          snap.publishedTimeUs=snap.sourceTimeUs+1000;
+          this.onmessage?.({data:JSON.stringify(snap)});
+        });
+      }
+    }
+    close(){this.closed=true;this.readyState=RttWebSocket.CLOSED;}
+  }
+  const session=await runAppHarness({
+    search:'',
+    hash:'',
+    locale:'en',
+    WebSocket:RttWebSocket,
+    flushTurns:2,
+    fetchHandler:async(url)=>{
+      const gate=deferred();
+      enqueueRtt(()=>{
+        if(url.endsWith('/v1/capabilities'))gate.resolve({ok:true,status:200,json:async()=>makeCaps('native-route')});
+        else if(url.endsWith('/layout'))gate.resolve({ok:true,status:200,json:async()=>({...structuredClone(layout714Json),routeId:'native-route'})});
+        else if(url.endsWith('/signal-path'))gate.resolve({ok:false,status:404,json:async()=>null});
+        else gate.resolve({ok:false,status:404,json:async()=>({})});
+      });
+      return gate.promise;
+    },
+    beforeImport(){
+      const baseFetch=globalThis.fetch;
+      globalThis.fetch=async(input,init)=>{
+        const url=String(input);
+        seenUrls.push(url);
+        if(url.startsWith('/contracts/visualization/v0/')){
+          const gate=deferred();
+          enqueueRtt(()=>gate.resolve(baseFetch(input,init)));
+          return gate.promise;
+        }
+        return baseFetch(input,init);
+      };
+    },
+  });
+  try{
+    let initialStartupRtts=0;
+    while(session.getEl('objectCount').textContent==='–'||session.getEl('objectCount').textContent===''){
+      assert.ok(await stepRtt(),'expected pending network work during initial live startup');
+      initialStartupRtts++;
+      assert.ok(initialStartupRtts<=5,'initial live startup did not converge within 5 RTTs');
+    }
+    assert.equal(initialStartupRtts,3,'initial live startup reaches first live telemetry frame in 3 RTTs (down from 5)');
+    assert.equal(session.getEl('layoutLabel').textContent,'7.1.4 · Ideal','layout is populated by RTT 2 before first telemetry frame at RTT 3');
+    assert.ok(!seenUrls.includes('/contracts/visualization/v0/fixtures/silence.json'),'zero requests for fixtures/silence.json during live startup');
+    assert.ok(!seenUrls.includes('/contracts/visualization/v0/fixtures/layout.json'),'zero requests for fixtures/layout.json during live startup');
+
+    // Now measure live reconnect RTT phases via #liveReconnect.
+    session.getEl('liveReconnect').click();
+    await flushMicrotasks(2);
+    let reconnectRtts=0;
+    while(session.getEl('objectCount').textContent==='–'||session.getEl('objectCount').textContent===''){
+      assert.ok(await stepRtt(),'expected pending network work during live reconnect');
+      reconnectRtts++;
+      assert.ok(reconnectRtts<=4,'live reconnect did not converge within 4 RTTs');
+    }
+    assert.equal(reconnectRtts,3,'live reconnect reaches first live telemetry frame in 3 RTTs (down from 4)');
+  }finally{
+    session.cleanup();
+  }
+}
+
+console.log('PASS live-default telemetry, unified / routing, lazy replay GET probe, Zig static HEAD/query contract, consistent #connect, generation race guards, bounded backoff, cancelable retries, offline overlay, channel meter peak/clip latches, paused history layouts, responsive Observatory layout contracts, parallel init/loadReplay fetches, pipelined live startup/reconnect (3 RTTs), lazy demo seed loading, and 10 Hz DOM-cache/scroll-sync regression benchmark');
