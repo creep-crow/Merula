@@ -1288,6 +1288,7 @@ mod tests {
             discontinuity: false,
             upmix_ticket: None,
             upmix_eligible: false,
+            binaural_validated: false,
         }
     }
 
@@ -3039,6 +3040,7 @@ mod tests {
             discontinuity: false,
             upmix_ticket: None,
             upmix_eligible: false,
+            binaural_validated: false,
         }
     }
 
@@ -3251,6 +3253,7 @@ mod tests {
             discontinuity,
             upmix_ticket: None,
             upmix_eligible: false,
+            binaural_validated: false,
         }
     }
 

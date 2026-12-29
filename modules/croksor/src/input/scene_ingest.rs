@@ -88,9 +88,108 @@ pub(super) fn valid_binaural_packet(
     true
 }
 
+// Copy one borrowed packet into the pooled destination buffer while running the
+// same synchronous ingress checks as `valid_binaural_packet` in a single pass
+// over incoming PCM bytes. On failure, `dst` is cleared and `false` is returned.
+pub(super) fn copy_and_validate_binaural_packet(
+    data: &[u8],
+    dst: &mut Vec<u8>,
+    count: usize,
+    frames: usize,
+    unified: bool,
+) -> bool {
+    const MAX_COORD_M: f64 = 1e6;
+    const MAX_PCM: f32 = 1e10;
+    const _: () = assert!(BED_CHANNELS <= u32::BITS as usize);
+    dst.clear();
+    let Ok(input) = CaptureInput::new(data, count, frames) else {
+        return false;
+    };
+    let mut seen = 0_u32;
+    let mut front = [None; 2];
+    let mut limits = [None; MAX_OBJECTS];
+    let mut aliases = [None; MAX_OBJECTS];
+    for slot in 0..count {
+        let typ = input.object_type(slot);
+        if typ != 1 {
+            let Some(channel) = source_channel(typ) else {
+                // Future types are opaque, including their property and PCM.
+                continue;
+            };
+            let bit = 1 << channel;
+            if seen & bit != 0 {
+                return false;
+            }
+            seen |= bit;
+            // Front L/R and Stereo L/R are distinct records but mix into
+            // the same two planes. Both the records and their sums must fit.
+            if let Some(other) = front.get_mut(channel % MAX_BED_CHANNELS) {
+                aliases[slot] = other.replace(slot);
+            }
+        }
+        let Ok(prop) = input.property(slot) else {
+            return false;
+        };
+        if typ == 1 && prop.flags & 4 != 0 && prop.xyz.iter().any(|v| v.abs() > MAX_COORD_M) {
+            return false;
+        }
+        // A fresh fixed-stream object cannot inherit a position. Preserve
+        // silent births, ordinary position reuse and unified lane policy.
+        limits[slot] = Some(if !unified && typ == 1 && prop.flags & 5 == 1 {
+            0
+        } else {
+            MAX_PCM.to_bits()
+        });
+    }
+    let header_bytes = count * crate::capture_input::PROPERTY_BYTES;
+    let slot_bytes = frames * 4;
+    dst.reserve(data.len());
+    let spare = &mut dst.spare_capacity_mut()[..data.len()];
+    let (hdr_dst, mut pcm_rest) = spare.split_at_mut(header_bytes);
+    hdr_dst.write_copy_of_slice(&data[..header_bytes]);
+    for slot in 0..count {
+        let (dst_slot, rest) = pcm_rest.split_at_mut(slot_bytes);
+        pcm_rest = rest;
+        let src_pcm = input.pcm_bytes(slot);
+        dst_slot.write_copy_of_slice(src_pcm);
+        let Some(limit) = limits[slot] else {
+            continue;
+        };
+        let (src_chunks, _) = src_pcm.as_chunks::<4>();
+        // IEEE-754 magnitude bits include infinities and NaNs above the
+        // finite limit. Validate each 1.9 KB slot while it is hot in L1 cache.
+        if src_chunks.iter().fold(false, |bad, &word| {
+            bad | ((u32::from_le_bytes(word) & 0x7fff_ffff) > limit)
+        }) {
+            return false;
+        }
+        if let Some(other) = aliases[slot] {
+            let (previous, _) = input.pcm_bytes(other).as_chunks::<4>();
+            if previous
+                .iter()
+                .zip(src_chunks)
+                .any(|(&a, &b)| (f32::from_le_bytes(a) + f32::from_le_bytes(b)).abs() > MAX_PCM)
+            {
+                return false;
+            }
+        }
+    }
+    // SAFETY: `CaptureInput::new` verified `data.len() == header_bytes + count * slot_bytes`.
+    // Both `hdr_dst` and every `dst_slot` chunk covering `count * slot_bytes` were written above.
+    unsafe {
+        dst.set_len(data.len());
+    }
+    true
+}
+
 // Keep the speaker renderers' 7.1.4 planar contract. Route lower corners to
 // their horizontal counterparts, and distribute centres at constant power.
-fn fold_legacy_bed(bed: &mut [f32], seen: &mut [bool; MAX_BED_CHANNELS], n: usize) {
+fn fold_legacy_bed(
+    bed: &mut [f32],
+    seen: &mut [bool; MAX_BED_CHANNELS],
+    summed: &mut [bool; MAX_BED_CHANNELS],
+    n: usize,
+) {
     const CORE: usize = BedChannel::BED_714.len();
     const TARGETS: [&[usize]; MAX_BED_CHANNELS - CORE] = [
         &[0],
@@ -121,6 +220,7 @@ fn fold_legacy_bed(bed: &mut [f32], seen: &mut [bool; MAX_BED_CHANNELS], n: usiz
                 *sample += value * gain;
             }
             seen[target] = true;
+            summed[target] = true;
         }
         seen[CORE + i] = false;
     }
@@ -199,6 +299,7 @@ pub(super) struct DecodedBlock<'a> {
     pub(super) lane_counts: &'a [Option<usize>],
     pub(super) seen_bed: [bool; MAX_BED_CHANNELS],
     pub(super) discontinuity: BlockDiscontinuity,
+    pub(super) pcm_validated: bool,
 }
 impl SceneIngest {
     pub(super) fn new(n: u32, apply_gain: bool, allocate_legacy_storage: bool) -> Self {
@@ -298,9 +399,11 @@ impl SceneIngest {
         object_tap: Option<&mut telemetry::Producer>,
         unified: bool,
         upmixed_bed: Option<&[f32]>,
+        pre_validated: bool,
         render: impl FnOnce(&Self, DecodedBlock<'_>) -> Result<&'a mut [f32], String>,
     ) -> Result<&'a mut [f32], String> {
         let begin = Instant::now();
+        let skip_pcm_scan = pre_validated && !self.apply_gain;
         let seq_discontinuity = self
             .last
             .is_some_and(|last| last.checked_add(1) != Some(seq));
@@ -499,18 +602,25 @@ impl SceneIngest {
                 } else {
                     &mut self.pcm[slot * self.n..(slot + 1) * self.n]
                 };
-                for (dst, bytes) in dest
-                    .iter_mut()
-                    .zip(input.pcm_bytes(local_slot).chunks_exact(4))
-                {
-                    let sample = f32::from_le_bytes(bytes.try_into().unwrap());
-                    *dst = if self.apply_gain {
-                        sample * prop.gain
-                    } else {
-                        sample
-                    };
-                    if !dst.is_finite() {
-                        return err("Nonfinite PCM");
+                if skip_pcm_scan {
+                    let (chunks, _) = input.pcm_bytes(local_slot).as_chunks::<4>();
+                    for (dst, &bytes) in dest.iter_mut().zip(chunks) {
+                        *dst = f32::from_le_bytes(bytes);
+                    }
+                } else {
+                    for (dst, bytes) in dest
+                        .iter_mut()
+                        .zip(input.pcm_bytes(local_slot).chunks_exact(4))
+                    {
+                        let sample = f32::from_le_bytes(bytes.try_into().unwrap());
+                        *dst = if self.apply_gain {
+                            sample * prop.gain
+                        } else {
+                            sample
+                        };
+                        if !dst.is_finite() {
+                            return err("Nonfinite PCM");
+                        }
                     }
                 }
                 if lane_discontinuity && !seq_discontinuity {
@@ -524,6 +634,7 @@ impl SceneIngest {
         self.decode_ns = begin.elapsed().as_nanos() as u64;
         let meta_begin = Instant::now();
         let mut seen_bed = [false; MAX_BED_CHANNELS];
+        let mut summed_bed = [false; MAX_BED_CHANNELS];
         let mut lane_bed = [[false; BED_CHANNELS]; crate::unified_input::LANES];
         if let Some((storage, _, _)) = &mut self.compact {
             storage.bed_mix_mut().fill(0.);
@@ -590,6 +701,7 @@ impl SceneIngest {
                     for (a, b) in dst.iter_mut().zip(src) {
                         *a += b;
                     }
+                    summed_bed[index] = true;
                 } else {
                     dst.copy_from_slice(src);
                     seen_bed[index] = true;
@@ -627,6 +739,7 @@ impl SceneIngest {
                     *sample += value * gain;
                 }
                 seen_bed[index] = true;
+                summed_bed[index] = true;
             }
         }
         if upmixed_bed.is_some() {
@@ -638,7 +751,21 @@ impl SceneIngest {
             } else {
                 &mut self.bed
             };
-            fold_legacy_bed(mix, &mut seen_bed, self.n);
+            fold_legacy_bed(mix, &mut seen_bed, &mut summed_bed, self.n);
+        }
+        if skip_pcm_scan {
+            const MAX_PCM: f32 = 1e10;
+            let mix = self.bed_samples();
+            for (index, &summed) in summed_bed.iter().enumerate() {
+                if summed && seen_bed[index] {
+                    let plane = &mix[index * self.n..(index + 1) * self.n];
+                    if !plane.iter().fold(true, |valid, x| {
+                        valid & (x.abs().to_bits() <= MAX_PCM.to_bits())
+                    }) {
+                        return err("Binaural render: NonFiniteInput");
+                    }
+                }
+            }
         }
         self.last_block_discontinuity = BlockDiscontinuity {
             seq_gap: seq_discontinuity,
@@ -656,6 +783,7 @@ impl SceneIngest {
                 lane_counts: &lane_counts,
                 seen_bed,
                 discontinuity: self.last_block_discontinuity,
+                pcm_validated: skip_pcm_scan,
             },
         )?;
         self.dsp_ns = dsp_begin.elapsed().as_nanos() as u64;
@@ -863,6 +991,7 @@ mod tests {
                     Some(&mut tap),
                     true,
                     None,
+                    false,
                     |input, block| {
                         assert_eq!(block.seen_bed, [true; 22]);
                         assert!(block.dynamic.is_empty());
@@ -902,6 +1031,7 @@ mod tests {
                     None,
                     true,
                     None,
+                    false,
                     |input, block| {
                         assert!(!block.seen_bed.iter().any(|&v| v));
                         assert!(input.bed_samples().iter().all(|&v| v == 0.));
@@ -911,11 +1041,19 @@ mod tests {
                 .unwrap();
             let next = packet(&[131072]);
             ingest
-                .decode_sources(2, &[(0, 1, &next, 1)], None, true, None, |input, block| {
-                    assert!(block.seen_bed[16]);
-                    assert_eq!(input.bed_samples()[16 * 480], 1. / 128.);
-                    Ok(&mut output)
-                })
+                .decode_sources(
+                    2,
+                    &[(0, 1, &next, 1)],
+                    None,
+                    true,
+                    None,
+                    false,
+                    |input, block| {
+                        assert!(block.seen_bed[16]);
+                        assert_eq!(input.bed_samples()[16 * 480], 1. / 128.);
+                        Ok(&mut output)
+                    },
+                )
                 .unwrap();
         }
     }
@@ -940,6 +1078,7 @@ mod tests {
                         None,
                         true,
                         None,
+                        false,
                         |input, block| {
                             if seq == 0 || seq == 3 {
                                 assert_eq!(block.dynamic, &[0]);
@@ -955,5 +1094,212 @@ mod tests {
             assert_eq!(ingest.mapping.packets, 4);
             assert_eq!(ingest.mapping.retires, 2);
         }
+    }
+
+    #[test]
+    fn copy_and_validate_matches_preflight_and_clears_dst_on_failure() {
+        let mut unaligned = vec![0u8];
+        unaligned.extend(packet(&[1; MAX_OBJECTS]));
+        let data = &mut unaligned[1..];
+        let mut dst = Vec::with_capacity(data.len());
+
+        // Valid 160-object packet copies verbatim.
+        data[16..20].copy_from_slice(&(-1e6_f32).to_le_bytes());
+        let at = data.len() - 4;
+        for sample in [0., -0., f32::from_bits(1), -1e10, 1e10] {
+            data[at..].copy_from_slice(&sample.to_le_bytes());
+            dst.extend_from_slice(&[0xaa; 16]);
+            assert!(copy_and_validate_binaural_packet(
+                data,
+                &mut dst,
+                MAX_OBJECTS,
+                480,
+                false
+            ));
+            assert_eq!(dst.as_slice(), data);
+        }
+
+        // Invalid PCM samples fail and leave dst empty.
+        for sample in [
+            1e10_f32.next_up(),
+            -1e10_f32.next_up(),
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ] {
+            data[at..].copy_from_slice(&sample.to_le_bytes());
+            dst.extend_from_slice(&[0xbb; 32]);
+            assert!(!copy_and_validate_binaural_packet(
+                data,
+                &mut dst,
+                MAX_OBJECTS,
+                480,
+                false
+            ));
+            assert!(dst.is_empty());
+        }
+
+        // Invalid coordinate (> MAX_COORD_M) and NaN gain fail and clear dst.
+        data[at..].fill(0);
+        data[20..24].copy_from_slice(&1e6_f32.next_up().to_le_bytes());
+        assert!(!copy_and_validate_binaural_packet(
+            data,
+            &mut dst,
+            MAX_OBJECTS,
+            480,
+            false
+        ));
+        assert!(dst.is_empty());
+        data[12..16].fill(0);
+        assert!(copy_and_validate_binaural_packet(
+            data,
+            &mut dst,
+            MAX_OBJECTS,
+            480,
+            false
+        ));
+        assert_eq!(dst.as_slice(), data);
+        data[28..32].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(!copy_and_validate_binaural_packet(
+            data,
+            &mut dst,
+            MAX_OBJECTS,
+            480,
+            false
+        ));
+        assert!(dst.is_empty());
+
+        // Duplicate bed channel is rejected.
+        let dup_bed = packet(&[2, 2]);
+        assert!(!copy_and_validate_binaural_packet(
+            &dup_bed, &mut dst, 2, 480, true
+        ));
+        assert!(dst.is_empty());
+
+        // Fresh non-unified dynamic object with nonzero PCM is rejected.
+        let mut fresh = packet(&[1]);
+        fresh[12..16].copy_from_slice(&1u32.to_le_bytes());
+        assert!(!copy_and_validate_binaural_packet(
+            &fresh, &mut dst, 1, 480, false
+        ));
+        assert!(dst.is_empty());
+        assert!(copy_and_validate_binaural_packet(
+            &fresh, &mut dst, 1, 480, true
+        ));
+        assert_eq!(dst, fresh);
+
+        // Aliased FrontLeft (2) + StereoLeft (262_144) sum overflow is rejected.
+        let mut aliased = packet(&[2, 262_144]);
+        let pcm0 = 2 * 32;
+        let pcm1 = 2 * 32 + 480 * 4;
+        aliased[pcm0..pcm0 + 4].copy_from_slice(&6e9_f32.to_le_bytes());
+        aliased[pcm1..pcm1 + 4].copy_from_slice(&6e9_f32.to_le_bytes());
+        assert!(!copy_and_validate_binaural_packet(
+            &aliased, &mut dst, 2, 480, true
+        ));
+        assert!(dst.is_empty());
+        aliased[pcm1..pcm1 + 4].copy_from_slice(&4e9_f32.to_le_bytes());
+        assert!(copy_and_validate_binaural_packet(
+            &aliased, &mut dst, 2, 480, true
+        ));
+        assert_eq!(dst, aliased);
+
+        // Opaque/unknown object type bytes are copied verbatim without checking PCM.
+        let mut opaque = packet(&[0x8000_0000]);
+        opaque[16..20].copy_from_slice(&f32::NAN.to_le_bytes());
+        opaque[32..36].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(copy_and_validate_binaural_packet(
+            &opaque, &mut dst, 1, 480, true
+        ));
+        assert_eq!(dst, opaque);
+    }
+
+    #[test]
+    fn pre_validated_decode_rejects_summed_bed_and_upmix_overflow_only() {
+        let mut lane0 = packet(&[2]);
+        let mut lane1 = packet(&[2]);
+        lane0[32..36].copy_from_slice(&6e9_f32.to_le_bytes());
+        lane1[32..36].copy_from_slice(&6e9_f32.to_le_bytes());
+        let mut dst = Vec::new();
+        assert!(copy_and_validate_binaural_packet(
+            &lane0, &mut dst, 1, 480, true
+        ));
+        assert!(copy_and_validate_binaural_packet(
+            &lane1, &mut dst, 1, 480, true
+        ));
+
+        // Multi-lane bed sum (6e9 + 6e9 = 1.2e10 > MAX_PCM) must be rejected.
+        let mut output = vec![0.0_f32; 960];
+        for compact in [false, true] {
+            let mut ingest = unified(compact);
+            let err = ingest
+                .decode_sources(
+                    0,
+                    &[(0, 1, &lane0, 1), (1, 1, &lane1, 1)],
+                    None,
+                    true,
+                    None,
+                    true,
+                    |_, _| Ok(&mut output),
+                )
+                .unwrap_err();
+            assert!(err.contains("NonFiniteInput"), "unexpected error: {err}");
+        }
+
+        // Upmixed bed exceeding MAX_PCM must be rejected when pre_validated=true,
+        // and non-finite upmixed bed must still fail before mutating the bed mix.
+        let mut ingest = unified(false);
+        let mut upmix_overflow = vec![0.0_f32; BedChannel::BED_714.len() * 480];
+        upmix_overflow[0] = 1e10_f32.next_up();
+        let err = ingest
+            .decode_sources(
+                0,
+                &[(0, 1, &lane0, 1)],
+                None,
+                true,
+                Some(&upmix_overflow),
+                true,
+                |_, _| Ok(&mut output),
+            )
+            .unwrap_err();
+        assert!(err.contains("NonFiniteInput"), "unexpected error: {err}");
+
+        let mut upmix_nan = vec![0.0_f32; BedChannel::BED_714.len() * 480];
+        upmix_nan[0] = f32::NAN;
+        let err = ingest
+            .decode_sources(
+                1,
+                &[(0, 1, &lane0, 1)],
+                None,
+                true,
+                Some(&upmix_nan),
+                true,
+                |_, _| Ok(&mut output),
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("Nonfinite upmixed PCM"),
+            "unexpected error: {err}"
+        );
+
+        // Single-source bed channel with pre_validated=true skips per-sample scan.
+        let mut single_over = packet(&[2]);
+        single_over[32..36].copy_from_slice(&1e10_f32.next_up().to_le_bytes());
+        let mut ingest = unified(false);
+        ingest
+            .decode_sources(
+                2,
+                &[(0, 1, &single_over, 1)],
+                None,
+                true,
+                None,
+                true,
+                |_, block| {
+                    assert!(block.pcm_validated);
+                    assert!(block.seen_bed[0]);
+                    Ok(&mut output)
+                },
+            )
+            .unwrap();
     }
 }

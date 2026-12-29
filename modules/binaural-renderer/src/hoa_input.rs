@@ -49,7 +49,7 @@ impl BinauralEngine {
         if !hoa_scenes.is_empty() {
             self.validate_hoa(hoa_scenes, scene.discontinuity)?;
         }
-        self.render_scene(scene, hoa_scenes, l, r)
+        self.render_scene::<true>(scene, hoa_scenes, l, r)
     }
 
     // Reject the entire frame before route staging, reset, pose or output

@@ -80,6 +80,10 @@ impl Expansion {
         )
     }
 
+    fn is_ready(&self, lane: usize) -> bool {
+        self.ready.load(Ordering::Acquire) & (1 << lane) != 0
+    }
+
     fn admits(&self, lane: usize) -> bool {
         let bit = 1 << lane;
         if self.ready.load(Ordering::Acquire) & bit != 0 {
@@ -483,8 +487,15 @@ impl Engine {
                 olr.render::<RENDER_SLOTS, { RENDER_SLOTS + 1 }>(input, block, unified)
             }
         };
-        self.ingest
-            .decode_sources(seq, sources, object_tap, unified, upmixed_bed, render)
+        self.ingest.decode_sources(
+            seq,
+            sources,
+            object_tap,
+            unified,
+            upmixed_bed,
+            false,
+            render,
+        )
     }
 }
 impl Olr {
@@ -751,6 +762,7 @@ pub(crate) struct Packet {
     pub(crate) discontinuity: bool,
     pub(crate) upmix_ticket: Option<(u64, u32)>,
     pub(crate) upmix_eligible: bool,
+    pub(crate) binaural_validated: bool,
 }
 impl Packet {
     pub(crate) fn recycle(mut self, pool: &SyncSender<Vec<u8>>) {
@@ -1475,12 +1487,13 @@ impl Pipeline {
                         }
                         result
                     } else {
-                        engine.process_into(
+                        engine.process_into_with_validation(
                             sequence,
                             first.count,
                             &first.data,
                             &mut object_tap,
                             &mut out.data,
+                            first.binaural_validated,
                         )?
                     };
                     stats
@@ -3056,13 +3069,17 @@ unsafe fn submit_packet(
             return -1;
         }
         let data = unsafe { slice::from_raw_parts(data, len) };
-        if p.live_binaural.is_some()
-            && !scene_ingest::valid_binaural_packet(data, count as usize, p.n, p.unified)
+        if let Some(e) = &p.expansion
+            && !e.is_ready(lane)
         {
-            return -1;
-        }
-        if p.expansion.as_ref().is_some_and(|e| !e.admits(lane)) {
-            return 0;
+            if p.live_binaural.is_some()
+                && !scene_ingest::valid_binaural_packet(data, count as usize, p.n, p.unified)
+            {
+                return -1;
+            }
+            if !e.admits(lane) {
+                return 0;
+            }
         }
         let mut owned = match p.free.lock().unwrap().try_recv() {
             Ok(buf) => buf,
@@ -3073,7 +3090,23 @@ unsafe fn submit_packet(
             }
             Err(mpsc::TryRecvError::Disconnected) => return -1,
         };
-        owned.extend_from_slice(data);
+        let binaural_validated = if p.live_binaural.is_some() {
+            if !scene_ingest::copy_and_validate_binaural_packet(
+                data,
+                &mut owned,
+                count as usize,
+                p.n,
+                p.unified,
+            ) {
+                owned.clear();
+                let _ = p.free_tx.try_send(owned);
+                return -1;
+            }
+            true
+        } else {
+            owned.extend_from_slice(data);
+            false
+        };
         let packet = Packet {
             lane,
             seq,
@@ -3085,6 +3118,7 @@ unsafe fn submit_packet(
             discontinuity,
             upmix_ticket: None,
             upmix_eligible: false,
+            binaural_validated,
         };
         if lane == crate::unified_input::PCM
             && let Some(trace) = p.trace.get()
@@ -4604,6 +4638,7 @@ mod source_lease_tests {
                 discontinuity,
                 upmix_ticket: None,
                 upmix_eligible: lane == crate::unified_input::PCM,
+                binaural_validated: false,
             };
 
         for compact in [false, true] {
@@ -6590,6 +6625,7 @@ mod source_lease_tests {
                 discontinuity,
                 upmix_ticket: None,
                 upmix_eligible: false,
+                binaural_validated: false,
             };
 
         let make_impulse_channel_packet = |bed_index: usize, ident: u32, amp: f32| {

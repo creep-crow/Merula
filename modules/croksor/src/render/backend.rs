@@ -106,11 +106,28 @@ impl Backend {
         object_tap: &mut telemetry::Producer,
         out: &mut [f32],
     ) -> Result<Option<&'a [f32]>, String> {
+        self.process_into_with_validation(seq, count, data, object_tap, out, false)
+    }
+    pub(super) fn process_into_with_validation<'a>(
+        &'a mut self,
+        seq: u64,
+        count: usize,
+        data: &[u8],
+        object_tap: &mut telemetry::Producer,
+        out: &mut [f32],
+        binaural_validated: bool,
+    ) -> Result<Option<&'a [f32]>, String> {
         let channels = self.channels();
         match self {
-            Self::Binaural(b) => {
-                b.process(seq, &[(0, count, data, 0)], object_tap, false, None, out)
-            }
+            Self::Binaural(b) => b.process(
+                seq,
+                &[(0, count, data, 0)],
+                object_tap,
+                false,
+                None,
+                binaural_validated,
+                out,
+            ),
             Self::Roar(RoarMode::Olr(e)) => {
                 let pcm = e.process_tapped(seq, count, data, Some(object_tap))?;
                 for i in 0..out.len() / channels {
@@ -207,7 +224,9 @@ impl Backend {
     ) -> Result<Option<&'a [f32]>, String> {
         let mut sources = [(0, 0, &[][..], 0); crate::unified_input::LANES];
         let mut len = 0;
+        let mut all_validated = true;
         for packet in packets.iter().flatten() {
+            all_validated &= packet.binaural_validated;
             let raw_lease = packet.source_lease
                 | if packet.discontinuity {
                     super::SOURCE_LEASE_DISCONTINUITY
@@ -218,7 +237,15 @@ impl Backend {
             len += 1;
         }
         match self {
-            Self::Binaural(b) => b.process(seq, &sources[..len], tap, true, upmixed_bed, output),
+            Self::Binaural(b) => b.process(
+                seq,
+                &sources[..len],
+                tap,
+                true,
+                upmixed_bed,
+                all_validated,
+                output,
+            ),
             Self::Roar(RoarMode::Olr(engine)) => {
                 let channels = engine.olr.layout.labels.len();
                 let frames = engine.ingest.n;

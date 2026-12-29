@@ -317,6 +317,7 @@ impl Stage {
         tap: &mut telemetry::Producer,
         unified: bool,
         upmix: Option<&[f32]>,
+        pre_validated: bool,
         out: &mut [f32],
     ) -> Result<Option<&'a [f32]>, String> {
         if out.len() != 960 {
@@ -362,14 +363,23 @@ impl Stage {
                 lfe,
             };
             let (l, r) = planar.split_at_mut(480);
-            engine
-                .process_block(&frame, l, r)
-                .map_err(|e| format!("Binaural render: {e:?}"))?;
+            let result = if block.pcm_validated {
+                engine.process_block_validated(&frame, l, r)
+            } else {
+                engine.process_block(&frame, l, r)
+            };
+            result.map_err(|e| format!("Binaural render: {e:?}"))?;
             Ok(planar)
         };
-        let pcm = self
-            .ingest
-            .decode_sources(seq, sources, Some(tap), unified, upmix, render)?;
+        let pcm = self.ingest.decode_sources(
+            seq,
+            sources,
+            Some(tap),
+            unified,
+            upmix,
+            pre_validated,
+            render,
+        )?;
         for (i, row) in out.chunks_exact_mut(2).enumerate() {
             row.copy_from_slice(&[pcm[i], pcm[480 + i]]);
         }
@@ -761,6 +771,7 @@ mod tests {
                         &mut tap,
                         true,
                         None,
+                        false,
                         &mut out,
                     )
                     .unwrap();
@@ -878,7 +889,15 @@ mod tests {
             let mut tap = telemetry::Control::objects(false).producer();
             let mut out = vec![0.; 960];
             stage
-                .process(0, &[(0, 1, &packet, 0)], &mut tap, false, None, &mut out)
+                .process(
+                    0,
+                    &[(0, 1, &packet, 0)],
+                    &mut tap,
+                    false,
+                    None,
+                    false,
+                    &mut out,
+                )
                 .unwrap();
             assert_eq!(stage.engine.metrics().active_direct_objects, 1);
             assert!(out.iter().all(|v| v.is_finite()));
@@ -930,7 +949,15 @@ mod tests {
         let mut out = vec![0.; 960];
         let mut tap = telemetry::Control::objects(false).producer();
         stage
-            .process(0, &[(0, 1, &packet, 0)], &mut tap, false, None, &mut out)
+            .process(
+                0,
+                &[(0, 1, &packet, 0)],
+                &mut tap,
+                false,
+                None,
+                false,
+                &mut out,
+            )
             .unwrap();
         assert_eq!(stage.last, words);
         assert_eq!(stage.engine.metrics().active_direct_objects, 1);
@@ -1637,5 +1664,333 @@ mod tests {
             (1, 1, 1, 0)
         );
         assert_eq!(render(1), full);
+    }
+
+    fn bench_packet(num_objects: usize) -> Vec<u8> {
+        let mut data = Vec::with_capacity(num_objects * (32 + 480 * 4));
+        for slot in 0..num_objects {
+            let typ = if slot == 0 {
+                2 // FrontLeft bed
+            } else if slot == 1 {
+                16 // LFE
+            } else {
+                1 // Dynamic object
+            };
+            for field in [slot as u32 + 1, 480, typ, 5] {
+                data.extend_from_slice(&field.to_le_bytes());
+            }
+            let angle = (slot as f32) * 0.17;
+            for field in [angle.cos(), angle.sin(), 0.1, 1.0_f32] {
+                data.extend_from_slice(&field.to_le_bytes());
+            }
+        }
+        for slot in 0..num_objects {
+            let base = ((slot % 16) as f32 + 1.0) * 0.002;
+            for frame in 0..480 {
+                let sample = base * ((frame as f32 * 0.05).sin());
+                data.extend_from_slice(&sample.to_le_bytes());
+            }
+        }
+        data
+    }
+
+    #[test]
+    fn validated_handoff_is_bit_exact_skips_rescan_and_recycles_rejected_ingress_buffers() {
+        let cfg = native();
+        let mut tap = telemetry::Control::objects(false).producer();
+
+        // 1. Bit-exact output between unchecked (pre_validated=false) and
+        //    validated (pre_validated=true) paths for 64 and 160 objects.
+        for count in [64usize, MAX_OBJECTS] {
+            let data = bench_packet(count);
+            let mut copied = Vec::with_capacity(data.len());
+            assert!(scene_ingest::copy_and_validate_binaural_packet(
+                &data,
+                &mut copied,
+                count,
+                480,
+                false
+            ));
+            assert_eq!(copied, data);
+
+            let mut checked = unsafe { Stage::new(&cfg, false) }.unwrap();
+            let mut validated = unsafe { Stage::new(&cfg, false) }.unwrap();
+            let mut out_checked = vec![0.0_f32; 960];
+            let mut out_validated = vec![0.0_f32; 960];
+            for seq in 0..3u64 {
+                checked
+                    .process(
+                        seq,
+                        &[(0, count, &data, 0)],
+                        &mut tap,
+                        false,
+                        None,
+                        false,
+                        &mut out_checked,
+                    )
+                    .unwrap();
+                validated
+                    .process(
+                        seq,
+                        &[(0, count, &copied, 0)],
+                        &mut tap,
+                        false,
+                        None,
+                        true,
+                        &mut out_validated,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    out_checked, out_validated,
+                    "bit-exact mismatch at count={count} seq={seq}"
+                );
+            }
+        }
+
+        // 2. Regression test: if redundant valid_pcm rescans return on dynamic
+        //    objects or single-source beds, pre_validated=true would reject
+        //    1e10_f32.next_up() here. Ingress and pre_validated=false still reject it.
+        let mut over = impulses(&[(1, -0.25), (2, 0.0)]);
+        let pcm0 = 2 * 32;
+        let pcm1 = 2 * 32 + 480 * 4;
+        over[pcm0..pcm0 + 4].copy_from_slice(&1e10_f32.next_up().to_le_bytes());
+        over[pcm1..pcm1 + 4].copy_from_slice(&1e10_f32.next_up().to_le_bytes());
+        let mut scratch_buf = Vec::new();
+        assert!(!scene_ingest::copy_and_validate_binaural_packet(
+            &over,
+            &mut scratch_buf,
+            2,
+            480,
+            false
+        ));
+        let mut out = vec![0.0_f32; 960];
+        let mut checked_stage = unsafe { Stage::new(&cfg, false) }.unwrap();
+        let err = checked_stage
+            .process(
+                0,
+                &[(0, 2, &over, 0)],
+                &mut tap,
+                false,
+                None,
+                false,
+                &mut out,
+            )
+            .unwrap_err();
+        assert!(err.contains("NonFiniteInput"), "unexpected error: {err}");
+        let mut validated_stage = unsafe { Stage::new(&cfg, false) }.unwrap();
+        validated_stage
+            .process(
+                0,
+                &[(0, 2, &over, 0)],
+                &mut tap,
+                false,
+                None,
+                true,
+                &mut out,
+            )
+            .expect("pre_validated=true must skip redundant valid_pcm rescan");
+
+        // 3. Multi-lane bed sum overflow is still rejected even when pre_validated=true.
+        let mut bed_a = impulses(&[(2, 0.0)]);
+        let mut bed_b = impulses(&[(2, 0.0)]);
+        bed_a[32..36].copy_from_slice(&6e9_f32.to_le_bytes());
+        bed_b[32..36].copy_from_slice(&6e9_f32.to_le_bytes());
+        assert!(scene_ingest::copy_and_validate_binaural_packet(
+            &bed_a,
+            &mut scratch_buf,
+            1,
+            480,
+            true
+        ));
+        assert!(scene_ingest::copy_and_validate_binaural_packet(
+            &bed_b,
+            &mut scratch_buf,
+            1,
+            480,
+            true
+        ));
+        let mut unified_stage = unsafe { Stage::new(&cfg, false) }.unwrap();
+        unified_stage.ingest.enable_unified();
+        let err = unified_stage
+            .process(
+                0,
+                &[(0, 1, &bed_a, 1), (1, 1, &bed_b, 1)],
+                &mut tap,
+                true,
+                None,
+                true,
+                &mut out,
+            )
+            .unwrap_err();
+        assert!(err.contains("NonFiniteInput"), "unexpected error: {err}");
+
+        // 4. Synchronous FFI submit_packet rejects malformed packets with -1 and
+        //    recycles pooled buffers so repeated rejections never exhaust the pool.
+        let pipe = Handle::new(&cfg, 0, 0);
+        let mut bad_nan = packet();
+        let bad_at = bad_nan.len() - 4;
+        bad_nan[bad_at..].copy_from_slice(&f32::NAN.to_le_bytes());
+        let mut bad_over = packet();
+        bad_over[bad_at..].copy_from_slice(&1e10_f32.next_up().to_le_bytes());
+        let mut bad_coord = packet();
+        bad_coord[16..20].copy_from_slice(&1e6_f32.next_up().to_le_bytes());
+        let mut bad_alias = impulses(&[(2, 0.0), (262_144, 0.0)]);
+        bad_alias[2 * 32..2 * 32 + 4].copy_from_slice(&6e9_f32.to_le_bytes());
+        bad_alias[2 * 32 + 480 * 4..2 * 32 + 480 * 4 + 4].copy_from_slice(&6e9_f32.to_le_bytes());
+        for round in 0..16u64 {
+            assert_eq!(
+                unsafe { nsp_pipeline_submit(pipe.0, round, 3, bad_nan.as_ptr(), bad_nan.len()) },
+                -1
+            );
+            assert_eq!(
+                unsafe { nsp_pipeline_submit(pipe.0, round, 3, bad_over.as_ptr(), bad_over.len()) },
+                -1
+            );
+            assert_eq!(
+                unsafe {
+                    nsp_pipeline_submit(pipe.0, round, 3, bad_coord.as_ptr(), bad_coord.len())
+                },
+                -1
+            );
+            assert_eq!(
+                unsafe {
+                    nsp_pipeline_submit(pipe.0, round, 2, bad_alias.as_ptr(), bad_alias.len())
+                },
+                -1
+            );
+        }
+        let good = packet();
+        assert_eq!(
+            unsafe { nsp_pipeline_submit(pipe.0, 0, 3, good.as_ptr(), good.len()) },
+            0
+        );
+        let report = pipe.finish();
+        assert!(report.contains(r#""passed":true"#), "{report}");
+        assert!(report.contains(r#""enqueued":1,"consumed":1"#), "{report}");
+        assert!(
+            report.contains(r#""queueDropped":0,"backpressureDrops":0"#),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn benchmark_fused_ingress_and_validated_handoff_64_and_160_objects() {
+        let cfg = native();
+        let mut tap = telemetry::Control::objects(false).producer();
+        let warmup = 10u64;
+        let iters = 150u64;
+
+        for count in [64usize, MAX_OBJECTS] {
+            let data = bench_packet(count);
+            let mut owned = Vec::with_capacity(data.len());
+            let mut out_before = vec![0.0_f32; 960];
+            let mut out_after = vec![0.0_f32; 960];
+
+            let mut stage_before = unsafe { Stage::new(&cfg, false) }.unwrap();
+            let mut stage_after = unsafe { Stage::new(&cfg, false) }.unwrap();
+
+            for seq in 0..warmup {
+                owned.clear();
+                assert!(scene_ingest::valid_binaural_packet(
+                    &data, count, 480, false
+                ));
+                owned.extend_from_slice(&data);
+                stage_before
+                    .process(
+                        seq,
+                        &[(0, count, &owned, 0)],
+                        &mut tap,
+                        false,
+                        None,
+                        false,
+                        &mut out_before,
+                    )
+                    .unwrap();
+
+                assert!(scene_ingest::copy_and_validate_binaural_packet(
+                    &data, &mut owned, count, 480, false
+                ));
+                stage_after
+                    .process(
+                        seq,
+                        &[(0, count, &owned, 0)],
+                        &mut tap,
+                        false,
+                        None,
+                        true,
+                        &mut out_after,
+                    )
+                    .unwrap();
+            }
+
+            let mut before_ingress_ns = 0u128;
+            let mut before_decode_ns = 0u128;
+            let mut before_dsp_ns = 0u128;
+            let before_start = Instant::now();
+            for seq in warmup..warmup + iters {
+                let t0 = Instant::now();
+                owned.clear();
+                assert!(scene_ingest::valid_binaural_packet(
+                    &data, count, 480, false
+                ));
+                owned.extend_from_slice(&data);
+                before_ingress_ns += t0.elapsed().as_nanos();
+                stage_before
+                    .process(
+                        seq,
+                        &[(0, count, &owned, 0)],
+                        &mut tap,
+                        false,
+                        None,
+                        false,
+                        &mut out_before,
+                    )
+                    .unwrap();
+                before_decode_ns += u128::from(stage_before.ingest.decode_ns);
+                before_dsp_ns += u128::from(stage_before.ingest.dsp_ns);
+            }
+            let before_total_ns = before_start.elapsed().as_nanos();
+
+            let mut after_ingress_ns = 0u128;
+            let mut after_decode_ns = 0u128;
+            let mut after_dsp_ns = 0u128;
+            let after_start = Instant::now();
+            for seq in warmup..warmup + iters {
+                let t0 = Instant::now();
+                assert!(scene_ingest::copy_and_validate_binaural_packet(
+                    &data, &mut owned, count, 480, false
+                ));
+                after_ingress_ns += t0.elapsed().as_nanos();
+                stage_after
+                    .process(
+                        seq,
+                        &[(0, count, &owned, 0)],
+                        &mut tap,
+                        false,
+                        None,
+                        true,
+                        &mut out_after,
+                    )
+                    .unwrap();
+                after_decode_ns += u128::from(stage_after.ingest.decode_ns);
+                after_dsp_ns += u128::from(stage_after.ingest.dsp_ns);
+            }
+            let after_total_ns = after_start.elapsed().as_nanos();
+
+            assert_eq!(out_before, out_after);
+            let n = iters as f64;
+            let b_ing = before_ingress_ns as f64 / n;
+            let b_dec = before_decode_ns as f64 / n;
+            let b_dsp = before_dsp_ns as f64 / n;
+            let b_tot = before_total_ns as f64 / n;
+            let a_ing = after_ingress_ns as f64 / n;
+            let a_dec = after_decode_ns as f64 / n;
+            let a_dsp = after_dsp_ns as f64 / n;
+            let a_tot = after_total_ns as f64 / n;
+            let speedup = b_tot / a_tot;
+            eprintln!(
+                "[bench {count} objects / 480 frames] BEFORE: ingress={b_ing:.0}ns decode={b_dec:.0}ns dsp={b_dsp:.0}ns total={b_tot:.0}ns | AFTER: ingress={a_ing:.0}ns decode={a_dec:.0}ns dsp={a_dsp:.0}ns total={a_tot:.0}ns | speedup={speedup:.3}x"
+            );
+        }
     }
 }

@@ -1257,7 +1257,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/hoa_input.rs",
-      "sha256": "c4ad48051a8eee56b1c1bb35611222b98f5e4f094e962791c82360f1c23d2772",
+      "sha256": "74694170dab765f5443d35931f8de5513a434c2a16ddda9de4eeef2500d477c7",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 7930
@@ -1280,7 +1280,7 @@
       "path": "modules/binaural-renderer/src/lib.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "e53efa9ed284e0874b73866822f550667f849e485ac8d000347e8c7fec89f2f3",
+      "sha256": "72c924076d91e3628a897d795d531f0c9a2d1e305c2e71374629080669f02521",
       "bytes": 26126
     },
     {
@@ -2131,14 +2131,14 @@
       "path": "modules/croksor/src/input/scene_ingest.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "efc26a1e0857eff0c4c53c48486cf7f209fb7600e998de60ea8f969cf311facb",
+      "sha256": "6c9f8898e5dc7481e1cb3248d6169c5b52090beb765f14b8563a8cfa41411039",
       "bytes": 38697
     },
     {
       "path": "modules/croksor/src/input/unified_input.rs",
       "sourcePath": "modules/croksor/src/input/unified_input.rs",
       "sourceSha256": "f1f93279d9caefdd95711642eb9b01a1efbaec8e4b3affb915cdb8c6249c7d7a",
-      "sha256": "b952e1b4d391fef6c3f28023c9843dd875d292a6b46f6aa1190b38c240e9823b",
+      "sha256": "9559063d1713198b834b3e2e82fb79db07bcd8ba8d3ee49af5c08390d1f37876",
       "bytes": 134693
     },
     {
@@ -2208,21 +2208,21 @@
       "path": "modules/croksor/src/packet.rs",
       "sourcePath": "modules/croksor/src/packet.rs",
       "sourceSha256": "4468f76c19224b6039b60787adb28e98a81d5e6ffd6b65879f8bb71c4d9ec59a",
-      "sha256": "24aa92e43e4e1c53669dc67cec1e7b1eafd67263bbc72a3fcda06fe9197e8b1f",
+      "sha256": "91619727ce1180ea65c141443d56421fd4b71eab24ad59c3b37832b83d7e9646",
       "bytes": 263169
     },
     {
       "path": "modules/croksor/src/render/backend.rs",
       "sourcePath": "modules/croksor/src/render/backend.rs",
       "sourceSha256": "b3c4290b8f26681ea923cd5dc7a11eba37cce7499131979d1eafcaf8c36a7c73",
-      "sha256": "a61524cf94e37a1dd7a1cdab70b3403edee70efb86920845bee917de076aa9d3",
+      "sha256": "892746314f29f4fbec2204a969a9dd74ab77fee5c256a07ab022e4e91b4c1be3",
       "bytes": 11158
     },
     {
       "path": "modules/croksor/src/render/binaural.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "a44a62395c518761a2111460530e1edf13866a1b432d14fa14726c741303b14a",
+      "sha256": "036740bd80997a6d88805e36813c38895b2a9e77df4304d213f9f7a1547b23cf",
       "bytes": 59767
     },
     {

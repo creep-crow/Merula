@@ -269,11 +269,18 @@ fn flush_pcm(x: f32, floor: u32) -> f32 {
     if x.abs().to_bits() < floor { 0. } else { x }
 }
 
+#[cfg(test)]
+thread_local! {
+    static VALID_PCM_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 // Ordered magnitude bits reject NaNs and infinities as well as out-of-range
 // finite values. The non-short-circuit reduction lets the compiler check
 // multiple samples per instruction for objects, beds and native fields.
 #[inline]
 fn valid_pcm(pcm: &[f32]) -> bool {
+    #[cfg(test)]
+    VALID_PCM_CALLS.with(|c| c.set(c.get() + 1));
     pcm.iter().fold(true, |valid, x| {
         valid & (x.abs().to_bits() <= MAX_PCM.to_bits())
     })
@@ -563,7 +570,7 @@ impl BinauralEngine {
         );
     }
 
-    fn validate<'a>(
+    fn validate<'a, const CHECK_PCM: bool>(
         &mut self,
         scene: &SceneFrame<'a>,
         l: &[f32],
@@ -585,7 +592,7 @@ impl BinauralEngine {
         }
         let check = |pcm: &[f32]| {
             length(pcm.len())?;
-            if !valid_pcm(pcm) {
+            if CHECK_PCM && !valid_pcm(pcm) {
                 return Err(BinauralError::NonFiniteInput);
             }
             Ok(())
@@ -627,20 +634,33 @@ impl BinauralEngine {
         l: &mut [f32],
         r: &mut [f32],
     ) -> Result<(), BinauralError> {
-        self.render_scene(scene, &[], l, r)
+        self.render_scene::<true>(scene, &[], l, r)
+    }
+
+    /// Structural-only entry point for callers that already validated every
+    /// object, bed, and LFE PCM slice against `MAX_PCM` (finite and in range).
+    /// Frame lengths, counts, gains, coordinates, `slot_id`, and route
+    /// registration are still checked identically to [`Self::process_block`].
+    pub fn process_block_validated(
+        &mut self,
+        scene: &SceneFrame<'_>,
+        l: &mut [f32],
+        r: &mut [f32],
+    ) -> Result<(), BinauralError> {
+        self.render_scene::<false>(scene, &[], l, r)
     }
 
     // Keep the compiled worker's ordinary block path visible to its stack
     // audit. The empty native input is a compile-time constant on that path.
     #[inline(always)]
-    fn render_scene(
+    fn render_scene<const CHECK_PCM: bool>(
         &mut self,
         scene: &SceneFrame<'_>,
         hoa_scenes: &[HoaSceneSlice<'_>],
         l: &mut [f32],
         r: &mut [f32],
     ) -> Result<(), BinauralError> {
-        let lfe = self.validate(scene, l, r)?;
+        let lfe = self.validate::<CHECK_PCM>(scene, l, r)?;
         if scene.discontinuity {
             self.reset();
         }
@@ -902,5 +922,142 @@ mod tests {
         engine.reset();
         run_one(&mut engine, [1., 1., 0.], &mut l, &mut r);
         assert_eq!(engine.routes.voice_cache_hits(1), Some(0));
+    }
+
+    #[test]
+    fn process_block_validated_skips_pcm_scans_and_matches_process_block() {
+        let mut cfg = BinauralConfig {
+            block_frames: 64,
+            ..Default::default()
+        };
+        cfg.hybrid.externalization = 0.;
+        let slot = Arc::new(AtomicHeadPoseSlot::default());
+        let mut checked_engine = BinauralEngine::new(cfg.clone(), Arc::clone(&slot)).unwrap();
+        let mut validated_engine = BinauralEngine::new(cfg, Arc::clone(&slot)).unwrap();
+
+        let obj_pcm = [0.25_f32; 64];
+        let bed_pcm = [-0.125_f32; 64];
+        let lfe_pcm = [0.0625_f32; 64];
+        let objects = [ObjectSlice {
+            slot_id: 1,
+            generation: 1,
+            raw_xyz_m: [0.5, 1.0, 0.25],
+            gain: 0.75,
+            pcm: &obj_pcm,
+        }];
+        let beds = [BedSlice {
+            channel: BedChannel::FrontLeft,
+            pcm: &bed_pcm,
+        }];
+        let scene = SceneFrame {
+            seq: 1,
+            frames: 64,
+            objects: &objects,
+            beds: &beds,
+            lfe: Some(&lfe_pcm),
+            discontinuity: false,
+        };
+
+        let mut l_checked = [0.0_f32; 64];
+        let mut r_checked = [0.0_f32; 64];
+        let mut l_validated = [0.0_f32; 64];
+        let mut r_validated = [0.0_f32; 64];
+
+        let before_checked = VALID_PCM_CALLS.with(|c| c.get());
+        checked_engine
+            .process_block(&scene, &mut l_checked, &mut r_checked)
+            .unwrap();
+        let after_checked = VALID_PCM_CALLS.with(|c| c.get());
+        assert_eq!(
+            after_checked - before_checked,
+            3,
+            "process_block must scan object, bed, and LFE PCM slices"
+        );
+
+        let before_validated = VALID_PCM_CALLS.with(|c| c.get());
+        validated_engine
+            .process_block_validated(&scene, &mut l_validated, &mut r_validated)
+            .unwrap();
+        let after_validated = VALID_PCM_CALLS.with(|c| c.get());
+        assert_eq!(
+            after_validated - before_validated,
+            0,
+            "process_block_validated must not call valid_pcm"
+        );
+        assert_eq!(l_checked, l_validated);
+        assert_eq!(r_checked, r_validated);
+
+        // Public process_block still rejects NaN, infinity, and > MAX_PCM directly.
+        for bad_sample in [f32::NAN, f32::INFINITY, 1e10_f32.next_up()] {
+            let mut bad_pcm = obj_pcm;
+            bad_pcm[3] = bad_sample;
+            let bad_objects = [ObjectSlice {
+                pcm: &bad_pcm,
+                ..objects[0]
+            }];
+            let bad_scene = SceneFrame {
+                objects: &bad_objects,
+                ..scene
+            };
+            assert_eq!(
+                checked_engine.process_block(&bad_scene, &mut l_checked, &mut r_checked),
+                Err(BinauralError::NonFiniteInput)
+            );
+        }
+
+        // process_block_validated still enforces structural checks.
+        let bad_gain_objs = [ObjectSlice {
+            gain: MAX_GAIN * 2.0,
+            ..objects[0]
+        }];
+        assert_eq!(
+            validated_engine.process_block_validated(
+                &SceneFrame {
+                    objects: &bad_gain_objs,
+                    ..scene
+                },
+                &mut l_validated,
+                &mut r_validated
+            ),
+            Err(BinauralError::NonFiniteInput)
+        );
+        let bad_coord_objs = [ObjectSlice {
+            raw_xyz_m: [pose::MAX_COORD_M * 2.0, 0.0, 0.0],
+            ..objects[0]
+        }];
+        assert_eq!(
+            validated_engine.process_block_validated(
+                &SceneFrame {
+                    objects: &bad_coord_objs,
+                    ..scene
+                },
+                &mut l_validated,
+                &mut r_validated
+            ),
+            Err(BinauralError::NonFiniteInput)
+        );
+        let bad_slot_objs = [ObjectSlice {
+            slot_id: 1 << 31,
+            ..objects[0]
+        }];
+        assert_eq!(
+            validated_engine.process_block_validated(
+                &SceneFrame {
+                    objects: &bad_slot_objs,
+                    ..scene
+                },
+                &mut l_validated,
+                &mut r_validated
+            ),
+            Err(BinauralError::InvalidScene)
+        );
+        let mut short_l = [0.0_f32; 63];
+        assert_eq!(
+            validated_engine.process_block_validated(&scene, &mut short_l, &mut r_validated),
+            Err(BinauralError::InvalidFrameLength {
+                expected: 64,
+                got: 63
+            })
+        );
     }
 }
