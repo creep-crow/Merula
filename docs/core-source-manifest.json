@@ -458,10 +458,10 @@
     },
     {
       "path": "docs/binaural/VALIDATION.md",
-      "sha256": "a75945d5380928f22b8f78507429a03184b1eba0d8a0564a9137be6c963b9bf0",
+      "sha256": "2786c1991f32f6cb5d7fc06e56def7f5ccfc749aee2505f2b81a5d409dfcebbd",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 54544
+      "bytes": 55562
     },
     {
       "path": "docs/build.md",

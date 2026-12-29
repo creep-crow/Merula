@@ -71,13 +71,15 @@
 
 **构建与兼容性。** 按 [AGENTS.md](../../AGENTS.md) 的版本执行 `Lint-Windows.ps1`、默认与手动提交前检查及 `Test-Candidate.ps1 -Suite All`。全套回归通过，含 289 项 Zig 测试、364 项 Croksor 单元测试、104 项工具测试和 WebHost 中英及语言回退。另以 Python 3.12、NumPy 2.5.4 运行 LSAC 采集测试 229 项。已有第三方依赖警告保留，外部 Joint 模型等需要额外资源的测试按各自条件执行。首次全套运行在快速连续保存时遇到 Windows `AtomicReplaceFailed`，请求发布现复用已有的控制文件限次重试，保留文件校验和原子替换。复测通过。
 
-**构建限制。** 本机未提权，`Build-Product.ps1 -MediaFoundation` 在既有的 `NspStagingSecurityTest.exe` 创建受保护子目录时返回 `rc=25`、Win32 错误 5。媒体组件及其他运行时已分步构建，混音、队列、恢复测试通过。未修改 ACL，未将此测试或调度器需提权的 ACL 用例计作通过。
+**管理员构建复核。** 在独立临时安装目录和管理员令牌下重新运行 `Build-Product.ps1 -MediaFoundation -PcmCapture -BrowserIdentity -Wasapi -SkipCroksorTests`、Zig 调度器、四项 ACL 专项、原生库和 ASIO 控制线程。第二次完整复核全部通过。临时目录已清理，`postnav2-native-admin.json` 记录原生库探针通过且未打开音频设备。首次复核有一个托盘菜单指针几何用例受到桌面干扰，未计入通过，随后全新阶段重跑通过。
 
 **硬件缺项。** 同步运动触发和耳机声学输出尚未采集。400 Hz 表示目标姿态频率，15 ms 是预测上限，二者均不能证明运动到声音时延。需按[交接 P2.8c](./FOUNDATION-HANDOFF.md#p28-整体验收与交接)补齐 WASAPI 独占 128 帧、ASIO、DTS Headphone:X 和端点切换证据。发布前受控听评单列。
 
+**最终工程复核。** `Test-Phase2.ps1 -Stage All -Timing -Cpu 2` 在提交 `f32a162` 和发布 DLL `478307400a80ce93ffd0583ea7881309e58da9951b6ade8c91023b954d94b50f` 上完成，P2.1–P2.8 的 26 个聚焦检查均为 PASS，整体判定仍为 NOT READY，因为只缺 P2.8c 的硬件证据。独立 `Measure-Phase2Pipeline.py --strict-period` 使用 64 个预热包和 1,152 个活动包，1,216 个包全部入队和消费，4,864/4,864 姿态年龄匹配，队列丢弃、静音块和断帧均为零。Python 回调从预定提交时刻计的最大值为 6.2199 ms，5 次热切换均观察到淡化并稳定。该回调指标包含 Python 调度和 GIL，不是设备时延。
+
 ## P1 · 空间核心与平台
 
-本轮验收覆盖双耳空间核心、19 份耳模的方向对照和跨层接口。声学测量 33 项通过。正式单核计时的 32,000 块全部低于 2 ms，计入唤醒延迟后均在 10 ms 内完成。普通线程的两项对照超限，详见第 5 节。下方和侧后方的高频音色及交接上冲仍需听评。
+本轮验收覆盖双耳空间核心、19 份耳模的方向对照和跨层接口。最终声学测量 33 项通过。最新 `p1-final2` 单核 MMCSS 计时的 32,000 块中有 17,810 块达到或超过 2 ms 诊断线，但 0 块达到 10 ms 周期，最大处理时长 5.163 ms，最大含迟到起点 1.471 ms。2 ms 是诊断参考，不是本阶段退出门槛。普通线程的两项对照超限，详见第 5 节。下方和侧后方的高频音色及交接上冲仍需听评。
 
 空间核心和三个测量程序对应 [fa7b46a](https://github.com/creep-crow/Merula/commit/fa7b46aaecbd1729bda23ae3182fbbb9433f6e10)。使用 Windows x64、Rust `1.97.1-x86_64-pc-windows-gnullvm`、Zig 0.13.0。声学结果来自内存渲染，声源进入公开接口，输出在耳机 EQ、末级限幅和设备 SRC 之前取得。默认 [SADIE II v2-2 H7](../../modules/binaural-renderer/data/NOTICE-SADIE.md) 有 2,818 个实测方向。另测 HUTUBS pp2、SADIE II H3–H20 和 WDR 房间文件。外部测量文件只由本地测试环境提供。
 
