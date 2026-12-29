@@ -82,7 +82,21 @@ pub const Route = struct {
     unifiedPrimaryPolicy: ?[]const u8,
     binauralSettings: ?Headphones,
     binauralMetrics: ?binaural.Metrics,
+    headTracking: ?@import("tracker.zig").Report = null,
     unifiedInput: ?Input,
+
+    // Old NSPR readers require the exact v1 key set. Preserve that wire
+    // shape when tracking is off, including the other mandatory nulls.
+    pub fn jsonStringify(self: Route, stream: anytype) !void {
+        try stream.beginObject();
+        inline for (std.meta.fields(Route)) |field| {
+            if (!std.mem.eql(u8, field.name, "headTracking") or self.headTracking != null) {
+                try stream.objectField(field.name);
+                try stream.write(@field(self, field.name));
+            }
+        }
+        try stream.endObject();
+    }
 
     pub fn encode(self: Route, dest: []u8) ?[]const u8 {
         var stream = std.io.fixedBufferStream(dest[0..@min(dest.len, 8192)]);
@@ -149,8 +163,27 @@ test "public signal route carries bounded source counters only" {
     try std.testing.expect(std.mem.indexOf(u8, bytes, "limiter") == null);
     var parsed = try u.parse(bytes[4..]);
     defer parsed.deinit();
+    try std.testing.expect(!parsed.value.object.contains("headTracking"));
+    try std.testing.expect(parsed.value.object.contains("binauralMetrics"));
     const active = Input.project(u.field(parsed.value, "unifiedInput")).?;
     try std.testing.expectEqual(@as(u64, 8), active.spatialBlocks[7]);
     try std.testing.expectEqual(@as(u64, 7), active.pcmBlocks);
     try std.testing.expect(Input.project(.null) == null);
+    var tracked = summary;
+    tracked.headTracking = .{
+        .source = "osc",
+        .fresh = false,
+        .fault = "stale",
+        .received = 103,
+        .rejected = 2,
+        .published = 100,
+        .dropped = 1,
+        .ageUs = 120_000,
+    };
+    var updated = try u.parse(tracked.encode(&packet).?[4..]);
+    defer updated.deinit();
+    const status = u.field(updated.value, "headTracking");
+    try std.testing.expectEqual(@as(usize, 8), status.object.count());
+    try std.testing.expectEqual(@as(u64, 120_000), try u.number(u.field(status, "ageUs")));
+    try std.testing.expectEqualStrings("stale", try u.string(u.field(status, "fault")));
 }

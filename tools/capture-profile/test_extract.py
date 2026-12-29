@@ -67,6 +67,8 @@ def make_cab(directory, name, entries):
         cwd=directory,
         capture_output=True,
         text=True,
+        encoding="oem" if os.name == "nt" else "utf-8",
+        errors="backslashreplace",
         timeout=300,
     )
     if result.returncode:

@@ -192,6 +192,14 @@
   #signalPath[open] > summary::after { margin-left: auto; }
   .selection-section:has(#objectDetails:not([hidden])) { padding-bottom: 6px; }
   .io-status { padding-block: 8px 10px; }
+  #signalSpatialWarning {
+    color: var(--clip-text);
+    border-inline-start: 3px solid var(--clip-border);
+    padding-inline-start: 8px;
+    margin-block: 6px;
+    line-height: 1.45;
+  }
+  #signalSpatialWarning a { color: inherit; text-decoration: underline; }
   #objectSelect {
     width: 100%;
     margin-block: 10px;

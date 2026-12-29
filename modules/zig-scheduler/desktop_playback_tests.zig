@@ -846,6 +846,7 @@ const FakeLivePipeline = struct {
         pipeline: *FakeLivePipeline,
         cfg: @import("output_processing.zig").Config,
         headphones: ?LiveHeadphones,
+        decay_trim_s: ?f32 = null,
         has_conv: bool,
         conv_enabled: bool,
         global_file: ?[]const u8,
@@ -868,6 +869,13 @@ const FakeLivePipeline = struct {
                 self.pipeline.last_mode = params.mode;
                 self.pipeline.last_decoder = params.decoder;
                 self.pipeline.last_near_field_dvf = params.near_field_dvf;
+                if (params.sofa) |sofa| {
+                    const brir = params.brir orelse unreachable;
+                    self.pipeline.profile_changes += 1;
+                    self.pipeline.committed_trim = self.decay_trim_s;
+                    self.pipeline.committed_sofa = std.hash.Wyhash.hash(0, std.mem.span(sofa));
+                    self.pipeline.committed_brir = std.hash.Wyhash.hash(0, std.mem.span(brir));
+                } else std.debug.assert(params.brir == null);
             }
             const native_cfg = @import("output_processing.zig").NativeConfig.from(self.cfg);
             self.pipeline.last_mute_mask = native_cfg.mute_mask;
@@ -891,6 +899,10 @@ const FakeLivePipeline = struct {
     last_bypass: bool = false,
     last_eq: bool = false,
     binaural_updates: usize = 0,
+    profile_changes: usize = 0,
+    committed_sofa: u64 = 0,
+    committed_brir: u64 = 0,
+    committed_trim: ?f32 = null,
     last_mode: u32 = 1,
     last_decoder: u32 = 1,
     last_near_field_dvf: u32 = 1,
@@ -940,6 +952,18 @@ const FakeLivePipeline = struct {
             .global_file = if (conv_snapshot) |snap| snap.global_file else self.last_global_file,
         };
     }
+
+    pub fn prepareLiveReloadWithDecay(
+        self: *FakeLivePipeline,
+        cfg: @import("output_processing.zig").Config,
+        conv_snapshot: ?*const ConvolutionSnapshot,
+        headphones: ?LiveHeadphones,
+        trim: ?f32,
+    ) !PreparedLiveReload {
+        var pending = try self.prepareLiveReload(cfg, conv_snapshot, headphones);
+        pending.decay_trim_s = trim;
+        return pending;
+    }
 };
 
 test "mixed headphone reload preflights settings, pipeline holes, profile and native preparation before any publish" {
@@ -961,7 +985,7 @@ test "mixed headphone reload preflights settings, pipeline holes, profile and na
     try std.testing.expectError(error.NoDspPipelineAvailable, live_dp.applyLiveOutputReload(&sparse, parsed.value, &labels, 2, true, .{}));
     try std.testing.expectError(error.NoDspPipelineAvailable, live_dp.applyLiveOutputReload(&absent, parsed.value, &labels, 2, true, .{}));
     try std.testing.expectError(error.RestartRequiredForStructuralChange, live_dp.applyLiveOutputReload(&pipelines, parsed.value, &labels, 2, true, null));
-    try std.testing.expectError(error.RestartRequiredForStructuralChange, live_dp.applyLiveOutputReload(&pipelines, parsed.value, &labels, 2, true, .{ .sofaFile = "C:/room/current.sofa" }));
+    try std.testing.expectError(error.RestartRequiredForStructuralChange, live_dp.applyLiveOutputReload(&pipelines, parsed.value, &labels, 2, true, .{ .headTracking = .{ .enabled = true, .source = .opentrack } }));
     const settings = parsed.value.object.getPtr("binaural").?;
     const saved_settings = settings.*;
     settings.* = .{ .bool = true };
@@ -990,6 +1014,125 @@ test "mixed headphone reload preflights settings, pipeline holes, profile and na
         try std.testing.expect(p.dsp_updates == 1 and p.conv_updates == 1 and p.binaural_updates == 1);
         try std.testing.expect(p.last_bypass and p.last_eq and p.last_master == 0.5 and p.last_mode == 0);
         try std.testing.expectEqualStrings("C:/room/new.wav", p.last_global_file.?);
+    }
+}
+
+test "file reload carries both owned profile paths, rolls back failed preparation and can return to the launch pair" {
+    const hp = @import("binaural.zig");
+    const labels = [_][]const u8{ "L", "R" };
+    const request =
+        \\{"binaural":{"mode":"brir","sofaFile":"D:/新的耳模.sofa","brirFile":"D:/room.sofa"},"processing":{
+        \\  "channels":2,"sampleRate":48000,"bypass":false,"master":0.5,"limiter":true,
+        \\  "ceiling":0.89,"releaseMs":50,"lookaheadFrames":48,"trim":[1,1],"delayFrames":[0,0]}}
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, request, .{});
+    defer parsed.deinit();
+    const initial = hp.Settings{ .sofaFile = "D:/first.sofa", .brirFile = "D:/first.wav" };
+    const second = hp.Settings{ .sofaFile = "D:/新的耳模.sofa", .brirFile = "D:/room.sofa" };
+    var first_pipe = FakeLivePipeline{};
+    var last_pipe = FakeLivePipeline{ .fail_prepare_err = error.BinauralReloadUnavailable };
+    const pipes = [_]?*FakeLivePipeline{ &first_pipe, &last_pipe };
+    const apply = struct {
+        fn run(p: [2]?*FakeLivePipeline, doc: std.json.Value, active: hp.Settings) !void {
+            _ = try live_dp.applyLiveOutputReload(&p, doc, &labels, 2, true, active);
+        }
+    }.run;
+    try std.testing.expectError(error.BinauralReloadUnavailable, apply(pipes, parsed.value, initial));
+    try std.testing.expect(first_pipe.discards == 1 and first_pipe.profile_changes == 0 and first_pipe.dsp_updates == 0);
+    last_pipe.fail_prepare_err = null;
+    try apply(pipes, parsed.value, initial);
+    for (pipes) |p| {
+        try std.testing.expect(p.?.profile_changes == 1);
+        try std.testing.expectEqual(std.hash.Wyhash.hash(0, second.sofaFile.?), p.?.committed_sofa);
+        try std.testing.expectEqual(std.hash.Wyhash.hash(0, second.brirFile.?), p.?.committed_brir);
+    }
+    // Scalar-only updates do not reopen already loaded files.
+    try apply(pipes, parsed.value, second);
+    try std.testing.expect(first_pipe.profile_changes == 1 and first_pipe.dsp_updates == 2);
+    const profile = parsed.value.object.getPtr("binaural").?;
+    profile.object.getPtr("brirFile").?.* = .{ .string = initial.brirFile.? };
+    profile.object.getPtr("sofaFile").?.* = .{ .string = initial.sofaFile.? };
+    try apply(pipes, parsed.value, second);
+    try std.testing.expect(first_pipe.profile_changes == 2);
+    try std.testing.expectEqual(std.hash.Wyhash.hash(0, initial.sofaFile.?), first_pipe.committed_sofa);
+    try std.testing.expectEqual(std.hash.Wyhash.hash(0, initial.brirFile.?), first_pipe.committed_brir);
+    profile.object.getPtr("mode").?.* = .{ .string = "hybrid" };
+    profile.object.getPtr("sofaFile").?.* = .null;
+    profile.object.getPtr("brirFile").?.* = .null;
+    try apply(pipes, parsed.value, initial);
+    try std.testing.expect(first_pipe.profile_changes == 3);
+    try std.testing.expectEqual(std.hash.Wyhash.hash(0, ""), first_pipe.committed_sofa);
+    try std.testing.expectEqual(std.hash.Wyhash.hash(0, ""), first_pipe.committed_brir);
+}
+
+test "measured decay edits prepare a full profile set and roll back if a pipeline rejects it" {
+    const hp = @import("binaural.zig");
+    const labels = [_][]const u8{ "L", "R" };
+    const request =
+        \\{"binaural":{"decayTrimS":0.25},"processing":{
+        \\  "channels":2,"sampleRate":48000,"bypass":false,"master":0.5,"limiter":true,
+        \\  "ceiling":0.89,"releaseMs":50,"lookaheadFrames":48,"trim":[1,1],"delayFrames":[0,0]}}
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, request, .{});
+    defer parsed.deinit();
+    var current = hp.Settings{ .brirFile = "D:/room.sofa" };
+    var first = FakeLivePipeline{};
+    var second = FakeLivePipeline{ .fail_prepare_err = error.BinauralReloadUnavailable };
+    const pipes = [_]?*FakeLivePipeline{ &first, &second };
+    const trim = parsed.value.object.getPtr("binaural").?.object.getPtr("decayTrimS").?;
+    try std.testing.expect(live_dp.liveBinauralNeedsPreparation(parsed.value, current));
+    try std.testing.expectError(error.BinauralReloadUnavailable, live_dp.applyLiveOutputReload(&pipes, parsed.value, &labels, 2, false, current));
+    try std.testing.expect(first.discards == 1 and first.profile_changes == 0 and first.committed_trim == null);
+    second.fail_prepare_err = null;
+    _ = try live_dp.applyLiveOutputReload(&pipes, parsed.value, &labels, 2, false, current);
+    try std.testing.expect(first.committed_trim == 0.25 and second.committed_trim == 0.25);
+    try std.testing.expectEqual(std.hash.Wyhash.hash(0, current.brirFile.?), first.committed_brir);
+    current.decayTrimS = 0.25;
+    try std.testing.expect(!live_dp.liveBinauralNeedsPreparation(parsed.value, current));
+    _ = try live_dp.applyLiveOutputReload(&pipes, parsed.value, &labels, 2, false, current);
+    try std.testing.expect(first.profile_changes == 1 and first.committed_trim == 0.25);
+    trim.* = .{ .integer = 0 };
+    try std.testing.expect(live_dp.liveBinauralNeedsPreparation(parsed.value, current));
+    _ = try live_dp.applyLiveOutputReload(&pipes, parsed.value, &labels, 2, false, current);
+    try std.testing.expect(first.committed_trim == 0);
+    current.decayTrimS = 0;
+    trim.* = .null;
+    try std.testing.expect(live_dp.liveBinauralNeedsPreparation(parsed.value, current));
+    _ = try live_dp.applyLiveOutputReload(&pipes, parsed.value, &labels, 2, false, current);
+    try std.testing.expect(first.profile_changes == 3 and first.committed_trim == null);
+    trim.* = .{ .float = -0.25 };
+    try std.testing.expectError(error.InvalidBinauralConfig, live_dp.applyLiveOutputReload(&pipes, parsed.value, &labels, 2, false, current));
+    try std.testing.expect(first.profile_changes == 3);
+}
+
+test "external tracker configuration defaults to disabled and preserves the v2 ABI prefix" {
+    const hp = @import("binaural.zig");
+    const defaults = hp.Settings{};
+    try std.testing.expect(!defaults.headTracking.enabled and defaults.headTracking.source == .none);
+    try std.testing.expectEqual(@as(usize, 104), @sizeOf(hp.NativeV3));
+    try std.testing.expectEqual(@as(usize, 0), @offsetOf(hp.NativeV3, "base"));
+    try std.testing.expectEqual(@as(usize, 96), @offsetOf(hp.NativeV3, "flags"));
+    try std.testing.expectEqual(@as(usize, 100), @offsetOf(hp.NativeV3, "prediction_us"));
+    const tracked = hp.Settings{ .headTracking = .{ .enabled = true, .source = .opentrack, .invertAxes = 7 } };
+    try tracked.validate();
+    const abi = tracked.nativeV3();
+    try std.testing.expect(abi.base.size == 104 and abi.base.version == 3 and abi.flags == 1);
+    try std.testing.expect(abi.prediction_us <= 15_000 and abi.base.decoder == tracked.native().decoder);
+    try std.testing.expect(defaults.native().version == 2 and defaults.native().size == 96);
+    try (hp.Settings{ .headTracking = .{ .source = .opentrack, .port = 9000 } }).validate();
+    const same_path = try std.testing.allocator.dupe(u8, tracked.headTracking.oscPath);
+    defer std.testing.allocator.free(same_path);
+    var copy = tracked.headTracking;
+    copy.oscPath = same_path;
+    try std.testing.expect(copy.eql(tracked.headTracking));
+    copy.oscPath = "/other";
+    try std.testing.expect(!copy.eql(tracked.headTracking));
+    for ([_][]const u8{ "/", "//x", "/x/", "/x//y", "path", "/x y", "/x*", "/x#", "/x,", "/x?y", "/x\n", "/x\x00", "/[abc]", "/{abc}", "/房间", "/" ++ ("x" ** 128) }) |path| {
+        const config = hp.Settings{ .headTracking = .{ .enabled = true, .source = .osc, .oscPath = path } };
+        try std.testing.expectEqualStrings("binaural.headTracking.oscPath", config.validationIssue(true).?.field);
+    }
+    for ([_][]const u8{ "/a", "/a/b", "/" ++ ("x" ** 127) }) |path| {
+        try (hp.Settings{ .headTracking = .{ .enabled = true, .source = .osc, .oscPath = path } }).validate();
     }
 }
 
@@ -1843,7 +1986,9 @@ test "headphone profile names are local, role-specific, and safe for the native 
         try std.testing.expectEqualStrings("binaural.sofaFile", cfg.binaural.?.validationIssue(true).?.field);
     }
     cfg.binaural = profile;
-    for ([_][]const u8{ "C:/room.sofa", "D:/room.wav.exe", "C:/a/room.wav:ads.wav", "D:/.wav", "C:/space /room.wav" }) |bad| {
+    cfg.binaural.?.brirFile = "C:/room.sOfA";
+    try cfg.validate();
+    for ([_][]const u8{ "C:/room.sofa.bak", "C:/.sofa", "C:/con.sofa", "C:/room.sofa:ads.sofa", "D:/room.wav.exe", "C:/a/room.wav:ads.wav", "D:/.wav", "C:/space /room.wav" }) |bad| {
         cfg.binaural.?.brirFile = bad;
         try std.testing.expectError(error.InvalidDesktopPlaybackPath, cfg.validate());
         try std.testing.expectEqualStrings("binaural.brirFile", cfg.binaural.?.validationIssue(true).?.field);

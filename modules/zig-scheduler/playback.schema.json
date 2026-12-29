@@ -179,12 +179,19 @@
         "brirFile": {
           "$ref": "#/$defs/localProfilePath",
           "type": ["string", "null"],
-          "pattern": "[^\\\\/. ][^\\\\/]*\\.[wW][aA][vV]$"
+          "pattern": "[^\\\\/. ][^\\\\/]*\\.(?:[wW][aA][vV]|[sS][oO][fF][aA])$"
+        },
+        "decayTrimS": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "maximum": 3.4028234663852886e38,
+          "default": null,
+          "description": "Optional upper limit on measured RT60 in seconds. Requires a multichannel BRIR WAV or SingleRoomMIMOSRIR SOFA. Four-channel matrix WAV files do not support decay trimming."
         },
         "headRadiusMm": {
           "type": "number",
           "minimum": 70,
-          "maximum": 150
+          "maximum": 110
         },
         "maxDirectObjects": {
           "type": "integer",
@@ -266,35 +273,102 @@
         "headTracking": {
           "type": "object",
           "additionalProperties": false,
+          "description": "External pose input. Network tracking listens only on 127.0.0.1. Restart playback to change the tracker.",
           "properties": {
             "enabled": {
-              "const": false
+              "type": "boolean",
+              "default": false
             },
             "source": {
+              "default": "none",
               "enum": [
                 "none",
                 "osc",
                 "opentrack",
-                "usb-imu"
+                "usb-imu",
+                "midi"
               ]
             },
             "port": {
               "type": "integer",
               "minimum": 1,
-              "maximum": 65535
+              "maximum": 65535,
+              "default": 4242
+            },
+            "invertAxes": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 7,
+              "default": 0
+            },
+            "serialPort": {
+              "type": ["integer", "null"],
+              "minimum": 1,
+              "maximum": 4096,
+              "default": null
+            },
+            "midiDevice": {
+              "type": ["string", "null"],
+              "minLength": 5,
+              "maxLength": 1024,
+              "pattern": "^\\\\\\\\\\?\\\\",
+              "not": { "type": "string", "pattern": "[\\x00-\\x1f\\x7f-\\x9f]" },
+              "description": "WinMM device interface ID, up to 1024 UTF-8 bytes. Device names and numeric indices are not accepted.",
+              "default": null
+            },
+            "oscPath": {
+              "type": "string",
+              "minLength": 2,
+              "maxLength": 128,
+              "pattern": "^/",
+              "not": { "pattern": "//|/$|[^!-~]|[*?\\[\\]{}#,]" },
+              "default": "/SceneRotator/quaternions"
             }
+          },
+          "if": {
+            "required": ["enabled"],
+            "properties": { "enabled": { "const": true } }
+          },
+          "then": {
+            "required": ["source"],
+            "oneOf": [
+              {
+                "properties": {
+                  "source": { "const": "opentrack" },
+                  "port": { "const": 4242 }
+                }
+              },
+              {
+                "properties": {
+                  "source": { "const": "osc" },
+                  "invertAxes": { "const": 0 }
+                }
+              },
+              {
+                "required": ["midiDevice"],
+                "properties": {
+                  "source": { "const": "midi" },
+                  "midiDevice": { "type": "string" },
+                  "invertAxes": { "const": 0 }
+                }
+              },
+              {
+                "required": ["serialPort"],
+                "properties": {
+                  "source": { "const": "usb-imu" },
+                  "serialPort": { "type": "integer" },
+                  "invertAxes": { "const": 0 }
+                }
+              }
+            ]
           }
         }
       },
       "if": {
-        "required": [
-          "mode"
-        ],
-        "properties": {
-          "mode": {
-            "const": "brir"
-          }
-        }
+        "anyOf": [
+          { "required": ["mode"], "properties": { "mode": { "const": "brir" } } },
+          { "required": ["decayTrimS"], "properties": { "decayTrimS": { "type": "number" } } }
+        ]
       },
       "then": {
         "required": [

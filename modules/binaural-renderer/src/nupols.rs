@@ -1,0 +1,539 @@
+//! Streaming M-input, two-ear non-uniform partitioned overlap-save convolution.
+//!
+//! Taps 0..64 use a transposed FIR. The 64-sample FFT tier starts at tap
+//! 64 and is due as soon as its input hop closes. The 512 and 4096 tiers
+//! start at 1024 and 8192 respectively: after capturing a hop each has
+//! another whole hop to build its next output. A fixed schedule spreads
+//! the transforms and spectral products over those 8 or 64 head advances.
+//! No alignment between host callbacks and FFT hops is required.
+
+use crate::SPATIAL_SCALE as SCALE;
+use nsp_vector::Dispatch;
+use realfft::{ComplexToReal, RealFftPlanner, RealToComplex, num_complex::Complex32};
+use std::sync::Arc;
+
+const HEAD: usize = 64;
+const MID: usize = 512;
+const TAIL: usize = 4096;
+
+/// Up to 32 virtual loudspeakers with ten seconds per ear at 48 kHz.
+pub const MAX_CHANNELS: usize = 32;
+pub const MAX_TAPS: usize = 480_000;
+
+/// Control-thread prepared room FIR. Each input plane feeds both ears.
+/// All working storage, including FFT scratch, belongs to this instance.
+pub struct Nupols {
+    head: Vec<[[f32; 2]; HEAD]>,
+    planes: Vec<[f32; HEAD]>,
+    pending: Vec<[f32; 2]>,
+    direct_pos: usize,
+    remaining: usize,
+    taps: usize,
+    input_limit: u32,
+    dispatch: Dispatch,
+    short: Option<Tier<HEAD>>,
+    middle: Option<Tier<MID>>,
+    late: Option<Tier<TAIL>>,
+}
+
+impl Nupols {
+    /// Prepare causal filters indexed as [input][ear][tap]. An empty ear
+    /// means silence. Responses can have different lengths. Unlike a user
+    /// EQ FIR, measured rooms can legitimately have a large L1 norm.
+    pub fn new(impulses: &[[Vec<f32>; 2]]) -> Result<Self, &'static str> {
+        if impulses.is_empty() || impulses.len() > MAX_CHANNELS {
+            return Err("invalid NUPOLS input count");
+        }
+        let taps = impulses.iter().flatten().map(Vec::len).max().unwrap_or(0);
+        if taps == 0 || taps > MAX_TAPS {
+            return Err("invalid NUPOLS response length");
+        }
+
+        // An unnormalised FFT can grow by its full length. Reserve this
+        // factor plus headroom for complex products and intermediate sums.
+        // This is an overflow guard, not a loudness adjustment.
+        let l1: f64 = impulses
+            .iter()
+            .flatten()
+            .flatten()
+            .map(|x| f64::from(x.abs()))
+            .sum();
+        if !l1.is_finite() || l1 > f64::from(f32::MAX) / 32. {
+            return Err("non-finite or overflowing NUPOLS response");
+        }
+        let bound = f64::from(f32::MAX) / (32. * (TAIL * 2) as f64 * l1.max(1.) * f64::from(SCALE));
+        let mut head = vec![[[0.; 2]; HEAD]; impulses.len()];
+        for (dst, pair) in head.iter_mut().zip(impulses) {
+            for (ear, h) in pair.iter().enumerate() {
+                for (sample, &tap) in dst.iter_mut().zip(h) {
+                    sample[ear] = tap;
+                }
+            }
+        }
+        Ok(Self {
+            head,
+            planes: vec![[0.; HEAD]; impulses.len()],
+            pending: vec![[0.; 2]; HEAD * 2],
+            direct_pos: 0,
+            remaining: 0,
+            taps,
+            input_limit: (bound as f32).to_bits(),
+            dispatch: Dispatch::default(),
+            short: Tier::new(impulses, HEAD, taps.min(2 * MID))?,
+            middle: Tier::new(impulses, 2 * MID, taps.min(2 * TAIL))?,
+            late: Tier::new(impulses, 2 * TAIL, taps)?,
+        })
+    }
+
+    pub fn channels(&self) -> usize {
+        self.head.len()
+    }
+
+    /// Last possible nonzero lag, in frames.
+    pub fn tail_frames(&self) -> usize {
+        self.taps - 1
+    }
+
+    /// Invalidate the spectral histories without walking the full long IR.
+    pub fn reset(&mut self) {
+        self.pending.fill([0.; 2]);
+        self.direct_pos = 0;
+        self.remaining = 0;
+        if let Some(t) = &mut self.short {
+            t.reset();
+        }
+        if let Some(t) = &mut self.middle {
+            t.reset();
+        }
+        if let Some(t) = &mut self.late {
+            t.reset();
+        }
+    }
+
+    /// Consume exactly output.len() samples of each plane and overwrite the
+    /// stereo output. Invalid inputs leave the output and history untouched.
+    pub fn process(&mut self, inputs: &[&[f32]], output: &mut [[f32; 2]]) -> bool {
+        self.render(inputs, output)
+    }
+
+    /// Same as process, for a host with reusable, possibly larger planes.
+    pub fn process_planar(&mut self, inputs: &[Vec<f32>], output: &mut [[f32; 2]]) -> bool {
+        self.render(inputs, output)
+    }
+
+    fn render<T: AsRef<[f32]>>(&mut self, inputs: &[T], output: &mut [[f32; 2]]) -> bool {
+        if inputs.len() != self.channels()
+            || inputs.iter().any(|x| {
+                let x = x.as_ref();
+                x.len() < output.len()
+                    || !x[..output.len()]
+                        .iter()
+                        .fold(true, |ok, v| ok & (v.abs().to_bits() <= self.input_limit))
+            })
+        {
+            return false;
+        }
+
+        let mut start = 0;
+        while start < output.len() {
+            let n = (HEAD - self.direct_pos).min(output.len() - start);
+            let block = &mut output[start..start + n];
+            // Apply the spatial buses' working gain once. Track both the
+            // active frames for exact drains and the active FFT planes.
+            let mut active = 0_u64;
+            let mut live = 0_u32;
+            for (c, (plane, x)) in self.planes.iter_mut().zip(inputs).enumerate() {
+                let mut mask = 0_u64;
+                for (i, &v) in x.as_ref()[start..start + n].iter().enumerate() {
+                    let normal = v.abs().to_bits() >= f32::MIN_POSITIVE.to_bits();
+                    plane[i] = if normal { v * SCALE } else { 0. };
+                    mask |= u64::from(normal) << i;
+                }
+                active |= mask;
+                live |= u32::from(mask != 0) << c;
+            }
+            self.dispatch.run(|| {
+                // Sum in sample order, then speaker order. A different split
+                // of the same host data must not change the rounding order.
+                for i in 0..n {
+                    let pos = self.direct_pos + i;
+                    let target = self.pending[pos..pos + HEAD].as_flattened_mut();
+                    for (input, kernel) in self.planes.iter().zip(&self.head) {
+                        let x = input[i];
+                        if x != 0. {
+                            for (y, h) in target.iter_mut().zip(kernel.as_flattened()) {
+                                *y += x * h;
+                            }
+                        }
+                    }
+                }
+            });
+            block.copy_from_slice(&self.pending[self.direct_pos..self.direct_pos + n]);
+            self.direct_pos += n;
+            if self.direct_pos == HEAD {
+                self.pending.copy_within(HEAD.., 0);
+                self.pending[HEAD..].fill([0.; 2]);
+                self.direct_pos = 0;
+            }
+            let ok = self
+                .short
+                .as_mut()
+                .is_none_or(|t| t.add(&self.planes, live, block))
+                && self
+                    .middle
+                    .as_mut()
+                    .is_none_or(|t| t.add(&self.planes, live, block))
+                && self
+                    .late
+                    .as_mut()
+                    .is_none_or(|t| t.add(&self.planes, live, block));
+            if !ok {
+                // A transform failure would invalidate all later spectra.
+                self.reset();
+                output.fill([0.; 2]);
+                return false;
+            }
+            // FFT roundoff outside the response support must not extend a
+            // drain. Honor the same bound after an isolated impulse or pause.
+            for (i, pair) in block.iter_mut().enumerate() {
+                if active & (1 << i) != 0 {
+                    self.remaining = self.taps;
+                }
+                for v in pair {
+                    *v = if self.remaining != 0
+                        && v.abs().to_bits() >= (f32::MIN_POSITIVE * SCALE).to_bits()
+                    {
+                        *v * (1. / SCALE)
+                    } else {
+                        0.
+                    };
+                }
+                self.remaining = self.remaining.saturating_sub(1);
+            }
+            start += n;
+        }
+        true
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Work {
+    Forward(usize),
+    Product { channel: usize, lag: usize },
+    Inverse(usize),
+}
+
+struct Input {
+    // The active FFT window is [previous | newest]. Capture into the
+    // third slot until the last scheduled transform has consumed its pair.
+    ring: Vec<f32>,
+    // Per partition, split real and imaginary planes including Nyquist.
+    history: Vec<f32>,
+    filters: [Vec<f32>; 2],
+}
+
+struct Tier<const B: usize> {
+    inputs: Vec<Input>,
+    parts: usize,
+    write: usize,
+    // Channel masks for the three capture slots and their spectral history.
+    live: [u32; 3],
+    masks: Vec<u32>,
+    pos: usize,
+    newest: usize,
+    valid: usize,
+    jobs: Vec<Work>,
+    // Prefix offsets in jobs, one interval per 64 samples of work.
+    offsets: Vec<usize>,
+    dispatch: Dispatch,
+    forward: Arc<dyn RealToComplex<f32>>,
+    inverse: Arc<dyn ComplexToReal<f32>>,
+    scratch: Vec<Complex32>,
+    time: Vec<f32>,
+    bins: Vec<Complex32>,
+    sums: [Vec<f32>; 2],
+    // Separate the hop being heard from the one being assembled.
+    playing: Vec<[f32; 2]>,
+    next: Vec<[f32; 2]>,
+    ready: bool,
+}
+
+fn split(src: &[Complex32], dst: &mut [f32]) {
+    let (real, imag) = dst.split_at_mut(src.len());
+    for ((re, im), x) in real.iter_mut().zip(imag).zip(src) {
+        *re = x.re;
+        *im = x.im;
+    }
+}
+
+#[inline(always)]
+fn mac(sum: &mut [f32], x: &[f32], h: &[f32]) {
+    let bins = sum.len() / 2;
+    let (sr, si) = sum.split_at_mut(bins);
+    let (xr, xi) = x.split_at(bins);
+    let (hr, hi) = h.split_at(bins);
+    // The slices are all the same length. Keep checks outside the bin loop.
+    let xi = &xi[..bins];
+    let hi = &hi[..bins];
+    for k in 0..bins {
+        sr[k] += xr[k] * hr[k] - xi[k] * hi[k];
+        si[k] += xr[k] * hi[k] + xi[k] * hr[k];
+    }
+}
+
+impl<const B: usize> Tier<B> {
+    const WIDTH: usize = 2 * (B + 1);
+
+    fn new(
+        impulses: &[[Vec<f32>; 2]],
+        start: usize,
+        end: usize,
+    ) -> Result<Option<Self>, &'static str> {
+        if start >= end {
+            return Ok(None);
+        }
+        let parts = (end - start).div_ceil(B);
+        let mut planner = RealFftPlanner::<f32>::new();
+        let forward = planner.plan_fft_forward(B * 2);
+        let inverse = planner.plan_fft_inverse(B * 2);
+        let mut scratch =
+            vec![Complex32::default(); forward.get_scratch_len().max(inverse.get_scratch_len())];
+        let mut time = vec![0.; B * 2];
+        let mut bins = vec![Complex32::default(); B + 1];
+        let mut inputs = Vec::with_capacity(impulses.len());
+        let mut jobs = Vec::new();
+        let storage = Self::WIDTH * parts;
+        for (channel, pair) in impulses.iter().enumerate() {
+            let mut filters = [vec![0.; storage], vec![0.; storage]];
+            jobs.push(Work::Forward(channel));
+            for lag in 0..parts {
+                let from = start + lag * B;
+                let pos = lag * Self::WIDTH;
+                let mut used = false;
+                for (ear, response) in pair.iter().enumerate() {
+                    if from >= response.len() {
+                        continue;
+                    }
+                    let h = &response[from..(from + B).min(response.len())];
+                    if h.iter().all(|&v| v == 0.) {
+                        continue;
+                    }
+                    used = true;
+                    time.fill(0.);
+                    for (dst, tap) in time.iter_mut().zip(h) {
+                        *dst = tap / (2 * B) as f32;
+                    }
+                    forward
+                        .process_with_scratch(&mut time, &mut bins, &mut scratch)
+                        .map_err(|_| "could not transform NUPOLS kernel")?;
+                    split(&bins, &mut filters[ear][pos..pos + Self::WIDTH]);
+                }
+                if used {
+                    jobs.push(Work::Product { channel, lag });
+                }
+            }
+            inputs.push(Input {
+                ring: vec![0.; B * 3],
+                history: vec![0.; storage],
+                filters,
+            });
+        }
+        jobs.extend([Work::Inverse(0), Work::Inverse(1)]);
+
+        // A transform costs several stereo products. The weights affect
+        // distribution only. Every job runs exactly once, in dependency
+        // order, before the first sample of the destination hop is read.
+        let weight = |task: &Work| match task {
+            Work::Product { .. } => 1,
+            _ => 4,
+        };
+        let total: usize = jobs.iter().map(weight).sum();
+        let mut offsets = vec![0; B / HEAD + 1];
+        let mut units = 0;
+        for job in &jobs {
+            let slot = units * (B / HEAD) / total;
+            offsets[slot + 1] += 1;
+            units += weight(job);
+        }
+        for slot in 1..offsets.len() {
+            offsets[slot] += offsets[slot - 1];
+        }
+        Ok(Some(Self {
+            inputs,
+            parts,
+            write: 0,
+            live: [0; 3],
+            masks: vec![0; parts],
+            pos: 0,
+            newest: 0,
+            valid: 0,
+            jobs,
+            offsets,
+            dispatch: Dispatch::default(),
+            forward,
+            inverse,
+            scratch,
+            time,
+            bins,
+            sums: [vec![0.; Self::WIDTH], vec![0.; Self::WIDTH]],
+            playing: vec![[0.; 2]; B],
+            next: vec![[0.; 2]; B],
+            ready: false,
+        }))
+    }
+
+    fn reset(&mut self) {
+        self.pos = 0;
+        self.write = 0;
+        self.live = [0; 3];
+        self.newest = 0;
+        self.valid = 0;
+        self.ready = false;
+        // Both output lanes, each valid history slot and each full
+        // capture window are overwritten before reuse.
+    }
+
+    fn close_capture(&mut self) {
+        self.write = (self.write + 1) % 3;
+        self.live[self.write] = 0;
+        self.newest = if self.newest == 0 {
+            self.parts - 1
+        } else {
+            self.newest - 1
+        };
+        // Keep the extra bit of information about a valid previous hop
+        // even for a tier with just one filter partition.
+        self.valid = (self.valid + 1).min(self.parts + 1);
+        self.masks[self.newest] = self.live[(self.write + 1) % 3] | self.live[(self.write + 2) % 3];
+        for sum in &mut self.sums {
+            sum.fill(0.);
+        }
+    }
+
+    fn add(&mut self, inputs: &[[f32; HEAD]], live: u32, out: &mut [[f32; 2]]) -> bool {
+        let end = self.pos + out.len();
+        self.live[self.write] |= live;
+        let offset = self.write * B + self.pos;
+        for (row, src) in self.inputs.iter_mut().zip(inputs) {
+            row.ring[offset..offset + out.len()].copy_from_slice(&src[..out.len()]);
+        }
+        if self.ready {
+            for (dst, src) in out.iter_mut().zip(&self.playing[self.pos..end]) {
+                dst[0] += src[0];
+                dst[1] += src[1];
+            }
+        }
+        self.pos = end;
+        if !end.is_multiple_of(HEAD) {
+            return true;
+        }
+        if B == HEAD {
+            self.close_capture();
+        }
+        if self.valid != 0 {
+            let slot = end / HEAD - 1;
+            if !self.execute(slot) {
+                return false;
+            }
+            if end == B {
+                std::mem::swap(&mut self.playing, &mut self.next);
+                self.ready = true;
+            }
+        }
+        if end == B {
+            if B != HEAD {
+                self.close_capture();
+            }
+            self.pos = 0;
+        }
+        true
+    }
+
+    fn execute(&mut self, slot: usize) -> bool {
+        for j in self.offsets[slot]..self.offsets[slot + 1] {
+            match self.jobs[j] {
+                Work::Forward(channel) => {
+                    if self.masks[self.newest] & (1 << channel) != 0 && !self.forward(channel) {
+                        return false;
+                    }
+                }
+                Work::Product { channel, lag } => {
+                    if lag >= self.valid {
+                        continue;
+                    }
+                    let row = &self.inputs[channel];
+                    let mut index = self.newest + lag;
+                    if index >= self.parts {
+                        index -= self.parts;
+                    }
+                    if self.masks[index] & (1 << channel) == 0 {
+                        continue;
+                    }
+                    let x = &row.history[index * Self::WIDTH..(index + 1) * Self::WIDTH];
+                    self.dispatch.run(|| {
+                        for (sum, h) in self.sums.iter_mut().zip(&row.filters) {
+                            mac(sum, x, &h[lag * Self::WIDTH..(lag + 1) * Self::WIDTH]);
+                        }
+                    });
+                }
+                Work::Inverse(ear) => {
+                    if !self.inverse(ear) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    #[inline(never)]
+    fn forward(&mut self, channel: usize) -> bool {
+        let row = &mut self.inputs[channel];
+        let previous = ((self.write + 1) % 3) * B;
+        let newest = ((self.write + 2) % 3) * B;
+        if self.valid == 1 {
+            self.time[..B].fill(0.);
+        } else {
+            self.time[..B].copy_from_slice(&row.ring[previous..previous + B]);
+        }
+        self.time[B..].copy_from_slice(&row.ring[newest..newest + B]);
+        if self
+            .forward
+            .process_with_scratch(
+                &mut self.time[..B * 2],
+                &mut self.bins[..B + 1],
+                &mut self.scratch,
+            )
+            .is_err()
+        {
+            return false;
+        }
+        let pos = self.newest * Self::WIDTH;
+        split(&self.bins, &mut row.history[pos..pos + Self::WIDTH]);
+        true
+    }
+
+    #[inline(never)]
+    fn inverse(&mut self, ear: usize) -> bool {
+        let (re, im) = self.sums[ear].split_at(B + 1);
+        for ((bin, &r), &i) in self.bins.iter_mut().zip(re).zip(im) {
+            *bin = Complex32::new(r, i);
+        }
+        if self
+            .inverse
+            .process_with_scratch(
+                &mut self.bins[..B + 1],
+                &mut self.time[..B * 2],
+                &mut self.scratch,
+            )
+            .is_err()
+        {
+            return false;
+        }
+        // Discard the circular overlap; only the final hop is linear.
+        for (dst, src) in self.next.iter_mut().zip(&self.time[B..]) {
+            dst[ear] = *src;
+        }
+        true
+    }
+}

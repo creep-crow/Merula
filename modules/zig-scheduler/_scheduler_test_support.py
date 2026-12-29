@@ -30,7 +30,9 @@ def run_icacls(*icacls_args):
     result = subprocess.run(
         ["icacls.exe", *icacls_args],
         capture_output=True,
-        text=True,
+        # Redirected icacls output uses the OEM code page even in Python UTF-8 mode.
+        encoding="oem" if os.name == "nt" else "utf-8",
+        errors="backslashreplace",
         timeout=15,
         **FLAGS,
     )

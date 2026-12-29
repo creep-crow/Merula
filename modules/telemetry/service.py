@@ -306,6 +306,8 @@ _ROUTE_FIELDS = frozenset(
     "version sequence rendererLayout deviceLayout adapter outputBackend rendererInstances "
     "unifiedSlotProfile unifiedPrimaryPolicy binauralSettings binauralMetrics unifiedInput".split()
 )
+_TRACKING_COUNTS = frozenset("received rejected published dropped".split())
+_TRACKING_FIELDS = _TRACKING_COUNTS | {"source", "fresh", "fault", "ageUs"}
 _INPUT_COUNTS = frozenset(
     "pcmBlocks upmixedPcmBlocks upmixedWithSpatialBlocks pcmUpmixFallbackBlocks "
     "discardedBlocks queueRejected".split()
@@ -317,10 +319,19 @@ _ROUTE_CHOICES = {
     "unifiedSlotProfile": (None, "standard", "dtsxHtCompact"),
     "unifiedPrimaryPolicy": (None, "legacy", "objectCount"),
 }
+_SPATIAL_FORMATS = (
+    "WindowsSonic",
+    "DolbyAtmosForHeadphones",
+    "DTSHeadphoneX",
+    "DolbyAtmosForSpeakers",
+    "DolbyAtmosForHomeTheater",
+    "DTSXUltra",
+    "DTSXForHomeTheater",
+)
 
 
-def _counter(value):
-    return type(value) is int and 0 <= value < 2**53
+def _counter(value, limit=2**53):
+    return type(value) is int and 0 <= value < limit
 
 
 def _finite(value):
@@ -334,6 +345,34 @@ def _unique_keys(items):
     return result
 
 
+def _head_tracking(route):
+    """Accept the public tracker.Report projection on disk and on the wire."""
+    raw = route.get("headTracking")
+    if (
+        route.get("adapter") != "Binaural"
+        or not isinstance(raw, dict)
+        or raw.keys() != _TRACKING_FIELDS
+        or raw["source"] not in ("opentrack", "osc", "usb-imu", "midi")
+        or raw["fault"] not in (None, "noData", "socket", "device", "publish", "stale")
+        or raw["fresh"] is not (raw["fault"] is None)
+        or not all(_counter(raw[key]) for key in _TRACKING_COUNTS)
+        or raw["received"] != raw["rejected"] + raw["published"] + raw["dropped"]
+    ):
+        return None
+    age = raw["ageUs"]
+    # The producer compares nanoseconds before truncating to microseconds.
+    # At exactly 100000 us both a fresh sample and a stale one are possible.
+    if (
+        (age is None) != (raw["published"] == 0)
+        or (age is not None and not _counter(age))
+        or (raw["fresh"] and (age is None or age > 100_000))
+        or (raw["fault"] == "stale" and (age is None or age < 100_000))
+        or (raw["fault"] == "noData" and age is not None)
+    ):
+        return None
+    return dict(raw)
+
+
 def _wire_route(data):
     """Validate the complete NSPR v1 projection, including all nested keys."""
     try:
@@ -342,7 +381,7 @@ def _wire_route(data):
         return None
     if (
         not isinstance(route, dict)
-        or route.keys() != _ROUTE_FIELDS
+        or route.keys() - {"headTracking"} != _ROUTE_FIELDS
         or type(route["version"]) is not int
         or route["version"] != 1
         or not _counter(route["sequence"])
@@ -355,6 +394,8 @@ def _wire_route(data):
         )
         or any(route[key] not in allowed for key, allowed in _ROUTE_CHOICES.items())
     ):
+        return None
+    if route.get("headTracking") is not None and _head_tracking(route) is None:
         return None
     settings = route["binauralSettings"]
     if settings is not None and (
@@ -463,7 +504,7 @@ class _SignalReports:
                 )
 
 
-def _device_status(report, backend):
+def _device_status(report, backend, *, binaural=False):
     """Keep device clocks and source counters separate, including during a reset."""
 
     def rate(key, values=report):
@@ -569,8 +610,34 @@ def _device_status(report, backend):
             )
             if backend == "wasapi"
             else None,
+            spatialAudio=_spatial_audio(report)
+            if binaural and backend == "wasapi" and valid
+            else None,
         ),
     )
+
+
+def _spatial_audio(report):
+    """Verify the WASAPI mode and format without exposing the endpoint ID."""
+    mode = report.get("mode")
+    raw = report.get("spatialAudio")
+    if (
+        report.get("outputBackend") != "wasapi"
+        or mode not in ("shared", "exclusive")
+        or not isinstance(raw, dict)
+        or raw.keys()
+        != {"format", "maxDynamicObjects", "countMismatch", "doubleSpatialization"}
+        or raw["format"] not in (*_SPATIAL_FORMATS, "unknown", "off", "unavailable")
+        or type(raw["countMismatch"]) is not bool
+    ):
+        return None
+    maximum = raw["maxDynamicObjects"]
+    if maximum is not None and not _counter(maximum, 2**32):
+        return None
+    conflict = mode == "shared" and raw["format"] in _SPATIAL_FORMATS
+    if raw["doubleSpatialization"] is not conflict:
+        return None
+    return dict(raw)
 
 
 def _measurements(record, fields, *, arrays="", labels=None):
@@ -809,6 +876,7 @@ def signal_path(directory, reports=None):
         outputBackend=backend if backend in _ROUTE_CHOICES["outputBackend"] else None,
         binauralMetrics=metrics,
         binauralSettings=_binaural_settings(route),
+        headTracking=_head_tracking(route),
         input=ingress,
         unifiedSlotProfile=profile
         if isinstance(profile, str)
@@ -858,7 +926,7 @@ def signal_path(directory, reports=None):
         ),
         mediaFoundation=mft,
         postDsp=level,
-        **_device_status(report, backend),
+        **_device_status(report, backend, binaural=route.get("adapter") == "Binaural"),
     )
     # A private or unrecognised file alone cannot establish a live route.
     if not any(

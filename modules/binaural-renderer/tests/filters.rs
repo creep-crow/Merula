@@ -387,20 +387,38 @@ fn room_size_changes_move_the_first_image_by_fractional_samples_on_each_axis() {
                 let mut e = engine(&c);
                 let mut y = render(&mut e, &impulse);
                 y.extend(render(&mut e, &[0.; N]));
-                let expected = REFERENCE_FRAMES as f64 + f64::from(d) * FS / 343.;
-                let center = expected.round() as usize;
-                let mut moment = 0.;
-                let mut mass = 0.;
-                for (i, pair) in y.iter().enumerate().skip(center - 3).take(7) {
-                    let reflection = f64::from(pair[0]) - f64::from(baseline[i][0]);
-                    mass += reflection;
-                    moment += i as f64 * reflection;
+                let origin = REFERENCE_FRAMES as f64 + f64::from(d) * FS / 343.;
+                // Opposite side-wall returns have opposite ear delays.
+                // Resolve them separately, including the short all-pass
+                // and absorption tails. The other two pairs are median.
+                let lateral = f64::from(c.hybrid.head_radius_m) * FS / 343.;
+                let shifts: &[f64] = if axis == 0 {
+                    &[-lateral, lateral]
+                } else {
+                    &[0.]
+                };
+                for &shift in shifts {
+                    for ear in 0..2 {
+                        let expected = origin + shift;
+                        let center = expected.round() as usize;
+                        let mut moment = 0.;
+                        let mut mass = 0.;
+                        for (i, pair) in y.iter().enumerate().skip(center - 4).take(16) {
+                            // Refer pressure to one metre before checking
+                            // gain, since the image has 1/d distance loss.
+                            let reflection =
+                                (f64::from(pair[ear]) - f64::from(baseline[i][ear])) * f64::from(d);
+                            mass += reflection;
+                            moment += i as f64 * reflection;
+                        }
+                        assert!(mass > 0.01, "axis {axis} at {d} m, ear {ear}: {mass}");
+                        assert!(
+                            (moment / mass - expected).abs() < 0.001,
+                            "axis {axis} at {d} m, ear {ear}: {} vs {expected}",
+                            moment / mass
+                        );
+                    }
                 }
-                assert!(mass > 0.01);
-                assert!(
-                    (moment / mass - expected).abs() < 0.001,
-                    "axis {axis} at {d} m"
-                );
             }
         }
     }

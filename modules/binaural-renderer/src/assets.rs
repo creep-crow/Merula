@@ -10,6 +10,7 @@ use crate::{
     sofa::Profile,
     solver,
 };
+use std::hash::{DefaultHasher, Hasher};
 use std::sync::{Arc, OnceLock};
 
 // University of York, SADIE II v2-2, Apache-2.0. See data/NOTICE-SADIE.md.
@@ -37,9 +38,22 @@ pub(crate) struct SpatialHead {
     pub reference_gain: [f32; 2],
     pub glider: Option<Arc<Model>>,
     mag_banks: Arc<MagBanks>,
+    // Only a cache discriminator for the render-state handoff. Each load
+    // still performs the complete file and profile checks independently.
+    file_key: Option<(usize, u64)>,
 }
 
 impl SpatialHead {
+    pub(super) fn same_source(&self, other: &Self) -> bool {
+        match (&self.profile, &other.profile) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                Arc::ptr_eq(a, b) || (self.file_key.is_some() && self.file_key == other.file_key)
+            }
+            _ => false,
+        }
+    }
+
     pub fn cues(&self, az: f32, el: f32, side: f32) -> Cues {
         if let Some(p) = &self.profile {
             let weights = p.weights(az, el);
@@ -166,6 +180,7 @@ impl Head {
         let head = SpatialHead {
             profile: self.profile.clone(),
             mag_banks: self.mag_banks.clone(),
+            file_key: None,
             reference_gain: [1.; 2],
             glider: None,
         };
@@ -194,6 +209,7 @@ impl Head {
         let head = SpatialHead {
             profile: self.profile.clone(),
             mag_banks: self.mag_banks.clone(),
+            file_key: None,
             reference_gain: filters.reference_gain,
             glider: filters.glider.clone(),
         };
@@ -223,8 +239,13 @@ pub(crate) fn prepare(
             .read(path)
             .map_err(|e| BinauralError::SofaLoadFailed(e.to_string()))?;
         if bytes.as_slice() != H7 {
+            let mut hash = DefaultHasher::new();
+            hash.write(&bytes);
+            let key = (bytes.len(), hash.finish());
             let head = Head::new(Some(Profile::from_bytes(bytes)?));
-            return head.instantiate(cfg, frames);
+            let (mut spatial, bus) = head.instantiate(cfg, frames)?;
+            spatial.file_key = Some(key);
+            return Ok((spatial, bus));
         }
     } else if cfg.reference {
         return ANALYTIC

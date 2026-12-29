@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 use std::sync::Arc;
 mod assets;
+pub mod brir;
+pub mod brir_profile;
 mod calibration;
 mod correction;
 pub mod crossfeed;
@@ -19,6 +21,7 @@ pub mod hrtf;
 mod mesh;
 pub mod metrics;
 mod mixer;
+pub mod nupols;
 pub mod pose;
 pub mod profile_file;
 pub mod room;
@@ -28,9 +31,11 @@ pub mod scene;
 mod shared_correction;
 pub mod sofa;
 mod solver;
+mod transfer;
 pub mod upsample;
 pub use pose::*;
 pub use scene::*;
+pub use transfer::ActiveTransfer;
 
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -279,9 +284,32 @@ fn valid_pcm(pcm: &[f32]) -> bool {
     })
 }
 
+enum MeasuredRoomState {
+    Matrix(Box<dyn room::MeasuredRoom>),
+    Scene(Box<brir::BrirRoom>),
+}
+
+impl MeasuredRoomState {
+    #[inline(always)]
+    fn reset(&mut self) {
+        match self {
+            Self::Matrix(r) => r.reset(),
+            Self::Scene(r) => r.reset(),
+        }
+    }
+    #[inline(always)]
+    fn tail_frames(&self) -> usize {
+        match self {
+            Self::Matrix(r) => r.tail_frames(),
+            Self::Scene(r) => r.tail_frames(),
+        }
+    }
+}
+
 pub struct BinauralEngine {
     config: BinauralConfig,
     slot: Arc<AtomicHeadPoseSlot>,
+    timeline: PoseTimeline,
     pose: HeadPose,
     head: assets::SpatialHead,
     bus: hoa_bus::HoaBus,
@@ -291,11 +319,15 @@ pub struct BinauralEngine {
     routes: routing::Routes,
     cross: crossfeed::Crossfeed,
     room: room::Room,
-    measured: Option<Box<dyn room::MeasuredRoom>>,
+    measured: Option<MeasuredRoomState>,
     stereo: Vec<[f32; 2]>,
     spatial: Vec<[f32; 2]>,
-    clean: Vec<f32>,
-    send: Vec<f32>,
+    // First used to sanitize each source, then written once by Mixer with
+    // the independent LFE contribution to the finished stereo block.
+    mono_scratch: Vec<f32>,
+    // World-space FOA excitation in W, front, left, up order. Individual
+    // first-order components survive cancellation in the omnidirectional sum.
+    send: Vec<[f32; 4]>,
     brir: Vec<[f32; 2]>,
     mixer: mixer::Mixer,
     cross_alignment: mixer::Alignment,
@@ -314,7 +346,35 @@ impl BinauralEngine {
     pub fn with_room(
         config: BinauralConfig,
         slot: Arc<AtomicHeadPoseSlot>,
-        mut measured: Option<Box<dyn room::MeasuredRoom>>,
+        measured: Option<Box<dyn room::MeasuredRoom>>,
+    ) -> Result<Self, BinauralError> {
+        Self::prepared(config, slot, measured.map(MeasuredRoomState::Matrix))
+    }
+
+    /// Install a prepared multichannel room while retaining scene beds and
+    /// object directions through the convolver.
+    pub fn with_brir(
+        config: BinauralConfig,
+        slot: Arc<AtomicHeadPoseSlot>,
+        mut measured: brir::BrirRoom,
+    ) -> Result<Self, BinauralError> {
+        if measured.block_frames() != config.block_frames {
+            return Err(BinauralError::InvalidConfig(
+                "BRIR block size does not match the renderer".into(),
+            ));
+        }
+        measured.reset();
+        Self::prepared(
+            config,
+            slot,
+            Some(MeasuredRoomState::Scene(Box::new(measured))),
+        )
+    }
+
+    fn prepared(
+        config: BinauralConfig,
+        slot: Arc<AtomicHeadPoseSlot>,
+        mut measured: Option<MeasuredRoomState>,
     ) -> Result<Self, BinauralError> {
         if !config.valid() {
             return Err(BinauralError::InvalidConfig(
@@ -333,16 +393,24 @@ impl BinauralEngine {
         let front_itd_us_per_m = head.profile.as_ref().map_or(0., |p| {
             p.weighted_delay(p.weights(0., 0.), 0.0875) * 1e6 / (SAMPLE_RATE_HZ as f32 * 0.0875)
         });
-        let (measured_gain, measured_onset) = if let Some(room) = measured.as_deref_mut() {
-            mixer::calibrate(room, n).ok_or_else(|| {
-                BinauralError::BrirLoadFailed(
-                    "Silent, non-finite or excessive measured room response".into(),
-                )
-            })?
-        } else {
-            (1., 0)
+        let (measured_gain, measured_onset, last_onset) = match &mut measured {
+            Some(MeasuredRoomState::Matrix(room)) => mixer::calibrate(room.as_mut(), n)
+                .ok_or_else(|| {
+                    BinauralError::BrirLoadFailed(
+                        "Silent, non-finite or excessive measured room response".into(),
+                    )
+                })?,
+            Some(MeasuredRoomState::Scene(room)) => {
+                let (gain, onset) = room.calibration();
+                (gain, onset, room.last_onset())
+            }
+            None => (1., 0, 0),
         };
-        let mixer = mixer::Mixer::new(&config, measured_gain, measured_onset, head.reference_gain);
+        // One pad for the whole room preserves every interaural and
+        // inter-source delay. A cold switch must also cover the last column.
+        let pad = direct_path::REFERENCE_DELAY.saturating_sub(measured_onset);
+        let warmup = last_onset.max(measured_onset) + pad;
+        let mixer = mixer::Mixer::new(&config, measured_gain, warmup, head.reference_gain);
         let routes = routing::Routes::new(n, head.glider.as_deref());
         Ok(Self {
             head,
@@ -355,6 +423,7 @@ impl BinauralEngine {
             protect: mixer::Ramp::new(config.hybrid.drr_front_protect_db),
             meter_input: vec![[0.; 2]; n],
             slot,
+            timeline: PoseTimeline::default(),
             pose: HeadPose::default(),
             routes,
             room: room::Room::new(&config.hybrid),
@@ -363,8 +432,8 @@ impl BinauralEngine {
             cross: Default::default(),
             stereo: vec![[0.; 2]; n],
             spatial: vec![[0.; 2]; n],
-            clean: vec![0.; n],
-            send: vec![0.; n],
+            mono_scratch: vec![0.; n],
+            send: vec![[0.; 4]; n],
             brir: vec![[0.; 2]; n],
             metrics: Default::default(),
         })
@@ -380,6 +449,9 @@ impl BinauralEngine {
         if let Some(r) = &mut self.measured {
             r.reset();
         }
+        self.timeline.reset();
+        self.meter_input.fill([0.; 2]);
+        self.mono_scratch.fill(0.);
         self.pose = Default::default();
         self.mixer.reset(&self.config);
         self.cross_alignment.reset();
@@ -391,13 +463,22 @@ impl BinauralEngine {
     /// Apply scalar settings only. Omitted file paths mean keep the prepared
     /// assets. A different asset requires a new control-thread preparation.
     pub fn update(&mut self, c: &BinauralConfig) -> bool {
+        if (c.hybrid.sofa_path.is_some() && c.hybrid.sofa_path != self.config.hybrid.sofa_path)
+            || (c.brir.brir_path.is_some() && c.brir.brir_path != self.config.brir.brir_path)
+        {
+            return false;
+        }
+        self.update_scalars(c)
+    }
+
+    // The owner checked either the supplied names or the prepared assets.
+    fn update_scalars(&mut self, c: &BinauralConfig) -> bool {
         if !c.valid()
+            || !self.room.accepts(&c.hybrid)
             || c.block_frames != self.config.block_frames
             || c.hybrid.decoder != self.config.hybrid.decoder
             || c.hybrid.reference != self.config.hybrid.reference
             || (c.mode == BinauralMode::MeasuredControlRoomBrir && self.measured.is_none())
-            || (c.hybrid.sofa_path.is_some() && c.hybrid.sofa_path != self.config.hybrid.sofa_path)
-            || (c.brir.brir_path.is_some() && c.brir.brir_path != self.config.brir.brir_path)
             || (c.brir.decay_trim_s.is_some()
                 && c.brir.decay_trim_s != self.config.brir.decay_trim_s)
         {
@@ -417,6 +498,7 @@ impl BinauralEngine {
         h.max_direct_objects = c.hybrid.max_direct_objects;
         h.hoa_order = c.hybrid.hoa_order;
         h.head_radius_m = c.hybrid.head_radius_m;
+        self.room.set_radius(h.head_radius_m);
         h.near_field_dvf = c.hybrid.near_field_dvf;
         h.lfe_gain_db = c.hybrid.lfe_gain_db;
         h.drr_front_protect_db = c.hybrid.drr_front_protect_db;
@@ -459,6 +541,30 @@ impl BinauralEngine {
         self.metrics
     }
 
+    /// Last mixed stereo block, including mode trim and crossfade, immediately
+    /// before the isolated LFE is added. A resource fade can blend this signal
+    /// independently of the common LFE. Rejected inputs leave both views at
+    /// the preceding valid block. Reset clears them to silence.
+    #[inline]
+    pub fn programme(&self) -> &[[f32; 2]] {
+        &self.meter_input
+    }
+
+    /// Single discrete LFE contribution to both output ears, including the
+    /// current mode gain. The mixer saves it before stereo addition so a
+    /// resource transition can retain bass below the programme's rounding
+    /// threshold without recovering it by subtracting two loud signals.
+    #[inline]
+    pub fn bass(&self) -> &[f32] {
+        &self.mono_scratch
+    }
+
+    /// Source frames to run a replacement engine before its resource fade.
+    /// Preserve measured-room predelay when it exceeds the 1 ms origin.
+    pub fn warmup_frames(&self) -> usize {
+        self.mixer.warmup_frames()
+    }
+
     /// Timestamp outside the DSP core to keep rendering free of clock I/O.
     pub fn metrics_at(&self, now_qpc_ns: u64) -> BinauralMetrics {
         let mut m = self.metrics;
@@ -479,28 +585,37 @@ impl BinauralEngine {
         }
     }
 
+    /// Timing of the tracker sample actually used by the most recent render.
+    /// This never polls the producer a second time.
+    pub fn pose_status(&self) -> PoseStatus {
+        self.timeline.status()
+    }
+
     pub fn is_direct_object(&self, slot_id: u32, generation: u64) -> bool {
         self.routes.direct(slot_id, generation)
     }
 
     fn route(
         &mut self,
-        id: u32,
+        (id, generation): (u32, u64),
         position: [f64; 3],
         pcm: &[f32],
         gain: f32,
         bed: Option<BedChannel>,
-        active: [bool; 3],
+        [stereo, spatial, wet]: [bool; 3],
     ) {
+        if !stereo && !spatial {
+            return;
+        }
         let gain = audible_gain(gain);
         let floor = pcm_threshold(gain);
-        for (dst, &x) in self.clean.iter_mut().zip(pcm) {
+        for (dst, &x) in self.mono_scratch.iter_mut().zip(pcm) {
             *dst = SPATIAL_SCALE * flush_pcm(x, floor);
         }
-        let pcm = &self.clean;
+        let pcm = &self.mono_scratch;
         let angles = spherical(position);
         let [world_az, world_el, _] = angles;
-        if active[0] || active[2] {
+        if stereo {
             let pan = match bed {
                 Some(BedChannel::FrontLeft) => 1.,
                 Some(BedChannel::FrontRight) => -1.,
@@ -514,7 +629,7 @@ impl BinauralEngine {
                 s[1] += gr * x;
             }
         }
-        if !active[1] {
+        if !spatial {
             return;
         }
         let world = if bed.is_some() {
@@ -523,28 +638,55 @@ impl BinauralEngine {
             self.pose.translated(position)
         };
         let h = &self.config.hybrid;
-        // Frontal dialogue protection belongs to the scene. Looking away
-        // must not turn up the global room return.
-        let coeff = -0.05 * ((world_az.cos() * world_el.cos()) as f32).max(0.).powi(4);
-        let start = coeff * self.protect.value(0);
-        let end = coeff * self.protect.value(pcm.len());
-        let first = gain * 10f32.powf(start);
-        let last = if end == start {
-            first
-        } else {
-            gain * 10f32.powf(end)
-        };
-        let step = (last - first) / pcm.len() as f32;
-        // Typically the protection ramp is stationary. Accumulate the
-        // same room history even when the preview is currently muted.
-        if step == 0. {
-            let send_gain = first + step;
-            for (x, send) in pcm.iter().zip(&mut self.send) {
-                *send += send_gain * x;
-            }
-        } else {
-            for (i, (x, send)) in pcm.iter().zip(&mut self.send).enumerate() {
-                *send += (first + step * (i + 1) as u32 as f32) * x;
+        if wet {
+            // Protect dialogue in world coordinates. Turning the head must
+            // not change how much energy excites the room.
+            let coeff = -0.05 * ((world_az.cos() * world_el.cos()) as f32).max(0.).powi(4);
+            let start = coeff * self.protect.value(0);
+            let end = coeff * self.protect.value(pcm.len());
+            let first = gain * 10f32.powf(start);
+            let last = if end == start {
+                first
+            } else {
+                gain * 10f32.powf(end)
+            };
+            let step = (last - first) / pcm.len() as f32;
+            // Preserve each source's direction, slot and generation for the
+            // early reflections. Feed the diffuse field in world coordinates.
+            self.room.reflect(
+                (id, generation),
+                position,
+                bed,
+                pcm,
+                [first, step],
+                &self.pose,
+            );
+            let [x, y, z] = position;
+            let radius = angles[2];
+            let basis = if radius == 0. {
+                [1., 1., 0., 0.]
+            } else {
+                [
+                    1.,
+                    (-z / radius) as f32,
+                    (-x / radius) as f32,
+                    (y / radius) as f32,
+                ]
+            };
+            if step == 0. {
+                let weights = basis.map(|v| v * first);
+                for (x, send) in pcm.iter().zip(&mut self.send) {
+                    for j in 0..4 {
+                        send[j] += weights[j] * x;
+                    }
+                }
+            } else {
+                for (i, (x, send)) in pcm.iter().zip(&mut self.send).enumerate() {
+                    let pressure = (first + step * (i + 1) as u32 as f32) * x;
+                    for j in 0..4 {
+                        send[j] += basis[j] * pressure;
+                    }
+                }
             }
         }
         self.routes.render(
@@ -621,18 +763,34 @@ impl BinauralEngine {
         Ok(lfe)
     }
 
+    // Keep both product entry points visible to the x64 render-stack audit.
+    #[inline(never)]
     pub fn process_block(
         &mut self,
         scene: &SceneFrame<'_>,
         l: &mut [f32],
         r: &mut [f32],
     ) -> Result<(), BinauralError> {
-        self.render_scene(scene, &[], l, r)
+        self.render_scene_at(scene, &[], l, r, 0, 0)
     }
 
-    // Keep the compiled worker's ordinary block path visible to its stack
-    // audit. The empty native input is a compile-time constant on that path.
-    #[inline(always)]
+    /// Render one fixed-size block using the current QPC time and the expected
+    /// nanoseconds until playout. A tracking host prepares a 120-frame engine
+    /// and calls this four times per 480-frame packet, sampling the real clock
+    /// on each call. Only the first sub-block inherits a packet discontinuity.
+    /// Use [`Self::process_block`] for untimed input.
+    #[inline(never)]
+    pub fn process_block_timed(
+        &mut self,
+        scene: &SceneFrame<'_>,
+        l: &mut [f32],
+        r: &mut [f32],
+        now_qpc_ns: u64,
+        lookahead_ns: u64,
+    ) -> Result<(), BinauralError> {
+        self.render_scene_at(scene, &[], l, r, now_qpc_ns, lookahead_ns)
+    }
+
     fn render_scene(
         &mut self,
         scene: &SceneFrame<'_>,
@@ -640,18 +798,41 @@ impl BinauralEngine {
         l: &mut [f32],
         r: &mut [f32],
     ) -> Result<(), BinauralError> {
+        self.render_scene_at(scene, hoa_scenes, l, r, 0, 0)
+    }
+
+    #[inline(never)]
+    fn render_scene_at(
+        &mut self,
+        scene: &SceneFrame<'_>,
+        hoa_scenes: &[HoaSceneSlice<'_>],
+        l: &mut [f32],
+        r: &mut [f32],
+        now_qpc_ns: u64,
+        lookahead_ns: u64,
+    ) -> Result<(), BinauralError> {
         let lfe = self.validate(scene, l, r)?;
         if scene.discontinuity {
             self.reset();
         }
-        self.pose = self.slot.try_load().unwrap_or(self.pose);
+        self.pose = self
+            .timeline
+            .sample(&self.slot, now_qpc_ns, lookahead_ns, scene.frames);
         let active = self.mixer.active();
-        if active[0] || active[2] {
+        let stereo_active =
+            active[0] || (active[2] && matches!(self.measured, Some(MeasuredRoomState::Matrix(_))));
+        // Continue feeding a fading room until its last audible sample.
+        // Skip the per-source send entirely in a settled dry session.
+        let wet = active[1] && self.room.rendering();
+        let route_active = [stereo_active, active[1], wet];
+        if stereo_active {
             self.stereo.fill([0.; 2]);
         }
         let direct = if active[1] {
             self.spatial.fill([0.; 2]);
-            self.send.fill(0.);
+            if wet {
+                self.send.fill([0.; 4]);
+            }
             self.bus.begin(
                 self.config.hybrid.hoa_order,
                 self.config.hybrid.head_radius_m,
@@ -668,19 +849,26 @@ impl BinauralEngine {
             0
         };
         for o in scene.objects {
-            self.route(o.slot_id, o.raw_xyz_m, o.pcm, o.gain, None, active);
+            self.route(
+                (o.slot_id, o.generation),
+                o.raw_xyz_m,
+                o.pcm,
+                o.gain,
+                None,
+                route_active,
+            );
         }
         let mut beds = 0;
         for b in scene.beds {
             if b.channel != BedChannel::LowFrequency {
                 beds += 1;
                 self.route(
-                    routing::bed_id(b.channel),
+                    (routing::bed_id(b.channel), 0),
                     b.channel.direction(),
                     b.pcm,
                     1.,
                     Some(b.channel),
-                    active,
+                    route_active,
                 );
             }
         }
@@ -702,25 +890,37 @@ impl BinauralEngine {
             for x in self.spatial.iter_mut().flatten() {
                 *x = flush_pcm(*x, (PCM_FLOOR * SPATIAL_SCALE).to_bits()) * (1. / SPATIAL_SCALE);
             }
-            for x in &mut self.send {
-                *x = flush_pcm(*x, (PCM_FLOOR * SPATIAL_SCALE).to_bits()) * (1. / SPATIAL_SCALE);
+            if wet {
+                for x in self.send.iter_mut().flatten() {
+                    *x =
+                        flush_pcm(*x, (PCM_FLOOR * SPATIAL_SCALE).to_bits()) * (1. / SPATIAL_SCALE);
+                }
+                self.room.add(&self.send, &mut self.spatial, &self.pose);
             }
-            self.room.add(&self.send, &mut self.spatial);
         }
         self.protect.advance(scene.frames);
         if active[2]
             && let Some(brir) = &mut self.measured
         {
-            self.brir.copy_from_slice(&self.stereo);
-            brir.process(&mut self.brir);
+            let valid = match brir {
+                MeasuredRoomState::Matrix(room) => {
+                    self.brir.copy_from_slice(&self.stereo);
+                    room.process(&mut self.brir);
+                    true
+                }
+                MeasuredRoomState::Scene(room) => {
+                    room.process_scene(scene, &self.pose, &mut self.brir)
+                }
+            };
             // A custom room can violate the linear impulse response measured
             // at preparation. Keep failures out of the alignment history and
             // mark the discontinuity before accepting another scene.
-            if self
-                .brir
-                .iter()
-                .flatten()
-                .any(|x| !x.is_finite() || x.abs() > mixer::ROOM_OUTPUT_LIMIT)
+            if !valid
+                || self
+                    .brir
+                    .iter()
+                    .flatten()
+                    .any(|x| !x.is_finite() || x.abs() > mixer::ROOM_OUTPUT_LIMIT)
             {
                 self.reset();
                 l.fill(0.);
@@ -737,6 +937,7 @@ impl BinauralEngine {
             [&self.stereo, &self.spatial, &self.brir],
             &mut self.meter_input,
             lfe,
+            &mut self.mono_scratch,
             l,
             r,
         );

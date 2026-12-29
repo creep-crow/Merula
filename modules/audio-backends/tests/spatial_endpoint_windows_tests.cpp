@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: Apache-2.0
+// The real monitor binds only to the two fake device APIs below.
+#ifndef NSP_SPATIAL_ENDPOINT_TEST
+#error Build this test together with spatial_endpoint_windows.cpp using NSP_SPATIAL_ENDPOINT_TEST
+#endif
+#include "spatial_endpoint_windows.h"
+#include "spatial_endpoint_windows_abi.h"
+
+#include <winstring.h>
+#include <wrl/client.h>
+
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
+#include <string_view>
+
+namespace {
+using namespace spatial::endpoint_abi;
+using Microsoft::WRL::ComPtr;
+using spatial::SpatialEndpointMonitor;
+
+constexpr wchar_t kId[] = L"{0.0.0.00000000}.{11111111-1111-1111-1111-111111111111}";
+constexpr wchar_t kPath[] =
+    L"\\\\?\\SWD#MMDEVAPI#{0.0.0.00000000}.{11111111-1111-1111-1111-111111111111}"
+    L"#{e6327cad-dcec-4949-ae8a-991e976a79d2}";
+constexpr wchar_t kSonic[] = L"{B53D940C-B846-4831-9F76-D102B9B725A0}";
+constexpr wchar_t kAtmos[] = L"1459ac38-3875-49bf-bb59-0fe80f4d395d";
+constexpr wchar_t kDts[] = L"{4444ACB0-8DC0-4C2C-A0D8-2C76DB470F86}";
+constexpr wchar_t kAtmosSpeakers[] = L"{4C81E564-C8EF-4AD9-9F2C-9EF995533790}";
+constexpr wchar_t kAtmosHome[] = L"{A289735D-FA3E-4E35-9D7D-B6F896ACB2E7}";
+constexpr wchar_t kDtsUltra[] = L"{ADAFD3C6-AC4C-404A-836A-9615E9060564}";
+constexpr wchar_t kDtsHome[] = L"{10201B4A-3322-4967-BF40-2CAA9BAFCA44}";
+
+void expect(bool ok, const char* message) {
+  if (ok) return;
+  std::fprintf(stderr, "FAILED: %s\n", message);
+  std::abort();
+}
+
+std::wstring_view view(HSTRING value) {
+  UINT32 len = 0;
+  const auto* raw = WindowsGetStringRawBuffer(value, &len);
+  return {raw, len};
+}
+
+struct Endpoint {
+  std::mutex lock;
+  ComPtr<ConfigurationChanged> handler;
+  std::atomic<const wchar_t*> format{kSonic};
+  std::atomic<int> count{16};
+  std::atomic<bool> wrongId{false};
+  std::atomic<bool> noEvents{false};
+  std::atomic<unsigned> reads{0}, adds{0}, removes{0};
+
+  ComPtr<ConfigurationChanged> capture() {
+    std::lock_guard hold(lock);
+    return handler;
+  }
+  void change(const wchar_t* value, int objects) {
+    auto signal = capture();
+    expect(signal.Get() != nullptr, "no event subscriber");
+    count = objects;
+    format = value;
+    expect(signal->Invoke(nullptr, nullptr) == S_OK, "event failed");
+  }
+} source;
+
+template <typename Interface, typename Self>
+struct Stub : Interface {
+  std::atomic<ULONG> refs{1};
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void**) override { return E_NOINTERFACE; }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    const auto left = --refs;
+    if (!left) delete static_cast<Self*>(this);
+    return left;
+  }
+  HRESULT STDMETHODCALLTYPE GetIids(ULONG*, IID**) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE GetRuntimeClassName(HSTRING*) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE GetTrustLevel(TrustLevel*) override { return E_NOTIMPL; }
+};
+
+struct FakeConfig final : Stub<DeviceConfiguration, FakeConfig> {
+  HRESULT STDMETHODCALLTYPE get_DeviceId(HSTRING* id) override {
+    const wchar_t* path = source.wrongId ? L"other" : kPath;
+    return WindowsCreateString(path, static_cast<UINT32>(std::wcslen(path)), id);
+  }
+  HRESULT STDMETHODCALLTYPE get_IsSpatialAudioSupported(boolean*) override { std::abort(); }
+  HRESULT STDMETHODCALLTYPE IsSpatialAudioFormatSupported(HSTRING, boolean*) override { std::abort(); }
+  HRESULT STDMETHODCALLTYPE get_DefaultSpatialAudioFormat(HSTRING*) override { std::abort(); }
+  HRESULT STDMETHODCALLTYPE UnusedSetDefault(HSTRING, IInspectable**) override { std::abort(); }
+  HRESULT STDMETHODCALLTYPE get_ActiveSpatialAudioFormat(HSTRING* format) override {
+    ++source.reads;
+    const auto* value = source.format.load();
+    if (!value) return E_FAIL;
+    return WindowsCreateString(value, static_cast<UINT32>(std::wcslen(value)), format);
+  }
+  HRESULT STDMETHODCALLTYPE add_ConfigurationChanged(ConfigurationChanged* callback,
+                                                      EventRegistrationToken* token) override {
+    if (source.noEvents) return E_NOTIMPL;
+    std::lock_guard hold(source.lock);
+    expect(!source.handler.Get(), "duplicate subscription");
+    expect(callback->QueryInterface(kChanged, reinterpret_cast<void**>(source.handler.GetAddressOf())) == S_OK,
+           "handler rejected the WinRT delegate IID");
+    token->value = 42;
+    ++source.adds;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE remove_ConfigurationChanged(EventRegistrationToken token) override {
+    std::lock_guard hold(source.lock);
+    expect(token.value == 42 && source.handler.Get(), "incorrect event token");
+    source.handler.Reset();
+    ++source.removes;
+    return S_OK;
+  }
+};
+
+struct FakeFactory final : Stub<ConfigurationStatics, FakeFactory> {
+  HRESULT STDMETHODCALLTYPE GetForDeviceId(HSTRING id, DeviceConfiguration** out) override {
+    expect(view(id) == kPath, "WinRT lookup did not target the selected render interface");
+    *out = new FakeConfig;
+    return S_OK;
+  }
+};
+
+void await(const SpatialEndpointMonitor& monitor, UINT32 format, int count, bool conflict,
+           bool exclusive = false, bool mismatch = false, DWORD timeoutMs = 1500) {
+  const auto deadline = GetTickCount64() + timeoutMs;
+  do {
+    const auto s = monitor.status();
+    if (s.size == 32 && s.version == 1 && s.format == format && s.countValid == (count >= 0) &&
+        s.maxDynamicObjects == (count < 0 ? 0u : static_cast<UINT32>(count)) &&
+        s.doubleSpatialization == conflict && s.exclusive == exclusive &&
+        s.countMismatch == mismatch) return;
+    Sleep(1);
+  } while (GetTickCount64() < deadline);
+  expect(false, "no matching endpoint snapshot");
+}
+}  // namespace
+
+namespace spatial::endpoint_abi {
+HRESULT WINAPI testFactory(HSTRING classId, REFIID id, void** factory) {
+  expect(view(classId) == L"Windows.Media.Audio.SpatialAudioDeviceConfiguration" &&
+             id == kConfigStatics, "wrong WinRT class or factory");
+  *factory = static_cast<ConfigurationStatics*>(new FakeFactory);
+  return S_OK;
+}
+std::optional<UINT32> testObjectCount(const std::wstring& endpoint) {
+  expect(endpoint == kId, "Win32 lookup did not receive raw endpoint ID");
+  const auto count = source.count.load();
+  if (count < 0) return std::nullopt;
+  return static_cast<UINT32>(count);
+}
+}  // namespace spatial::endpoint_abi
+
+int main() {
+  ComPtr<ConfigurationChanged> late;
+  {
+    SpatialEndpointMonitor shared(kId, false);
+    await(shared, 2, 16, true);
+    source.change(kAtmos, 0);
+    await(shared, 3, 0, true, false, true);
+    source.change(kDts, -1);
+    await(shared, 4, -1, true);
+    source.change(kAtmosSpeakers, 16);
+    await(shared, 6, 16, true);
+    source.change(kAtmosHome, 0);
+    await(shared, 7, 0, true, false, true);
+    source.change(kDtsUltra, -1);
+    await(shared, 8, -1, true);
+    source.change(kDtsHome, 24);
+    await(shared, 9, 24, true);
+    source.change(L"", 0);
+    await(shared, 1, 0, false);
+    source.change(L"unrecognized", 8);
+    await(shared, 0, 8, false);
+    late = source.capture();
+    source.change(nullptr, 16);
+    await(shared, 0, 16, false);
+    expect(source.adds == 1 && source.removes == 1, "failed read kept stale subscription");
+  }
+  source.format = kSonic;
+  {
+    SpatialEndpointMonitor exclusive(kId, true);
+    await(exclusive, 2, 16, false, true);
+    expect(late.Get() && late->Invoke(nullptr, nullptr) == S_OK, "stale delivery unsafe");
+    late.Reset();
+    source.change(kAtmosSpeakers, 16);
+    await(exclusive, 6, 16, false, true);
+    source.change(kAtmosHome, 0);
+    await(exclusive, 7, 0, false, true, true);
+    source.change(kDtsUltra, -1);
+    await(exclusive, 8, -1, false, true);
+    source.change(kDtsHome, 24);
+    await(exclusive, 9, 24, false, true);
+    source.change(kDts, 24);
+    await(exclusive, 4, 24, false, true);
+  }
+  expect(source.adds == 2 && source.removes == 2, "teardown leaked event handler");
+  source.wrongId = true;
+  const auto reads = source.reads.load();
+  {
+    SpatialEndpointMonitor wrong(kId, false);
+    await(wrong, 0, 24, false);
+    expect(source.reads == reads && source.adds == 2, "wrong device format consumed");
+  }
+  source.wrongId = false;
+  source.noEvents = true;
+  {
+    SpatialEndpointMonitor polled(kId, false);
+    await(polled, 4, 24, true);
+    source.count = 0;
+    source.format = L"";
+    await(polled, 1, 0, false, false, false, 5000);
+  }
+  std::puts("PASS: selected endpoint, event refresh, revocation, stale delivery, polling fallback");
+}

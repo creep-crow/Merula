@@ -23,7 +23,7 @@ import {ListenerFollow,listenerBoundsCenter,listenerTransform} from './listener-
 import {prepareListenerOccluders,coveredListenerLine} from './listener-occlusion.js';
 import {createViewProjector,namedView,dragView,keyboardOrbitView,keyboardZoomView} from './view-camera.js';
 import {scenarios,scenarioObjects,metricScenario} from './navigation-scenarios.js';
-import {FrontendDiagnostics,deviceRateRows,formatSampleRate} from './diagnostics.js';
+import {FrontendDiagnostics,deviceRateRows,formatSampleRate,spatialAudioState,trackerRows} from './diagnostics.js';
 import {uiReady,t,getLanguage} from './i18n.js';
 import {syncToggleButton,syncToggleGroup,announceStatus} from './a11y.js';
 await uiReady;
@@ -1522,7 +1522,7 @@ document.addEventListener('keydown',e=>{
   if(!$('connection').hidden){e.preventDefault();showSources(false);return;}
   if(!isInteractiveTarget(e.target))$('clearSelection').click();
 });
-function disconnect(){socketGeneration++;clearInterval(signalPathTimer);outputLevel=null;showOutputLevel();$('signalPath').hidden=true;if($('signalPathDiagnostics'))$('signalPathDiagnostics').open=false;if(socket){socket.close();socket=null;}negotiated=false;syncConnectButton();}
+function disconnect(){socketGeneration++;clearInterval(signalPathTimer);outputLevel=null;showOutputLevel();$('signalPath').hidden=true;$('signalSpatialWarning').hidden=true;if($('signalPathDiagnostics'))$('signalPathDiagnostics').open=false;if(socket){socket.close();socket=null;}negotiated=false;syncConnectButton();}
 function updateHistoryControls(){
   for(const button of historyButtons){
     const seconds=Number(button.dataset.window);
@@ -1722,9 +1722,11 @@ function wasapiState(output){
   if(output?.state==='faulted')return t('app.signal.wasapiFaulted');
   return output?.state==='running'?t('app.signal.wasapiRunning'):t('app.signal.wasapiWaiting');
 }
-function binauralDiagnostics(metrics,settings){
+function binauralDiagnostics(metrics,settings,tracking){
   const missing=t('common.unavailable');
-  if(!metrics)return [[t('config.binaural.title'),t('common.waitingSample')]];
+  // Tracker input can be visible before the renderer has consumed a block.
+  const tracker=trackerRows(tracking);
+  if(!metrics)return [[t('config.binaural.title'),t('common.waitingSample')],...tracker,[t('app.signal.poseAge'),missing]];
   const count=n=>Number.isSafeInteger(n)&&n>=0?String(n):'–';
   const {direct,overflow,beds,fading,age_us,ild_db,ic}=metrics;
   const decoder=settings?.decoder==='bimagls'?'BiMagLS':settings?.decoder==='magls-pc'?'MagLS-PC':missing;
@@ -1739,6 +1741,7 @@ function binauralDiagnostics(metrics,settings){
     ]:[]),
     [t('app.signal.binauralCounts'),[direct,overflow,beds].map(count).join(' / ')],
     [t('app.signal.modeFade'),fading===1?t('common.active'):fading===0?t('common.idle'):missing],
+    ...tracker,
     [t('app.signal.poseAge'),Number.isSafeInteger(age_us)&&age_us>0?`${age_us} µs`:missing],
     [t('app.signal.interauralLevel'),Number.isFinite(ild_db)?`${displayNumber(ild_db,2)} dB`:missing],
     [t('app.signal.interauralCorrelation'),Number.isFinite(ic)&&Math.abs(ic)<=1?displayNumber(ic,3):missing],
@@ -1770,6 +1773,9 @@ function watchSignalPath(http, generation) {
       const pcmCapture = status?.pcm;
       const browser = status?.browserIdentity;
       const binaural=status?.adapter==='Binaural';
+      const spatialAudio=binaural&&wasapi&&status.output?.state==='running'?
+        spatialAudioState(status.output.spatialAudio,output?.mode):null;
+      $('signalSpatialWarning').hidden=!spatialAudio?.warning;
       const mode=status?.binauralMetrics?.mode;
       const modeKey=Number.isInteger(mode)&&['config.binaural.crossfeed','config.binaural.hybrid','config.binaural.brir'][mode];
       const adapter=binaural?t(modeKey||'config.binaural.title'):status?.adapter;
@@ -1783,6 +1789,7 @@ function watchSignalPath(http, generation) {
       const maxRow=measured?[t('app.signal.postDspMax'),measured.max,measured.overFrames?'clip':'']:null;
       rows($('signalPathSummary'), [
         [t('app.signal.outputChain'), outputPathLabel],
+        ...(spatialAudio?.warning?[[t('config.spatial.label'),spatialAudio.label,'clip']]:[]),
         [t('app.signal.spatialStream'), input ? activity(spatial, previous?.spatial) : t('common.waitingSample')],
         peakRow,
         ...(maxRow?[maxRow]:[]),
@@ -1790,6 +1797,7 @@ function watchSignalPath(http, generation) {
       $('signalPathPreview').textContent=[backend,measured?peakLabel:null].filter(Boolean).join(' · ');
       $('signalPathSummary').title=t('app.signal.postDspHelp');
       const rates=deviceRateRows(status);
+      if(spatialAudio)rates.push([t('config.spatial.label'),spatialAudio.label,spatialAudio.warning?'clip':'']);
       const deviceFrames=frameTotal(status?.output?.writtenFrames??output?.writtenFrames,status?.output?.writtenSeconds);
       const sourceFrames=frameTotal(status?.output?.sourceFrames,status?.output?.sourceSeconds);
       const reportedRate=status?.deviceSampleRate;
@@ -1799,7 +1807,7 @@ function watchSignalPath(http, generation) {
         ...rates,
         ...(sourceFrames!==null?[[t('app.signal.sourceFrames'),sourceFrames]]:[]),
         ...(deviceFrames!==null?[[t('app.signal.deviceFrames'),deviceFrames]]:[]),
-        ...(binaural ? binauralDiagnostics(status.binauralMetrics,status.binauralSettings) : []),
+        ...(binaural ? binauralDiagnostics(status.binauralMetrics,status.binauralSettings,status.headTracking) : []),
         ...(mft ? [['Media Foundation', mft.state ?? t('common.notReceived')]] : []),
         ...(pcmCapture ? [[t('app.signal.pcmCapture'), pcmCapture.state ?? t('common.loaded')]] : []),
         ...(pcmCapture?.activeSources == null ? [] : [
@@ -1869,6 +1877,7 @@ function watchSignalPath(http, generation) {
         outputLevel=null;
         showOutputLevel();
         $('signalPath').hidden = true;
+        $('signalSpatialWarning').hidden = true;
         previous=undefined;upmixActivity='';updateUpmixPanel();
       }
     } finally {

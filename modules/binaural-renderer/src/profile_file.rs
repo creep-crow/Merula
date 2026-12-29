@@ -51,16 +51,17 @@ impl ProfileKind {
         let relative = path;
         let mut components = relative.split(['/', '\\']);
         let name = components.next_back().ok_or_else(unsafe_path)?;
-        let extension = match self {
-            Self::Sofa => "sofa",
-            Self::Brir => "wav",
-        };
         if !name.rsplit_once('.').is_some_and(|(stem, ext)| {
-            !stem.trim_matches([' ', '.']).is_empty() && ext.eq_ignore_ascii_case(extension)
+            !stem.trim_matches([' ', '.']).is_empty()
+                && (ext.eq_ignore_ascii_case("sofa")
+                    || (matches!(self, Self::Brir) && ext.eq_ignore_ascii_case("wav")))
         }) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("Expected a .{extension} file"),
+                match self {
+                    Self::Sofa => "Expected a .sofa file",
+                    Self::Brir => "Expected a .wav or .sofa room file",
+                },
             ));
         }
         for part in components.chain([name]).filter(|part| !part.is_empty()) {
@@ -315,7 +316,11 @@ mod tests {
             "..",
             " ",
         ] {
-            for (kind, ext) in [(ProfileKind::Sofa, "sofa"), (ProfileKind::Brir, "wav")] {
+            for (kind, ext) in [
+                (ProfileKind::Sofa, "sofa"),
+                (ProfileKind::Brir, "wav"),
+                (ProfileKind::Brir, "sofa"),
+            ] {
                 let path = format!("{root}/{name}.{ext}");
                 assert!(kind.validate(&path).is_err(), "{path}");
             }
@@ -325,7 +330,14 @@ mod tests {
         assert!(ProfileKind::Sofa.validate(&sofa).is_ok());
         assert!(ProfileKind::Brir.validate(&brir).is_ok());
         assert!(ProfileKind::Sofa.validate(&brir).is_err());
-        assert!(ProfileKind::Brir.validate(&sofa).is_err());
+        assert!(ProfileKind::Brir.validate(&sofa).is_ok());
+        for extra in [".bak", ".wave", ".sofa:extra"] {
+            assert!(
+                ProfileKind::Brir
+                    .validate(&format!("{sofa}{extra}"))
+                    .is_err()
+            );
+        }
         assert!(
             ProfileKind::Sofa
                 .validate(&format!("{root}/{}.sofa", "x".repeat(1024)))

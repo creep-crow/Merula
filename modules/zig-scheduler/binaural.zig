@@ -34,13 +34,115 @@ pub fn validProfilePath(path: []const u8, extension: []const u8) bool {
 
 pub const Mode = enum(u32) { crossfeed, hybrid, brir };
 pub const Decoder = enum(u32) { @"magls-pc" = 0, bimagls = 1 };
-const Tracker = enum { none, osc, opentrack, @"usb-imu" };
+pub const Tracker = enum { none, osc, opentrack, @"usb-imu", midi };
+
+/// Parse before narrowing to f32 so that a negative JSON value cannot
+/// underflow to zero. Zero explicitly requests the shortest available tail.
+pub fn decodeDecayTrim(value: std.json.Value) error{InvalidBinauralConfig}!?f32 {
+    const seconds: f64 = switch (value) {
+        .null => return null,
+        .integer => |n| @floatFromInt(n),
+        .float => |n| n,
+        else => return error.InvalidBinauralConfig,
+    };
+    if (!std.math.isFinite(seconds) or seconds < 0 or seconds > std.math.floatMax(f32))
+        return error.InvalidBinauralConfig;
+    return @as(f32, @floatCast(seconds));
+}
+
+pub const HeadTracking = struct {
+    pub const max_midi_path = 1024;
+
+    enabled: bool = false,
+    source: Tracker = .none,
+    port: u16 = 4242,
+    invertAxes: u8 = 0,
+    serialPort: ?u16 = null,
+    midiDevice: ?[]const u8 = null,
+    oscPath: []const u8 = "/SceneRotator/quaternions",
+
+    pub fn eql(self: HeadTracking, other: HeadTracking) bool {
+        return self.enabled == other.enabled and self.source == other.source and self.port == other.port and
+            self.invertAxes == other.invertAxes and self.serialPort == other.serialPort and
+            std.mem.eql(u8, self.midiDevice orelse "", other.midiDevice orelse "") and
+            std.mem.eql(u8, self.oscPath, other.oscPath);
+    }
+
+    /// A stable WinMM interface identifier is matched against enumerated
+    /// inputs. It is never opened as a file or interpreted as an ordinal.
+    pub fn validMidiDevice(name: []const u8) bool {
+        if (name.len <= 4 or name.len > max_midi_path or !std.mem.startsWith(u8, name, "\\\\?\\")) return false;
+        const view = std.unicode.Utf8View.init(name) catch return false;
+        var chars = view.iterator();
+        while (chars.nextCodepoint()) |ch| if (ch < 32 or (ch >= 127 and ch <= 159)) return false;
+        return true;
+    }
+
+    // Raw WebHost errors also pass through here when the projected integer
+    // does not fit u8/u16. Keep field attribution even for those cases.
+    fn integer(v: std.json.Value, min: u16, max: u16) bool {
+        return switch (v) {
+            .integer => |n| n >= min and n <= max,
+            .float => |n| n == @trunc(n) and n >= @as(f64, @floatFromInt(min)) and n <= @as(f64, @floatFromInt(max)),
+            else => false,
+        };
+    }
+
+    fn jsonIssue(value: std.json.Value) ?ValidationIssue {
+        if (value != .object) return .{ .field = "binaural.headTracking", .expected = "object" };
+        if (value.object.get("source")) |v| {
+            if (v != .string or std.meta.stringToEnum(Tracker, v.string) == null)
+                return .{ .field = "binaural.headTracking.source", .expected = "none | osc | opentrack | usb-imu | midi" };
+        }
+        if (value.object.get("enabled")) |v| if (v != .bool)
+            return .{ .field = "binaural.headTracking.enabled", .expected = "true | false" };
+        if (value.object.get("port")) |v| if (!integer(v, 1, 65535))
+            return .{ .field = "binaural.headTracking.port", .expected = "1..65535" };
+        if (value.object.get("invertAxes")) |v| if (!integer(v, 0, 7))
+            return .{ .field = "binaural.headTracking.invertAxes", .expected = "0..7" };
+        if (value.object.get("serialPort")) |v| if (v != .null and !integer(v, 1, 4096))
+            return .{ .field = "binaural.headTracking.serialPort", .expected = "1..4096 or null" };
+        if (value.object.get("midiDevice")) |v| if (v != .null and v != .string)
+            return .{ .field = "binaural.headTracking.midiDevice", .expected = "WinMM MIDI device interface or null" };
+        if (value.object.get("oscPath")) |v| if (v != .string)
+            return .{ .field = "binaural.headTracking.oscPath", .expected = "OSC path" };
+        return null;
+    }
+
+    fn validationIssue(self: HeadTracking) ?ValidationIssue {
+        if (self.port == 0) return .{ .field = "binaural.headTracking.port", .expected = "1..65535" };
+        if (self.invertAxes > 7) return .{ .field = "binaural.headTracking.invertAxes", .expected = "0..7" };
+        if (self.serialPort) |port| if (port == 0 or port > 4096)
+            return .{ .field = "binaural.headTracking.serialPort", .expected = "1..4096" };
+        if (self.midiDevice) |name| if (!validMidiDevice(name))
+            return .{ .field = "binaural.headTracking.midiDevice", .expected = "WinMM MIDI device interface up to 1024 UTF-8 bytes" };
+        const path = self.oscPath;
+        if (path.len < 2 or path.len > 128 or path[0] != '/' or path[path.len - 1] == '/' or std.mem.indexOf(u8, path, "//") != null)
+            return .{ .field = "binaural.headTracking.oscPath", .expected = "OSC path with nonempty segments, up to 128 bytes" };
+        for (path) |ch| if (ch < 33 or ch > 126 or std.mem.indexOfScalar(u8, "*?[]{}#,", ch) != null)
+            return .{ .field = "binaural.headTracking.oscPath", .expected = "Printable ASCII OSC path without wildcards" };
+
+        // Older disabled profiles may retain a draft source with port 9000.
+        if (!self.enabled) return null;
+        if (self.source == .none) return .{ .err = error.ExternalTrackerUnavailable, .field = "binaural.headTracking.enabled", .expected = "Select an external tracker source" };
+        if (self.source == .opentrack and self.port != 4242)
+            return .{ .field = "binaural.headTracking.port", .expected = "4242 for OpenTrack loopback" };
+        if (self.source == .@"usb-imu" and self.serialPort == null)
+            return .{ .field = "binaural.headTracking.serialPort", .expected = "1..4096 for USB-IMU" };
+        if (self.source == .midi and self.midiDevice == null)
+            return .{ .field = "binaural.headTracking.midiDevice", .expected = "Select a WinMM MIDI device interface" };
+        if (self.source != .opentrack and self.invertAxes != 0)
+            return .{ .field = "binaural.headTracking.invertAxes", .expected = "0 for this tracker source" };
+        return null;
+    }
+};
 pub const Settings = struct {
     enabled: bool = true,
     mode: Mode = .hybrid,
     equalLoudnessMatch: bool = true,
     sofaFile: ?[]const u8 = null,
     brirFile: ?[]const u8 = null,
+    decayTrimS: ?f32 = null,
     headRadiusMm: f32 = 87.5,
     maxDirectObjects: u32 = 16,
     hoaOrder: u32 = 3,
@@ -52,7 +154,7 @@ pub const Settings = struct {
     drrFrontProtectDb: f32 = 3,
     lfeGainDb: f32 = 0,
     crossfeed: struct { angleDeg: f32 = 30, feedDb: f32 = -4.5, lowpassHz: f32 = 700, itdUs: f32 = 220 } = .{},
-    headTracking: struct { enabled: bool = false, source: Tracker = .none, port: u16 = 9000 } = .{},
+    headTracking: HeadTracking = .{},
 
     fn range(x: f32, min: f32, max: f32) bool {
         return x >= min and x <= max;
@@ -72,16 +174,13 @@ pub const Settings = struct {
             if (v != .string or std.meta.stringToEnum(Mode, v.string) == null)
                 return .{ .field = "binaural.mode", .expected = "crossfeed | hybrid | brir" };
         }
-        if (value.object.get("headTracking")) |tracking| {
-            if (tracking != .object) return .{ .field = "binaural.headTracking", .expected = "object" };
-            if (tracking.object.get("source")) |v| {
-                if (v != .string or std.meta.stringToEnum(Tracker, v.string) == null)
-                    return .{ .field = "binaural.headTracking.source", .expected = "none | osc | opentrack | usb-imu" };
-            }
-        }
+        if (value.object.get("headTracking")) |tracking| if (HeadTracking.jsonIssue(tracking)) |issue| return issue;
         inline for (.{ "sofaFile", "brirFile" }) |key| {
             if (value.object.get(key)) |v| if (v != .null and v != .string)
                 return .{ .field = "binaural." ++ key, .expected = "local path or null" };
+        }
+        if (value.object.get("decayTrimS")) |v| {
+            _ = decodeDecayTrim(v) catch return .{ .field = "binaural.decayTrimS", .expected = "Finite nonnegative seconds or null" };
         }
         inline for (.{ "hoaOrder", "headRadiusMm", "maxDirectObjects", "externalization", "rt60MidS", "drrFrontProtectDb", "lfeGainDb" }) |key| {
             if (value.object.get(key)) |v| if (v != .integer and v != .float)
@@ -106,11 +205,14 @@ pub const Settings = struct {
         inline for (self.roomDimsM, 0..) |dim, index| {
             if (!range(dim, 1, 30)) return .{ .field = std.fmt.comptimePrint("binaural.roomDimsM.{d}", .{index}), .expected = "1..30" };
         }
-        if (self.mode == .brir and self.brirFile == null) return .{ .err = error.BinauralBrirRequired, .field = "binaural.brirFile", .expected = "Local absolute path to a four-channel .wav file" };
-        if (self.headTracking.enabled) return .{ .err = error.ExternalTrackerUnavailable, .field = "binaural.headTracking.enabled", .expected = "false" };
-        if (self.headTracking.port == 0) return .{ .field = "binaural.headTracking.port", .expected = "1..65535" };
+        if (self.mode == .brir and self.brirFile == null) return .{ .err = error.BinauralBrirRequired, .field = "binaural.brirFile", .expected = "Local absolute .wav or .sofa BRIR file" };
+        if (self.decayTrimS) |seconds| {
+            if (!std.math.isFinite(seconds) or seconds < 0) return .{ .field = "binaural.decayTrimS", .expected = "Finite nonnegative seconds or null" };
+            if (self.brirFile == null) return .{ .field = "binaural.decayTrimS", .expected = "A multichannel BRIR WAV or room SOFA file" };
+        }
+        if (self.headTracking.validationIssue()) |issue| return issue;
         if (self.sofaFile) |file| if (!validProfilePath(file, ".sofa")) return .{ .err = error.InvalidDesktopPlaybackPath, .field = "binaural.sofaFile", .expected = "Local absolute path to a .sofa file" };
-        if (self.brirFile) |file| if (!validProfilePath(file, ".wav")) return .{ .err = error.InvalidDesktopPlaybackPath, .field = "binaural.brirFile", .expected = "Local absolute path to a .wav file" };
+        if (self.brirFile) |file| if (!validProfilePath(file, ".wav") and !validProfilePath(file, ".sofa")) return .{ .err = error.InvalidDesktopPlaybackPath, .field = "binaural.brirFile", .expected = "Local absolute .wav or .sofa BRIR file" };
         return null;
     }
     pub fn validate(self: Settings) !void {
@@ -136,6 +238,14 @@ pub const Settings = struct {
             .near_field_dvf = @intFromBool(self.nearFieldDvf),
         };
     }
+    /// Extended live ABI used when external tracking is enabled. The v1/v2
+    /// prefix remains byte-for-byte compatible with `Native`.
+    pub fn nativeV3(self: Settings) NativeV3 {
+        var base = self.native();
+        base.size = @sizeOf(NativeV3);
+        base.version = 3;
+        return .{ .base = base, .flags = if (self.headTracking.enabled) 1 else 0, .prediction_us = 15_000 };
+    }
 };
 
 pub const Native = extern struct {
@@ -160,6 +270,28 @@ pub const Native = extern struct {
     // v2 appends two 32-bit choices to the unmodified 88-byte v1 prefix.
     decoder: u32,
     near_field_dvf: u32,
+};
+pub const NativeV3 = extern struct {
+    base: Native,
+    flags: u32 = 0,
+    prediction_us: u32 = 15_000,
+};
+/// Inner headphone ABI only. The coordinated output envelope keeps its
+/// independent version number and points to the same prefix as before.
+pub const NativeV4 = extern struct {
+    base: NativeV3,
+    decay_trim_s: f32 = 0,
+    reserved: u32 = 0,
+
+    pub fn init(prefix: NativeV3, trim: ?f32) NativeV4 {
+        var cfg = NativeV4{ .base = prefix };
+        if (trim) |seconds| {
+            cfg.base.base.size = @sizeOf(NativeV4);
+            cfg.base.base.version = 4;
+            cfg.decay_trim_s = seconds;
+        }
+        return cfg;
+    }
 };
 /// timestamp_ns uses QueryPerformanceCounter ticks converted to nanoseconds,
 /// in the same monotonic clock domain as Croksor's qpc_ns().

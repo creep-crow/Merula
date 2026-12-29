@@ -8,7 +8,7 @@
 - 物体的原始位置按 Windows 右、上、后排列。`HeadPose` 按右、前、上使用单位四元数和米制平移。床位置只旋转。正方位角朝左。ITD 取右耳延迟减左耳延迟，正值表示左耳先到。
 - 单独的 `.1` 通道可经 `SceneFrame.lfe` 或 `BedChannel::LowFrequency` 提供一次。它不参与空间化、房间、交叉馈送或响度匹配。渲染后以相同增益加入左右声道，随后通过用户的输出处理。
 - 三种模式的非 LFE 信号以头中心 48 帧为时间参考。房间文件自带的更长前置延迟予以保留。首次切到长延迟矩阵时，旧路径在预热期间继续发声，随后用 960 帧正弦与余弦权重切换。同相节目叠加的中点可能比单路高约 3 dB。输出限幅器的前瞻另外计时。模式切换的 20 ms 和对象在两路间迁移的 60 ms 分别测量。
-- 文件、FFT 计划、房间能量与延迟在控制线程准备。双耳配置只接受本地常规文件，SOFA 和 BRIR 读入上限为 128 MiB。切换文件需要重建会话。`update` 只接受已经准备好的配置。非法场景不会推进滤波器和淡化状态。
+- 双耳配置只接受本地常规文件，SOFA 和 BRIR 单文件读入上限为 128 MiB。切换路径时，宿主后台准备文件、FFT 计划、房间能量和延迟，准备失败继续使用旧配置。`update` 处理标量参数。非法场景不会推进滤波器和淡化状态。
 
 ## 耳模和声场
 
@@ -22,7 +22,7 @@
 | 自定义配置 | 从本地读取 `SimpleFreeFieldHRIR`，支持 8–192 kHz 文件导入。文件须能确定左右耳、轴名称、坐标和延迟单位。导入失败会报告错误。解析参考头只供离线对照。 |
 | 设备采样率 | 内部固定 48 kHz。ASIO 和 WASAPI 独占按所选三档协商。WASAPI 共享选择 48 kHz 时跟随系统混音，另两档要求精确匹配。请在会话启动后核对实测值。 |
 
-四维 `SingleRoomMIMOSRIR` 由 `RoomProfile` 保留完整的测量、接收器、发射器和时间轴，供离线检查。多声道房间卷积属于 P2。现有的四通道 WAV 房间矩阵和用户输出卷积仍要求 48 kHz。
+启用外部头追后，Croksor 在一个 480 帧输入包内按 4 × 120 帧读取姿态。每次读取实际 QPC 时刻，用预计输出延迟和段内偏移做有上限的预测。没有传感器时间戳的协议使用本机接收时刻。按 400 Hz 消费姿态不能证明物理运动到声音的时延。追踪模式下大幅调整直达上限时，每 10 ms 最多迁移两个已有对象名额。目标值保存在配置中，观测台显示当前实际直达数。没有开启跟踪的会话保持原有调整行为。
 
 接收已解码声场时，宿主先在控制线程调用 `prepare_hoa_input`。在稳定的 `hybrid` 模式中将 `HoaSceneSlice` 数组与原有 `SceneFrame` 一起传给 `process_block_with_hoa`。每个声场使用 `(阶数 + 1)²` 个 ACN/SN3D 平面，阶数为 0 至当前解码阶数。双边解码器为原生声场准备额外的单总线。普通的 `process_block` 调用仍会排空已交付的尾音。此接口接收 PCM，IAMF 比特流和宿主 DLL 的元素传输尚未接通。
 
@@ -31,13 +31,26 @@
 | 模式 | 使用范围 |
 |---|---|
 | `crossfeed` | 左右和信号保持不变，通过差声道调整低频串音。 |
-| `hybrid` | 直接使用原始对象坐标、床和独立低频通道。具体算法及已验证范围见[阶段记录](../../docs/binaural/VALIDATION.md)。 |
-| `brir` | 由宿主提供预先准备的房间矩阵。当前 WAV 的四路顺序为 LL、LR、RL、RR，前一个字母表示输入。无效矩阵会在启动时被拒绝。 |
+| `hybrid` | 在 A/B 定位之上加入六墙早反射、八线四级散射 FDN 与双耳 DVN。世界坐标下的前方保护独立于头部旋转。将 `externalization` 设为 0 可回到干声。 |
+| `brir` | 多通道房间直接接收方向床和重投影对象，独立低频通道在末端汇入。四通道兼容矩阵仍使用原有立体声输入。 |
+
+### 两类房间输入
+
+- **多通道实测。** [PreparedBrir](src/brir_profile.rs) 接受四维 `SingleRoomMIMOSRIR` SOFA、16 通道 Impulcifer 和 14 通道 HeSuVi 的 32 位浮点或有符号 PCM WAV。导入范围 8–192 kHz，内部 48 kHz。文件上限和解码后的尺寸上限分别检查。以最早可信首达对齐各列，用各有效输入列首达的最大值确定冷启动预热。可选 `decayTrimS` 仅在 Lundeby 拟合可靠时缩短尾音。
+- **实时映射。** [BrirRoom](src/brir.rs) 保留普通房间的各个输入列。稠密测量先覆盖声床，再按方位和朝向选取最多 32 路，其他方向插值。每耳响应上限 480,000 帧。[NUPOLS](src/nupols.rs) 用直接 FIR 处理前 64 帧，按 64、512、4096 帧三档计算后续响应。普通输出 EQ 卷积器的安全限制保持不变。
+- **立体声矩阵。** 48 kHz 四通道 WAV 依次为 LL、LR、RL、RR，前一个字母表示输入。每路最长 65,536 帧。请将 `decayTrimS` 留空。切换时保留未改变的活动路径，若需要换入新房间则先预热，再做 20 ms 等功率淡化。旧资源在控制端回收。
+
+### 用实测数据校准合成房间
+
+Rust 调用方可在控制线程用 [RoomAlignment](src/room/alignment.rs) 校准房间发散效应。通过 `RoomReference` 指定尺寸、听者和声源位置，六面墙的高低频吸收系数可选。启用 `fit_mixing_time` 后，仅在测量结果一致、符合传播时间下界且能改善早反射包络时采用实测混合时间。其余情况保留几何模型。
+
+调用 `RoomAlignment::from_room` 或 `from_brir`，查阅 `report()` 中的拟合列数、RT60、早反射四窗残差、混合时间选择和修正限幅。用 `configure(&mut cfg.hybrid)` 设置匹配的尺寸与衰减，再在块间调用 `engine.set_room_alignment(Some(&fit))`。传 `None` 解除校准后可编辑尺寸及 RT60。桌面版使用默认墙面模型，选择实测房间文件不会自动改变混合模式。
 
 在仓库根目录按 [AGENTS.md](../../AGENTS.md) 准备工具链并执行静默测试。
 
 ```powershell
 ./tools/ci/Test-Candidate.ps1 -Python (python -c "import sys; print(sys.executable)") -Suite Binaural
+./tools/ci/Test-Phase2.ps1 -Stage P2.1,P2.2,P2.3
 ```
 
-跨层集成还需构建产品并运行 `-Suite All`。参阅[接口与测试契约](../../docs/binaural/FOUNDATION-HANDOFF.md)、[C ABI 说明](../croksor/README.md)及[阶段规格](../../docs/binaural/ARCHITECTURE.md)。离线结果不能代替硬件时延测量或受控盲听。
+跨层集成还需构建产品并运行 `-Suite All`。参阅[头追连接与回中](../../docs/user-guide.zh-CN.md#头部追踪与重复空间化)、[分段实施计划](../../docs/binaural/FOUNDATION-HANDOFF.md#6-phase-2-分段实施计划)、[C ABI 说明](../croksor/README.md#binaural-controls)和[验证记录](../../docs/binaural/VALIDATION.md)。离线结果不能代替硬件时延测量或受控盲听。

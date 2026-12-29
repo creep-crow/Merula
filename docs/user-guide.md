@@ -23,13 +23,28 @@ Follow the [build guide](build.md) and start `build/fsa-integration/bin/Merula.e
 | --- | --- |
 | Hybrid spatial | For a personal measurement, select **Custom SOFA**. Supply a two-ear `SimpleFreeFieldHRIR` file at 8–192 kHz, specified in whole hertz. Merula converts it to 48 kHz on load. BiMagLS or MagLS-PC decodes the bed and objects beyond the direct limit. |
 | Reference crossfeed | Use this stereo reference to check the left/right balance. |
-| Measured room | Supply a four-channel 48 kHz BRIR WAV with up to 65,536 frames in LL, LR, RL, RR order. The first letter is the input speaker and the second is the receiving ear. |
+| Measured room | Choose a `SingleRoomMIMOSRIR` room SOFA, a 16-channel Impulcifer WAV or a 14-channel HeSuVi WAV. The original four-channel 48 kHz matrix supports up to 65,536 frames in LL, LR, RL, RR order. The first letter is the input speaker and the second is the receiving ear. |
 
-Use absolute paths to local files of at most 128 MiB each. The renderer reads them at session start. An invalid file prevents startup. Restart the session after changing a file or switching decoders.
+Use absolute paths to local files of at most 128 MiB each. An invalid file prevents startup. During playback, select a new head or room profile path, click **Apply Live** and wait for confirmation. If preparation fails, the current profiles remain active. To replace a file in place, save a new copy and select its new path. Restart playback after switching decoders.
+
+Multichannel WAV files need the indicated channel order and 32-bit float or signed PCM samples. Leave the decay limit blank to retain the measured decay. A shorter time in seconds shortens a tail with a reliable decay estimate. Leave this field blank for four-channel matrices. Avoid loading the same room again in output convolution.
 
 During playback, you can switch between prepared modes and adjust head radius (70–110 mm), the direct object limit (0–64), Ambisonic order (3 or 4) and near-field compensation (DVF). In hybrid mode, DVF affects direct objects closer than 1 m.
 
 If a source below you changes tone during a handoff and you have CPU headroom, compare third and fourth order on the same passage. Fourth order often preserves more directional detail, though the balance between ears can get worse in some directions. Return to third order if playback breaks up. Headphone EQ affects every direction and cannot correct an isolated directional difference.
+
+### Head tracking and Windows spatial sound
+
+Tracking is off by default. In **Head tracking**, enable a source, save and restart playback. Face the screen, wait for a fresh sample and choose **Recenter now** or press `Ctrl+Alt+H` on the configuration page. The shortcut is local to that page. After 100 ms without a sample the renderer eases toward neutral. It smoothly reacquires the pose when reports resume.
+
+| Source | Setup |
+|---|---|
+| OpenTrack | Send six little-endian doubles to `127.0.0.1:4242` in centimetres and degrees. The reversal mask uses 1 for yaw, 2 for pitch and 4 for roll. Add the values to reverse multiple axes. |
+| CCTrack | Choose USB-IMU and enter the serial port number, such as 5 for COM5. Keep the factory conjugated quaternion output. Merula discards stale startup packets. |
+| Supperware MIDI | Choose **List inputs** and select a device or use `merula-scheduler.exe list-tracker-midi` to find its interface ID. Enable quaternion SysEx output on the tracker. Listing inputs leaves devices closed and unchanged. |
+| Bridgehead OSC | Match the local UDP port and OSC address to the [Bridgehead profile](https://supperware.net/headtracker/profile-txt/). Send four floats in `qw,qx,qy,qz` order in one message. Profiles that send four separate messages are incompatible. |
+
+With WASAPI shared output, the configuration page and tray warn if Windows Sonic, Dolby Atmos or DTS is also processing the selected output. The warning names the active format. Turn off Windows spatial sound on that endpoint, or select exclusive mode in Merula, save and restart. Check the endpoint manually if the format is unknown or unavailable. Merula leaves Windows settings unchanged.
 
 ### Device sample rate
 
@@ -96,8 +111,8 @@ The built-in mix uses conservative gain for stereo checks. It provides no device
 The save button changes with the session and your edits.
 
 - **Apply Live** saves `playback.json` and submits compatible changes to the running session. These include common DSP, channel calibration and the live headphone controls above. Wait for confirmation and check the active revision.
-- **Save for Next Restart** appears when no session is active or when any change needs a restart. Start a new session after changing renderer, layout, routing, sample rate, capture, upmix, decoder or profile files.
-- Settings that require a restart take effect on the next session start; only resident AoIP configuration or layout changes require restarting Merula (FSA) before starting a session. After saving backend defaults, restart the corresponding backend service.
+- **Save for Next Restart** appears when no session is active or when any change needs a restart. Start a new session after changing renderer, layout, routing, sample rate, capture, upmix, decoder or tracker settings.
+- Settings that require a restart take effect on the next session start. If you change the resident AoIP configuration or layout, restart Merula (FSA) before starting the session. After saving backend defaults, restart the corresponding backend service.
 
 For a revision conflict, reload, reapply edits and save. Apply advanced JSON to
 the form before saving. Use Merula for start/stop, endpoint modes and emergency stop.

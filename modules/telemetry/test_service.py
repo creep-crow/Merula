@@ -38,6 +38,22 @@ def _level(frames=4800, over=0, peak=0.5, maximum=0.75, version=1):
     return struct.pack("<4sIQQff", b"NSPL", version, frames, over, peak, maximum)
 
 
+def _tracking(**changes):
+    return (
+        dict(
+            source="midi",
+            fresh=True,
+            fault=None,
+            received=12,
+            rejected=1,
+            published=10,
+            dropped=1,
+            ageUs=25_000,
+        )
+        | changes
+    )
+
+
 def _route(sequence=1, **changes):
     route = dict(
         version=1,
@@ -97,7 +113,9 @@ class SignalReportTests(unittest.TestCase):
                 svc.socket.sendto(fake_secret + payload, svc.info["udp"])
                 for piece in fragments(payload, 1):
                     svc.socket.sendto(svc.secret + piece, svc.info["udp"])
-            svc.socket.sendto(svc.secret + _route(2), svc.info["udp"])
+            svc.socket.sendto(
+                svc.secret + _route(2, headTracking=_tracking()), svc.info["udp"]
+            )
             svc.socket.sendto(svc.secret + _level(), svc.info["udp"])
             deadline = time.monotonic() + 2
             while True:
@@ -118,6 +136,7 @@ class SignalReportTests(unittest.TestCase):
             self.assertEqual(result["input"], json.loads(_route()[4:])["unifiedInput"])
             self.assertEqual(result["binauralSettings"]["profile"], "sadie-h7")
             self.assertEqual(result["binauralMetrics"]["ild_db"], -2.5)
+            self.assertEqual(result["headTracking"], _tracking())
             self.assertEqual(result["outputBackend"], "wasapi")
             self.assertNotIn("sequence", result)
             self.assertNotIn("version", result)
@@ -217,6 +236,168 @@ class SignalReportTests(unittest.TestCase):
         ):
             reports.accept(_route())
         self.assertEqual(signal_path(None, reports)["input"]["pcmBlocks"], 42)
+
+    def test_tracking_sources_faults_recovery_and_legacy_routes(self):
+        reports = telemetry_service._SignalReports()
+        reports.accept(_route())
+        self.assertIsNone(signal_path(None, reports)["headTracking"])
+        for sequence, sample in enumerate(
+            (
+                _tracking(
+                    fresh=False, fault="noData", ageUs=None, published=0, dropped=11
+                ),
+                _tracking(source="opentrack", fresh=False, fault="socket"),
+                _tracking(source="usb-imu", fresh=False, fault="device"),
+                _tracking(source="osc", fresh=False, fault="publish"),
+                _tracking(fresh=False, fault="device"),
+                _tracking(ageUs=100_000),
+                _tracking(ageUs=100_000, fresh=False, fault="stale"),
+                _tracking(ageUs=0),
+                None,
+            ),
+            start=2,
+        ):
+            with self.subTest(sample=sample):
+                reports.accept(_route(sequence, headTracking=sample))
+                self.assertEqual(signal_path(None, reports)["headTracking"], sample)
+
+    def test_bad_tracking_cannot_expose_device_details_or_displace_valid_routes(self):
+        reports = telemetry_service._SignalReports()
+        reports.accept(_route(headTracking=_tracking()))
+        self.assertEqual(signal_path(None, reports)["headTracking"], _tracking())
+        for bad in (
+            _tracking(fresh=1),
+            _tracking(fresh=False),
+            _tracking(fresh=False, fault="stale"),
+            _tracking(fresh=False, fault="private"),
+            _tracking(ageUs=True),
+            _tracking(ageUs=-1),
+            _tracking(ageUs=None),
+            _tracking(ageUs=100_001),
+            _tracking(source="private"),
+            _tracking(source=[]),
+            _tracking(received=True),
+            _tracking(published=11),
+            _tracking(dropped=-1),
+            _tracking(rejected=2**53),
+            _tracking(midiDeviceId=17),
+            _tracking(serialPort="private"),
+            {},
+            [],
+        ):
+            with self.subTest(bad=bad):
+                reports.accept(_route(3, headTracking=bad))
+                self.assertEqual(
+                    signal_path(None, reports)["headTracking"], _tracking()
+                )
+        reports.accept(
+            _route(
+                3,
+                adapter="LSAC",
+                binauralSettings=None,
+                binauralMetrics=None,
+                headTracking=_tracking(),
+            )
+        )
+        reports.accept(_route(2, headTracking=_tracking(source="osc")))
+        self.assertEqual(signal_path(None, reports)["headTracking"]["source"], "osc")
+
+    def test_tracking_disk_projection_excludes_private_and_stale_reports(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            route = root / "telemetry-routing.json"
+            for sample, adapter in (
+                (_tracking(), "Binaural"),
+                (_tracking(source="midi", midiDeviceId="private"), "Binaural"),
+                (_tracking(), "LSAC"),
+            ):
+                route.write_text(json.dumps(dict(adapter=adapter, headTracking=sample)))
+                result = signal_path(root)
+                expected = (
+                    _tracking()
+                    if sample == _tracking() and adapter == "Binaural"
+                    else None
+                )
+                self.assertEqual(result["headTracking"], expected)
+                self.assertNotIn("private", json.dumps(result))
+            os.utime(route, (1, 1))
+            self.assertIsNone(signal_path(root))
+
+    def test_spatial_audio_probe_is_scoped_to_fresh_running_wasapi(self):
+        probe = dict(
+            format="WindowsSonic",
+            maxDynamicObjects=8,
+            countMismatch=False,
+            doubleSpatialization=True,
+        )
+        report = dict(
+            outputBackend="wasapi",
+            state="running",
+            mode="shared",
+            endpointId="private",
+            spatialAudio=probe,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            route = root / "telemetry-routing.json"
+            status = root / "wasapi-output.json"
+
+            def observe(adapter="Binaural", backend="wasapi", **changes):
+                route.write_text(
+                    json.dumps(dict(adapter=adapter, outputBackend=backend))
+                )
+                status.write_text(json.dumps(report | changes))
+                result = signal_path(root)
+                self.assertNotIn("private", json.dumps(result))
+                return result["output"]["spatialAudio"]
+
+            for fmt in (
+                "WindowsSonic",
+                "DolbyAtmosForHeadphones",
+                "DTSHeadphoneX",
+                "DolbyAtmosForSpeakers",
+                "DolbyAtmosForHomeTheater",
+                "DTSXUltra",
+                "DTSXForHomeTheater",
+            ):
+                for mode in ("shared", "exclusive"):
+                    with self.subTest(fmt=fmt, mode=mode):
+                        active = probe | dict(
+                            format=fmt, doubleSpatialization=mode == "shared"
+                        )
+                        self.assertEqual(
+                            observe(mode=mode, spatialAudio=active), active
+                        )
+                        self.assertIsNone(
+                            observe(adapter="LSAC", mode=mode, spatialAudio=active)
+                        )
+                        inconsistent = active | dict(
+                            doubleSpatialization=mode != "shared"
+                        )
+                        self.assertIsNone(observe(mode=mode, spatialAudio=inconsistent))
+            for fmt in ("unknown", "off", "unavailable"):
+                inactive = probe | dict(
+                    format=fmt, maxDynamicObjects=None, doubleSpatialization=False
+                )
+                self.assertEqual(observe(spatialAudio=inactive), inactive)
+            for bad in (
+                dict(backend="asio"),
+                dict(outputBackend="asio"),
+                dict(state="recovering"),
+                dict(failure="driver"),
+                dict(spatialAudio=probe | {"format": "private"}),
+                dict(spatialAudio=probe | {"format": "DTS:X Ultra"}),
+                dict(spatialAudio=probe | {"format": 8}),
+                dict(spatialAudio=probe | {"doubleSpatialization": 1}),
+                dict(spatialAudio=probe | {"maxDynamicObjects": True}),
+                dict(spatialAudio=probe | {"maxDynamicObjects": 2**32}),
+                dict(spatialAudio=probe | {"endpointId": "private"}),
+            ):
+                with self.subTest(bad=bad):
+                    self.assertIsNone(observe(**bad))
+            self.assertEqual(observe(), probe)
+            os.utime(status, (1, 1))
+            self.assertIsNone(signal_path(root)["output"]["spatialAudio"])
 
     def test_session_home_only_and_richer_file_counters_without_private_fields(self):
         with (

@@ -1248,18 +1248,32 @@ pub(crate) mod tests {
         fn ref_bound(
             history: &[[f64; BINAURAL_TAPS]; 2],
             annex: &[[f64; 12]; 4],
-            sinc: &[[f64; BINAURAL_TAPS]; 3],
+            sinc: &[[f64; BINAURAL_TAPS]],
             smooth_len: usize,
         ) -> f64 {
             let mut bound = 0.0_f64;
             for x in history {
-                bound = bound.max(x[0].abs());
+                let mut ear = x[0].abs();
                 for taps in annex {
-                    bound = bound.max(ref_phase_bound(x, taps, smooth_len));
+                    ear = ear.max(ref_phase_bound(x, taps, smooth_len));
                 }
                 for taps in sinc {
-                    bound = bound.max(ref_phase_bound(x, taps, smooth_len));
+                    ear = ear.max(ref_phase_bound(x, taps, smooth_len));
                 }
+                // Compute the high-band contribution by repeated differences,
+                // independently of the binomial FIR in the production guard.
+                let mut diff = *x;
+                for n in (BINAURAL_TAPS - 20..BINAURAL_TAPS).rev() {
+                    for i in 0..n {
+                        diff[i] = (diff[i] - diff[i + 1]) * 0.5;
+                    }
+                }
+                let residue = diff[..BINAURAL_TAPS - 20]
+                    .iter()
+                    .step_by(3)
+                    .map(|v| v * v)
+                    .sum::<f64>();
+                bound = bound.max(ear + (residue / 6.).sqrt());
             }
             bound * (1.0 + 4.0 * f64::from(f32::EPSILON))
         }
@@ -8225,8 +8239,8 @@ const BINAURAL_MIN_LOOKAHEAD: u32 = BINAURAL_TAPS as u32 + 8;
 struct BinauralPeakGuard {
     history: [[f64; BINAURAL_TAPS * 2]; 2],
     head: usize,
-    sinc: [[f64; BINAURAL_TAPS]; 3],
-    sinc_l1: [f64; 3],
+    sinc: [[f64; BINAURAL_TAPS]; 5],
+    sinc_l1: [f64; 5],
     annex: [[f64; 12]; 4],
     annex_l1: [f64; 4],
     // The old delay tap stays audible during a live lookahead change. Its
@@ -8268,6 +8282,27 @@ impl BinauralPeakGuard {
         // contribute at most ceiling * tail_l1 / dc. Reserve exactly that
         // budget when constraining the inner 38 taps, leaving 12 attack frames.
         let sinc = std::array::from_fn(|p| {
+            if p >= 3 {
+                // At the lowest device rate the anti-alias filter can remove
+                // cancellations even when the 48 kHz waveform is safe.
+                // Approximate its integer and half-sample phases on the
+                // existing lookahead. The normalized cutoff follows the
+                // prototype centre tap of HighQualitySinc times 44.1/48.
+                let cutoff = 0.965_728_423_539_374_6 * (44_100. / 48_000.);
+                let radius = BINAURAL_TAPS as f64 / 2.;
+                let taps: [f64; BINAURAL_TAPS] = std::array::from_fn(|i| {
+                    let x = std::f64::consts::PI * (i as f64 - radius + (p - 3) as f64 * 0.5);
+                    let c = (x / radius).cos();
+                    let low = if x == 0. {
+                        cutoff
+                    } else {
+                        (cutoff * x).sin() / x
+                    };
+                    low * (0.34 + 0.5 * c + 0.16 * c * c)
+                });
+                let dc = taps.iter().sum::<f64>();
+                return taps.map(|t| t / dc);
+            }
             const START: usize = (64 - BINAURAL_TAPS) / 2;
             let mut taps = [0.; BINAURAL_TAPS];
             let mut dc = 0.;
@@ -8398,6 +8433,34 @@ impl BinauralPeakGuard {
         self.bound(smooth_len, ceiling)
     }
 
+    // A device-rate conversion changes the waveform near Nyquist. Neither
+    // the 48 kHz Annex 2 meter nor the finite sinc phases above see the
+    // associated ringing. Reserve one local RMS of this band in the gain
+    // sidechain. This is a margin for the tested SRCs, not a bound for an
+    // arbitrary reconstruction filter. No gain is applied to the audio here.
+    //
+    // ((1 - z^-1) / 2)^20 has unit L1 norm and magnitude sin(pi*f/fs)^20:
+    // exactly zero at DC, -60 dB at 12 kHz and about -3 dB at the 44.1 kHz
+    // converter's transition. Six overlapping windows span the existing
+    // history. Advancing by one input frame rotates the sampled phases.
+    #[inline]
+    fn device_margin(x: &[f64]) -> f64 {
+        let mut sum = 0.;
+        for w in x.windows(21).step_by(3) {
+            let high = (w[0] + w[20]) - 20. * (w[1] + w[19]) + 190. * (w[2] + w[18])
+                - 1140. * (w[3] + w[17])
+                + 4845. * (w[4] + w[16])
+                - 15504. * (w[5] + w[15])
+                + 38760. * (w[6] + w[14])
+                - 77520. * (w[7] + w[13])
+                + 125970. * (w[8] + w[12])
+                - 167960. * (w[9] + w[11])
+                + 184756. * w[10];
+            sum += high * high;
+        }
+        (sum / 6.).sqrt() / 1_048_576.
+    }
+
     fn bound(&self, smooth_len: usize, ceiling: f64) -> f64 {
         debug_assert!(smooth_len > 0);
         const EPS_SCALE: f64 = 1.0 + 4.0 * (f32::EPSILON as f64);
@@ -8420,26 +8483,35 @@ impl BinauralPeakGuard {
             if max_abs_38 == 0.0 {
                 continue;
             }
-            bound = bound.max(x[0].abs());
-            let mut threshold = bound.max(ceiling_threshold);
+            // Each phase has L1 < 3, so adding a unit-L1 margin still
+            // cannot engage the limiter below a quarter of the ceiling.
+            let margin = if 4. * max_abs_38 > ceiling_threshold {
+                Self::device_margin(x)
+            } else {
+                0.
+            };
+            let mut ear = x[0].abs();
+            let floor = bound.max(ceiling_threshold) - margin;
+            let mut threshold = ear.max(floor);
             for (taps, &l1) in self.annex.iter().zip(&self.annex_l1) {
                 if max_abs_12 * l1 > threshold {
                     let pb = Self::phase_bound(x, taps, smooth_len, threshold);
-                    if pb > bound {
-                        bound = pb;
-                        threshold = bound.max(ceiling_threshold);
+                    if pb > ear {
+                        ear = pb;
+                        threshold = ear.max(floor);
                     }
                 }
             }
             for (taps, &l1) in self.sinc.iter().zip(&self.sinc_l1) {
                 if max_abs_38 * l1 > threshold {
                     let pb = Self::phase_bound(x, taps, smooth_len, threshold);
-                    if pb > bound {
-                        bound = pb;
-                        threshold = bound.max(ceiling_threshold);
+                    if pb > ear {
+                        ear = pb;
+                        threshold = ear.max(floor);
                     }
                 }
             }
+            bound = bound.max(ear + margin);
         }
         // Allow for the final f64 -> f32 conversion and dot-product rounding.
         bound * EPS_SCALE

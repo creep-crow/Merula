@@ -2078,7 +2078,11 @@ pub unsafe extern "C" fn nsp_pipeline_update_output_dsp(
             .cloned()
             .ok_or_else(|| "Output DSP not configured".to_string())?;
         let _update = p.output_updates.lock().unwrap_or_else(|e| e.into_inner());
-        live.publish(cfg)
+        live.publish(cfg)?;
+        if let Some(headphones) = &p.live_binaural {
+            headphones.output_edited();
+        }
+        Ok(())
     })
 }
 
@@ -2205,6 +2209,9 @@ pub unsafe extern "C" fn nsp_pipeline_set_output_convolution(
             if let Err(e) = processor.set_convolution(bank) {
                 return e.code;
             }
+            if let Some(headphones) = &p.live_binaural {
+                headphones.output_edited();
+            }
             if !out_max_taps.is_null() {
                 unsafe { *out_max_taps = max_taps };
             }
@@ -2222,6 +2229,9 @@ pub unsafe extern "C" fn nsp_pipeline_set_output_convolution(
     };
     if let Err(e) = live_conv.publish(bank) {
         return e.code;
+    }
+    if let Some(headphones) = &p.live_binaural {
+        headphones.output_edited();
     }
     if !out_max_taps.is_null() {
         unsafe { *out_max_taps = max_taps };
@@ -2308,9 +2318,11 @@ struct PreparedOutputReload {
     live_dsp: Arc<crate::output_processing::LiveControl>,
     dsp_config: crate::output_processing::Config,
     conv: Option<PreparedConvReload>,
+    // DSP-only changes also supersede older mixed file preparations.
+    scalar_headphones: Option<Arc<binaural::BinauralLiveControl>>,
     binaural: Option<(
         Arc<binaural::BinauralLiveControl>,
-        binaural::BinauralSettings,
+        binaural::PreparedHeadphones,
     )>,
 }
 
@@ -2399,7 +2411,7 @@ unsafe fn prepare_output_reload(
         let Some(live) = p.live_binaural.as_ref() else {
             return ERR_INVALID_BINAURAL_CONFIG;
         };
-        let Some(settings) = (unsafe { live.prepare_settings(request.binaural) }) else {
+        let Some(settings) = (unsafe { live.prepare_reload(request.binaural) }) else {
             return ERR_INVALID_BINAURAL_CONFIG;
         };
         (request.dsp, Some((Arc::clone(live), settings)))
@@ -2463,6 +2475,11 @@ unsafe fn prepare_output_reload(
         live_dsp,
         dsp_config: cfg,
         conv,
+        scalar_headphones: if binaural.is_none() {
+            p.live_binaural.clone()
+        } else {
+            None
+        },
         binaural,
     });
     unsafe { *out_prepared = Box::into_raw(prepared).cast() };
@@ -2482,8 +2499,14 @@ pub unsafe extern "C" fn nsp_pipeline_commit_output_reload(prepared: *mut c_void
             .output_updates
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        // A valid prepared handle has no fallible operations left. Before
-        // commit the caller can discard every prepared handle on any error.
+        // Reject an overtaken control-side file preparation before any DSP,
+        // convolution or headphone state changes. Ordinary scalar commits
+        // on the same prepared bank still follow the order of this lock.
+        if let Some((live, request)) = &prepared.binaural
+            && !live.can_commit(request)
+        {
+            return ERR_INVALID_BINAURAL_CONFIG;
+        }
         if let Some(conv) = prepared.conv {
             let mut pool = conv.pool_sink.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(sink) = pool.as_mut()
@@ -2497,7 +2520,9 @@ pub unsafe extern "C" fn nsp_pipeline_commit_output_reload(prepared: *mut c_void
         }
         prepared.live_dsp.publish_prepared(prepared.dsp_config);
         if let Some((live, settings)) = prepared.binaural {
-            live.publish_settings(settings);
+            live.publish_reload(settings);
+        } else if let Some(live) = prepared.scalar_headphones {
+            live.output_edited();
         }
         0
     }))
