@@ -26,7 +26,10 @@ workflows can reuse the same Linux lint and cross-platform test gate:
   `test_workflow_action_pins.py` which verifies every non-local `uses:` entry
   across `.github/workflows/*.yml` pins a full 40-character lowercase commit SHA
   with a trailing `# vX.Y.Z` version comment while allowing local `./` reusable
-  workflow calls), Croksor ABI
+  workflow calls, and `test_workflow_release_parity.py` which verifies
+  `.github/workflows/windows-release.yml` stays aligned with
+  `.github/workflows/windows-build.yml` on `static-lint` gating, deduplication
+  flags, omitting `actions/setup-node`, and incremental Rust/Zig caches), Croksor ABI
   export tests
   (`python -m unittest discover -s modules/croksor -p 'test_abi_exports.py' -v`),
   validates `.github/workflows/*.yml` with `actionlint`, and runs
@@ -205,12 +208,14 @@ Because `.github/workflows/lint.yml` (`cross-platform-tests`) already gates the
 five cross-platform Python and Node suites (`modules/croksor`,
 `tools/edid-probe`, `modules/visualization-contract`,
 `modules/visualization-frontend` via `npm run test:offline`, and
-`modules/browser-identity/atomic-file.test.mjs`), `.github/workflows/windows-build.yml`
-passes `-SkipCrossPlatform` to `tools/ci/Test-Candidate.ps1` and omits
+`modules/browser-identity/atomic-file.test.mjs`), both
+`.github/workflows/windows-build.yml` and `.github/workflows/windows-release.yml`
+(which gates `build-and-package` on `static-lint`) pass `-SkipCrossPlatform`
+and `-ReuseBuiltScheduler` to `tools/ci/Test-Candidate.ps1` and omit
 `actions/setup-node`. Core still runs the release-DLL tests for headphones,
-PCM ingress and the LIRA pipeline. Linux skips these device-free contracts. Omitting `-SkipCrossPlatform` (the default for local runs
-and `.github/workflows/windows-release.yml`) continues to execute all suites
-including those five cross-platform suites.
+PCM ingress and the LIRA pipeline. Linux skips these device-free contracts.
+Omitting `-SkipCrossPlatform` (the default for standalone local runs) continues
+to execute all suites including those five cross-platform suites.
 
 To refresh any of the three `tools/ci/requirements-*.txt` lockfiles when
 upgrading a pinned Python tool, regenerate the affected file with
@@ -237,25 +242,30 @@ and `NspStagingSecurityTest.exe`. The staging test checks file integrity and
 reparse-point handling and exercises additional ACL checks when elevated.
 Hardware-dependent `NspMftTest.exe` and `NspSpatialTest.exe` remain unexecuted.
 
-In `.github/workflows/windows-build.yml`, the `rust-target-*` cache also
-preserves `work/roar-product-1.2.1` and `build/ci-test/croksor-default`, keyed on
+In `.github/workflows/windows-build.yml` and
+`.github/workflows/windows-release.yml`, the `rust-target-*` caches preserve
+`work/roar-product-1.2.1`, `build/ci-lint`, `build/nsp-product/receiver`,
+`build/nsp-product/runtime`, `build/media-foundation/decoder`, and
+`build/ci-test/*` (including `build/ci-test/croksor-default`), keyed on
 `tools/ci/Prepare-Windows.ps1`, `modules/croksor/RoarSource.ps1`,
-the seven ordered patches, SOFA inputs, Cargo lockfiles and Rust sources, while `tools/ci/Prepare-Windows.ps1`
-keeps verified `work/roar-product-1.2.1` checkouts and their file timestamps intact
-so Cargo reuses cached `aom-roar` and `nsp-croksor` artifacts on warm runs. The
-offline differential DSP probe lives at `modules/croksor/examples/dsp_fixture.rs`
+the seven ordered patches, SOFA inputs, Cargo lockfiles and Rust sources, while
+`tools/ci/Prepare-Windows.ps1` keeps verified `work/roar-product-1.2.1`
+checkouts and their file timestamps intact so Cargo reuses cached `aom-roar`
+and `nsp-croksor` artifacts on warm runs. Both workflows also cache
+`build/zig-cache` and `build/zig-local-cache` (with `windows-release.yml`
+falling back to `zig-cache-build-*` from `windows-build.yml`). The offline
+differential DSP probe lives at `modules/croksor/examples/dsp_fixture.rs`
 (`cargo run --example dsp_fixture`) rather than under `modules/croksor/tests/`.
 
-Default-feature Croksor code is checked in `windows-build.yml` by
-`tools/ci/Test-Candidate.ps1` (`cargo test --lib --no-run` in
-`build/ci-test/croksor-default` with default features). Release-profile
-(`--release --features aoip-output`) Croksor
-behavior is exercised in `windows-build.yml` via the compiled release
+Default-feature Croksor code is checked in both `windows-build.yml` and
+`windows-release.yml` by `tools/ci/Test-Candidate.ps1`
+(`cargo test --lib --no-run` in `build/ci-test/croksor-default` with default
+features). Release-profile (`--release --features aoip-output`) Croksor
+behavior is exercised in both workflows via the compiled release
 `nsp_croksor.dll` (COFF export verification, `Check-BinauralStack.py`,
 `Test-Scheduler.py`, and `Test-WebHostUser.ps1`), while full release-profile
-Croksor tests (`cargo test --release --features aoip-output`) continue to run
-in `.github/workflows/windows-release.yml` and standalone local
-`tools/Build-Product.ps1` runs without `-SkipCroksorTests`.
+Croksor tests (`cargo test --release --features aoip-output`) remain available
+in standalone local `tools/Build-Product.ps1` runs without `-SkipCroksorTests`.
 
 In `.github/workflows/windows-build.yml`, results and logs are retained in
 `build/ci-logs/` with read-only permissions and no release is published.
@@ -273,14 +283,22 @@ splits work into four least-privilege jobs with all actions pinned to full
   build or packaging begins, blocking downstream jobs on any lint or manifest
   failure.
 - `build-and-package` (`windows-2022`, `needs: static-lint`, `contents: read`):
-  runs source verification, pinned bootstrap
-  (`tools/ci/Prepare-Windows.ps1 -Stage All`), native Windows linting
-  (`tools/ci/Lint-Windows.ps1`), product and FreeSurround build, isolated
-  contracts, and post-build manifest verification, then runs
-  `tools/ci/Package-Release.py` to produce deterministic binary and
-  corresponding-source ZIP archives plus `SHA256SUMS`, uploads them under a
-  run-scoped artifact name (`release-bundle-<run_id>-<run_attempt>`), and
-  exports the uploaded artifact name and ID as job outputs.
+  omits `actions/setup-node` (covered by `static-lint`), runs source
+  verification, restores pinned toolchains, Cargo registry, and incremental
+  Rust (`rust-target-build-*`, `rust-target-core-*`,
+  `rust-target-rust-offline-*`) and Zig (`zig-cache-release-*` with
+  `zig-cache-build-*` fallback) caches aligned with `windows-build.yml`,
+  prepares `tools/ci/Prepare-Windows.ps1 -Stage All`, runs native Windows
+  linting (`tools/ci/Lint-Windows.ps1`), builds the product with
+  `tools/Build-Product.ps1 -SkipCroksorTests` and FreeSurround 480/240, runs
+  isolated Windows contracts with
+  `tools/ci/Test-Candidate.ps1 -SkipCrossPlatform -ReuseBuiltScheduler` (so
+  `build/nsp-product/merula-scheduler.exe` is never overwritten after
+  `Build-Product.ps1`), and runs post-build manifest verification before
+  invoking `tools/ci/Package-Release.py` to produce deterministic binary and
+  corresponding-source ZIP archives plus `SHA256SUMS`, uploading them under a
+  run-scoped artifact name (`release-bundle-<run_id>-<run_attempt>`) and
+  exporting the uploaded artifact name and ID as job outputs.
 - `attest-release` (`ubuntu-latest`, `needs: build-and-package`,
   `contents: read`, `id-token: write`, `attestations: write`): downloads the
   staged artifact using the name exported by `build-and-package`, verifies

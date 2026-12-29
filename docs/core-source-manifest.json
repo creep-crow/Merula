@@ -26,10 +26,10 @@
     },
     {
       "path": ".github/workflows/windows-release.yml",
-      "sha256": "165e6eb5fc437a00b93b91643c796938056854d8a114a55cea2d6f2245340dbb",
+      "sha256": "b496cebef8d8e744f5b345ab3762de02995e11bf8a7ef258d1c53f5309c7c810",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 12302
+      "bytes": 18463
     },
     {
       "path": ".gitignore",
@@ -47,8 +47,8 @@
     },
     {
       "path": "AGENTS.md",
-      "bytes": 26000,
-      "sha256": "8b36c84084bda1a0c55670fdb48fd3e61270ea30ac1dfde5ff78b055daba9d13"
+      "bytes": 26375,
+      "sha256": "8d741b051cb8c359f5c3ae10387300ac0e7da87121f4196879b2ed0c8e45f0db"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -479,8 +479,8 @@
     },
     {
       "path": "docs/ci.md",
-      "bytes": 21161,
-      "sha256": "fd23cfa2a0655d39ecddc0faefcaf81c875cf63c2d410ba0a31b554475f47c81"
+      "bytes": 22414,
+      "sha256": "9a1d650565fb3be80b585657e6dc0d0f0dddb5930e22dd0cfe5e1b4fc354fed4"
     },
     {
       "path": "docs/development.md",
@@ -7946,6 +7946,13 @@
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 8832
+    },
+    {
+      "path": "tools/ci/test_workflow_release_parity.py",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "sha256": "636d781d03c0838f63415662b0811a9aee747a12b041b9530a29db63c0d27c44",
+      "bytes": 18094
     },
     {
       "path": "tools/edid-probe/test_edid_probe.py",

@@ -223,8 +223,13 @@ during the build, and standalone `./tools/ci/Test-Candidate.ps1` (without
 fresh and executes every suite—including the five cross-platform suites
 (`modules/croksor`, `tools/edid-probe`, `modules/visualization-contract`,
 `modules/visualization-frontend`, and
-`modules/browser-identity/atomic-file.test.mjs`)—so local runs and
-`.github/workflows/windows-release.yml` retain full default coverage. Passing
+`modules/browser-identity/atomic-file.test.mjs`)—so local runs retain full
+default coverage. Both `.github/workflows/windows-build.yml` and
+`.github/workflows/windows-release.yml` pass `-SkipCroksorTests` to
+`tools/Build-Product.ps1` and `-SkipCrossPlatform -ReuseBuiltScheduler` to
+`tools/ci/Test-Candidate.ps1` (relying on `.github/workflows/lint.yml` /
+`static-lint` for the five Linux-gated suites and keeping the
+`Build-Product.ps1` `merula-scheduler.exe` binary intact for packaging). Passing
 `-SkipCrossPlatform` skips the five Linux-gated suites while keeping
 `modules/pipeline-init`, `modules/telemetry`,
 `tools/capture-profile/test_extract.py`, and `PackageRelease` (`tools/ci`)
@@ -239,29 +244,30 @@ the deprecated legacy `modules/fsa-integration/native/build.ps1` script.
 
 Croksor feature and profile coverage split:
 
-- **Retained PR CI (`windows-build.yml`)**: `Build-Product.ps1 -SkipCroksorTests`
-  compiles the release `nsp_croksor.dll` (`--release --features aoip-output`),
-  and `Test-Candidate.ps1` runs the full Croksor unit + integration suite with
-  `--features aoip-output` under `[profile.test]` (`opt-level = 3`,
-  `debug-assertions = true`, `overflow-checks = true`), plus a focused
-  default-feature library test-target build check (`cargo test --lib --no-run`)
-  in an isolated `build/ci-test/croksor-default` target directory so it does not
-  invalidate `build/ci-test/croksor`. The offline differential DSP probe lives
-  at `modules/croksor/examples/dsp_fixture.rs` (`cargo run --example dsp_fixture`)
+- **Hosted Windows CI (`windows-build.yml` and `windows-release.yml`)**:
+  `Build-Product.ps1 -SkipCroksorTests` compiles the release `nsp_croksor.dll`
+  (`--release --features aoip-output`), and `Test-Candidate.ps1` runs the full
+  Croksor unit + integration suite once with `--features aoip-output` under
+  `[profile.test]` (`opt-level = 3`, `debug-assertions = true`,
+  `overflow-checks = true`), plus a focused default-feature library test-target
+  build check (`cargo test --lib --no-run`) in an isolated
+  `build/ci-test/croksor-default` target directory so it does not invalidate
+  `build/ci-test/croksor`. The offline differential DSP probe lives at
+  `modules/croksor/examples/dsp_fixture.rs` (`cargo run --example dsp_fixture`)
   so `cargo test` runs each unique Croksor test once.
-- **Default-feature coverage**: Checked on every PR by `tools/ci/Test-Candidate.ps1`
+- **Default-feature coverage**: Checked on every PR and release run by
+  `tools/ci/Test-Candidate.ps1`
   (`cargo test --lib --no-run --target-dir build/ci-test/croksor-default` with
   default features); run `cargo test --lib` locally to execute default-feature
   unit tests.
-- **Release-profile coverage (`--release --features aoip-output`)**: PR CI
-  validates the compiled release `nsp_croksor.dll` via ABI export checks
-  (`Check-AbiExports.py`), x64 render-stack checks (`Check-BinauralStack.py`),
-  and runtime scheduler/web-host contracts (`Test-Scheduler.py`,
-  `Test-WebHostUser.ps1`). Full release-profile Croksor unit and integration
-  tests (`cargo test --release --features aoip-output`) continue to run in
-  `.github/workflows/windows-release.yml` and standalone local
-  `tools/Build-Product.ps1` (or `modules/croksor/Build.ps1 -Features aoip-output -Test`)
-  runs.
+- **Release-profile coverage (`--release --features aoip-output`)**: Hosted
+  Windows CI validates the compiled release `nsp_croksor.dll` via ABI export
+  checks (`Check-AbiExports.py`), x64 render-stack checks
+  (`Check-BinauralStack.py`), and runtime scheduler/web-host contracts
+  (`Test-Scheduler.py`, `Test-WebHostUser.ps1`). Full release-profile Croksor
+  unit and integration tests (`cargo test --release --features aoip-output`)
+  remain available in standalone local `tools/Build-Product.ps1` (or
+  `modules/croksor/Build.ps1 -Features aoip-output -Test`) runs.
 
 `tools/ci/Test-Candidate.ps1` runs all suites by default (`-Suite All`) and keeps
 all compiled test artifacts under `build/ci-test/`. To run one or more suites
