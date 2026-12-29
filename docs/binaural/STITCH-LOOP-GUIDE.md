@@ -59,6 +59,8 @@ Each project Loop has two native associations in [Stitch Skills](https://stitch.
 | **Loop 3** | `RKawVBD_8hk` | **Phase 3 primary** | L0/L1 HpTF, min-phase inversion, HRTF selection, user-facing `.sofa` profiles, 2-channel WASAPI/ASIO calibration, and Observatory diagnostics. | Handoff calibration schemas and fixtures, output compatibility, selection evidence, and accessibility results. Core SOFA parsing stays with Loop 1. |
 | **Loop 4** | `IVUmqCctgM0` | **All phase gates** | Cross-layer phase selection, handoff integrity, evidence completeness, compatibility, manifest, licensing, and release readiness. | Consumes the three domain reports and emits one `PASS`, `BLOCKED`, or `NOT READY` state per phase. |
 
+**Phase 3 review scope in this repository.** Follow [the P3 plan](./FOUNDATION-HANDOFF.md#7-phase-3-分段实施计划) and [the 5128 reference transform](./ARCHITECTURE.md#421-用-5128-数据代替用户实测) when interpreting the Loop snapshots below. Check model-based calibration against independent measurements of the same headphone model. The five-fit test applies to optional personal L1 calibration. Check that custom SOFA imports keep calibration references separate from listener candidates and that the wizard verifies localization on held-out directions.
+
 ### Loop definitions
 
 #### Loop 1 — `zpm0_WtiI6Y`

@@ -7,7 +7,7 @@
 | P0 | 工程回归通过 | `c73acf2` 的本地回归、[Linux 静态检查](https://github.com/creep-crow/Merula/actions/runs/52031685856)和 [Windows 构建与回归](https://github.com/creep-crow/Merula/actions/runs/52031685885)通过。外部依赖警告、受限用例和测量边界单列。 |
 | P1 | PASS | G1–G5 空间部分与本机 MMCSS 节拍组通过。普通线程压力组超限。实际端点和受控听评尚未验证。 |
 | P2 | NOT READY | 需要动态房间、多通道 BRIR、头追和端点实测。 |
-| P3 | NOT READY | 需要个性化、五次佩戴校准、可访问性和受控盲听。 |
+| P3 | NOT READY | [分段计划](./FOUNDATION-HANDOFF.md#7-phase-3-分段实施计划)待验证 5128 型号校准、自定义 SOFA 库与盲选、校准后输出、诊断、可访问性和受控听评。可选 L1 的五次佩戴留一证据单列。 |
 
 ## P1 · 空间核心与平台
 
