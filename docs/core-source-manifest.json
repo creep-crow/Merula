@@ -65,6 +65,13 @@
       "bytes": 35141
     },
     {
+      "path": "DESIGN.md",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "sha256": "46475ae9059a152aa2436a2e027f7900712edfe93985b381b3252e80130a6b4e",
+      "bytes": 54698
+    },
+    {
       "path": "LICENSE",
       "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
       "origin": "public-maintained",
@@ -408,25 +415,81 @@
       "bytes": 2469
     },
     {
+      "path": "docs/assets/merula-art-review-01/01-icon-master-v5.png",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "sha256": "6ecace1f8fa06be6c63acd200eff8947a2359c0f0d20cd426f34fdff27dc870d",
+      "bytes": 728011
+    },
+    {
+      "path": "docs/assets/merula-art-review-01/01-icon-master.svg",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "sha256": "501fec62e341a2e2031de66dc5354f126ff751a7e3fd2baceb5ce6f08319e30c",
+      "bytes": 46376
+    },
+    {
+      "path": "docs/assets/merula-art-review-01/01-icon-micro-16px.svg",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "sha256": "32bab759747a508e718035e01eb6bafd8b0ffaed1ed047234b9bf7d0223a52bf",
+      "bytes": 1451
+    },
+    {
+      "path": "docs/assets/merula-art-review-01/01-icon-multiscale-proof-v5.png",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "sha256": "b22cc68bf279da9d47bd8861797e47eb51b3342e14c2010648fd7d54f9d075fa",
+      "bytes": 255176
+    },
+    {
+      "path": "docs/assets/merula-art-review-01/02-brand-lockup-dual-v6.png",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "sha256": "2a2a9c7ab6cc663ab199c3032c46153ef0610e56c91129cdc92fb9b2ba00e02f",
+      "bytes": 217311
+    },
+    {
+      "path": "docs/assets/merula-art-review-01/03-observatory-dark-keyframe-v5.png",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "sha256": "a6fff927a6ab54744813f5e2ba97766a314b72ebbf2b697062a1f3b0db24b678",
+      "bytes": 1081641
+    },
+    {
+      "path": "docs/assets/merula-art-review-01/04-config-eq-dark-keyframe.jpg",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "sha256": "2e409b600f4898530635343469ce811cb085a851cd6ac2344d2e085aea972514",
+      "bytes": 328976
+    },
+    {
+      "path": "docs/assets/merula-art-review-01/05-hero-banner-dark.jpg",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "sha256": "18b1c0867c66526699fad33feae1f70b11ecba53005131ecbcfda6b49147b088",
+      "bytes": 401313
+    },
+    {
       "path": "docs/assets/spatial-audio-preview-hd.png",
       "sha256": "d465d1374fea3d3f4845febd7e1d7e7c8e33ce89a2b45e0014dcea51693e7aec",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 11265173
+      "bytes": 11264963
     },
     {
       "path": "docs/binaural/ARCHITECTURE.md",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "c5d2e1446c47fb87638d90d5b913c577def1075720cf971b1bc87f58a3b4a077",
-      "bytes": 57825
+      "sha256": "2a3a6176372fd37da90e40164dddbcd1d0bf8d75bf05462aef2652f853eea9a7",
+      "bytes": 64483
     },
     {
       "path": "docs/binaural/FOUNDATION-HANDOFF.md",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "ec3756d96015ec9be2ec8c895690e555369d360a0ef3356026018cbe18005f05",
-      "bytes": 59132
+      "sha256": "f04011292f86188d2b9b96e6e219372c5bed41c41cd000a0c772ae3c96c17990",
+      "bytes": 67170
     },
     {
       "path": "docs/binaural/PHASE0-AUDIT-AND-SOTA-UPGRADE.md",
@@ -446,8 +509,8 @@
       "path": "docs/binaural/STITCH-LOOP-GUIDE.md",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "a7d52843cf3a7a3cebc294eed4b2b86525f3d41eedec7a628dc6caadcf95d479",
-      "bytes": 57123
+      "sha256": "2f8d2ebaeae1570888cf6114e4d5e37550f73509f6ee61d9d104311240346428",
+      "bytes": 57694
     },
     {
       "path": "docs/binaural/UPSTREAM-3BRANCH-AUDIT.md",
@@ -458,10 +521,10 @@
     },
     {
       "path": "docs/binaural/VALIDATION.md",
-      "sha256": "2786c1991f32f6cb5d7fc06e56def7f5ccfc749aee2505f2b81a5d409dfcebbd",
+      "sha256": "98cdd7ecae0f0c6c8831d9edeb1c1cdbe95271f89924007ef9da1b5a4249ee6c",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 55562
+      "bytes": 55724
     },
     {
       "path": "docs/build.md",
@@ -1113,7 +1176,7 @@
       "sha256": "23766b412a8514bc94fd4b4982d8389974395c5cb5017e484b1552326c77ad60",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 11654654
+      "bytes": 11654635
     },
     {
       "path": "modules/binaural-renderer/examples/measure_diffuse.rs",
@@ -1575,91 +1638,91 @@
       "sha256": "0503763c34fb485961c5717504f38712b0132382530b6ff6874b2c0eb28cbbe7",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 23642
+      "bytes": 23641
     },
     {
       "path": "modules/binaural-renderer/tests/data/MREN-MRE-explicit.sofa",
       "sha256": "b4128fc94403443bf692a90ecd7d83380e249feb7301e9112a4bc92f41e6ea09",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 23840
+      "bytes": 23839
     },
     {
       "path": "modules/binaural-renderer/tests/data/MREN-MRE.sofa",
       "sha256": "e006ebf06cf3a1d929e37ee2a70b92a20c98dd15af9c22abb30b289d64ca1645",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 23641
+      "bytes": 23640
     },
     {
       "path": "modules/binaural-renderer/tests/data/MRN-ARI.sofa",
       "sha256": "f4009898fc9383d89a9d51180928f11dd12a2b58d30ba0544de8f9182703e07d",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 21978
+      "bytes": 21977
     },
     {
       "path": "modules/binaural-renderer/tests/data/MRN-II.sofa",
       "sha256": "26f1fe543360cc846ab41438d73cd33885e78e13f4a0f7b684410a5e2b255be0",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 23079
+      "bytes": 23078
     },
     {
       "path": "modules/binaural-renderer/tests/data/MRN-IR.sofa",
       "sha256": "35fe8286c738bca142c884d34c13f48e71be3a3f198184b1c4ea7792385b1ffb",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 23063
+      "bytes": 23062
     },
     {
       "path": "modules/binaural-renderer/tests/data/MRN-MI.sofa",
       "sha256": "e3dc1a713feb029a237a4a7c4be87b400e886b7a24baee7bf1b9d5adc2267f2f",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 23095
+      "bytes": 23094
     },
     {
       "path": "modules/binaural-renderer/tests/data/MRN-RI.sofa",
       "sha256": "b3f915ca920d64a5c25686f833bda618549f9c88ff0828eabdbe3c493711a44f",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 23063
+      "bytes": 23062
     },
     {
       "path": "modules/binaural-renderer/tests/data/MRNE-IRI.sofa",
       "sha256": "09f61875eca35923010d51e6481971af8c6501ceb9fac4148b862530a64cd398",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 23657
+      "bytes": 23656
     },
     {
       "path": "modules/binaural-renderer/tests/data/MRNE-MRE-inherited.sofa",
       "sha256": "76cb68d0ab60d6fc6f1a3f234b163dd20a466e9033170785c74aff8d97acfea7",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 23861
+      "bytes": 23860
     },
     {
       "path": "modules/binaural-renderer/tests/data/MRNE-MRE.sofa",
       "sha256": "dfab5520f94932eb28aab0868a5e4cf48372c1604d35fffacc6d73acdc9e76ae",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 23641
+      "bytes": 23640
     },
     {
       "path": "modules/binaural-renderer/tests/data/MRNE-MRI.sofa",
       "sha256": "3293b05fa0b4180c5d894154d932f1fc619d1b5c8799736634d61b6181d9c561",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 23843
+      "bytes": 23842
     },
     {
       "path": "modules/binaural-renderer/tests/data/RMN-IR.sofa",
       "sha256": "3d379222361174717f1c5e1b992f7d2f20c13e48e3d7d1d29a395768d18bad14",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 23063
+      "bytes": 23062
     },
     {
       "path": "modules/binaural-renderer/tests/data/generate_profile.py",
@@ -1680,21 +1743,21 @@
       "sha256": "bda9241f9c1b5b6272077820eebf5bb9a0e13015756e6ffafb4d6507f36d320f",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 139034
+      "bytes": 139031
     },
     {
       "path": "modules/binaural-renderer/tests/data/holdout-4oa-cap.sofa",
       "sha256": "d533fdc1976c0f8a540b8b195ef54753a0951ae1b6cf373411f83a495a2b302b",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 122055
+      "bytes": 122054
     },
     {
       "path": "modules/binaural-renderer/tests/data/holdout-4oa.sofa",
       "sha256": "1531469a79a113e8c853ffd13efc5c6eda8c9f1233057796b7fb99cca959d5c1",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 139057
+      "bytes": 139053
     },
     {
       "path": "modules/binaural-renderer/tests/data/holdout_sphere.py",
@@ -1708,7 +1771,7 @@
       "sha256": "4d3e2fe3e800a749f20c11598af905745ab6a19903b226f0c4d633ed376c552d",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 21978
+      "bytes": 21977
     },
     {
       "path": "modules/binaural-renderer/tests/filters.rs",
@@ -2825,17 +2888,17 @@
     {
       "path": "modules/fsa-integration/native/assets/merula-fault.ico",
       "sha256": "78286342db13325e6c48905d37d1051864a92a8d89ca4b5bd77dac9341c2c8b1",
-      "bytes": 113865
+      "bytes": 113861
     },
     {
       "path": "modules/fsa-integration/native/assets/merula-running.ico",
       "sha256": "8f854c033dccb8ab1cbd7aeddb903d183a9bd5cff6c1a3b52c5569b3498b6746",
-      "bytes": 113967
+      "bytes": 113964
     },
     {
       "path": "modules/fsa-integration/native/assets/merula.ico",
       "sha256": "e6bfbfe701859fd5eb84ec50f3c4f628b76b75d38ce8ebbf609eb7e7c86d72e1",
-      "bytes": 122879
+      "bytes": 122873
     },
     {
       "path": "modules/fsa-integration/native/audio_layout.c",
@@ -6670,7 +6733,7 @@
       "sha256": "f097fd7f40eea4781f325b562ddb7b0da7367bc7b0a4fddda46e727494534658",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 87872
+      "bytes": 87871
     },
     {
       "path": "modules/visualization-frontend/assets/fonts/merula-han-ui-OFL.txt",
