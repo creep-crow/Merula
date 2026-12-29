@@ -272,6 +272,8 @@ for (const locale of ['en', 'zh']) {
   }
   assert.ok(!messages[locale]['config.intro'].includes('HT Support'), `${locale}:config.intro must not expose unexplained HT Support`);
   assert.ok(!messages[locale]['config.intro'].includes('FSA'), `${locale}:config.intro must not expose unexplained FSA`);
+  const applyFirstSentence = messages[locale]['config.applyInfo.playback'].split(/[。.]/)[0].trim();
+  assert.ok(applyFirstSentence.length > 0 && !messages[locale]['config.intro'].includes(applyFirstSentence), `${locale}:config.intro must not repeat live-edit sentence from config.applyInfo.playback`);
   assert.ok(!messages[locale]['config.note.renderer'].includes('OLR'), `${locale}:config.note.renderer must not expose unexplained OLR`);
   assert.ok(!messages[locale]['config.note.outputLayoutWasapi'].includes('LSAC'), `${locale}:config.note.outputLayoutWasapi must not expose unexplained LSAC`);
 }

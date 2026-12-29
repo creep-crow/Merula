@@ -7,7 +7,7 @@ import {mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {dirname,join,resolve} from 'node:path';
 import {evaluateEqMagnitudeDb,hasStructuralChanges} from './configuration-model.js';
-import {getLanguage,setLanguage} from './i18n.js';
+import {getLanguage,setLanguage,t} from './i18n.js';
 function normalizeWindowsPath(value){
  return String(value??'').replaceAll('/','\\').replace(/\\+$/,'').toLowerCase();
 }
@@ -6341,7 +6341,20 @@ console.log('PASS context-aware save bar, inline structural guidance, Chinese re
    const atmosOpt=formatSel.children.find(o=>o.value==='DolbyAtmosForHomeTheater');
    assert.equal(atmosOpt.textContent,locale==='en'?'Dolby Atmos for Home Theater':'Dolby Atmos（家庭影院）');
    assert.equal(formatSel.value,'DolbyAtmosForHomeTheater');
+
+   // 6. Session details popover renders Active endpoint once (inside #runtimeConfig) and does not duplicate #endpointInfo or live-edit copy.
+   const endpointLabel=locale==='en'?'Active endpoint':'活动端点';
+   const endpointRows=el('runtimeConfig').querySelectorAll('.runtime-item').filter(row=>row.children[0]?.textContent===endpointLabel);
+   assert.equal(endpointRows.length,1,`[${locale}] #runtimeConfig renders Active endpoint exactly once`);
+   assert.equal(endpointRows[0].children[1]?.textContent,'ep',`[${locale}] #runtimeConfig Active endpoint shows active endpoint value`);
+   assert.equal(els.has('endpointInfo'),false,`[${locale}] configuration.js must not touch removed #endpointInfo element`);
+   await el('playbackTab').onclick();
+   const liveSentence=t('config.applyInfo.playback',{},locale).split(/[。.]/)[0].trim();
+   assert.ok(el('applyInfo').textContent.includes(liveSentence),`[${locale}] #applyInfo keeps live-edit rule`);
+   assert.ok(!t('config.intro',{},locale).includes(liveSentence),`[${locale}] config.intro does not repeat #applyInfo live-edit rule`);
   }
+  const configHtmlSource=readFileSync(new URL('./configuration.html',import.meta.url),'utf8');
+  assert.ok(!configHtmlSource.includes('id="endpointInfo"'),'configuration.html must not contain duplicate #endpointInfo element');
  }finally{
   setLanguage(previousLanguage);
   for(const [key,value]of Object.entries(prior))globalThis[key]=value;

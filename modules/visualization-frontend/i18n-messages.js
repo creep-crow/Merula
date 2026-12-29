@@ -542,7 +542,7 @@ const en = Object.freeze({
   // configuration.html static UI
   'config.pageTitle': 'Merula · Configuration',
   'config.heading': 'Output configuration',
-  'config.intro': 'Common DSP and Channel Calibration edits apply live without stopping audio. Use the desktop controller app for start/stop, spatial modes, audio capture hook, Home Theater support, and emergency stop.',
+  'config.intro': 'Use the desktop controller app for start/stop, spatial modes, audio capture hook, Home Theater support, and emergency stop.',
   'config.status.reading': 'Reading…',
   'config.status.runtimeAria': 'Runtime summary',
   'config.status.viewRawJson': 'View raw runtime JSON',
@@ -621,7 +621,6 @@ const en = Object.freeze({
   'config.runtime.resamplerLookahead': 'Output resampler lookahead',
   'config.runtime.sourceDelayValue': '{frames} source frames · {ms} ms',
   'config.runtime.activeEndpoint': 'Active endpoint',
-  'config.runtime.activeEndpointLine': 'Active endpoint: {endpoint}',
   'config.runtime.noAutoStart': 'Reading status does not start Merula.',
   'config.input.expired': 'Status expired',
   'config.input.telemetryWaiting': 'Pending or out of date',
@@ -1755,7 +1754,7 @@ const zh = Object.freeze({
   // configuration.html static UI
   'config.pageTitle': 'Merula · 配置',
   'config.heading': '输出链路配置',
-  'config.intro': '公共 DSP 与声道校准修改可实时生效，不中断音频。启停、空间模式切换、音频捕获挂载、家庭影院支持和急停请继续在桌面控制端操作。',
+  'config.intro': '启停、空间模式切换、音频捕获挂载、家庭影院支持和急停请继续在桌面控制端操作。',
   'config.status.reading': '正在读取…',
   'config.status.runtimeAria': '运行时摘要',
   'config.status.viewRawJson': '查看原始运行时 JSON',
@@ -1834,7 +1833,6 @@ const zh = Object.freeze({
   'config.runtime.resamplerLookahead': '输出重采样前瞻',
   'config.runtime.sourceDelayValue': '{frames} 源帧 · {ms} 毫秒',
   'config.runtime.activeEndpoint': '活动端点',
-  'config.runtime.activeEndpointLine': '活动端点：{endpoint}',
   'config.runtime.noAutoStart': '读取状态不会启动 Merula。',
   'config.input.expired': '状态已过期',
   'config.input.telemetryWaiting': '等待数据或状态已过期',
