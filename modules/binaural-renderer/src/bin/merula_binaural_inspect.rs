@@ -1,4 +1,4 @@
-﻿#![forbid(unsafe_code)]
+#![forbid(unsafe_code)]
 //! Canonical SOFA inspection and validation CLI.
 //!
 //! The binary deliberately has no serialization dependency.  The library owns
@@ -31,11 +31,14 @@ fn quote(value: impl AsRef<str>) -> String {
 }
 
 fn arg_value(args: &[String], name: &str) -> Option<String> {
-    args.windows(2).find_map(|pair| (pair[0] == name).then(|| pair[1].clone()))
+    args.windows(2)
+        .find_map(|pair| (pair[0] == name).then(|| pair[1].clone()))
 }
 
 fn arg_usize(args: &[String], name: &str, default: usize) -> usize {
-    arg_value(args, name).and_then(|s| s.parse().ok()).unwrap_or(default)
+    arg_value(args, name)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(default)
 }
 
 fn emit_error(message: impl AsRef<str>) {
@@ -57,7 +60,13 @@ fn inspect_sofa(args: &[String]) -> i32 {
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(4_294_967_296);
 
-    let paths = match sofa_library::collect_inspection_paths(&mode, &input, root.as_deref(), max_files, max_bytes) {
+    let paths = match sofa_library::collect_inspection_paths(
+        &mode,
+        &input,
+        root.as_deref(),
+        max_files,
+        max_bytes,
+    ) {
         Ok(paths) => paths,
         Err(error) => {
             emit_error(error);
@@ -73,7 +82,8 @@ fn inspect_sofa(args: &[String]) -> i32 {
         scanned += 1;
         match sofa_library::inspect_file(&path) {
             Ok(entry) => {
-                let duplicate = !seen.insert(entry.sha256_hex.clone());
+                let digest = entry.sha256_hex.clone();
+                let duplicate = !seen.insert(digest.clone());
                 if duplicate {
                     duplicates += 1;
                 }
@@ -86,7 +96,11 @@ fn inspect_sofa(args: &[String]) -> i32 {
             }
             Err(error) => {
                 rejected += 1;
-                println!("{{\"type\":\"entry\",\"path\":{},\"role\":\"rejected\",\"reason\":{}}}", quote(path.display().to_string()), quote(error));
+                println!(
+                    "{{\"type\":\"entry\",\"path\":{},\"role\":\"rejected\",\"reason\":{}}}",
+                    quote(path.display().to_string()),
+                    quote(error)
+                );
             }
         }
     }
@@ -109,8 +123,9 @@ fn build_candidates(args: &[String]) -> i32 {
     let current = arg_value(args, "--current");
     match fs::read_to_string(&manifest)
         .map_err(|error| error.to_string())
-        .and_then(|contents| sofa_library::build_candidates_json(&contents, max, current.as_deref()))
-    {
+        .and_then(|contents| {
+            sofa_library::build_candidates_json(&contents, max, current.as_deref())
+        }) {
         Ok(json) => {
             println!("{json}");
             0
@@ -133,7 +148,12 @@ fn validate_binaural(args: &[String]) -> i32 {
     let brir = arg_value(args, "--brir").map(PathBuf::from);
     let fir = arg_value(args, "--hptf-fir").map(PathBuf::from);
     let digest = arg_value(args, "--hptf-digest");
-    match sofa_library::validate_binaural_json(&sofa, brir.as_deref(), fir.as_deref(), digest.as_deref()) {
+    match sofa_library::validate_binaural_json(
+        &sofa,
+        brir.as_deref(),
+        fir.as_deref(),
+        digest.as_deref(),
+    ) {
         Ok((ok, json)) => {
             println!("{json}");
             if ok { 0 } else { 20 }
@@ -152,7 +172,9 @@ fn main() {
         Some("build-candidates") => build_candidates(&args[2..]),
         Some("validate-binaural") => validate_binaural(&args[2..]),
         _ => {
-            emit_error("usage: merula-binaural-inspect <inspect-sofa|build-candidates|validate-binaural> ...");
+            emit_error(
+                "usage: merula-binaural-inspect <inspect-sofa|build-candidates|validate-binaural> ...",
+            );
             2
         }
     };

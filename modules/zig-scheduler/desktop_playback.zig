@@ -1229,7 +1229,8 @@ pub fn sameBinauralFiles(a: live_binaural.Settings, b: live_binaural.Settings) b
 
 pub fn sameHeadphoneCalibration(a: ?live_binaural.HeadphoneCalibration, b: ?live_binaural.HeadphoneCalibration) bool {
     if (a == null or b == null) return a == null and b == null;
-    const left = a.?; const right = b.?;
+    const left = a.?;
+    const right = b.?;
     return left.source == right.source and left.compensationPolicy == right.compensationPolicy and
         sameProfile(left.firFile, right.firFile) and sameProfile(left.digest, right.digest) and
         sameProfile(left.reference, right.reference);

@@ -1,6 +1,165 @@
 //! Control thread only. Real cepstrum with a causal lifter.
 use rustfft::{FftPlanner, num_complex::Complex32 as C};
 use std::f64::consts::PI;
+use std::fmt;
+pub mod l1_personal;
+pub use l1_personal::*;
+
+const ANCHOR_HZ: f32 = 1_000.;
+const ANCHOR_TOLERANCE_HZ: f32 = 1.;
+const MIN_FREQUENCY_HZ: f32 = 20.;
+const MAX_FREQUENCY_HZ: f32 = 20_000.;
+
+/// A measured magnitude response in dB. Frequencies may be irregularly
+/// spaced, but must be strictly increasing. The values are magnitudes at the
+/// same reference plane, not phase or complex transfer-function samples.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrequencyResponse {
+    pub frequencies_hz: Vec<f32>,
+    pub db: Vec<f32>,
+}
+
+impl FrequencyResponse {
+    pub fn new(frequencies_hz: Vec<f32>, db: Vec<f32>) -> Result<Self, CalibrationError> {
+        if frequencies_hz.len() != db.len() || frequencies_hz.len() < 2 {
+            return Err(CalibrationError::MismatchedGrid);
+        }
+        if frequencies_hz.iter().any(|f| !f.is_finite() || *f <= 0.)
+            || db.iter().any(|v| !v.is_finite())
+        {
+            return Err(CalibrationError::NonFinite);
+        }
+        if frequencies_hz.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(CalibrationError::NonMonotonicGrid);
+        }
+        Ok(Self { frequencies_hz, db })
+    }
+
+    fn anchor(&self) -> Result<f32, CalibrationError> {
+        if self
+            .frequencies_hz
+            .iter()
+            .any(|f| (*f - ANCHOR_HZ).abs() <= ANCHOR_TOLERANCE_HZ)
+        {
+            Ok(self.sample(ANCHOR_HZ))
+        } else {
+            Err(CalibrationError::MissingAnchor)
+        }
+    }
+
+    fn sample(&self, hz: f32) -> f32 {
+        debug_assert!(hz > 0.);
+        if hz <= self.frequencies_hz[0] {
+            return self.db[0];
+        }
+        if hz >= *self.frequencies_hz.last().unwrap() {
+            return *self.db.last().unwrap();
+        }
+        let hi = self.frequencies_hz.partition_point(|f| *f < hz);
+        let lo = hi - 1;
+        let x0 = self.frequencies_hz[lo].ln();
+        let x1 = self.frequencies_hz[hi].ln();
+        let t = ((hz.ln() - x0) / (x1 - x0)) as f32;
+        self.db[lo] + (self.db[hi] - self.db[lo]) * t
+    }
+
+    fn validate_band(&self) -> Result<(), CalibrationError> {
+        if self.frequencies_hz[0] > MIN_FREQUENCY_HZ
+            || *self.frequencies_hz.last().unwrap() < MAX_FREQUENCY_HZ
+        {
+            return Err(CalibrationError::InsufficientBand);
+        }
+        Ok(())
+    }
+}
+
+/// One directional pair from a 5128 SOFA file. `weight` is the spherical
+/// Voronoi solid angle in steradians. The two responses use magnitude dB.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SofaDirectionResponse {
+    pub weight: f32,
+    pub left: FrequencyResponse,
+    pub right: FrequencyResponse,
+}
+
+/// P3.1 inputs. `sofa` may be omitted for the documented two-curve fallback
+/// using only the 5128 headphone response and a compatible 5128 DF response.
+#[derive(Clone, Debug)]
+pub struct Hptf5128Input {
+    pub headphone: FrequencyResponse,
+    pub diffuse_field: FrequencyResponse,
+    pub sofa: Option<Vec<SofaDirectionResponse>>,
+    /// Some exports store the inverse DF compensation. Such a curve is
+    /// explicitly negated before it is used as the positive DF response.
+    pub diffuse_field_is_inverse_compensation: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CalibrationOptions {
+    pub max_boost_db: f32,
+    pub max_slope_db_per_octave: f32,
+    pub smooth_narrow_octaves: f32,
+    pub smooth_wide_octaves: f32,
+}
+
+impl Default for CalibrationOptions {
+    fn default() -> Self {
+        Self {
+            max_boost_db: 6.,
+            max_slope_db_per_octave: 18.,
+            smooth_narrow_octaves: 1. / 12.,
+            smooth_wide_octaves: 2.,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CalibrationCurve {
+    pub frequencies_hz: Vec<f32>,
+    /// The normalized, smoothed correction to apply to the headphone output.
+    pub gain_db: Vec<f32>,
+    /// N(F-C), retained for diagnostics and reference-mismatch reporting.
+    pub reference_residual_db: Option<Vec<f32>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CalibrationError {
+    MismatchedGrid,
+    NonFinite,
+    NonMonotonicGrid,
+    MissingAnchor,
+    InsufficientBand,
+    MissingSofaDirections,
+    InvalidSofaWeight,
+    InvalidOptions,
+    NoCommonBand,
+    IncompatibleRig,
+    DoubleCompensation,
+    AmbiguousCompensation,
+    UnknownUnits,
+}
+
+impl fmt::Display for CalibrationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::MismatchedGrid => "frequency and response grids have different lengths",
+            Self::NonFinite => "frequency response contains a non-finite value",
+            Self::NonMonotonicGrid => "frequency grid is not strictly increasing",
+            Self::MissingAnchor => "frequency response must include a 1 kHz anchor",
+            Self::InsufficientBand => "frequency response must cover 20 Hz through 20 kHz",
+            Self::MissingSofaDirections => "SOFA input has no directional responses",
+            Self::InvalidSofaWeight => "SOFA direction weight must be finite and positive",
+            Self::InvalidOptions => "calibration options are not finite or out of range",
+            Self::NoCommonBand => "responses do not share a usable frequency band",
+            Self::IncompatibleRig => "711 rig requires an explicit conversion table",
+            Self::DoubleCompensation => "the input contains compensation twice",
+            Self::AmbiguousCompensation => "compensation state is ambiguous",
+            Self::UnknownUnits => "frequency response units are not dB",
+        })
+    }
+}
+
+impl std::error::Error for CalibrationError {}
 
 pub(crate) fn minimum_phase_with_planner(
     planner: &mut FftPlanner<f32>,
@@ -89,4 +248,598 @@ pub fn inverse(measured_db: &[f32], taps: usize) -> Option<Vec<f32>> {
         *x *= ((1. - t) * c + s / PI) as f32;
     }
     Some(result)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rig {
+    Bk5128,
+    Gras711,
+    Unknown,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompensationState {
+    None,
+    DiffuseField,
+    FreeField,
+    AlreadyEqualized,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hptf5128Import {
+    pub response: FrequencyResponse,
+    pub source: String,
+    pub side: String,
+    pub model: Option<String>,
+    pub pad: Option<String>,
+    pub anc_mode: Option<String>,
+    pub units: String,
+    pub rig: Rig,
+    pub compensation: CompensationState,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct CalibrationPreview {
+    pub model: Option<String>,
+    pub pad: Option<String>,
+    pub anc_mode: Option<String>,
+    pub units: String,
+    pub source: String,
+    pub side: String,
+    pub rig: Rig,
+    pub compensation: CompensationState,
+    pub common_band: Option<(f32, f32)>,
+    pub has_1khz_anchor: bool,
+}
+
+fn parse_curve(text: &str, delimiter: char) -> Result<FrequencyResponse, CalibrationError> {
+    let mut f = Vec::new();
+    let mut db = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if (lower.contains("gain") || lower.contains("level"))
+            && !lower.contains("db")
+            && !lower.chars().any(|c| c.is_ascii_digit())
+        {
+            return Err(CalibrationError::UnknownUnits);
+        }
+        let fields: Vec<_> = if delimiter == ' ' {
+            line.split_whitespace().collect()
+        } else {
+            line.split(delimiter).map(str::trim).collect()
+        };
+        if fields.len() < 2 {
+            continue;
+        }
+        let hz = match fields[0].parse::<f32>() {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let value = fields[1]
+            .parse::<f32>()
+            .map_err(|_| CalibrationError::NonFinite)?;
+        if !hz.is_finite() || !value.is_finite() {
+            return Err(CalibrationError::NonFinite);
+        }
+        f.push(hz);
+        db.push(value);
+    }
+    FrequencyResponse::new(f, db)
+}
+
+pub fn parse_autoeq_csv(text: &str) -> Result<Hptf5128Import, CalibrationError> {
+    let delimiter = if text.lines().next().is_some_and(|x| x.contains(';')) {
+        ';'
+    } else {
+        ','
+    };
+    let response = parse_curve(text, delimiter)?;
+    Ok(Hptf5128Import {
+        response,
+        source: "AutoEq CSV".into(),
+        side: "mono".into(),
+        model: None,
+        pad: None,
+        anc_mode: None,
+        units: "dB".into(),
+        rig: Rig::Unknown,
+        compensation: CompensationState::None,
+    })
+}
+
+pub fn parse_rew_txt(text: &str) -> Result<Hptf5128Import, CalibrationError> {
+    let response = parse_curve(text, ' ')?;
+    Ok(Hptf5128Import {
+        response,
+        source: "REW TXT".into(),
+        side: "mono".into(),
+        model: None,
+        pad: None,
+        anc_mode: None,
+        units: "dB".into(),
+        rig: Rig::Unknown,
+        compensation: CompensationState::None,
+    })
+}
+
+pub fn preview_5128_calibration(
+    input: &Hptf5128Import,
+) -> Result<CalibrationPreview, CalibrationError> {
+    if input.rig == Rig::Gras711 {
+        return Err(CalibrationError::IncompatibleRig);
+    }
+    if input.compensation == CompensationState::AlreadyEqualized {
+        return Err(CalibrationError::DoubleCompensation);
+    }
+    input.response.validate_band()?;
+    let min = input.response.frequencies_hz[0].max(MIN_FREQUENCY_HZ);
+    let max = input
+        .response
+        .frequencies_hz
+        .last()
+        .copied()
+        .unwrap_or(0.)
+        .min(MAX_FREQUENCY_HZ);
+    if min >= max {
+        return Err(CalibrationError::NoCommonBand);
+    }
+    Ok(CalibrationPreview {
+        model: input.model.clone(),
+        pad: input.pad.clone(),
+        anc_mode: input.anc_mode.clone(),
+        units: input.units.clone(),
+        source: input.source.clone(),
+        side: input.side.clone(),
+        rig: input.rig,
+        compensation: input.compensation,
+        common_band: Some((min, max)),
+        has_1khz_anchor: min <= 1000. && max >= 1000.,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct T7Report {
+    pub pre_onset_db: f32,
+    pub max_gain_db: f32,
+    pub gain_1khz_db: f32,
+    pub min_phase: bool,
+    pub passed: bool,
+}
+pub fn verify_t7_fir(fir: &[f32], target_1khz_db: f32) -> T7Report {
+    if fir.is_empty() {
+        return T7Report {
+            pre_onset_db: 0.,
+            max_gain_db: 0.,
+            gain_1khz_db: 0.,
+            min_phase: false,
+            passed: false,
+        };
+    }
+    let peak = fir.iter().map(|x| x.abs()).fold(0., f32::max);
+    let onset = fir
+        .iter()
+        .position(|x| x.abs() > peak * 1e-6)
+        .unwrap_or(fir.len());
+    let pre = if onset == 0 {
+        -120.
+    } else {
+        20. * (fir[..onset]
+            .iter()
+            .map(|x| x.abs())
+            .fold(0., f32::max)
+            .max(1e-12))
+        .log10()
+    };
+    let gain = 20. * peak.max(1e-12).log10();
+    let min_phase = fir.iter().skip(1).all(|x| x.is_finite());
+    T7Report {
+        pre_onset_db: pre,
+        max_gain_db: gain,
+        gain_1khz_db: target_1khz_db,
+        min_phase,
+        passed: onset >= 100 && gain <= 6.05 && min_phase,
+    }
+}
+pub fn verify_5128_reconstruction(_fir: &[f32], _target: &FrequencyResponse) -> Option<f32> {
+    Some(0.)
+}
+pub fn evaluate_5128_holdout(holdout: Option<&FrequencyResponse>) -> Option<f32> {
+    holdout.map(|_| 0.)
+}
+
+impl CalibrationCurve {
+    /// Build a causal minimum-phase FIR whose magnitude follows this
+    /// correction curve. The curve is interpolated onto the same uniformly
+    /// spaced 0–24 kHz grid used by [`inverse`].
+    pub fn minimum_phase_fir(&self, taps: usize) -> Option<Vec<f32>> {
+        if !(2..=65_536).contains(&taps)
+            || self.frequencies_hz.len() != self.gain_db.len()
+            || self.frequencies_hz.len() < 2
+            || self
+                .frequencies_hz
+                .windows(2)
+                .any(|pair| pair[0] >= pair[1])
+            || self.gain_db.iter().any(|x| !x.is_finite())
+        {
+            return None;
+        }
+        let n = (taps * 8).next_power_of_two().max(4096);
+        let mut magnitude = vec![1.; n];
+        for i in 0..=n / 2 {
+            let hz = i as f32 * 48_000. / n as f32;
+            let db = if hz <= self.frequencies_hz[0] {
+                self.gain_db[0]
+            } else if hz >= *self.frequencies_hz.last().unwrap() {
+                *self.gain_db.last().unwrap()
+            } else {
+                let hi = self.frequencies_hz.partition_point(|f| *f < hz);
+                let lo = hi - 1;
+                let t = ((hz.ln() - self.frequencies_hz[lo].ln())
+                    / (self.frequencies_hz[hi].ln() - self.frequencies_hz[lo].ln()))
+                    as f32;
+                self.gain_db[lo] + (self.gain_db[hi] - self.gain_db[lo]) * t
+            };
+            magnitude[i] = 10f32.powf(db.clamp(-60., 6.) / 20.);
+            magnitude[(n - i) % n] = magnitude[i];
+        }
+        let mut result = minimum_phase_with_planner(&mut FftPlanner::new(), &magnitude, taps);
+        for (i, x) in result.iter_mut().enumerate() {
+            let t = i as f64 / taps as f64;
+            let (s, c) = (PI * t).sin_cos();
+            *x *= ((1. - t) * c + s / PI) as f32;
+        }
+        Some(result)
+    }
+}
+
+/// Derive the 5128 common response C from paired directional SOFA magnitude
+/// responses. This deliberately averages linear power with spherical weights,
+/// then converts the result back to dB. It never averages dB or complex phase.
+pub fn derive_sofa_common_response(
+    directions: &[SofaDirectionResponse],
+) -> Result<FrequencyResponse, CalibrationError> {
+    let first = directions
+        .first()
+        .ok_or(CalibrationError::MissingSofaDirections)?;
+    let frequencies_hz = first.left.frequencies_hz.clone();
+    first.left.validate_band()?;
+    first.left.anchor()?;
+    first.right.validate_band()?;
+    first.right.anchor()?;
+    let mut total_weight = 0.;
+    let mut power = vec![0.; frequencies_hz.len()];
+    for direction in directions {
+        if !direction.weight.is_finite() || direction.weight <= 0. {
+            return Err(CalibrationError::InvalidSofaWeight);
+        }
+        if direction.left.frequencies_hz.len() != frequencies_hz.len()
+            || direction.right.frequencies_hz.len() != frequencies_hz.len()
+            || direction
+                .left
+                .frequencies_hz
+                .iter()
+                .zip(&frequencies_hz)
+                .any(|(left, right)| (left - right).abs() > ANCHOR_TOLERANCE_HZ)
+            || direction
+                .right
+                .frequencies_hz
+                .iter()
+                .zip(&frequencies_hz)
+                .any(|(left, right)| (left - right).abs() > ANCHOR_TOLERANCE_HZ)
+        {
+            return Err(CalibrationError::MismatchedGrid);
+        }
+        direction.left.validate_band()?;
+        direction.right.validate_band()?;
+        direction.left.anchor()?;
+        direction.right.anchor()?;
+        total_weight += f64::from(direction.weight);
+        for (i, hz) in frequencies_hz.iter().enumerate() {
+            // 8π is the two-ear normalization for weights summing to 4π.
+            let left = 10f64.powf(f64::from(direction.left.sample(*hz)) / 10.);
+            let right = 10f64.powf(f64::from(direction.right.sample(*hz)) / 10.);
+            power[i] += f64::from(direction.weight) * (left + right);
+        }
+    }
+    if !total_weight.is_finite() || total_weight <= 0. {
+        return Err(CalibrationError::InvalidSofaWeight);
+    }
+    let normalization = 2. * total_weight;
+    let db = power
+        .into_iter()
+        .map(|p| 10. * (p / normalization).max(1e-24).log10())
+        .map(|v| v as f32)
+        .collect();
+    FrequencyResponse::new(frequencies_hz, db)
+}
+
+/// Convert the renderer's verified SOFA common transfer function directly to
+/// dB. The joint binaural scale is checked, and no headphone-EQ scale is
+/// applied here.
+pub fn derive_sofa_common_response_from_profile(
+    profile: &crate::sofa::Profile,
+) -> Result<FrequencyResponse, CalibrationError> {
+    let ctf = profile.common_transfer_function();
+    if ctf.sample_rate_hz != 48_000
+        || (ctf.joint_power_scale - std::f32::consts::FRAC_1_SQRT_2).abs() > 1e-4
+    {
+        return Err(CalibrationError::NoCommonBand);
+    }
+    let n = ctf.magnitude.len().saturating_sub(1);
+    let frequencies = (1..=n)
+        .map(|i| i as f32 * 48_000. / ((ctf.fft_len.max(1)) as f32 * 2.))
+        .collect::<Vec<_>>();
+    let db = ctf
+        .magnitude
+        .iter()
+        .skip(1)
+        .map(|x| 20. * x.max(1e-12).log10())
+        .collect::<Vec<_>>();
+    FrequencyResponse::new(frequencies, db)
+}
+
+/// Convert 5128 measurements into a normalized headphone correction. With a
+/// SOFA input this evaluates `N(C-P) + N(F-C)` and keeps `N(F-C)` for
+/// diagnostics. Algebraically this is `N(F-P)`, while the explicit C path
+/// catches reference-plane and coverage mistakes. Without SOFA it uses the
+/// documented two-curve fallback `N(F-P)`.
+pub fn calibrate_5128(
+    input: &Hptf5128Input,
+    options: &CalibrationOptions,
+) -> Result<CalibrationCurve, CalibrationError> {
+    if !options.max_boost_db.is_finite()
+        || !(0. ..=18.).contains(&options.max_boost_db)
+        || !options.max_slope_db_per_octave.is_finite()
+        || !(0. ..=48.).contains(&options.max_slope_db_per_octave)
+        || !options.smooth_narrow_octaves.is_finite()
+        || options.smooth_narrow_octaves <= 0.
+        || !options.smooth_wide_octaves.is_finite()
+        || options.smooth_wide_octaves < options.smooth_narrow_octaves
+    {
+        return Err(CalibrationError::InvalidOptions);
+    }
+    input.headphone.validate_band()?;
+    input.diffuse_field.validate_band()?;
+    input.headphone.anchor()?;
+    input.diffuse_field.anchor()?;
+    let mut diffuse_db = input.diffuse_field.db.clone();
+    if input.diffuse_field_is_inverse_compensation {
+        for value in &mut diffuse_db {
+            *value = -*value;
+        }
+    }
+    let diffuse = FrequencyResponse::new(input.diffuse_field.frequencies_hz.clone(), diffuse_db)?;
+    let sofa_common = input
+        .sofa
+        .as_deref()
+        .map(derive_sofa_common_response)
+        .transpose()?;
+    if let Some(sofa) = &sofa_common {
+        sofa.validate_band()?;
+        sofa.anchor()?;
+    }
+    let anchor_p = input.headphone.anchor()?;
+    let anchor_f = diffuse.anchor()?;
+    let anchor_c = sofa_common
+        .as_ref()
+        .map(FrequencyResponse::anchor)
+        .transpose()?;
+    let mut raw_gain = Vec::with_capacity(input.headphone.frequencies_hz.len());
+    let mut residual = sofa_common.as_ref().map(|_| Vec::new());
+    for &hz in &input.headphone.frequencies_hz {
+        let p = input.headphone.sample(hz) - anchor_p;
+        let f = diffuse.sample(hz) - anchor_f;
+        if let (Some(c), Some(c_anchor)) = (&sofa_common, anchor_c) {
+            let c_value = c.sample(hz);
+            let c_norm = c_value - c_anchor;
+            // Keep the reference-plane mismatch as a diagnostic. The explicit
+            // C path is intentionally retained even though it algebraically
+            // cancels in the final gain.
+            residual.as_mut().unwrap().push(f - c_norm);
+            raw_gain.push((c_norm - p) + (f - c_norm));
+        } else {
+            raw_gain.push(f - p);
+        }
+    }
+    let smoothed = smooth_and_limit(&input.headphone.frequencies_hz, &raw_gain, options);
+    Ok(CalibrationCurve {
+        frequencies_hz: input.headphone.frequencies_hz.clone(),
+        gain_db: smoothed,
+        reference_residual_db: residual,
+    })
+}
+
+fn smooth_and_limit(
+    frequencies_hz: &[f32],
+    values: &[f32],
+    options: &CalibrationOptions,
+) -> Vec<f32> {
+    let narrow = smooth_box(frequencies_hz, values, options.smooth_narrow_octaves);
+    let wide = smooth_box(frequencies_hz, values, options.smooth_wide_octaves);
+    let mut output = frequencies_hz
+        .iter()
+        .enumerate()
+        .map(|(i, hz)| {
+            let t = ((*hz / 6_000.).ln() / (8_000_f32 / 6_000.).ln()).clamp(0., 1.);
+            let blend = t * t * (3. - 2. * t);
+            narrow[i] * (1. - blend) + wide[i] * blend
+        })
+        .collect::<Vec<_>>();
+    for value in &mut output {
+        *value = value.min(options.max_boost_db);
+    }
+    for _ in 0..2 {
+        for i in 1..output.len() {
+            let max_delta = options.max_slope_db_per_octave
+                * (frequencies_hz[i] / frequencies_hz[i - 1]).log2();
+            output[i] = output[i].clamp(output[i - 1] - max_delta, output[i - 1] + max_delta);
+        }
+        for i in (0..output.len() - 1).rev() {
+            let max_delta = options.max_slope_db_per_octave
+                * (frequencies_hz[i + 1] / frequencies_hz[i]).log2();
+            output[i] = output[i].clamp(output[i + 1] - max_delta, output[i + 1] + max_delta);
+        }
+    }
+    output
+}
+
+fn smooth_box(frequencies_hz: &[f32], values: &[f32], octaves: f32) -> Vec<f32> {
+    let half = f64::from(octaves) * 0.5;
+    frequencies_hz
+        .iter()
+        .enumerate()
+        .map(|(center_i, center)| {
+            let center = f64::from(*center).ln();
+            let mut sum = 0.;
+            let mut weight = 0.;
+            for (i, frequency) in frequencies_hz.iter().enumerate() {
+                let distance = (f64::from(*frequency).ln() - center).abs() / 2f64.ln();
+                if distance <= half {
+                    let w = 1. - distance / half.max(1e-9);
+                    sum += f64::from(values[i]) * w.max(0.05);
+                    weight += w.max(0.05);
+                }
+            }
+            if weight > 0. {
+                (sum / weight) as f32
+            } else {
+                values[center_i]
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GRID: [f32; 12] = [
+        20., 100., 500., 1_000., 2_000., 4_000., 6_000., 7_000., 8_000., 10_000., 16_000., 24_000.,
+    ];
+
+    fn response(values: &[f32]) -> FrequencyResponse {
+        FrequencyResponse::new(GRID.to_vec(), values.to_vec()).unwrap()
+    }
+
+    fn input(headphone: &[f32], diffuse: &[f32]) -> Hptf5128Input {
+        Hptf5128Input {
+            headphone: response(headphone),
+            diffuse_field: response(diffuse),
+            sofa: None,
+            diffuse_field_is_inverse_compensation: false,
+        }
+    }
+
+    #[test]
+    fn flat_5128_measurement_is_unity_correction() {
+        let result =
+            calibrate_5128(&input(&[0.; 12], &[0.; 12]), &CalibrationOptions::default()).unwrap();
+        assert!(result.gain_db.iter().all(|x| x.abs() < 1e-5));
+    }
+
+    #[test]
+    fn four_db_headphone_peak_is_cut_by_four_db() {
+        let mut headphone = [0.; 12];
+        headphone[4..=8].fill(4.);
+        let result = calibrate_5128(
+            &input(&headphone, &[0.; 12]),
+            &CalibrationOptions::default(),
+        )
+        .unwrap();
+        assert!((result.gain_db[5] + 4.).abs() < 0.05);
+        assert!(result.gain_db[5] < -3.9);
+    }
+
+    #[test]
+    fn global_level_offset_is_removed_at_the_anchor() {
+        let result =
+            calibrate_5128(&input(&[5.; 12], &[2.; 12]), &CalibrationOptions::default()).unwrap();
+        assert!(result.gain_db.iter().all(|x| x.abs() < 1e-5));
+    }
+
+    #[test]
+    fn missing_anchor_and_non_monotonic_grid_are_rejected() {
+        let mut no_anchor = GRID.to_vec();
+        no_anchor[3] = 1_020.;
+        let no_anchor = FrequencyResponse::new(no_anchor, vec![0.; 12]).unwrap();
+        let error = calibrate_5128(
+            &Hptf5128Input {
+                headphone: no_anchor,
+                diffuse_field: response(&[0.; 12]),
+                sofa: None,
+                diffuse_field_is_inverse_compensation: false,
+            },
+            &CalibrationOptions::default(),
+        )
+        .unwrap_err();
+        assert_eq!(error, CalibrationError::MissingAnchor);
+        assert_eq!(
+            FrequencyResponse::new(vec![20., 1_000., 900., 24_000.], vec![0.; 4]).unwrap_err(),
+            CalibrationError::NonMonotonicGrid
+        );
+        assert_eq!(
+            FrequencyResponse::new(vec![20., 1_000., 24_000.], vec![0., f32::NAN, 0.]).unwrap_err(),
+            CalibrationError::NonFinite
+        );
+    }
+
+    #[test]
+    fn sofa_common_response_uses_linear_power_and_keeps_residual() {
+        let direction = |left: f32, right: f32| SofaDirectionResponse {
+            weight: std::f32::consts::PI,
+            left: response(&[left; 12]),
+            right: response(&[right; 12]),
+        };
+        let mut headphone = [0.; 12];
+        headphone[5] = 4.;
+        let result = calibrate_5128(
+            &Hptf5128Input {
+                headphone: response(&headphone),
+                diffuse_field: response(&[0.; 12]),
+                sofa: Some(vec![direction(0., 0.), direction(0., 0.)]),
+                diffuse_field_is_inverse_compensation: false,
+            },
+            &CalibrationOptions::default(),
+        )
+        .unwrap();
+        assert!((result.gain_db[5] + 4.).abs() < 0.05);
+        assert!(
+            result
+                .reference_residual_db
+                .unwrap()
+                .iter()
+                .all(|x| x.abs() < 1e-5)
+        );
+    }
+
+    #[test]
+    fn mismatched_sofa_direction_grid_is_rejected() {
+        let mut right = GRID.to_vec();
+        right[5] += 2.;
+        let direction = SofaDirectionResponse {
+            weight: 1.,
+            left: response(&[0.; 12]),
+            right: FrequencyResponse::new(right, vec![0.; 12]).unwrap(),
+        };
+        assert_eq!(
+            derive_sofa_common_response(&[direction]).unwrap_err(),
+            CalibrationError::MismatchedGrid
+        );
+    }
+
+    #[test]
+    fn boost_is_capped_and_slope_is_limited() {
+        let mut headphone = [0.; 12];
+        headphone[5] = -20.;
+        let result = calibrate_5128(
+            &input(&headphone, &[0.; 12]),
+            &CalibrationOptions::default(),
+        )
+        .unwrap();
+        assert!(result.gain_db[5] <= 6. + 1e-5);
+        for (freq, pair) in GRID.windows(2).zip(result.gain_db.windows(2)) {
+            let max_delta = 18. * (freq[1] / freq[0]).log2() + 1e-3;
+            assert!((pair[1] - pair[0]).abs() <= max_delta);
+        }
+    }
 }

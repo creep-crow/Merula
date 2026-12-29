@@ -67,7 +67,10 @@ pub const HeadphoneCalibration = struct {
     }
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !HeadphoneCalibration {
-        if (try source.peekNextTokenType() == .null) { _ = try source.next(); return .{}; }
+        if (try source.peekNextTokenType() == .null) {
+            _ = try source.next();
+            return .{};
+        }
         const parsed = try std.json.innerParse(HeadphoneCalibrationValue, allocator, source, options);
         return .{ .source = parsed.source, .firFile = parsed.firFile, .digest = parsed.digest, .reference = parsed.reference, .compensationPolicy = parsed.compensationPolicy };
     }
@@ -96,7 +99,7 @@ pub const HeadphoneCalibration = struct {
             if (v != .string or std.meta.stringToEnum(CalibrationSource, v.string) == null)
                 return .{ .field = "outputProcessing.headphoneCalibration.source", .expected = "bypass | model-5128 | personal" };
         }
-        inline for (.{"firFile", "digest", "reference"}) |key| {
+        inline for (.{ "firFile", "digest", "reference" }) |key| {
             if (value.object.get(key)) |v| if (v != .null and v != .string)
                 return .{ .field = "outputProcessing.headphoneCalibration." ++ key, .expected = "string or null" };
         }
@@ -486,8 +489,7 @@ test "phase 3 calibration and SOFA library contracts preserve legacy defaults" {
     };
     try testing.expectEqualStrings("outputProcessing.headphoneCalibration.digest", bad_digest.validationIssue().?.field);
 
-    const invalid_role = std.json.parseFromSlice(std.json.Value, testing.allocator,
-        "{\"path\":\"C:/Merula/ears.sofa\",\"role\":\"invalid\"}", .{}) catch unreachable;
+    const invalid_role = std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"path\":\"C:/Merula/ears.sofa\",\"role\":\"invalid\"}", .{}) catch unreachable;
     defer invalid_role.deinit();
     try testing.expectEqualStrings("binaural.sofaLibrary.role", SofaLibraryEntry.jsonIssue(invalid_role.value, 0).?.field);
 

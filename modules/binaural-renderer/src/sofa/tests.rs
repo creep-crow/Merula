@@ -134,7 +134,11 @@ fn malformed_files_and_wrong_sample_rate_fail_closed() {
 
 #[test]
 fn hrir_direction_zero_and_nonfinite_are_rejected_before_normalization() {
-    for direction in [[0.0, 0.0, 0.0], [f32::NAN, 0.0, 1.0], [f32::INFINITY, 0.0, 1.0]] {
+    for direction in [
+        [0.0, 0.0, 0.0],
+        [f32::NAN, 0.0, 1.0],
+        [f32::INFINITY, 0.0, 1.0],
+    ] {
         let error = normalize_direction(direction, 7).expect_err("invalid direction accepted");
         match error {
             BinauralError::SofaLoadFailed(reason) => {

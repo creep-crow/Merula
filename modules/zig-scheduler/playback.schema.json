@@ -1593,7 +1593,7 @@
               "headphoneCalibration": {
                 "oneOf": [
                   { "type": "null" },
-                  { "type": "object", "properties": { "source": { "const": "bypass" } } }
+                  { "type": "object", "required": ["source"], "properties": { "source": { "const": "bypass" } } }
                 ]
               }
             }

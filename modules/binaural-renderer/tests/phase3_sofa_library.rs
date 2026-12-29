@@ -1,72 +1,80 @@
-use nsp_binaural::sofa_library::{ImportRequest, SofaLibrary, SofaRole};
-use std::{fs, path::PathBuf};
+use nsp_binaural::Provenance;
+use nsp_binaural::sofa_library::{
+    DirectionalFeatures, HrtfFeatures, SofaLibraryEntry, SofaRole, SubjectKind, auditory_distance,
+    sha256_hex,
+};
 
-fn temp_dir(name: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(format!("merula-phase3-sofa-{name}-{}", std::process::id()));
-    fs::create_dir_all(&path).unwrap();
-    path
+fn entry(cells: Vec<DirectionalFeatures>) -> SofaLibraryEntry {
+    let mut values = [0.0; 58];
+    for cell in &cells {
+        values[0] += cell.itd_us;
+        values[1] += cell.ild_db;
+    }
+    SofaLibraryEntry {
+        path: "synthetic.sofa".into(),
+        content_sha256: [0; 32],
+        effective_role: SofaRole::HumanHrtf,
+        subject_kind: SubjectKind::Human,
+        subject_id: "synthetic".into(),
+        provenance: Provenance::default(),
+        coverage: Default::default(),
+        measured_distances_m: vec![1.0; cells.len()],
+        features: Some(HrtfFeatures {
+            values,
+            direction_features: cells,
+            weights: vec![1.0; 4],
+        }),
+        brir_compensation: None,
+        reason: None,
+    }
 }
 
-fn fixture(dir: &PathBuf, name: &str) -> String {
-    let path = dir.join(name);
-    fs::write(&path, include_bytes!("data/phase0.sofa")).unwrap();
-    path.to_string_lossy().into_owned()
-}
-
-#[test]
-fn sofa_roles_and_subject_grouping_are_stable() {
-    assert_eq!(SofaRole::parse("5128"), SofaRole::Reference5128);
-    assert_eq!(SofaRole::parse("brir"), SofaRole::Room);
-    assert_eq!(SofaRole::parse("unknown-role"), SofaRole::Unknown);
-    assert_eq!(SofaRole::Reference711.as_str(), "reference-711");
-    let dir = temp_dir("groups");
-    let a = fixture(&dir, "subject-a.sofa");
-    let b = fixture(&dir, "subject-b.sofa");
-    let library = SofaLibrary::import([
-        ImportRequest::new(a, SofaRole::ListenerCandidate).with_subject("alice"),
-        ImportRequest::new(b, SofaRole::ListenerCandidate).with_subject("bob"),
-    ]);
-    assert_eq!(library.candidate_groups().len(), 2);
-    fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn duplicate_content_is_deduplicated_with_deterministic_path() {
-    let dir = temp_dir("duplicates");
-    let first = fixture(&dir, "copy-b.sofa");
-    let second = fixture(&dir, "copy-a.sofa");
-    let library = SofaLibrary::import([
-        ImportRequest::new(first.clone(), SofaRole::ListenerCandidate),
-        ImportRequest::new(second.clone(), SofaRole::ListenerCandidate),
-    ]);
-    assert_eq!(library.entries().len(), 1);
-    assert_eq!(library.duplicates().len(), 1);
-    assert_eq!(library.entries()[0].path, second);
-    fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn explicit_room_role_uses_room_parser_and_never_becomes_candidate() {
-    let dir = temp_dir("room");
-    let room = fixture(&dir, "hrir-not-room.sofa");
-    let library = SofaLibrary::import([ImportRequest::new(room, SofaRole::Room)]);
-    assert_eq!(library.candidates().count(), 0);
-    assert_eq!(library.room_references().count(), 0);
-    assert_eq!(library.rejected().len(), 1);
-    fs::remove_dir_all(dir).unwrap();
+fn cell(direction: [f32; 3], rear: f32, elevation: f32) -> DirectionalFeatures {
+    let mut left = [0.0; 28];
+    let mut right = [0.0; 28];
+    left[10] = rear + elevation;
+    right[10] = rear + elevation;
+    DirectionalFeatures {
+        direction,
+        itd_us: 0.0,
+        ild_db: 0.0,
+        left_erb_db: left,
+        right_erb_db: right,
+    }
 }
 
 #[test]
-fn invalid_files_are_rejected_without_losing_valid_entries() {
-    let dir = temp_dir("invalid");
-    let good = fixture(&dir, "good.sofa");
-    let bad_path = dir.join("bad.sofa");
-    fs::write(&bad_path, b"not a SOFA").unwrap();
-    let library = SofaLibrary::import([
-        ImportRequest::new(bad_path.to_string_lossy(), SofaRole::ListenerCandidate),
-        ImportRequest::new(good, SofaRole::ListenerCandidate),
-    ]);
-    assert_eq!(library.entries().len(), 1);
-    assert_eq!(library.rejected().len(), 1);
-    fs::remove_dir_all(dir).unwrap();
+fn sha256_nist_vectors() {
+    assert_eq!(
+        sha256_hex(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+}
+
+#[test]
+fn shared_directional_cells_detect_rear_response_difference() {
+    let dirs = [[1., 0., 0.], [0., 1., 0.], [-1., 0., 0.], [0., -1., 0.]];
+    let a = entry(dirs.into_iter().map(|d| cell(d, 0., 0.)).collect());
+    let b = entry(
+        dirs.into_iter()
+            .map(|d| cell(d, if d[0] < -0.5 { 6. } else { 0. }, 0.))
+            .collect(),
+    );
+    assert!(auditory_distance(&a, &b).unwrap() > 0.1);
+}
+
+#[test]
+fn shared_directional_cells_detect_elevation_response_difference() {
+    let dirs = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [0., 0., -1.]];
+    let a = entry(dirs.into_iter().map(|d| cell(d, 0., 0.)).collect());
+    let b = entry(
+        dirs.into_iter()
+            .map(|d| cell(d, 0., if d[2].abs() > 0.5 { 5. } else { 0. }))
+            .collect(),
+    );
+    assert!(auditory_distance(&a, &b).unwrap() > 0.1);
 }

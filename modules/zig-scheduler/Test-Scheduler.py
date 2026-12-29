@@ -306,13 +306,53 @@ class SchedulerTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, (config, result.stderr))
                 return json.loads(result.stdout)
 
-            positive_calibration = {**asio, "outputProcessing": {"headphoneCalibration": headphone_calibration}}
+            positive_calibration = {
+                **asio,
+                "outputProcessing": {"headphoneCalibration": headphone_calibration},
+            }
             check(positive_calibration)
-            check({**asio, "outputProcessing": {"headphoneCalibration": {"source": "model-5128", "firFile": None}}}, "InvalidBinauralConfig")
-            check({**asio, "outputProcessing": {"headphoneCalibration": {"source": "personal", "firFile": "C:/fixture/model.wav"}}}, "InvalidBinauralConfig")
-            non_binaural = {"renderer": "roar", "outputBackend": "asio", "driver": "asio:test", "outputProcessing": {"headphoneCalibration": {"source": "model-5128", "firFile": "C:/fixture/model.wav"}}}
+            check(
+                {
+                    **asio,
+                    "outputProcessing": {
+                        "headphoneCalibration": {
+                            "source": "model-5128",
+                            "firFile": None,
+                        }
+                    },
+                },
+                "InvalidBinauralConfig",
+            )
+            check(
+                {
+                    **asio,
+                    "outputProcessing": {
+                        "headphoneCalibration": {
+                            "source": "personal",
+                            "firFile": "C:/fixture/model.wav",
+                        }
+                    },
+                },
+                "InvalidBinauralConfig",
+            )
+            non_binaural = {
+                "renderer": "roar",
+                "outputBackend": "asio",
+                "driver": "asio:test",
+                "outputProcessing": {
+                    "headphoneCalibration": {
+                        "source": "model-5128",
+                        "firFile": "C:/fixture/model.wav",
+                    }
+                },
+            }
             check(non_binaural, "InvalidBinauralConfig")
-            check({**non_binaural, "outputProcessing": {"headphoneCalibration": {"source": "bypass"}}})
+            check(
+                {
+                    **non_binaural,
+                    "outputProcessing": {"headphoneCalibration": {"source": "bypass"}},
+                }
+            )
 
             pcm = {**asio, "sourcePolicy": "unified", "master": 0.375}
             legacy_pcm = check({**pcm, "pcmCapture": {"enabled": True}})
