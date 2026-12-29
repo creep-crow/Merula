@@ -660,7 +660,11 @@ fn bundled_h7_preserves_orientation_and_measured_receiver_separation() {
         phase0.measured_kernels().len(),
         phase0.measured_distances_m().len()
     );
-    assert!(phase0.metadata().provenance.title.is_none());
+    assert_eq!(
+        phase0.metadata().provenance.title.as_deref(),
+        Some("Merula synthetic six-axis test responses")
+    );
+    assert!(phase0.metadata().provenance.listener_short_name.is_none());
 }
 
 #[test]

@@ -120,6 +120,7 @@ pub(super) struct Transition {
     progress: usize,
     scratch: Vec<f32>,
     meter: Option<b::metrics::Correlation>,
+    last_hptf_gate: [f32; 2],
 }
 
 impl Transition {
@@ -131,6 +132,7 @@ impl Transition {
             progress: FADE,
             scratch: vec![0.; 2 * frames],
             meter: None,
+            last_hptf_gate: [1., 1.],
         }
     }
 
@@ -138,21 +140,8 @@ impl Transition {
         self.progress < FADE
     }
 
-    pub(super) fn hptf_gain_range(&self, engine: &b::BinauralEngine, policy: u32) -> [f32; 2] {
-        let current = engine.hptf_active_gain_range_for_policy(policy);
-        let Some(old) = self.previous.as_ref() else {
-            return current;
-        };
-        if !self.fading() || self.warmup > 0 {
-            return current;
-        }
-        let angle = std::f32::consts::FRAC_PI_2 * (self.progress.min(FADE) as f32 / FADE as f32);
-        let (new_weight, old_weight) = angle.sin_cos();
-        let previous = old.engine.hptf_active_gain_range_for_policy(policy);
-        [
-            (old_weight * previous[0] + new_weight * current[0]).clamp(0.0, 1.0),
-            (old_weight * previous[1] + new_weight * current[1]).clamp(0.0, 1.0),
-        ]
+    pub(super) fn last_hptf_gate(&self) -> [f32; 2] {
+        self.last_hptf_gate
     }
 
     pub(super) fn correlation(&self) -> Option<(f32, f32)> {
@@ -312,8 +301,11 @@ impl Transition {
         frame: &b::SceneFrame<'_>,
         output: (&mut [f32], &mut [f32]),
         timing: Option<(u64, u64)>,
+        policy: u32,
     ) -> Result<(), b::BinauralError> {
         let (left, right) = output;
+        let start_warmup = self.warmup;
+        let start_progress = self.progress;
         // Defer K changes on both banks until this is a single-engine path again.
         if self.fading()
             && let Some(old) = self.previous.as_mut()
@@ -323,6 +315,7 @@ impl Transition {
         }
         render_frame(engine, frame, left, right, timing)?;
         if !self.fading() {
+            self.last_hptf_gate = engine.hptf_active_gain_range_for_policy(policy);
             if timing.is_some() || self.meter.is_some() {
                 self.meter
                     .get_or_insert_default()
@@ -331,10 +324,17 @@ impl Transition {
             return Ok(());
         }
         let Some(old) = self.previous.as_mut() else {
+            self.last_hptf_gate = engine.hptf_active_gain_range_for_policy(policy);
             return Ok(());
         };
         let (a, b) = self.scratch.split_at_mut(frame.frames);
         render_frame(&mut old.engine, frame, a, b, timing)?;
+        let old_gate = old.engine.hptf_active_gain_range_for_policy(policy);
+        let new_gate = engine.hptf_active_gain_range_for_policy(policy);
+        let gate_start = [
+            blend_gate(start_warmup, start_progress, old_gate[0], new_gate[0]),
+            blend_gate(start_warmup, start_progress, old_gate[1], new_gate[1]),
+        ];
         let old_programme = old.engine.programme();
         let new_programme = engine.programme();
         let old_bass = old.engine.bass();
@@ -367,11 +367,28 @@ impl Transition {
             left[i] = flush(mix[0] + lfe);
             right[i] = flush(mix[1] + lfe);
         }
+        let gate_end = [
+            blend_gate(self.warmup, self.progress, old_gate[0], new_gate[0]),
+            blend_gate(self.warmup, self.progress, old_gate[1], new_gate[1]),
+        ];
+        self.last_hptf_gate = [gate_start[0], gate_end[1]];
         if !self.fading() {
             self.retire(exchange);
         }
         Ok(())
     }
+}
+
+fn blend_gate(warmup: usize, progress: usize, old_gate: f32, new_gate: f32) -> f32 {
+    if warmup > 0 {
+        return old_gate;
+    }
+    if progress >= FADE {
+        return new_gate;
+    }
+    let angle = std::f32::consts::FRAC_PI_2 * (progress as f32 / FADE as f32);
+    let (new_weight, old_weight) = angle.sin_cos();
+    (old_weight * old_weight * old_gate + new_weight * new_weight * new_gate).clamp(0.0, 1.0)
 }
 
 #[inline(never)]

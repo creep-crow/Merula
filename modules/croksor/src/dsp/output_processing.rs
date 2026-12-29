@@ -9864,10 +9864,11 @@ impl Processor {
             if self
                 .hptf_conv
                 .as_ref()
-                .is_some_and(|old| old.fingerprint() == incoming.fingerprint())
+                .is_some_and(|old| old.enabled() && old.fingerprint() == incoming.fingerprint())
             {
                 live.retire(incoming);
                 self.target_hptf_mix = 1.0;
+                self.hptf_pending_retire = false;
             } else if self.hptf_conv.is_some() && self.hptf_mix > 0.0 {
                 if let Some(prev) = self.hptf_prev.take() {
                     live.retire(prev);
@@ -9877,14 +9878,19 @@ impl Processor {
                 self.hptf_xfade_left = XFADE_FRAMES;
                 self.target_hptf_mix = 1.0;
                 self.hptf_dirty = false;
+                self.hptf_pending_retire = false;
             } else {
                 if let Some(old) = self.hptf_conv.take() {
                     live.retire(old);
+                }
+                if let Some(prev) = self.hptf_prev.take() {
+                    live.retire(prev);
                 }
                 self.hptf_conv = Some(incoming);
                 self.hptf_mix = 0.0;
                 self.target_hptf_mix = 1.0;
                 self.hptf_dirty = false;
+                self.hptf_pending_retire = false;
             }
         } else {
             if let Some(unused) = next {
@@ -9910,6 +9916,9 @@ impl Processor {
     /// or fade while the wet path is completely inaudible under full bypass.
     /// Wait-free and allocation-free on the audio thread.
     fn clear_convolution_for_full_bypass(&mut self) {
+        if self.hptf_mix != self.target_hptf_mix {
+            self.hptf_mix = self.target_hptf_mix;
+        }
         if self.target_hptf_mix == 0.0 {
             self.hptf_mix = 0.0;
             self.hptf_xfade_left = 0;
@@ -9932,6 +9941,21 @@ impl Processor {
                 if let Some(bank) = self.hptf_prev.as_mut() {
                     bank.reset();
                 }
+            }
+        } else {
+            if let Some(live) = self.hptf_live.as_ref() {
+                if let Some(prev) = self.hptf_prev.take() {
+                    live.retire(prev);
+                }
+            } else if let Some(prev) = self.hptf_prev.as_mut() {
+                prev.reset();
+            }
+            self.hptf_xfade_left = 0;
+            if self.hptf_dirty {
+                if let Some(bank) = self.hptf_conv.as_mut() {
+                    bank.reset();
+                }
+                self.hptf_dirty = false;
             }
         }
         for _ in 0..2 {
@@ -10683,26 +10707,41 @@ impl Processor {
         }
     }
 
+    fn settle_hptf_inaudible(&mut self) {
+        self.hptf_xfade_left = 0;
+        if let Some(live) = self.hptf_live.as_ref() {
+            if let Some(prev) = self.hptf_prev.take() {
+                live.retire(prev);
+            }
+        } else if let Some(prev) = self.hptf_prev.as_mut() {
+            prev.reset();
+        }
+        if self.hptf_dirty {
+            if let Some(bank) = self.hptf_conv.as_mut() {
+                bank.reset();
+            }
+            if let Some(prev) = self.hptf_prev.as_mut() {
+                prev.reset();
+            }
+            self.hptf_dirty = false;
+        }
+    }
+
     #[inline(always)]
     fn process_hptf_frame(&mut self, frame: &mut [f32], position: usize, block_frames: usize) {
         if frame.len() < 2 {
             return;
         }
         if self.hptf_mix <= 0.0 && self.target_hptf_mix <= 0.0 {
-            if self.hptf_dirty {
-                if let Some(bank) = self.hptf_conv.as_mut() {
-                    bank.reset();
+            self.settle_hptf_inaudible();
+            if self.hptf_pending_retire
+                && let Some(live) = self.hptf_live.as_ref()
+            {
+                if let Some(old) = self.hptf_conv.take() {
+                    live.retire(old);
                 }
-                self.hptf_dirty = false;
-            }
-            if self.hptf_pending_retire {
-                if let Some(live) = self.hptf_live.as_ref() {
-                    if let Some(old) = self.hptf_conv.take() {
-                        live.retire(old);
-                    }
-                    if let Some(old) = self.hptf_prev.take() {
-                        live.retire(old);
-                    }
+                if let Some(old) = self.hptf_prev.take() {
+                    live.retire(old);
                 }
                 self.hptf_pending_retire = false;
                 self.hptf_dirty = true;
@@ -10713,12 +10752,11 @@ impl Processor {
         let gate = self.hptf_gate[0] + (self.hptf_gate[1] - self.hptf_gate[0]) * t;
         let mix = (self.hptf_mix as f32 * gate).clamp(0.0, 1.0);
         if mix == 0.0 {
-            if self.hptf_dirty {
-                if let Some(bank) = self.hptf_conv.as_mut() {
-                    bank.reset();
-                }
-                self.hptf_dirty = false;
-            }
+            self.settle_hptf_inaudible();
+            // A gate-driven bypass must clear convolution history before the
+            // gate opens again, otherwise stale pre-bypass FDL state can be
+            // replayed at the first active sample.
+            self.hptf_dirty = true;
             if self.hptf_mix == 0.0 && self.target_hptf_mix == 0.0 && self.hptf_pending_retire {
                 if let Some(live) = self.hptf_live.as_ref() {
                     if let Some(old) = self.hptf_conv.take() {
@@ -10727,9 +10765,15 @@ impl Processor {
                     if let Some(old) = self.hptf_prev.take() {
                         live.retire(old);
                     }
+                } else {
+                    if let Some(old) = self.hptf_conv.as_mut() {
+                        old.reset();
+                    }
+                    if let Some(old) = self.hptf_prev.as_mut() {
+                        old.reset();
+                    }
                 }
                 self.hptf_pending_retire = false;
-                self.hptf_dirty = true;
             }
             return;
         }
@@ -10762,11 +10806,14 @@ impl Processor {
         frame[1] = dry_r.mul_add(1.0 - mix, wet_r * mix);
         if self.hptf_xfade_left > 0 {
             self.hptf_xfade_left -= 1;
-            if self.hptf_xfade_left == 0 {
+            if self.hptf_xfade_left == 0
+                && let Some(mut prev) = self.hptf_prev.take()
+            {
                 if let Some(live) = self.hptf_live.as_ref() {
-                    if let Some(prev) = self.hptf_prev.take() {
-                        live.retire(prev);
-                    }
+                    live.retire(prev);
+                } else {
+                    prev.reset();
+                    self.hptf_prev = Some(prev);
                 }
             }
         }
@@ -11064,20 +11111,11 @@ impl Processor {
                         && self.target_hptf_mix == 0.0
                         && self.hptf_pending_retire
                     {
-                        if let Some(live) = self.hptf_live.as_ref() {
-                            if let Some(old) = self.hptf_conv.take() {
-                                live.retire(old);
-                            }
-                            if let Some(old) = self.hptf_prev.take() {
-                                live.retire(old);
-                            }
-                        } else if let Some(bank) = self.hptf_conv.as_mut() {
-                            bank.reset();
-                            if let Some(prev) = self.hptf_prev.as_mut() {
-                                prev.reset();
-                            }
-                        } else if let Some(prev) = self.hptf_prev.as_mut() {
-                            prev.reset();
+                        self.settle_hptf_inaudible();
+                        if let Some(live) = self.hptf_live.as_ref()
+                            && let Some(old) = self.hptf_conv.take()
+                        {
+                            live.retire(old);
                         }
                         self.hptf_pending_retire = false;
                         self.hptf_dirty = true;
@@ -11587,7 +11625,13 @@ impl Processor {
                 } else {
                     self.active_conv_tail_frames()
                 };
-                let hptf_tail = self.active_hptf_tail_frames();
+                let hptf_tail = if (self.config.bypass != 0 && self.bypass_mix == 1.0)
+                    || self.hptf_gate[1] == 0.0
+                {
+                    0
+                } else {
+                    self.active_hptf_tail_frames()
+                };
                 self.hptf_gate = [self.hptf_gate[1], self.hptf_gate[1]];
                 self.max_delay + self.lookahead + eq_tail + conv_tail + hptf_tail
             } else {

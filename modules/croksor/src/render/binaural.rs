@@ -629,9 +629,10 @@ impl Stage {
                         &frame,
                         (&mut left[start..end], &mut right[start..end]),
                         timing,
+                        policy,
                     )
                     .map_err(|e| format!("Binaural render: {e:?}"))?;
-                let gate = transition.hptf_gain_range(engine, policy);
+                let gate = transition.last_hptf_gate();
                 if start == 0 {
                     gate_start = gate;
                 }
@@ -702,6 +703,7 @@ impl Stage {
                     &frame,
                     (&mut l[..frames], &mut r[..frames]),
                     self.live.tracking.map(|ns| (qpc_ns(), ns)),
+                    self.live.hptf_compensation_policy.load(Ordering::Acquire),
                 )
                 .map_err(|e| format!("{e:?}"))?;
             for i in 0..(n - offset).min(frames) {
@@ -1151,27 +1153,11 @@ pub unsafe extern "C" fn nsp_hptf_snapshot_commit(prepared: *mut c_void) -> i32 
         if let Some(sink) = pool.as_mut()
             && let Some(processor) = sink.native.as_mut()
         {
-            let live = prepared
-                .live_hptf
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .clone();
-            if let Some(live_control) = live.as_ref()
-                && live_control.validate_update(bank.as_deref()).is_err()
-            {
-                return crate::convolution::ERR_CHANNEL_MISMATCH;
-            }
-            let live_bank = bank.as_ref().map(|value| Box::new(value.clone_fresh()));
             processor.set_prepared_hptf(bank.take());
             drop(pool);
-            drop(_update);
-            if let Some(live) = live {
-                live.publish_prepared(live_bank);
-            }
             return 0;
         }
         drop(pool);
-        drop(_update);
         let live = prepared
             .live_hptf
             .lock()

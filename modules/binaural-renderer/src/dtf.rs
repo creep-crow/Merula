@@ -466,7 +466,8 @@ mod tests {
         }
         let (_, ctf) = prepare(&DIRS, &weights, &ir, taps, &[[0., 0.], [0., 0.]]).unwrap();
         let area = f64::from(weights.iter().sum::<f32>());
-        for k in 0..=ctf.fft_len / 2 {
+        assert_eq!(ctf.magnitude.len(), ctf.fft_len / 2 + 1);
+        for (k, &magnitude) in ctf.magnitude.iter().enumerate() {
             let omega = 2.0 * PI * k as f64 / ctf.fft_len as f64;
             let power = ir
                 .chunks_exact(2 * taps)
@@ -484,10 +485,7 @@ mod tests {
                 })
                 .sum::<f64>()
                 / (2.0 * area);
-            assert!(
-                (ctf.magnitude[k] - power.sqrt() as f32).abs() < 1e-5,
-                "bin {k}"
-            );
+            assert!((magnitude - power.sqrt() as f32).abs() < 1e-5, "bin {k}");
         }
     }
 

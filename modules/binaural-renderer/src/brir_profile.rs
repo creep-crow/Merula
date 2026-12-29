@@ -92,7 +92,7 @@ fn classify_provenance(provenance: &crate::sofa::Provenance) -> BrirCompensation
     .into_iter()
     .flatten()
     .collect::<Vec<_>>()
-    .join(" ")
+    .join("; ")
     .to_ascii_lowercase();
     let has_phrase = |haystack: &str, needle: &str| {
         let words = |value: &str| {
@@ -117,27 +117,31 @@ fn classify_provenance(provenance: &crate::sofa::Provenance) -> BrirCompensation
         "hesuvi",
         "equalized for headphone",
         "compensated for headphone",
+        "headphone compensated",
+        "headphone equalized",
+        "equalized for headphones",
+        "compensated for headphones",
     ];
     let negated = [
         "no headphone eq",
+        "no headphone compensation",
+        "no hp eq",
+        "no hptf",
         "without headphone",
         "without hp eq",
         "without hptf",
         "not headphone compensated",
         "uncompensated headphone",
     ];
-    if text
-        .split(|ch: char| matches!(ch, '.' | ',' | ';' | ':' | '!' | '?'))
-        .any(|clause| {
-            baked.iter().any(|phrase| has_phrase(clause, phrase))
-                && !negated.iter().any(|phrase| has_phrase(clause, phrase))
-        })
-    {
+    if text.split(['.', ',', ';', ':', '!', '?']).any(|clause| {
+        baked.iter().any(|phrase| has_phrase(clause, phrase))
+            && !negated.iter().any(|phrase| has_phrase(clause, phrase))
+    }) {
         return BrirCompensation::BakedIn;
     }
-    if text.contains("blocked ear")
-        || text.contains("blocked-ear")
-        || text.contains("blocked canal")
+    if ["blocked ear", "blocked-ear", "blocked canal"]
+        .into_iter()
+        .any(|phrase| has_phrase(&text, phrase))
     {
         return BrirCompensation::Uncompensated(ReferencePlane::BlockedEarCanal);
     }
@@ -147,7 +151,10 @@ fn classify_provenance(provenance: &crate::sofa::Provenance) -> BrirCompensation
     {
         return BrirCompensation::Uncompensated(ReferencePlane::Eardrum);
     }
-    if text.contains("free field") || text.contains("free-field") {
+    if ["free field", "free-field"]
+        .into_iter()
+        .any(|phrase| has_phrase(&text, phrase))
+    {
         return BrirCompensation::Uncompensated(ReferencePlane::FreeField);
     }
     if ["diffuse field", "diffuse-field", "ku100", "ku 100", "wdr"]
@@ -476,6 +483,18 @@ mod tests {
         );
         assert_eq!(
             classify_provenance(&with_comment("uncompensated")),
+            BrirCompensation::Unknown
+        );
+        assert_eq!(
+            classify_provenance(&with_comment("KU100, headphone compensated")),
+            BrirCompensation::BakedIn
+        );
+        assert_eq!(
+            classify_provenance(&with_comment("KU100, no headphone compensation")),
+            BrirCompensation::Uncompensated(ReferencePlane::DiffuseField)
+        );
+        assert_eq!(
+            classify_provenance(&with_comment("unblocked ear")),
             BrirCompensation::Unknown
         );
         assert_eq!(
