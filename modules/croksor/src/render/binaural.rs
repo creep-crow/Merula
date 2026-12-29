@@ -221,6 +221,8 @@ pub(super) struct BinauralLiveControl {
     has_room: AtomicBool,
     tracking: Option<u64>,
     profiles: ProfileExchange,
+    #[cfg(test)]
+    pose_trace: OnceLock<phase2_profiles::PoseTrace>,
 }
 
 pub(super) struct PreparedHeadphones {
@@ -480,6 +482,8 @@ impl Stage {
             has_room: AtomicBool::new(!native.brir.is_null()),
             tracking,
             profiles: ProfileExchange::default(),
+            #[cfg(test)]
+            pose_trace: OnceLock::new(),
         });
         let mut ingest = SceneIngest::new(480, false, !compact);
         ingest.extended_bed = true;
@@ -602,6 +606,8 @@ impl Stage {
                         timing,
                     )
                     .map_err(|e| format!("Binaural render: {e:?}"))?;
+                #[cfg(test)]
+                phase2_profiles::observe_slice(live, start, frames, engine);
             }
             Ok(planar)
         };
@@ -944,7 +950,7 @@ mod tests {
             Self(p)
         }
 
-        fn finish(&self) -> String {
+        pub(super) fn finish(&self) -> String {
             let len = unsafe { nsp_pipeline_finish(self.0, null_mut(), 0) };
             assert!(len > 1);
             let mut out = vec![0; len];

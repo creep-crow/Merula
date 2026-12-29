@@ -131,6 +131,91 @@ pub(super) fn replace(stage: &Stage, gain: f32, delay: usize) -> PreparedHeadpho
     })
 }
 
+// Only the opted-in test pipeline pauses between slices. The producer uses
+// the public FFI on its own thread. Deadlines bound broken tests, not cadence.
+pub(super) type PoseTrace = mpsc::Sender<(usize, usize, u64, mpsc::Sender<()>)>;
+const TRACE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+pub(super) fn observe_slice(
+    live: &BinauralLiveControl,
+    start: usize,
+    frames: usize,
+    engine: &b::BinauralEngine,
+) {
+    if let Some(trace) = live.pose_trace.get() {
+        let (resume, wait) = mpsc::channel();
+        if trace
+            .send((start, frames, engine.pose_timestamp_ns(), resume))
+            .is_ok()
+        {
+            let _ = wait.recv_timeout(TRACE_TIMEOUT);
+        }
+    }
+}
+
+#[test]
+fn phase2_pose_ffi_consumes_four_400_hz_samples_in_one_packet() {
+    const STEP_NS: u64 = 2_500_000;
+    let cfg = v3(TRACKING);
+    let pipe = Handle(unsafe {
+        nsp_pipeline_create_binaural_live(4, c"".as_ptr(), 0, cfg.ptr(), 0, 0, null())
+    });
+    assert!(!pipe.0.is_null());
+    let (trace, rx) = mpsc::channel();
+    unsafe { control(pipe.0) }
+        .unwrap()
+        .pose_trace
+        .set(trace)
+        .unwrap();
+    let data = beds();
+    // Keep every synthetic measurement in the QPC past. Neither the ABI's
+    // future-sample guard nor the renderer's real QPC read is replaced.
+    let first = qpc_ns() - 3 * STEP_NS;
+    let publish = |slice: usize| {
+        let timestamp_ns = first + slice as u64 * STEP_NS;
+        let (s, c) = (slice as f32 * 0.001).sin_cos();
+        let pose = b::HeadPose {
+            quat_xyzw: [0., 0., s, c],
+            timestamp_ns,
+            flags: 1,
+            ..Default::default()
+        };
+        let rc = unsafe { nsp_pipeline_set_head_pose(pipe.0, &pose) };
+        assert_eq!(rc, 0);
+        // A late packet between two slices must not displace the valid one.
+        if slice == 2 {
+            let late = b::HeadPose {
+                timestamp_ns: first,
+                ..pose
+            };
+            assert_eq!(unsafe { nsp_pipeline_set_head_pose(pipe.0, &late) }, -1);
+        }
+        (timestamp_ns, rc)
+    };
+    let mut sample = publish(0);
+    assert_eq!(
+        unsafe { nsp_pipeline_submit(pipe.0, 0, 2, data.as_ptr(), data.len()) },
+        0
+    );
+    for slice in 0..4 {
+        let (start, frames, consumed, resume) = rx.recv_timeout(TRACE_TIMEOUT).unwrap();
+        let (input, rc) = sample;
+        println!(
+            "P2_POSE slice={slice} start={start} frames={frames} input_ns={input} ffi_rc={rc} consumed_ns={consumed}"
+        );
+        assert_eq!((start, frames, consumed), (slice * 120, 120, input));
+        if slice < 3 {
+            sample = publish(slice + 1);
+        }
+        resume.send(()).unwrap();
+    }
+    let report = pipe.finish();
+    assert!(report.contains(r#""passed":true"#), "{report}");
+    assert!(rx.try_recv().is_err());
+    let metrics = unsafe { control(pipe.0) }.unwrap().metrics.read().unwrap();
+    assert_eq!(metrics[4], first + 3 * STEP_NS);
+}
+
 #[test]
 fn tracking_abi_preserves_480_frame_transport_and_subblock_tails() {
     assert_eq!(size_of::<NativeBinauralConfigV3>(), 104);

@@ -2460,8 +2460,8 @@
       "path": "modules/croksor/src/render/binaural.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "a3373832d96fe552d5f5b293bf2c66f58cae3d911f65485b10ad7c8a2658e0b0",
-      "bytes": 69751
+      "sha256": "dd7fdf86a52b378a5ce8e6ed5220cb783118f5f1ecd4aa66152a1649fbaf2ee9",
+      "bytes": 70005
     },
     {
       "path": "modules/croksor/src/render/direct_budget.rs",
@@ -2488,8 +2488,8 @@
       "path": "modules/croksor/src/render/phase2_profiles.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "13de609da39e94066debcde381581eb555ac510bd1d1fade4b3c380bdc099f33",
-      "bytes": 28062
+      "sha256": "497892270696da7e0fd9ba12dd29880bed54ce8ef2fcd49c8162bf41ed95c8ba",
+      "bytes": 31095
     },
     {
       "path": "modules/croksor/src/render/phase2_realtime.rs",
