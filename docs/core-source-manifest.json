@@ -2521,10 +2521,10 @@
     },
     {
       "path": "modules/croksor/test_abi_exports.py",
-      "sha256": "22a27e5fbcd96f9a5fd885892278d2256dbd45e34078d1a4bb36dba76c861574",
+      "sha256": "1fa8a8f14de143db8f2888590c14dd717ffa76969326b1f1df47268afe9802ad",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 8854
+      "bytes": 14158
     },
     {
       "path": "modules/croksor/test_binaural_output.py",
