@@ -5695,11 +5695,37 @@ console.log('PASS configuration page First-Run Setup checklist, inline output se
     assert.equal(el('faultRecoverBtn').disabled,true);
    }
 
+   // All nine newly classified config_invalid codes resolve code-specific guidance
+   // and keep Open Log enabled while hiding the disabled Stop & Recover button in elevated mode.
+   const elevatedValidationExpectations=[
+    ['BinauralBrirRequired',zh?/四通道 BRIR WAV/:/four-channel BRIR WAV/],
+    ['ExternalTrackerUnavailable',zh?/外部头部追踪/:/External head tracking/],
+    ['InvalidDesktopPlaybackPath',zh?/1024 字节/:/1024 UTF-8 bytes/],
+    ['LsacFilterRequired',zh?/NSPNBF01/:/NSPNBF01/],
+    ['LsacAdapterRequired',zh?/LSAC 适配器/:/LSAC adapter/],
+    ['ConflictingLsacConfig',zh?/冲突的旧版 LSAC/:/Conflicting legacy LSAC/],
+    ['LsacRequires714Wasapi',zh?/7\.1\.4/:/7\.1\.4/],
+    ['WasapiRequiresLsac48000',zh?/48000 Hz/:/48000 Hz/],
+    ['OutputConfigurationRequired',zh?/输出后端.*输出设备/:/output backend.*output device/i]
+   ];
+   mockRecovery={available:true,canRecover:false,requiresDesktopControl:true,canOpenLog:true};
+   for(const [code,pattern] of elevatedValidationExpectations){
+    mockFault={category:'config_invalid',code,recoverable:true};
+    await scheduledPoll();
+    assert.match(el('faultRecoveryDetail').textContent,pattern,`${language} ${code}`);
+    assert.equal(el('faultRecoveryBanner').dataset.desktopControl,'true',`${language} ${code} desktopControl`);
+    assert.equal(el('faultRecoverBtn').hidden,true,`${language} ${code} hides Stop & Recover`);
+    assert.equal(el('faultRecoverBtn').disabled,true,`${language} ${code} disables Stop & Recover`);
+    assert.equal(el('faultOpenLogBtn').disabled,false,`${language} ${code} enables Open Log`);
+    assert.match(el('faultRecoveryFeedback').textContent,tray,`${language} ${code} tray guidance`);
+   }
+
    // Keep the generic web recovery path for eligible faults. A different
    // category with the same PID must never inherit the launch guidance.
    mockFault={category:'device_unavailable',code:'NoAudioHost',recoverable:true};
    mockRecovery={available:true,canRecover:true,canOpenLog:true};
    await scheduledPoll();
+   assert.equal(el('faultRecoverBtn').hidden,false);
    assert.equal(el('faultRecoverBtn').disabled,false);
    assert.match(bannerCopy(),action);
    assert.doesNotMatch(bannerCopy(),/PID|安装包|installation package/i);

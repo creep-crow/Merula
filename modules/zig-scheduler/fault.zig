@@ -2,6 +2,9 @@
 const std = @import("std");
 const u = @import("common.zig");
 
+pub const mirrored_fault_log_name = "last-fault.log";
+pub const max_mirrored_log_bytes: usize = 256 * 1024;
+
 pub const Fault = struct {
     code: []const u8,
     category: []const u8,
@@ -96,25 +99,18 @@ pub fn classifyError(err_name: []const u8, source: []const u8, log_path: []const
             .occurredAt = occurred_at,
         };
     }
-    if (std.mem.eql(u8, code, "NoAudioHost") or
-        std.mem.eql(u8, code, "MultipleAudioHosts") or
-        std.mem.eql(u8, code, "EndpointRequired") or
-        std.mem.startsWith(u8, code, "Wasapi") or
-        std.mem.startsWith(u8, code, "Asio"))
-    {
-        return .{
-            .code = code,
-            .category = "device_unavailable",
-            .summary = "Audio device or host unavailable",
-            .detail = "The configured audio endpoint or Windows audio host could not be accessed. Verify the device connection and recover the session.",
-            .recoverable = true,
-            .logPath = log_path,
-            .occurredAt = occurred_at,
-        };
-    }
     if (std.mem.eql(u8, code, "InvalidConfig") or
         std.mem.eql(u8, code, "InvalidStereoGainDb") or
         std.mem.eql(u8, code, "InvalidPaddedStereo") or
+        std.mem.eql(u8, code, "BinauralBrirRequired") or
+        std.mem.eql(u8, code, "ExternalTrackerUnavailable") or
+        std.mem.eql(u8, code, "InvalidDesktopPlaybackPath") or
+        std.mem.eql(u8, code, "LsacFilterRequired") or
+        std.mem.eql(u8, code, "LsacAdapterRequired") or
+        std.mem.eql(u8, code, "ConflictingLsacConfig") or
+        std.mem.eql(u8, code, "LsacRequires714Wasapi") or
+        std.mem.eql(u8, code, "WasapiRequiresLsac48000") or
+        std.mem.eql(u8, code, "OutputConfigurationRequired") or
         std.mem.startsWith(u8, code, "BinauralRequires") or
         std.mem.startsWith(u8, code, "BinauralConflicts") or
         std.mem.startsWith(u8, code, "InvalidBinaural") or
@@ -127,6 +123,22 @@ pub fn classifyError(err_name: []const u8, source: []const u8, log_path: []const
             .category = "config_invalid",
             .summary = "Session configuration invalid",
             .detail = "Merula rejected the session configuration or module path. Inspect the log, correct the settings, and recover.",
+            .recoverable = true,
+            .logPath = log_path,
+            .occurredAt = occurred_at,
+        };
+    }
+    if (std.mem.eql(u8, code, "NoAudioHost") or
+        std.mem.eql(u8, code, "MultipleAudioHosts") or
+        std.mem.eql(u8, code, "EndpointRequired") or
+        std.mem.startsWith(u8, code, "Wasapi") or
+        std.mem.startsWith(u8, code, "Asio"))
+    {
+        return .{
+            .code = code,
+            .category = "device_unavailable",
+            .summary = "Audio device or host unavailable",
+            .detail = "The configured audio endpoint or Windows audio host could not be accessed. Verify the device connection and recover the session.",
             .recoverable = true,
             .logPath = log_path,
             .occurredAt = occurred_at,
@@ -320,6 +332,174 @@ pub fn readSessionFault(alloc: std.mem.Allocator, home: []const u8, output_dir: 
     return try readFaultFile(alloc, last_error, "last-error");
 }
 
+fn startsWithIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (haystack.len < needle.len) return false;
+    return std.ascii.eqlIgnoreCase(haystack[0..needle.len], needle);
+}
+
+fn isSecretKeyBoundaryBefore(buf: []const u8, idx: usize) bool {
+    if (idx == 0) return true;
+    const prev = buf[idx - 1];
+    return !(std.ascii.isAlphanumeric(prev) or prev == '_');
+}
+
+fn isTokenValueChar(ch: u8) bool {
+    return ch > 0x20 and ch < 0x7f and ch != '"' and ch != '\'' and ch != ',' and ch != '}' and ch != ']' and ch != '&' and ch != ';';
+}
+
+fn redactSecretsLine(alloc: std.mem.Allocator, line: []const u8, out: *std.ArrayList(u8)) !void {
+    const secret_keys = [_][]const u8{
+        "x-merula-token",
+        "authorization",
+        "api_key",
+        "apikey",
+        "password",
+        "secret",
+        "cookie",
+        "token",
+    };
+    var i: usize = 0;
+    while (i < line.len) {
+        var matched = false;
+        if (isSecretKeyBoundaryBefore(line, i)) {
+            for (secret_keys) |key| {
+                if (!startsWithIgnoreCase(line[i..], key)) continue;
+                const after_key = i + key.len;
+                var j = after_key;
+                if (j < line.len and (line[j] == '"' or line[j] == '\'')) j += 1;
+                while (j < line.len and (line[j] == ' ' or line[j] == '\t')) : (j += 1) {}
+                if (j >= line.len or (line[j] != ':' and line[j] != '=')) continue;
+                const sep_idx = j;
+                j += 1;
+                while (j < line.len and (line[j] == ' ' or line[j] == '\t')) : (j += 1) {}
+                if (j >= line.len) continue;
+
+                // Preserve header/key prefix up to and including separator + whitespace.
+                try out.appendSlice(line[i..j]);
+                if (startsWithIgnoreCase(line[j..], "bearer ")) {
+                    try out.appendSlice(line[j .. j + 7]);
+                    j += 7;
+                    while (j < line.len and (line[j] == ' ' or line[j] == '\t')) : (j += 1) {}
+                }
+                if (j < line.len and (line[j] == '"' or line[j] == '\'')) {
+                    const quote = line[j];
+                    try out.append(quote);
+                    j += 1;
+                    while (j < line.len) : (j += 1) {
+                        if (line[j] == '\\' and j + 1 < line.len) {
+                            j += 1;
+                            continue;
+                        }
+                        if (line[j] == quote) break;
+                    }
+                    try out.appendSlice("[REDACTED]");
+                    if (j < line.len and line[j] == quote) {
+                        try out.append(quote);
+                        j += 1;
+                    }
+                } else if (line[sep_idx] == ':' and std.ascii.eqlIgnoreCase(key, "cookie")) {
+                    try out.appendSlice("[REDACTED]");
+                    j = line.len;
+                } else {
+                    while (j < line.len and isTokenValueChar(line[j])) : (j += 1) {}
+                    try out.appendSlice("[REDACTED]");
+                }
+                i = j;
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            try out.append(line[i]);
+            i += 1;
+        }
+    }
+    _ = alloc;
+}
+
+/// Strips ANSI escape sequences and non-printable control characters, redacts
+/// sensitive tokens/credentials, and bounds the output to `max_mirrored_log_bytes`.
+pub fn sanitizeMirroredLog(alloc: std.mem.Allocator, raw: []const u8, truncated_input: bool) ![]u8 {
+    var slice = raw;
+    var truncated = truncated_input;
+    if (slice.len > max_mirrored_log_bytes) {
+        slice = slice[slice.len - max_mirrored_log_bytes ..];
+        truncated = true;
+    }
+    if (truncated) {
+        // Avoid starting in the middle of a multi-byte UTF-8 character.
+        while (slice.len > 0 and (slice[0] & 0xC0) == 0x80) {
+            slice = slice[1..];
+        }
+    }
+
+    var stripped = std.ArrayList(u8).init(alloc);
+    defer stripped.deinit();
+    try stripped.ensureTotalCapacity(slice.len + 48);
+
+    if (truncated) {
+        try stripped.appendSlice("[... truncated to last 256 KiB ...]\n");
+    }
+
+    var i: usize = 0;
+    while (i < slice.len) {
+        const b = slice[i];
+        // Strip ANSI CSI escape sequences (ESC '[' ... final byte 0x40..0x7E).
+        if (b == 0x1b) {
+            i += 1;
+            if (i < slice.len and slice[i] == '[') {
+                i += 1;
+                while (i < slice.len) : (i += 1) {
+                    if (slice[i] >= 0x40 and slice[i] <= 0x7e) {
+                        i += 1;
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if (b == '\t' or b == '\n' or b == '\r' or (b >= 0x20 and b != 0x7f)) {
+            try stripped.append(b);
+        }
+        i += 1;
+    }
+
+    var out = std.ArrayList(u8).init(alloc);
+    errdefer out.deinit();
+    try out.ensureTotalCapacity(stripped.items.len);
+
+    var line_start: usize = 0;
+    const text = stripped.items;
+    for (text, 0..) |ch, idx| {
+        if (ch == '\n') {
+            try redactSecretsLine(alloc, text[line_start..idx], &out);
+            try out.append('\n');
+            line_start = idx + 1;
+        }
+    }
+    if (line_start < text.len) {
+        try redactSecretsLine(alloc, text[line_start..], &out);
+    }
+
+    if (out.items.len > max_mirrored_log_bytes) {
+        const tail = out.items[out.items.len - max_mirrored_log_bytes ..];
+        var start: usize = 0;
+        while (start < tail.len and (tail[start] & 0xC0) == 0x80) : (start += 1) {}
+        return try alloc.dupe(u8, tail[start..]);
+    }
+    return try out.toOwnedSlice();
+}
+
+pub fn formatFaultFallbackLog(alloc: std.mem.Allocator, fault: Fault) ![]u8 {
+    const raw = try std.fmt.allocPrint(
+        alloc,
+        "Merula Fault Summary\ncode: {s}\ncategory: {s}\nsummary: {s}\ndetail: {s}\noccurredAt: {d}\n",
+        .{ fault.code, fault.category, fault.summary, fault.detail, fault.occurredAt },
+    );
+    defer alloc.free(raw);
+    return try sanitizeMirroredLog(alloc, raw, false);
+}
+
 test "a previous control failure cannot replace the next session's fault" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -363,4 +543,54 @@ test "classifies legacy start-error, aoip-output-fault, and last-error files int
     try std.testing.expectEqualStrings("process_lock", lock_fault.category);
     try std.testing.expect(!lock_fault.recoverable);
     try std.testing.expectEqual(@as(i64, 1700000000), lock_fault.occurredAt);
+}
+
+test "classifies all nine validation codes under config_invalid before Wasapi prefix" {
+    const config_codes = [_][]const u8{
+        "BinauralBrirRequired",
+        "ExternalTrackerUnavailable",
+        "InvalidDesktopPlaybackPath",
+        "LsacFilterRequired",
+        "LsacAdapterRequired",
+        "ConflictingLsacConfig",
+        "LsacRequires714Wasapi",
+        "WasapiRequiresLsac48000",
+        "OutputConfigurationRequired",
+    };
+    for (config_codes) |code| {
+        const fault = classifyError(code, "status", "C:/ProgramData/Merula/Runtime/last-error.json", 1700000001);
+        try std.testing.expectEqualStrings("config_invalid", fault.category);
+        try std.testing.expectEqualStrings(code, fault.code);
+        try std.testing.expect(fault.recoverable);
+    }
+    const wasapi_device = classifyError("WasapiUnsupportedFormat", "status", "", 0);
+    try std.testing.expectEqualStrings("device_unavailable", wasapi_device.category);
+}
+
+test "sanitizeMirroredLog strips control chars, redacts secrets, and bounds size to 256 KiB" {
+    const alloc = std.testing.allocator;
+    const sample =
+        "\x1b[31mERROR\x1b[0m\x00\x07 line1\n" ++
+        "{\"token\":\"super-secret-hex-1234\",\"code\":\"WasapiRequiresLsac48000\"}\n" ++
+        "Authorization: Bearer abcdef0123456789\n" ++
+        "X-Merula-Token: topsecret999\n" ++
+        "query token=myvalue&ok=1\n";
+    const cleaned = try sanitizeMirroredLog(alloc, sample, false);
+    defer alloc.free(cleaned);
+    try std.testing.expect(std.mem.indexOf(u8, cleaned, "\x1b") == null);
+    try std.testing.expect(std.mem.indexOf(u8, cleaned, "\x00") == null);
+    try std.testing.expect(std.mem.indexOf(u8, cleaned, "\x07") == null);
+    try std.testing.expect(std.mem.indexOf(u8, cleaned, "super-secret-hex-1234") == null);
+    try std.testing.expect(std.mem.indexOf(u8, cleaned, "abcdef0123456789") == null);
+    try std.testing.expect(std.mem.indexOf(u8, cleaned, "topsecret999") == null);
+    try std.testing.expect(std.mem.indexOf(u8, cleaned, "myvalue") == null);
+    try std.testing.expect(std.mem.indexOf(u8, cleaned, "[REDACTED]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cleaned, "WasapiRequiresLsac48000") != null);
+
+    const oversized = try alloc.alloc(u8, max_mirrored_log_bytes + 4096);
+    defer alloc.free(oversized);
+    @memset(oversized, 'A');
+    const bounded = try sanitizeMirroredLog(alloc, oversized, false);
+    defer alloc.free(bounded);
+    try std.testing.expect(bounded.len <= max_mirrored_log_bytes);
 }

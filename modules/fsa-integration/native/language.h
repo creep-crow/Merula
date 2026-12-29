@@ -236,4 +236,32 @@ static inline void fsa_format_tray_tooltip(wchar_t *out,size_t capacity,const wc
     if(limit>=3) fsa_wappend(out,&pos,limit,L"...");
     out[pos]=0;
 }
+/* Join a fault detail and recovery hint using locale-appropriate punctuation without doubling periods. */
+static inline void fsa_format_fault_notice(FSA_Language language,wchar_t *out,size_t capacity,
+                                           const wchar_t *detail,const wchar_t *hint) {
+    if(!out || capacity==0) return;
+    size_t limit=capacity-1;
+    out[0]=0;
+    if(limit==0) return;
+    size_t pos=0;
+    if(!detail || !*detail) {
+        if(hint && *hint) fsa_wappend(out,&pos,limit,hint);
+        out[pos]=0;
+        return;
+    }
+    fsa_wappend(out,&pos,limit,detail);
+    if(hint && *hint) {
+        size_t dlen=wcslen(detail);
+        wchar_t last=detail[dlen-1];
+        int has_terminal=(last==L'.' || last==L'!' || last==L'?' ||
+                          last==0x3002 || last==0xff01 || last==0xff1f);
+        if(language==FSA_ZH) {
+            if(!has_terminal) fsa_wappend(out,&pos,limit,L"\u3002");
+        } else {
+            fsa_wappend(out,&pos,limit,has_terminal?L" ":L". ");
+        }
+        fsa_wappend(out,&pos,limit,hint);
+    }
+    out[pos]=0;
+}
 #endif

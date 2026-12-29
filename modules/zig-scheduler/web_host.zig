@@ -1543,6 +1543,12 @@ fn resolveStatusFault(alloc: std.mem.Allocator, ctx: Context, observed: ?u.Value
 }
 
 fn resolveLogPath(alloc: std.mem.Allocator, ctx: Context, observed: ?u.Value, active_fault: ?fault_mod.Fault) ?[]const u8 {
+    if (ctx.backend_runtime_dir.len > 0) {
+        const mirrored = std.fs.path.resolve(alloc, &.{ ctx.backend_runtime_dir, fault_mod.mirrored_fault_log_name }) catch "";
+        if (mirrored.len > 0) {
+            if (resolveConfinedFileNoReparse(alloc, ctx.backend_runtime_dir, mirrored)) |verified| return verified;
+        }
+    }
     if (active_fault) |info| {
         if (info.logPath.len > 0) {
             if (resolveConfinedFileNoReparse(alloc, ctx.home, info.logPath)) |verified| return verified;

@@ -109,6 +109,7 @@ const errorGuidance={
  InvalidWasapiEndpoint:{field:'wasapi.endpointId',key:'config.err.InvalidWasapiEndpoint'},
  WasapiConfigRequired:{field:'wasapi.endpointId',key:'config.err.WasapiConfigRequired'},
  InvalidOutputBackend:{field:'outputBackend',key:'config.err.InvalidOutputBackend'},
+ OutputConfigurationRequired:{field:'outputBackend',key:'config.err.OutputConfigurationRequired'},
  UnsupportedOutputLayout:{field:'outputLayout',key:'config.err.UnsupportedOutputLayout'},
  ReservedCustomLayoutNotReady:{field:'outputLayout',key:'config.err.ReservedCustomLayoutNotReady'},
  LsacRequires714Wasapi:{field:'outputLayout',key:'config.err.LsacRequires714Wasapi'},
@@ -1001,12 +1002,12 @@ function localizeFault(sessionState,fault){
  const category=normalizeFaultCategory(sessionState,fault);
  const cause=t(`config.fault.category.${category}.title`);
  const titleKey=sessionState==='recovery-required'?'config.fault.titleRecoveryRequired':'config.fault.titleFaulted';
- const filterError=['LsacFilterRequired','LsacFilterInvalid','LsacFilterUnavailable'].includes(fault?.code);
+ const guidance=category==='config_invalid'&&typeof fault?.code==='string'&&Object.hasOwn(errorGuidance,fault.code)?errorGuidance[fault.code]:null;
  return {
   category,
   cause,
   title:category==='installation_incomplete'?cause:t(titleKey,{cause}),
-  detail:filterError?t(errorGuidance[fault.code].key):t(`config.fault.category.${category}.detail`)
+  detail:guidance?t(guidance.key):t(`config.fault.category.${category}.detail`)
  };
 }
 function faultActionHint(category,fault,recovery){
@@ -1057,6 +1058,9 @@ function renderFaultRecoveryBanner(state){
  const detailEl=$('faultRecoveryDetail');
  if(detailEl)detailEl.textContent=unregisteredHost?t('config.fault.unregisteredHost'):copy.detail;
  const webRecoveryBlocked=Boolean(recovery?.requiresDesktopControl||recovery?.canRecover===false);
+ const desktopControlOnly=Boolean(recovery?.requiresDesktopControl);
+ if(desktopControlOnly)banner.dataset.desktopControl='true';
+ else delete banner.dataset.desktopControl;
  const feedbackEl=$('faultRecoveryFeedback');
  if(feedbackEl){
   feedbackEl.textContent=faultFeedbackText||(faultActionBusy?'':hint);
@@ -1067,6 +1071,7 @@ function renderFaultRecoveryBanner(state){
  if(recoverBtn){
   recoverBtn.textContent=t(faultActionBusy&&faultActionKind==='recover'?'config.fault.recovering':'config.fault.stopRecover');
   recoverBtn.disabled=faultActionBusy||webRecoveryBlocked;
+  recoverBtn.hidden=desktopControlOnly;
  }
  const openLogBtn=$('faultOpenLogBtn');
  if(openLogBtn){

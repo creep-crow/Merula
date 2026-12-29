@@ -1744,6 +1744,8 @@ pub const Controller = struct {
 
     root: []const u8,
     home: []const u8,
+    web_runtime_dir: ?[]const u8 = null,
+    web_runtime_confined: bool = false,
     python: []const u8,
     port: u16,
     telemetryPort: u16,
@@ -1986,6 +1988,135 @@ pub const Controller = struct {
     fn statePath(self: *Controller, name: []const u8) ![]u8 {
         return u.join(&.{ self.home, name });
     }
+    fn configureWebRuntimeDir(self: *Controller, dir: []const u8, confined: bool) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.web_runtime_dir = dir;
+        self.web_runtime_confined = confined;
+        if (self.fault != null) self.mirrorFaultLogLocked();
+    }
+    fn removeMirroredFaultLogLocked(self: *Controller) void {
+        const web_dir = self.web_runtime_dir orelse return;
+        const dst = u.join(&.{ web_dir, fault_mod.mirrored_fault_log_name }) catch return;
+        defer a.free(dst);
+        if (self.web_runtime_confined and module_guard.isWindowsDriveAbsolute(dst)) {
+            module_guard.rejectExistingReparsePoint(a, dst, web_dir) catch return;
+        }
+        u.remove(dst);
+    }
+    fn readConfinedTail(root_dir: []const u8, candidate: []const u8, max_bytes: usize) !struct { bytes: []u8, truncated: bool } {
+        if (@import("builtin").os.tag == .windows) {
+            const file_handle = try module_guard.openFileNoReparse(
+                a,
+                candidate,
+                module_guard.win.GENERIC_READ,
+                module_guard.win.FILE_SHARE_READ | module_guard.win.FILE_SHARE_WRITE | module_guard.win.FILE_SHARE_DELETE,
+                null,
+                module_guard.win.OPEN_EXISTING,
+                module_guard.win.FILE_ATTRIBUTE_NORMAL,
+                root_dir,
+            );
+            defer module_guard.closeHandle(file_handle);
+            const file = std.fs.File{ .handle = file_handle };
+            const size = try file.getEndPos();
+            var truncated = false;
+            var to_read: usize = @intCast(@min(size, @as(u64, max_bytes)));
+            if (size > max_bytes) {
+                try file.seekTo(size - max_bytes);
+                truncated = true;
+                to_read = max_bytes;
+            }
+            const buf = try a.alloc(u8, to_read);
+            errdefer a.free(buf);
+            const bytes_read = try file.readAll(buf);
+            return .{ .bytes = try a.realloc(buf, bytes_read), .truncated = truncated };
+        }
+        const lex_root = try module_guard.canonicalizeLexical(a, root_dir);
+        defer a.free(lex_root);
+        const lex_cand = try module_guard.canonicalizeLexical(a, candidate);
+        defer a.free(lex_cand);
+        if (!module_guard.isWithinRootLexical(lex_root, lex_cand)) return error.UntrustedRuntimePath;
+        const file = try std.fs.cwd().openFile(lex_cand, .{});
+        defer file.close();
+        const size = try file.getEndPos();
+        var truncated = false;
+        var to_read: usize = @intCast(@min(size, @as(u64, max_bytes)));
+        if (size > max_bytes) {
+            try file.seekTo(size - max_bytes);
+            truncated = true;
+            to_read = max_bytes;
+        }
+        const buf = try a.alloc(u8, to_read);
+        errdefer a.free(buf);
+        const bytes_read = try file.readAll(buf);
+        return .{ .bytes = try a.realloc(buf, bytes_read), .truncated = truncated };
+    }
+    fn mirrorFaultLogLocked(self: *Controller) void {
+        const web_dir = self.web_runtime_dir orelse return;
+        const active_fault = self.fault orelse return;
+
+        var raw_bytes: ?[]u8 = null;
+        var truncated = false;
+        defer if (raw_bytes) |buf| a.free(buf);
+
+        var candidates_buf: [4]?[]u8 = .{ null, null, null, null };
+        defer for (candidates_buf) |maybe_path| {
+            if (maybe_path) |p| a.free(p);
+        };
+        var count: usize = 0;
+        if (active_fault.logPath.len > 0) {
+            if (a.dupe(u8, active_fault.logPath)) |p| {
+                candidates_buf[count] = p;
+                count += 1;
+            } else |_| {}
+        }
+        if (self.session) |session| {
+            if (session.outputDirectory.len > 0) {
+                if (u.fmt("{s}.log", .{session.outputDirectory})) |p| {
+                    candidates_buf[count] = p;
+                    count += 1;
+                } else |_| {}
+            }
+        }
+        if (u.join(&.{ self.home, "last-error.json" })) |p| {
+            candidates_buf[count] = p;
+            count += 1;
+        } else |_| {}
+        if (u.join(&.{ self.home, "backend.log" })) |p| {
+            candidates_buf[count] = p;
+            count += 1;
+        } else |_| {}
+
+        for (candidates_buf[0..count]) |maybe_path| {
+            const path = maybe_path orelse continue;
+            if (readConfinedTail(self.home, path, fault_mod.max_mirrored_log_bytes)) |loaded| {
+                if (loaded.bytes.len > 0) {
+                    raw_bytes = loaded.bytes;
+                    truncated = loaded.truncated;
+                    break;
+                }
+                a.free(loaded.bytes);
+            } else |_| {}
+        }
+
+        const sanitized = if (raw_bytes) |buf|
+            fault_mod.sanitizeMirroredLog(a, buf, truncated) catch return
+        else
+            fault_mod.formatFaultFallbackLog(a, active_fault) catch return;
+        defer a.free(sanitized);
+
+        if (self.web_runtime_confined) {
+            const verified_dir = module_guard.ensureAdminWriteUserReadDirectory(a, web_dir) catch return;
+            defer a.free(verified_dir);
+            const dst = u.join(&.{ verified_dir, fault_mod.mirrored_fault_log_name }) catch return;
+            defer a.free(dst);
+            u.writeUnderRoot(verified_dir, dst, sanitized) catch {};
+        } else {
+            const dst = u.join(&.{ web_dir, fault_mod.mirrored_fault_log_name }) catch return;
+            defer a.free(dst);
+            u.write(dst, sanitized) catch {};
+        }
+    }
     fn clearFaultLocked(self: *Controller) void {
         self.fault = null;
         self.err = null;
@@ -1993,6 +2124,7 @@ pub const Controller = struct {
             arena.deinit();
             self.fault_arena = null;
         }
+        self.removeMirroredFaultLogLocked();
     }
     fn setFaultLocked(self: *Controller, fallback_code: []const u8, prior_json: ?u.Value) void {
         var next_arena = std.heap.ArenaAllocator.init(a);
@@ -2018,6 +2150,7 @@ pub const Controller = struct {
         self.fault_arena = next_arena;
         self.fault = resolved;
         self.err = resolved.summary;
+        self.mirrorFaultLogLocked();
     }
     fn persistSession(self: *Controller, session: Session) !void {
         const path = try self.statePath("session.json");
@@ -3847,6 +3980,9 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
         break :blk try module_guard.ensureAdminWriteUserReadDirectory(a, default_web);
     } else try a.dupe(u8, home);
     defer a.free(web_runtime_dir);
+    if (publish_in_programdata_web) {
+        controller.configureWebRuntimeDir(web_runtime_dir, true);
+    }
     const web_runtime = try u.join(&.{ web_runtime_dir, "web-runtime.json" });
     defer a.free(web_runtime);
     if (publish_in_programdata_web) {
@@ -4753,6 +4889,38 @@ test "statusLocked surfaces structured fault from start-error.json and aoip-outp
     const aoip_val = u.field(aoip_parsed.value, "fault");
     try std.testing.expectEqualStrings("aoip_output", try u.string(u.field(aoip_val, "category")));
     try std.testing.expectEqualStrings("AoipOutputFault(4)", try u.string(u.field(aoip_val, "code")));
+}
+
+test "setFaultLocked mirrors sanitized fault log to web_runtime_dir and clearFaultLocked removes it" {
+    var runtime_tmp = std.testing.tmpDir(.{});
+    defer runtime_tmp.cleanup();
+    var web_tmp = std.testing.tmpDir(.{});
+    defer web_tmp.cleanup();
+    const home = try runtime_tmp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    const web_dir = try web_tmp.dir.realpathAlloc(a, ".");
+    defer a.free(web_dir);
+
+    const last_error_path = try u.join(&.{ home, "last-error.json" });
+    defer a.free(last_error_path);
+    try u.write(last_error_path, "{\"error\":\"WasapiRequiresLsac48000\",\"token\":\"secret-admin-token-42\"}\x07");
+
+    var controller = try Controller.init(home, home, "unused", 0, 0);
+    defer controller.clearFaultLocked();
+    controller.configureWebRuntimeDir(web_dir, false);
+    controller.setFaultLocked("WasapiRequiresLsac48000", null);
+
+    const mirrored_path = try u.join(&.{ web_dir, fault_mod.mirrored_fault_log_name });
+    defer a.free(mirrored_path);
+    const mirrored = try u.read(mirrored_path);
+    defer a.free(mirrored);
+    try std.testing.expect(std.mem.indexOf(u8, mirrored, "WasapiRequiresLsac48000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mirrored, "secret-admin-token-42") == null);
+    try std.testing.expect(std.mem.indexOf(u8, mirrored, "[REDACTED]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mirrored, "\x07") == null);
+
+    controller.clearFaultLocked();
+    try std.testing.expect(!u.exists(mirrored_path));
 }
 
 test "split-token authorization allows read/DSP web actions and returns 403 for privileged lifecycle actions" {

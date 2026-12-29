@@ -345,6 +345,7 @@
     flex-wrap: wrap;
     flex-shrink: 0;
   }
+  .btn-fault-recover[hidden] { display: none; }
   .btn-fault-recover {
     background: var(--clip-border);
     border-color: var(--clip-border);
@@ -358,6 +359,14 @@
     background: var(--bg-raised);
     border-color: var(--border-control);
     color: var(--ink-primary);
+  }
+  .fault-recovery-banner[data-desktop-control="true"] .btn-fault-log:not(:disabled) {
+    border-color: var(--accent);
+    background: var(--accent-surface);
+    color: var(--ink-primary);
+  }
+  .fault-recovery-banner[data-desktop-control="true"] .btn-fault-log:not(:disabled):hover {
+    border-color: var(--accent-hover);
   }
   .runtime-value[data-tone="online"], .session-revision[data-state="synced"],
   .inline-feedback[data-tone="live"], #result[data-error="false"] { color: var(--ink-live); }
