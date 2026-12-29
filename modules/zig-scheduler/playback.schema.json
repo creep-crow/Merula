@@ -176,6 +176,81 @@
           "type": ["string", "null"],
           "pattern": "[^\\\\/. ][^\\\\/]*\\.[sS][oO][fF][aA]$"
         },
+        "headphoneCalibration": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "source": {
+              "enum": ["bypass", "model-5128", "personal"],
+              "default": "bypass"
+            },
+            "firFile": {
+              "$ref": "#/$defs/localProfilePath",
+              "type": ["string", "null"],
+              "pattern": "[^\\\\/. ][^\\\\/]*\\.[wW][aA][vV]$",
+              "default": null
+            },
+            "digest": {
+              "type": ["string", "null"],
+              "pattern": "^[0-9A-Fa-f]{64}$",
+              "default": null
+            },
+            "reference": {
+              "type": ["string", "null"],
+              "minLength": 1,
+              "maxLength": 128,
+              "not": { "type": "string", "pattern": "[\\x00-\\x1f\\x7f]" },
+              "default": null
+            }
+          },
+          "if": {
+            "required": ["source"],
+            "properties": { "source": { "enum": ["model-5128", "personal"] } }
+          },
+          "then": { "required": ["firFile"] },
+          "description": "Optional two-channel headphone FIR calibration. Model calibration is derived from a measured 5128 response against 5128 DF/SOFA references. A null value and omitted field both bypass calibration."
+        },
+        "sofaLibrary": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "role"],
+            "properties": {
+              "path": {
+                "$ref": "#/$defs/localProfilePath",
+                "pattern": "[^\\\\/. ][^\\\\/]*\\.[sS][oO][fF][aA]$"
+              },
+              "role": {
+                "enum": ["listener", "reference-5128", "reference-711", "room", "simulation", "unknown"]
+              },
+              "subjectId": {
+                "type": ["string", "null"],
+                "minLength": 1,
+                "maxLength": 128,
+                "not": { "type": "string", "pattern": "[\\x00-\\x1f\\x7f]" },
+                "default": null
+              },
+              "dataset": {
+                "type": ["string", "null"],
+                "minLength": 1,
+                "maxLength": 128,
+                "not": { "type": "string", "pattern": "[\\x00-\\x1f\\x7f]" },
+                "default": null
+              },
+              "license": {
+                "type": ["string", "null"],
+                "minLength": 1,
+                "maxLength": 128,
+                "not": { "type": "string", "pattern": "[\\x00-\\x1f\\x7f]" },
+                "default": null
+              }
+            }
+          },
+          "default": [],
+          "description": "Optional indexed SOFA library for listener, 5128/711 reference, room, or simulation profiles. The selected listener remains sofaFile."
+        },
         "brirFile": {
           "$ref": "#/$defs/localProfilePath",
           "type": ["string", "null"],
