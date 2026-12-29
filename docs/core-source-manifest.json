@@ -15,7 +15,7 @@
       "sourcePath": ".github/workflows/lint.yml",
       "origin": "public-maintained",
       "bytes": 4494,
-      "sha256": "581cb27a64d9a5e023bc2bf318819b41a62bca1f5035fe661e395acf77118d41"
+      "sha256": "fb6217ceaf6c42d5d90fd3db744424fe872180a08adb107ea1e74d4a0358b693"
     },
     {
       "path": ".github/workflows/windows-build.yml",
@@ -1708,8 +1708,15 @@
       "path": "modules/browser-identity/agent.mjs",
       "sourcePath": "modules/browser-identity/agent.mjs",
       "sourceSha256": "c8f245bdc267cbf8eab9dfc582f2acb6d67f456c2ceb1203b2208bc8f37017ea",
-      "sha256": "5eb4987bc8961efd7b40a7b9589b0c3997b137dd739d1930639bcc39538a912a",
+      "sha256": "a42c9eb9d4f8826a06b0c932986ade7749162f22c394f1a64880d52a39b7a786",
       "bytes": 17754
+    },
+    {
+      "path": "modules/browser-identity/agent.test.mjs",
+      "sha256": "4288deee26cd89174abbc1419f284e06a00d4082c156999c933e019703b93ffb",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "bytes": 10753
     },
     {
       "path": "modules/browser-identity/atomic-file.mjs",
@@ -1765,14 +1772,14 @@
     },
     {
       "path": "modules/browser-identity/media-internals-cache.mjs",
-      "sha256": "ff14c07365945d345ff2dd6439d9244e357a79b1f107d8b10a38c4a6e3e92ebc",
+      "sha256": "70f8e9fb7a34dc2f59cd8a18774bb48efe5e373f27a5a2277d49101c76542605",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 4021
     },
     {
       "path": "modules/browser-identity/media-internals-cache.test.mjs",
-      "sha256": "ea0b68d2410d6b32cd1d606f1e5d1429322cb84eb0e8af89657252c7a3107316",
+      "sha256": "7cbb94c9091c002c51dbaf263365a886805944e69d07b4ecea964450b11c104e",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 10753
@@ -7814,7 +7821,7 @@
     {
       "path": "tools/ci/Test-Candidate.ps1",
       "bytes": 20846,
-      "sha256": "98a99f0819790bd267cd0aab3a0ace2fc18a21a1547cb429c575ad47df56fe90"
+      "sha256": "5e4b99696e7b7cce13f2688a7d5e532b5a21d5f82025d28c7b36551d0ee46e16"
     },
     {
       "path": "tools/ci/Test-InstallLayoutStage.ps1",

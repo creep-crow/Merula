@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {
   DEFAULT_MAX_IDLE_COMPONENTS,
+  DIAGNOSTIC_BINDING_NAME,
   buildDiagnosticHookScript,
   buildDiagnosticPollScript,
   selectAudioRenderers,
@@ -317,4 +318,86 @@ test('selectors read pre-extracted tokens, enforce unambiguous ownership, and ho
 
   assert.deepEqual(selectPhysicalStreams(components), [waos1, waos2]);
   assert.deepEqual(selectAudioRenderers(components), [100, 200, 300]);
+});
+
+test('invokes CDP runtime binding on getEverything and cache.version increments only', () => {
+  const pushed = [];
+  const sent = [];
+  const ctx = vm.createContext({
+    window: null,
+    [DIAGNOSTIC_BINDING_NAME](payload) {
+      pushed.push(JSON.parse(payload));
+    },
+    media: {
+      updateAudioComponent() {
+        return 'forwarded';
+      },
+    },
+    chrome: {
+      send(command) {
+        sent.push(command);
+      },
+    },
+  });
+  ctx.window = ctx;
+
+  assert.equal(vm.runInContext(buildDiagnosticHookScript(), ctx), true);
+  assert.deepEqual(sent, ['getEverything']);
+  assert.equal(pushed.length, 1);
+  assert.deepEqual(pushed[0], {unchanged: false, version: 0, components: []});
+
+  const ctrl = hex32(0x11);
+  const waos = hex32(0x22);
+  ctx.media.updateAudioComponent({
+    component_type: 1,
+    owner_id: 1,
+    component_id: 1,
+    render_process_id: 500,
+    status: 'started',
+    audio_log: {'0': `controller_id=${ctrl}`},
+  });
+  assert.equal(pushed.length, 2);
+  assert.deepEqual(pushed[1], {
+    unchanged: false,
+    version: 1,
+    components: [{component_type: 1, render_process_id: 500, controllerId: ctrl}],
+  });
+
+  // Noisy audio_log without new tokens must not trigger binding push
+  ctx.media.updateAudioComponent({
+    component_type: 1,
+    owner_id: 1,
+    component_id: 1,
+    audio_log: {'1': 'volume=0.5'},
+  });
+  assert.equal(pushed.length, 2);
+
+  // Physical stream started triggers push
+  ctx.media.updateAudioComponent({
+    component_type: 2,
+    owner_id: 1,
+    component_id: 2,
+    status: 'started',
+    audio_log: {'0': `WAOS[id=${waos}]`},
+  });
+  assert.equal(pushed.length, 3);
+  assert.equal(pushed[2].version, 2);
+  assert.equal(pushed[2].components.length, 2);
+
+  // Closing started component triggers push
+  ctx.media.updateAudioComponent({
+    component_type: 1,
+    owner_id: 1,
+    component_id: 1,
+    status: 'closed',
+  });
+  assert.equal(pushed.length, 4);
+  assert.equal(pushed[3].version, 3);
+  assert.deepEqual(pushed[3].components, [{component_type: 2, waos: [waos]}]);
+
+  // Re-running hook re-triggers getEverything and forces a snapshot push
+  assert.equal(vm.runInContext(buildDiagnosticHookScript(), ctx), true);
+  assert.deepEqual(sent, ['getEverything', 'getEverything']);
+  assert.equal(pushed.length, 5);
+  assert.equal(pushed[4].version, 3);
 });

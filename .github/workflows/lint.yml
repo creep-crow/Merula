@@ -103,7 +103,7 @@ jobs:
           NPM_CONFIG_UPDATE_NOTIFIER: 'false'
         run: npm run test:offline
       - name: Run browser-identity Node tests
-        run: node --test modules/browser-identity/atomic-file.test.mjs modules/browser-identity/media-internals-cache.test.mjs
+        run: node --test modules/browser-identity/atomic-file.test.mjs modules/browser-identity/media-internals-cache.test.mjs modules/browser-identity/agent.test.mjs
       - name: Install pinned numpy for lsac-capture tests
         run: |
           python -m pip install --require-hashes --only-binary=:all: --no-deps -r tools/ci/requirements-lsac-tests.txt
