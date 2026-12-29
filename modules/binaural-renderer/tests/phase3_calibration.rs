@@ -14,7 +14,7 @@ fn response(offset: f32) -> FrequencyResponse {
     let f = grid();
     let db = f
         .iter()
-        .map(|hz| offset + 2.0 * ((hz / 1_000.).log2()))
+        .map(|hz| offset + 2.0 * (hz / 1_000.).log2())
         .collect();
     FrequencyResponse::new(f, db).unwrap()
 }

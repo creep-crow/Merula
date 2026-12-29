@@ -620,7 +620,7 @@ pub fn verify_5128_reconstruction(fir: &[f32], target: &FrequencyResponse) -> Op
         }
         let bin = (f64::from(frequency) * fft_len as f64 / 48_000.0).round() as usize;
         let realized_db = 20.0 * spectrum[bin.min(fft_len / 2)].norm().max(1e-12).log10();
-        squared_error += (realized_db - f64::from(target_db)).powi(2);
+        squared_error += (f64::from(realized_db) - f64::from(target_db)).powi(2);
         count += 1;
     }
     (count > 0).then(|| (squared_error / count as f64).sqrt() as f32)
@@ -857,7 +857,16 @@ fn calibrate_5128_inner(
     }
     let diffuse = FrequencyResponse::new(input.diffuse_field.frequencies_hz.clone(), diffuse_db)?;
     if let Some(sofa) = &sofa_common {
-        sofa.validate_band()?;
+        if sofa
+            .frequencies_hz
+            .first()
+            .copied()
+            .unwrap_or(f32::INFINITY)
+            > 100.0
+            || sofa.frequencies_hz.last().copied().unwrap_or(0.0) < 18_000.0
+        {
+            return Err(CalibrationError::InsufficientBand);
+        }
         sofa.anchor()?;
     }
     let anchor_p = input.headphone.anchor()?;

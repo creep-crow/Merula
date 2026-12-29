@@ -390,7 +390,7 @@ class SchedulerTests(unittest.TestCase):
                         }
                     },
                 },
-                "InvalidBinauralConfig",
+                "InvalidDesktopPlaybackPath",
             )
             check(
                 {

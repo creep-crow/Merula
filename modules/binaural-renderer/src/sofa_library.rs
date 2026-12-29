@@ -612,12 +612,7 @@ pub fn cluster_candidates(
     let mut pool: Vec<SofaLibraryEntry> = entries
         .iter()
         .filter(|e| {
-            e.accepted
-                && e.effective_role != SofaRole::Room
-                && matches!(
-                    e.subject_kind,
-                    SubjectKind::Human | SubjectKind::Reference5128 | SubjectKind::Unknown
-                )
+            e.accepted && e.effective_role != SofaRole::Room && e.subject_kind == SubjectKind::Human
         })
         .cloned()
         .collect();
@@ -836,7 +831,7 @@ fn valid_hptf_wave(bytes: &[u8]) -> bool {
     }
     let bytes_per_sample = usize::from(bits / 8);
     let frame_bytes = bytes_per_sample * usize::from(channels);
-    data.len().is_multiple_of(frame_bytes) && (2..=65_536).contains(&(data.len() / frame_bytes))
+    d.len().is_multiple_of(frame_bytes) && (2..=65_536).contains(&(d.len() / frame_bytes))
 }
 
 /// Bounded, root-confined path collection used by the inspection CLI.
@@ -890,7 +885,7 @@ pub fn collect_inspection_paths(
         if total > max_bytes {
             return Err("byte limit exceeded".into());
         }
-        *path = canonical;
+        *path = strip_verbatim(canonical);
     }
     Ok(paths)
 }
@@ -923,18 +918,32 @@ pub fn bound_paths(
     let mut total = 0u64;
     for path in &mut paths {
         let canonical = fs::canonicalize(&path).map_err(|e| e.to_string())?;
-        if let Some(root) = &root {
-            if !canonical.starts_with(root) {
-                return Err("path escapes root".into());
-            }
+        if let Some(root) = &root
+            && !canonical.starts_with(root)
+        {
+            return Err("path escapes root".into());
         }
         total = total.saturating_add(fs::metadata(&canonical).map_err(|e| e.to_string())?.len());
         if total > max_bytes {
             return Err("byte limit exceeded".into());
         }
-        *path = canonical;
+        *path = strip_verbatim(canonical);
     }
     Ok(paths)
+}
+
+fn strip_verbatim(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy();
+    let bytes = text.as_bytes();
+    if bytes.len() >= 7
+        && bytes.starts_with(b"\\\\?\\")
+        && bytes[4].is_ascii_alphabetic()
+        && bytes[5] == b':'
+    {
+        PathBuf::from(&text[4..])
+    } else {
+        path
+    }
 }
 
 pub fn inspection_entry_json(entry: &SofaLibraryEntry, duplicate: bool) -> String {
@@ -970,12 +979,12 @@ pub fn build_candidates_json(
     let mut paths = Vec::new();
     for line in contents.lines() {
         let trimmed = line.trim();
-        if let Some(marker) = trimmed.find("\"path\"") {
-            if let Some(start) = trimmed[marker + 6..].find('"') {
-                let start = marker + 6 + start + 1;
-                if let Some(end) = trimmed[start..].find('"') {
-                    paths.push(trimmed[start..start + end].replace("\\\\", "\\"));
-                }
+        if let Some(marker) = trimmed.find("\"path\"")
+            && let Some(start) = trimmed[marker + 6..].find('"')
+        {
+            let start = marker + 6 + start + 1;
+            if let Some(end) = trimmed[start..].find('"') {
+                paths.push(trimmed[start..start + end].replace("\\\\", "\\"));
             }
         } else if trimmed.starts_with('"') {
             let value = trimmed.trim_matches(|ch| ch == '"' || ch == ',' || ch == ' ');
@@ -986,10 +995,11 @@ pub fn build_candidates_json(
     }
     let mut entries = Vec::new();
     for path in paths {
-        if let Ok(entry) = inspect_file(Path::new(&path)) {
-            if entry.accepted && current.is_none_or(|value| value != entry.sha256_hex) {
-                entries.push(entry);
-            }
+        if let Ok(entry) = inspect_file(Path::new(&path))
+            && entry.accepted
+            && current.is_none_or(|value| value != entry.sha256_hex)
+        {
+            entries.push(entry);
         }
     }
     match cluster_candidates(&entries, max, current) {

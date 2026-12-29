@@ -467,7 +467,7 @@ pub const TlvTags = struct {
 pub fn buildExtensionEntries(settings: Settings, calibration: ?HeadphoneCalibration, values: []u32, entries: []TlvEntry) !usize {
     if (values.len < 2 or entries.len < 2) return error.BufferTooSmall;
     values[0] = @intFromEnum(settings.lowLatencyMode);
-    values[1] = @intFromEnum(if (calibration) |value| value.compensationPolicy else .auto);
+    values[1] = @intFromEnum(if (calibration) |value| value.compensationPolicy else HptfCompensationPolicy.auto);
     entries[0] = .{ .tag = TlvTags.low_latency_mode, .len = @sizeOf(u32), .payload = std.mem.asBytes(&values[0]).ptr };
     entries[1] = .{ .tag = TlvTags.hptf_compensation_policy, .len = @sizeOf(u32), .payload = std.mem.asBytes(&values[1]).ptr };
     return 2;
