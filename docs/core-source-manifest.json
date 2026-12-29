@@ -7945,8 +7945,8 @@
       "path": "modules/zig-scheduler/sofa_library_web.zig",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 22267,
-      "sha256": "6a7dd94b69bb28d8d12606f8fb3e62c539935dcb0bf4123eec3051d9fd89eb19"
+      "bytes": 22268,
+      "sha256": "d42d52d935c539fc6db77cc02cfb0992f440ff8bcd002859da4693d728f28dcd"
     },
     {
       "path": "modules/zig-scheduler/stop_proof.zig",

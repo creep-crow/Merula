@@ -463,7 +463,7 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
         defer if (owns_existing) u.a.free(@constCast(existing));
         const trimmed = std.mem.trim(u8, existing, " \r\n\t");
         var combined = if (trimmed.len >= 2 and trimmed[0] == '[' and trimmed[trimmed.len - 1] == ']')
-            try u.fmt("{s}{s}{s}", .{ trimmed[0 .. trimmed.len - 1], if (trimmed.len > 2) "," else "", body })
+            try u.fmt("{s}{s}{s}]", .{ trimmed[0 .. trimmed.len - 1], if (trimmed.len > 2) "," else "", body })
         else
             try u.fmt("[{s}]", .{body});
         defer u.a.free(combined);
