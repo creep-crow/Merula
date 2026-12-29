@@ -14,8 +14,8 @@
       "path": ".github/workflows/lint.yml",
       "sourcePath": ".github/workflows/lint.yml",
       "origin": "public-maintained",
-      "bytes": 4494,
-      "sha256": "581cb27a64d9a5e023bc2bf318819b41a62bca1f5035fe661e395acf77118d41"
+      "bytes": 4541,
+      "sha256": "8ea483430d1a6298a160d8f5c292cebd97becb9d8a9dcae18c7a31e3c42bf748"
     },
     {
       "path": ".github/workflows/windows-build.yml",
@@ -1708,8 +1708,8 @@
       "path": "modules/browser-identity/agent.mjs",
       "sourcePath": "modules/browser-identity/agent.mjs",
       "sourceSha256": "c8f245bdc267cbf8eab9dfc582f2acb6d67f456c2ceb1203b2208bc8f37017ea",
-      "sha256": "5eb4987bc8961efd7b40a7b9589b0c3997b137dd739d1930639bcc39538a912a",
-      "bytes": 17754
+      "sha256": "75576a94c516b208d7ae32cd7ead72b5f876d5e806169c3f7925315427da2054",
+      "bytes": 22556
     },
     {
       "path": "modules/browser-identity/atomic-file.mjs",
@@ -1760,8 +1760,8 @@
       "path": "modules/browser-identity/extension/worker.js",
       "sourcePath": "modules/browser-identity/extension/worker.js",
       "sourceSha256": "4e4b250e90a049e8fbd789d918776c852ee9ec4c8db4b230eb0a49bd9ab8a4cf",
-      "sha256": "29f2aeb1c0c0728d3c6fb77ccd2b34dbc28a93f7dcdfaab29a5461e9123fba5e",
-      "bytes": 4307
+      "sha256": "f99c75a1a5467042ecda1047a5f081589a3baf62a19781055f366b2fb18403c2",
+      "bytes": 35515
     },
     {
       "path": "modules/browser-identity/media-internals-cache.mjs",
@@ -1783,6 +1783,13 @@
       "sourceSha256": "c335544687f4445773c878643d935ab5f9f7b73c81e99210a23b62ff8ad736b6",
       "sha256": "c335544687f4445773c878643d935ab5f9f7b73c81e99210a23b62ff8ad736b6",
       "bytes": 731
+    },
+    {
+      "path": "modules/browser-identity/worker-agent.test.mjs",
+      "sha256": "61ca71bd9e9e1dadf20ce1223578ebce6c40e3d712fac489e15a344022aebc70",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "bytes": 90845
     },
     {
       "path": "modules/croksor/Build.ps1",
@@ -7820,8 +7827,8 @@
     },
     {
       "path": "tools/ci/Test-Candidate.ps1",
-      "bytes": 22390,
-      "sha256": "48946602eee0d6d8140d874f07ffef7fb4561849bf8754c4c114fd0fd13bfa99"
+      "bytes": 22437,
+      "sha256": "818023dee561a065a1b4b77422655b09deabc56bf2934aa58e04d82dbff53f1c"
     },
     {
       "path": "tools/ci/Test-InstallLayoutStage.ps1",
