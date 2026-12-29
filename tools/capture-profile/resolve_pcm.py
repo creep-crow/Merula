@@ -85,7 +85,7 @@ def by_prefix(publics, prefix, mark=None):
     return None
 
 
-def pcm_section(publics, sections, pe, entry_rva):
+def pcm_section(publics, sections, pe):
     spec = {"entry": [ENTRY], "vtable": [VTABLE]}
     found = layout.address_level(publics, sections, spec)
     if found["missing"]:
@@ -187,9 +187,7 @@ def main(argv=None):
                 print(f"SKIP {key}: not in members")
                 continue
             existing = table["layouts"][lid].get("pcm", {})
-            computed = pcm_section(
-                publics, sections, pe, table["layouts"][lid]["capture"]["entryRva"]
-            )
+            computed = pcm_section(publics, sections, pe)
             table["layouts"][lid]["pcm"] = merge_pcm(existing, computed)
             print(f"OK   {key} -> {lid} pcm={table['layouts'][lid]['pcm']['level']}")
         except Exception as exc:  # noqa: BLE001
