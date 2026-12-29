@@ -78,7 +78,7 @@ def prologue_of(pe, entry_rva, size=PROLOGUE_BYTES):
 def resolve_addresses(guid, age, name, cache_dir, pdb_bytes=None):
     pdb = pdb_bytes if pdb_bytes is not None else fetch_pdb(guid, age, name, cache_dir)
     stream = pdb_symbols._msf_streams(pdb)
-    if pdb_symbols.pdb_identity(pdb, stream)["guid"] != guid:
+    if pdb_symbols.pdb_identity(stream)["guid"] != guid:
         raise layout.LayoutError(f"PDB GUID does not match image RSDS GUID {guid}")
     sections = layout.sections_from_pdb(stream)
     publics = pdb_symbols.public_symbols(pdb)
@@ -97,7 +97,7 @@ def resolve_addresses(guid, age, name, cache_dir, pdb_bytes=None):
 
 def pdb_identity(pdb_bytes):
     stream = pdb_symbols._msf_streams(pdb_bytes)
-    return pdb_symbols.pdb_identity(pdb_bytes, stream)
+    return pdb_symbols.pdb_identity(stream)
 
 
 def profile_problem(profile, key):
