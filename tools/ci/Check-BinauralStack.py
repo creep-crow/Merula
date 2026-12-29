@@ -59,6 +59,13 @@ NUPOLS_PLANAR = NUPOLS + "process_planar"
 PLANAR_VECTOR = NUPOLS + "render<alloc::vec::Vec<f32>>"
 SLICE_VECTOR = NUPOLS + "render<&[f32]>"
 TIERS = {hop: f"<nsp_binaural::nupols::Tier<{hop}>>::" for hop in (64, 512, 4096)}
+# NUPOLS uses the 5-smooth schedule for 60-aligned blocks. Keep the legacy
+# powers-of-two map for older release DLLs and select the map from the symbols
+# actually present in the image. Both schedules remain fully checked.
+CANONICAL_TIERS = {
+    hop: f"<nsp_binaural::nupols::Tier<{hop}>>::" for hop in (60, 480, 3840)
+}
+ALL_TIERS = {**TIERS, **CANONICAL_TIERS}
 P2_ANCHORS = {
     TIMED,
     RENDER_AT,
@@ -71,7 +78,11 @@ P2_ANCHORS = {
     BRIR_RENDER,
     NUPOLS_RENDER,
     NUPOLS_PLANAR,
-    *(tier + op for tier in TIERS.values() for op in ("execute", "forward", "inverse")),
+    *(
+        tier + op
+        for tier in ALL_TIERS.values()
+        for op in ("execute", "forward", "inverse")
+    ),
 }
 MATRIX = "<nsp_croksor::packet::binaural::Matrix as nsp_binaural::room::MeasuredRoom>::"
 CONVOLVER = "<nsp_croksor::convolution::StereoMatrixConvolver>::"
@@ -146,7 +157,7 @@ REALFFT_LAYOUTS = {
 }
 # Each overlap-save tier transforms two hops and keeps exactly B + 1
 # frequency bins. Require each direction on its own monomorphized helper.
-for hop, tier in TIERS.items():
+for hop, tier in ALL_TIERS.items():
     REALFFT_LAYOUTS[tier + "forward"] = ((2 * hop, hop + 1),)
     REALFFT_LAYOUTS[tier + "inverse"] = ((hop + 1, 2 * hop),)
 REGISTER = r"%r(?:[89]|1[0-5]|ax|bx|cx|dx|si|di|bp)"
@@ -241,7 +252,7 @@ VECTOR = "<nsp_vector::Dispatch>::avx2::<"
 DIRECT_KERNEL = "nsp_binaural::direct_path::convolve_moving"
 
 
-def check_vector_paths(graph, names):
+def check_vector_paths(graph, names, tiers=None):
     # The tiny target-feature adapter is first-party Rust. Each call is
     # specialized statically. A symbol outside the reachable graph does
     # not prove that its stack frame was counted on the audio thread.
@@ -250,12 +261,13 @@ def check_vector_paths(graph, names):
         GLIDE + "add": {GLIDE + "add", GLIDE + "render"},
         BILATERAL_MIX: {BILATERAL_MIX},
     }
+    tiers = TIERS if tiers is None else tiers
     if RENDER_AT in names.values():
         # LLVM writes type arguments without the turbofish separator
         # inside the demangled closure owner.
         paths[PLANAR_VECTOR] = {NUPOLS_RENDER, NUPOLS_PLANAR}
         paths[EARLY + "emit"] = {EARLY + "emit"}
-        for tier in TIERS.values():
+        for tier in tiers.values():
             owner = tier + "execute"
             paths[owner] = {owner, tier + "add"}
     for width in (15, 25, 32):
@@ -822,6 +834,11 @@ def check(symbols, records, rdata=None, *, require_phase2=False):
     # LLVM gives cross-unit helpers a numeric suffix. Compare their logical
     # names here only, keeping each address and its own frame in the graph.
     names = {i: logical_name(symbols[i].name) for i in frames}
+    tier_sets = (
+        CANONICAL_TIERS
+        if any(tier in names.values() for tier in CANONICAL_TIERS.values())
+        else TIERS
+    )
     ingests = [
         i
         for i in symbols
@@ -894,7 +911,7 @@ def check(symbols, records, rdata=None, *, require_phase2=False):
         if planar == NUPOLS_RENDER:
             wrappers[BRIR_RENDER, planar] = NUPOLS_PLANAR
         tier_owners = {}
-        for tier in TIERS.values():
+        for tier in tier_sets.values():
             if tier + "execute" in names.values():
                 tier_owners[tier] = tier + "execute"
                 wrappers[planar, tier + "execute"] = tier + "add"
@@ -1078,7 +1095,7 @@ def check(symbols, records, rdata=None, *, require_phase2=False):
         fft == {**brir, **{i: 1 for i in frames if names[i] in (FORWARD, INVERSE)}},
         f"unexpected external RustFFT call sites {fft}",
     )
-    check_vector_paths(graph, names)
+    check_vector_paths(graph, names, tier_sets)
     total, path = longest_path(graph, frames, shim)
     print(
         f"Measured {len(frames)} compiled functions. Frames include return addresses."
