@@ -966,12 +966,11 @@ impl BinauralEngine {
                         flush_pcm(*x, (PCM_FLOOR * SPATIAL_SCALE).to_bits()) * (1. / SPATIAL_SCALE);
                 }
                 self.room.add(&self.send, &mut self.spatial, &self.pose);
-            // Drain the isolated early bus after the room's existing readout.
-            // This keeps the ring bounded and makes the Path-B/direct output
-            // bit-identical while the profile transition to EarlyShBus is
-            // prepared off-thread.
-            self.early_sh.finish(&mut self.early_sh_scratch);
             }
+            // Drain the isolated early bus after the room's existing readout,
+            // including dry/fading blocks, so delayed slots cannot survive a
+            // room-off transition and replay after reactivation.
+            self.early_sh.finish(&mut self.early_sh_scratch);
         }
         self.protect.advance(scene.frames);
         if active[2]
