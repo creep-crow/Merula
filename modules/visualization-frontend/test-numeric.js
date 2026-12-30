@@ -22,6 +22,22 @@ assert.throws(() => parseNumber('0.09', eqNumbers.q));
 assert.throws(() => parseNumber('1', fieldNumber('aoip.framesPerPacket', true)));
 assert.throws(() => parseNumber('43', fieldNumber('lsac.virtualBass.highpassHz', false)));
 assert.equal(parseNumber('0', fieldNumber('lsac.virtualBass.highpassHz', false)), 0);
+const drrSpec = fieldNumber('binaural.drrFrontProtectDb', false, true);
+assert.deepEqual({min: drrSpec.min, max: drrSpec.max, step: drrSpec.step, reset: drrSpec.reset, unit: drrSpec.unit},
+  {min: 0, max: 24, step: 0.5, reset: 3, unit: 'dB'});
+assert.equal(parseNumber('0', drrSpec), 0);
+assert.equal(parseNumber('24', drrSpec), 24);
+assert.throws(() => parseNumber('-0.1', drrSpec));
+assert.throws(() => parseNumber('24.1', drrSpec));
+for (const [index, reset] of [[0, 4.2], [1, 5], [2, 2.8]]) {
+  const dimSpec = fieldNumber(`binaural.roomDimsM.${index}`, false, true);
+  assert.deepEqual({min: dimSpec.min, max: dimSpec.max, step: dimSpec.step, reset: dimSpec.reset, unit: dimSpec.unit},
+    {min: 2.5, max: 12, step: 0.1, reset, unit: 'm'});
+  assert.equal(parseNumber('2.5', dimSpec), 2.5);
+  assert.equal(parseNumber('12', dimSpec), 12);
+  assert.throws(() => parseNumber('2.49', dimSpec));
+  assert.throws(() => parseNumber('12.01', dimSpec));
+}
 
 for (const unit of Object.keys(DELAY_UNITS)) {
   const spec = delayNumber(unit);

@@ -99,7 +99,7 @@
 |---|---|
 | `mode`、`equalLoudnessMatch` | `crossfeed/hybrid/brir` 对应 0/1/2。默认 `hybrid`。匹配使用预先标定的固定偏移。模式切换用 20 ms 等功率淡化。 |
 | `headRadiusMm`、`maxDirectObjects`、`hoaOrder` | 70–110 mm，默认 87.5，换算到 Rust 的米。K 为 0–64，默认 16。HOA 阶数 3 或 4。K=0 要能独立验证 Path B。 |
-| `externalization`、`rt60MidS`、`roomDimsM`、`drrFrontProtectDb` | 0–1、0.1–0.8 秒、三维各 1–30 m、0–24 dB。房间发送量以世界系方向计算。 |
+| `externalization`、`rt60MidS`、`roomDimsM`、`drrFrontProtectDb` | 0–1、0.1–0.8 秒、三维各 2.5–12 m 且总容积 30–250 m³、0–24 dB。房间发送量以世界系方向计算。 |
 | `lfeGainDb`、`decayTrimS` | 增益 −24 至 +10 dB，默认 0 dB。模式 1 固定单位旁路。房间衰减上限对应 Rust 的 `decay_trim_s`，有限且非负，留空保留原衰减。旧四通道 WAV 不接受裁剪。 |
 | `crossfeed` | 兼容角度 15–45°、馈送 −12 至 0 dB、截止 400–1500 Hz、延迟 0–400 µs。P2 优选工作区间与极值保护见架构 §3.4。 |
 

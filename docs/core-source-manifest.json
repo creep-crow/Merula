@@ -488,8 +488,8 @@
       "path": "docs/binaural/FOUNDATION-HANDOFF.md",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "259f373bcb8179792a2b943549ba212ff607e1e2a0166cae5dadbe738b5d8627",
-      "bytes": 67652
+      "sha256": "06df9a89a83a516bdea0ddc46f376209271a79ade02612590f55c58954c8c936",
+      "bytes": 67680
     },
     {
       "path": "docs/binaural/PHASE0-AUDIT-AND-SOTA-UPGRADE.md",
@@ -596,17 +596,17 @@
     },
     {
       "path": "docs/user-guide.md",
-      "sha256": "bf905cacae11ec8563484ed222fe06e1616cf2a7f723be5a06a2076d1cc1e332",
+      "sha256": "39596d77df6ceedb824ab4d57cc23c36b0b8876ab4e230ba205bb64fae515302",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 13943
+      "bytes": 14320
     },
     {
       "path": "docs/user-guide.zh-CN.md",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "c5c1efa60d1a8a18f72151ad80b409ceb4d9fabd5ff46e2c8c3e4b8ca937d096",
-      "bytes": 13560
+      "sha256": "f9ede19b42a297e3db7650b993264601f06c82fe93dc4314ea238671a36dadca",
+      "bytes": 13994
     },
     {
       "path": "docs/wasapi-diagnostics.md",
@@ -6880,8 +6880,8 @@
       "path": "modules/visualization-frontend/configuration-model.js",
       "sourcePath": "modules/visualization-frontend/configuration-model.js",
       "sourceSha256": "3000996c39c9d8f35cded181654ec78c5a5de47b1cde2506109e588919b1ecbd",
-      "sha256": "502b8a7b3d98005769b5e57772a264f1c321853ab826ecae3e0e845e89ad8346",
-      "bytes": 48365
+      "sha256": "4dd9078fa38f6988849362b0a9806a1c3247db055e74c0429a0c050e1d0f5ad2",
+      "bytes": 48710
     },
     {
       "path": "modules/visualization-frontend/configuration-nav.css",
@@ -6901,8 +6901,8 @@
       "path": "modules/visualization-frontend/configuration.css",
       "sourcePath": "modules/visualization-frontend/configuration.css",
       "sourceSha256": "eeca443b1f3b6cdebea74b469a4f0d83140e0ec7f2bacfc44c572b9486e4a579",
-      "sha256": "51e94c625c66cba9fb753634e30e065b96a9d972addafb2017d0c28399106017",
-      "bytes": 31663
+      "sha256": "94959b363dc624414def4f861711199b5173a261f907600184adca5c60c5c32f",
+      "bytes": 32288
     },
     {
       "path": "modules/visualization-frontend/configuration.html",
@@ -6915,8 +6915,8 @@
       "path": "modules/visualization-frontend/configuration.js",
       "sourcePath": "modules/visualization-frontend/configuration.js",
       "sourceSha256": "90a6948b7e941d4d10972d22d6b4ede5aa7ddd71da4dfdbf415fbc45c1a412f5",
-      "sha256": "feaef995dcda0958bda35ab264c361384fd2580b88dc1f3b53957ae4b34a1053",
-      "bytes": 302399
+      "sha256": "cd2553ec6fdf50b1bf9977aa5221133c22dde89b894d71fb03a8388ae3b3d464",
+      "bytes": 304094
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -6978,8 +6978,8 @@
       "path": "modules/visualization-frontend/i18n-messages.js",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "5f751e8804307cee70cccf2ccc699a5ebb83f3086225461408bcd58d2c73d98b",
-      "bytes": 196965
+      "sha256": "49716ec5ed0dee977c5f97ea5b658afef0462f3aca0d0dc82d1457ce727685e6",
+      "bytes": 197845
     },
     {
       "path": "modules/visualization-frontend/i18n.js",
@@ -7081,17 +7081,17 @@
     },
     {
       "path": "modules/visualization-frontend/numeric.css",
-      "sha256": "da7c11d2ada802af8d0e70373e46e359776607dcfb95a8b599c15038d586476a",
+      "sha256": "a5f562a0b6881cc4e30a9716d890ce9b0142b4053692adbe68a038e414aab151",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 3813
+      "bytes": 3956
     },
     {
       "path": "modules/visualization-frontend/numeric.js",
-      "sha256": "2521976b8766169c022091f6c2bb2e42459e25f29d344a172855be1cf7d06e03",
+      "sha256": "e50fd0eca6448bfc10c5574c876e238d0ebc2d5f4c2746fb3490c6af57b06a1d",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 14103
+      "bytes": 14014
     },
     {
       "path": "modules/visualization-frontend/observatory.css",
@@ -7247,15 +7247,15 @@
       "path": "modules/visualization-frontend/test-configuration-page.js",
       "sourcePath": "modules/visualization-frontend/test-configuration-page.js",
       "sourceSha256": "37b60370ecf58bfc3f9dfc5c7398ec3fdcfc925ec4ec272e1514cb19be83fdd6",
-      "sha256": "515911d9d0ab0e1f75bd509286699385a75241dc7f982ed86d8a39c396565ba6",
-      "bytes": 469253
+      "sha256": "d17e693c23fa58a4853700dbd50cda16268f1c7df2973030a00f155f348dadd8",
+      "bytes": 474885
     },
     {
       "path": "modules/visualization-frontend/test-configuration.js",
       "sourcePath": "modules/visualization-frontend/test-configuration.js",
       "sourceSha256": "9a8e7c2f0f03d2b0177d93a5805616ff3459cffbec44d225e679f3773e6d7909",
-      "sha256": "8f5cee317dee57ccdf935ddc0b0a4c3a8aa5bb8d525edc9600faf7233a1f9a02",
-      "bytes": 56126
+      "sha256": "ecd7e0c377eec9e84c50cf6efe1a7a7dcd8e430ec2444bd2fa64bb7ebbc5d260",
+      "bytes": 56186
     },
     {
       "path": "modules/visualization-frontend/test-contrast.js",
@@ -7341,10 +7341,10 @@
     },
     {
       "path": "modules/visualization-frontend/test-numeric.js",
-      "sha256": "13cbcbc754d766fbe282ab670ed95c9c08d69dd3b6766e5797a6fbcc34280bf2",
+      "sha256": "9f84307d9660a909bd82c45df99208dc9bf0c4032b7080217f0e4a94bba490fa",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 7204
+      "bytes": 7972
     },
     {
       "path": "modules/visualization-frontend/test-offline-assets.js",
@@ -7552,15 +7552,15 @@
       "path": "modules/zig-scheduler/Test-Scheduler.py",
       "sourcePath": "modules/zig-scheduler/Test-Scheduler.py",
       "sourceSha256": "66926e7dfa6da053482cb295bb3329dee98b7ab17bd5f06b601ef8c742c528db",
-      "sha256": "9208ab5274cf8141f3fcba963ade1f58d0b74b1014ecea38246849eb36f2233e",
-      "bytes": 136369
+      "sha256": "5839db2f890c46f8af60637a74296a033b9aa61f31c1d8998779f8ec7796019c",
+      "bytes": 134882
     },
     {
       "path": "modules/zig-scheduler/Test-WebHost.py",
       "sourcePath": "modules/zig-scheduler/Test-WebHost.py",
       "sourceSha256": "2af6aabba4ccd5f87bdf88f4d6da7adda11c8518ae42d781be52ee496a3c96ff",
-      "sha256": "61e82ab83a75726c8adcce37b7189056a1c7024e8e02e2036b4e39456bb761c1",
-      "bytes": 154363
+      "sha256": "358321932d166278020100798dd8b8342f991ec2f390a6b59e87bd9877cc9e14",
+      "bytes": 154756
     },
     {
       "path": "modules/zig-scheduler/_scheduler_test_support.py",
@@ -7608,8 +7608,8 @@
       "path": "modules/zig-scheduler/binaural.zig",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "e7bce11ab9728be20e9aed0c758128bf0eff04c68c84627a366ae10a9e245274",
-      "bytes": 29650
+      "sha256": "8b627ebe3d13cd4a448fa951536b3be75a27f03f6db8f5fd5b75e5311de42a3b",
+      "bytes": 30933
     },
     {
       "path": "modules/zig-scheduler/common.zig",
@@ -7891,8 +7891,8 @@
       "path": "modules/zig-scheduler/playback.schema.json",
       "sourcePath": "modules/zig-scheduler/playback.schema.json",
       "sourceSha256": "12cea5d50d230e7567cfa1b60ebc8909a57bb280a090b0534204f9d7c40ee3fd",
-      "sha256": "b1fa9125dbe85b43221016f9791750a8784b4728f6cdfa4faead49333e9237d9",
-      "bytes": 54826
+      "sha256": "ddcf93dadcd799e10233ce604d6573d8ff9e4c18865cdd912606e5c86437ad52",
+      "bytes": 53161
     },
     {
       "path": "modules/zig-scheduler/playback.wasapi.example.json",
