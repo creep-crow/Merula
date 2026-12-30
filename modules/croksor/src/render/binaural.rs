@@ -588,7 +588,18 @@ impl SubblockHandoff for NoSubblockHandoff {
         Ok(())
     }
 }
-struct FnSubblockHandoff<F>(F);
+struct FnSubblockHandoff<F> {
+    callback: F,
+    published: bool,
+}
+impl<F> FnSubblockHandoff<F> {
+    fn new(callback: F) -> Self {
+        Self {
+            callback,
+            published: false,
+        }
+    }
+}
 impl<F> SubblockHandoff for FnSubblockHandoff<F>
 where
     F: FnMut(usize, &[f32], [f32; 2]) -> Result<(), String>,
@@ -596,7 +607,8 @@ where
     const ENABLED: bool = true;
     #[inline(always)]
     fn publish(&mut self, subblock: usize, pcm: &[f32], gate: [f32; 2]) -> Result<(), String> {
-        (self.0)(subblock, pcm, gate)
+        self.published = true;
+        (self.callback)(subblock, pcm, gate)
     }
 }
 #[cold]
@@ -710,7 +722,8 @@ impl Stage {
         for (i, row) in out.chunks_exact_mut(2).enumerate() {
             row.copy_from_slice(&[pcm[i], pcm[480 + i]]);
         }
-        self.finalize_process(seq, low_latency_mode, frames, gate_start, gate_end, out)
+        self.finalize_process(seq, low_latency_mode, frames, gate_start, gate_end, out);
+        Ok(Some(&self.planar[..]))
     }
     pub(super) fn render_jit_subblocks<'a, F>(
         &'a mut self,
@@ -737,7 +750,7 @@ impl Stage {
         let policy = live.hptf_compensation_policy.load(Ordering::Acquire);
         let mut gate_start = transition.last_hptf_gate();
         let mut gate_end = gate_start;
-        let mut handoff = FnSubblockHandoff(on_subblock);
+        let mut handoff = FnSubblockHandoff::new(on_subblock);
         let render = |input: &SceneIngest, block: DecodedBlock<'_>| {
             Self::render_decoded_block(
                 seq,
@@ -769,7 +782,15 @@ impl Stage {
         for (i, row) in out.chunks_exact_mut(2).enumerate() {
             row.copy_from_slice(&[pcm[i], pcm[480 + i]]);
         }
-        self.finalize_process(seq, low_latency_mode, frames, gate_start, gate_end, out)
+        self.finalize_process(seq, low_latency_mode, frames, gate_start, gate_end, out);
+        if !handoff.published {
+            // A live control commit can switch low_latency_mode from 2 (jit) to
+            // 1 or 0 after the worker observes jit_direct_handoff_active() and
+            // before prepare_process() reloads the mode. Hand off the assembled
+            // 480-frame block so no audio is dropped across the transition.
+            handoff.publish(0, out, self.last_hptf_gate)?;
+        }
+        Ok(Some(&self.planar[..]))
     }
     #[inline(always)]
     fn prepare_process(&self, out: &[f32]) -> Result<(u32, usize), String> {
@@ -780,11 +801,10 @@ impl Stage {
         if low_latency_mode == 2 && self.live.tracking.is_none() {
             return err("low_latency_jit requires active head tracking and paced output");
         }
-        let frames = if low_latency_mode == 1 {
-            480
-        } else {
-            block_size(self.live.tracking)
-        };
+        // Keep the render hop aligned with BinauralEngine's configured
+        // block_frames (120 when tracked, 480 when untracked); low_latency_mode == 1
+        // disables JIT ring / direct sub-block handoff without changing engine block size.
+        let frames = block_size(self.live.tracking);
         Ok((low_latency_mode, frames))
     }
     #[inline(always)]
@@ -908,15 +928,15 @@ impl Stage {
     }
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    fn finalize_process<'a>(
-        &'a mut self,
+    fn finalize_process(
+        &mut self,
         seq: u64,
         low_latency_mode: u32,
         frames: usize,
         gate_start: [f32; 2],
         gate_end: [f32; 2],
         out: &mut [f32],
-    ) -> Result<Option<&'a [f32]>, String> {
+    ) {
         let mut publish_timestamp_ns = self.engine.pose_timestamp_ns();
         if frames == JIT_SUBBLOCK_FRAMES && low_latency_mode != 1 {
             // Complete the four slices before publishing one transport packet
@@ -954,7 +974,6 @@ impl Stage {
             ic.to_bits().into(),
             self.last[0],
         ]);
-        Ok(Some(&self.planar[..]))
     }
     pub(super) fn last_hptf_gate(&self) -> [f32; 2] {
         self.last_hptf_gate
@@ -1819,6 +1838,86 @@ mod tests {
         assert_eq!(out[1], 1.);
         assert_eq!(out[JIT_SUBBLOCK_FRAMES * 2], 1.);
         assert!(ring.assemble(42, &mut out).is_none());
+    }
+
+    #[test]
+    fn render_jit_subblocks_hands_off_assembled_block_on_live_mode_transitions() {
+        let mut cfg = NativeBinauralConfigV3 {
+            base: native_v2(1, 1),
+            flags: TRACKING,
+            prediction_us: 0,
+        };
+        cfg.base.base.size = size_of::<NativeBinauralConfigV3>() as u32;
+        cfg.base.base.version = 3;
+        let mut stage = unsafe { Stage::new(std::ptr::from_ref(&cfg).cast(), false) }.unwrap();
+        let data = packet();
+        let mut tap = telemetry::Control::objects(false).producer();
+
+        // Mode 2 (JIT) emits four 120-frame stereo sub-blocks whose concatenation
+        // matches the 480-frame assembled buffer.
+        stage.live.low_latency_mode.store(2, Ordering::Release);
+        assert!(stage.jit_direct_handoff_active());
+        let mut jit_out = vec![0.0_f32; 960];
+        let mut jit_chunks = Vec::new();
+        stage
+            .render_jit_subblocks(
+                10,
+                &[(0, 3, &data, 0)],
+                &mut tap,
+                false,
+                None,
+                &mut jit_out,
+                |subblock, pcm, gate| {
+                    jit_chunks.push((subblock, pcm.to_vec(), gate));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(jit_chunks.len(), JIT_SUBBLOCK_COUNT);
+        let mut concatenated = Vec::with_capacity(960);
+        for (idx, (subblock, pcm, _)) in jit_chunks.iter().enumerate() {
+            assert_eq!(*subblock, idx);
+            assert_eq!(pcm.len(), JIT_SUBBLOCK_FRAMES * 2);
+            concatenated.extend_from_slice(pcm);
+        }
+        assert_eq!(concatenated, jit_out);
+
+        // Simulate a live commit switching 2 -> 1 or 2 -> 0 after the worker
+        // observed jit_direct_handoff_active() == true and before
+        // render_jit_subblocks() reloads low_latency_mode.
+        for (seq, target_mode) in [(11_u64, 1_u32), (12_u64, 0_u32)] {
+            stage.live.low_latency_mode.store(2, Ordering::Release);
+            assert!(stage.jit_direct_handoff_active());
+            stage
+                .live
+                .low_latency_mode
+                .store(target_mode, Ordering::Release);
+            let mut assembled = vec![0.0_f32; 960];
+            let mut fallback_chunks = Vec::new();
+            stage
+                .render_jit_subblocks(
+                    seq,
+                    &[(0, 3, &data, 0)],
+                    &mut tap,
+                    false,
+                    None,
+                    &mut assembled,
+                    |subblock, pcm, gate| {
+                        fallback_chunks.push((subblock, pcm.to_vec(), gate));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                fallback_chunks.len(),
+                1,
+                "mode 2 -> {target_mode} must emit the full 480-frame assembled block instead of dropping it"
+            );
+            assert_eq!(fallback_chunks[0].0, 0);
+            assert_eq!(fallback_chunks[0].1.len(), 960);
+            assert_eq!(fallback_chunks[0].1, assembled);
+            assert_eq!(fallback_chunks[0].2, stage.last_hptf_gate());
+        }
     }
 
     #[test]

@@ -74,11 +74,14 @@ def backend_buffering_summary(
     Covers WASAPI Exclusive 128f, ASIO 128f, and ASIO 64f alongside the
     in-process memory sink. When ``backend_stats`` is omitted, the output is
     explicitly marked as a ``nominal_estimate`` computed from configured
-    constants rather than a hardware-measured P2.8c gate. When runtime
-    ``backend_stats`` JSON (containing e.g. ``renderRingTargetFrames``,
+    constants rather than a hardware-measured P2.8c gate. When runtime WASAPI
+    ``backend_stats`` JSON (containing ``renderRingTargetFrames``,
     ``resamplerLookaheadSourceFrames``, and ``deviceBufferFrames``) is
-    provided, the configured backend entry uses the observed runtime stats and
-    is marked ``runtime_stats``.
+    provided for ``wasapi_exclusive_128f``, that backend entry uses the
+    observed runtime stats and is marked ``runtime_stats``. ASIO reports/ABI
+    do not currently expose configured ring reserve or driver
+    ``outputLatencyFrames``, so ASIO backends remain explicitly
+    ``nominal_estimate`` and reject ``backend_stats``.
     """
     require(packet_frames > 0, "packet_frames must be positive")
     require(limiter_lookahead_frames >= 0, "limiter_lookahead_frames must be >= 0")
@@ -167,6 +170,13 @@ def backend_buffering_summary(
     )
     if backend_stats is not None:
         require(isinstance(backend_stats, dict), "backend_stats must be a JSON object")
+        require(
+            configured_backend == "wasapi_exclusive_128f",
+            "runtime --backend-stats is currently supported only for "
+            "wasapi_exclusive_128f; ASIO reports/ABI do not expose configured "
+            "ring reserve or driver outputLatencyFrames (omit --backend-stats "
+            "for ASIO nominal estimates)",
+        )
         raw_stats = (
             backend_stats["stats"]
             if isinstance(backend_stats.get("stats"), dict)
@@ -174,133 +184,58 @@ def backend_buffering_summary(
         )
         measurement_kind = "runtime_stats"
         measurement_note = (
-            "Computed from runtime backend stats JSON supplied via --backend-stats."
+            "Computed from runtime WASAPI backend stats JSON supplied via "
+            "--backend-stats."
         )
-        if configured_backend == "wasapi_exclusive_128f":
-            ring_target = raw_stats.get("renderRingTargetFrames")
-            lookahead = raw_stats.get("resamplerLookaheadSourceFrames")
-            device_buf = raw_stats.get("deviceBufferFrames")
-            if device_buf is None:
-                device_buf = backend_stats.get("deviceBufferFrames")
-            require(
-                isinstance(ring_target, (int, float))
-                and not isinstance(ring_target, bool)
-                and ring_target >= 0,
-                "runtime WASAPI stats missing valid renderRingTargetFrames",
-            )
-            require(
-                isinstance(lookahead, (int, float))
-                and not isinstance(lookahead, bool)
-                and lookahead >= 0,
-                "runtime WASAPI stats missing valid resamplerLookaheadSourceFrames",
-            )
-            require(
-                isinstance(device_buf, (int, float))
-                and not isinstance(device_buf, bool)
-                and device_buf > 0,
-                "runtime WASAPI stats missing valid deviceBufferFrames",
-            )
-            obs_period = int(device_buf)
-            obs_ring = int(ring_target)
-            obs_lookahead = int(lookahead)
-            obs_hw = obs_period * 2
-            obs_total = (
-                packet_frames
-                + BINAURAL_COMMON_DELAY_FRAMES
-                + limiter_lookahead_frames
-                + obs_lookahead
-                + obs_ring
-                + obs_hw
-            )
-            backends[configured_backend] = {
-                "period_frames": obs_period,
-                "packet_frames": packet_frames,
-                "binaural_delay_frames": BINAURAL_COMMON_DELAY_FRAMES,
-                "limiter_lookahead_frames": limiter_lookahead_frames,
-                "resampler_lookahead_frames": obs_lookahead,
-                "ring_target_frames": obs_ring,
-                "hardware_double_buffer_frames": obs_hw,
-                "min_total_frames": obs_total,
-                "max_total_frames": obs_total,
-                "min_total_ms": frames_to_ms(obs_total),
-                "max_total_ms": frames_to_ms(obs_total),
-                "within_budget": (obs_total * 1000.0 / sample_rate_hz) <= budget_ms,
-            }
-        else:
-            obs_period = raw_stats.get(
-                "bufferFrames", backend_stats.get("deviceBufferFrames")
-            )
-            obs_lookahead = raw_stats.get(
-                "resamplerLookaheadSourceFrames",
-                backend_stats.get("resamplerLookaheadSourceFrames"),
-            )
-            obs_ring = raw_stats.get(
-                "asioRingFrames", backend_stats.get("asioRingFrames")
-            )
-            obs_driver = raw_stats.get(
-                "outputLatencyFrames", backend_stats.get("outputLatencyFrames")
-            )
-            require(
-                isinstance(obs_period, (int, float))
-                and not isinstance(obs_period, bool)
-                and obs_period > 0,
-                "runtime ASIO stats missing valid bufferFrames",
-            )
-            require(
-                isinstance(obs_lookahead, (int, float))
-                and not isinstance(obs_lookahead, bool)
-                and obs_lookahead >= 0,
-                "runtime ASIO stats missing valid resamplerLookaheadSourceFrames",
-            )
-            require(
-                isinstance(obs_ring, (int, float))
-                and not isinstance(obs_ring, bool)
-                and obs_ring >= 0,
-                "runtime ASIO stats missing valid asioRingFrames",
-            )
-            obs_period_i = int(obs_period)
-            obs_lookahead_i = int(obs_lookahead)
-            obs_ring_i = int(obs_ring)
-            software_min = obs_ring_i + obs_lookahead_i
-            primed = math.ceil(software_min / packet_frames) * packet_frames
-            if (
-                isinstance(obs_driver, (int, float))
-                and not isinstance(obs_driver, bool)
-                and obs_driver >= 0
-            ):
-                driver_min = int(obs_driver)
-                driver_max = int(obs_driver)
-            else:
-                driver_min = obs_period_i
-                driver_max = obs_period_i * 2
-            min_total = (
-                primed
-                + BINAURAL_COMMON_DELAY_FRAMES
-                + limiter_lookahead_frames
-                + driver_min
-            )
-            max_total = (
-                primed
-                + BINAURAL_COMMON_DELAY_FRAMES
-                + limiter_lookahead_frames
-                + driver_max
-            )
-            backends[configured_backend] = {
-                "period_frames": obs_period_i,
-                "software_periods": round(obs_ring_i / obs_period_i, 4),
-                "resampler_lookahead_frames": obs_lookahead_i,
-                "software_min_frames": software_min,
-                "primed_frames": primed,
-                "binaural_delay_frames": BINAURAL_COMMON_DELAY_FRAMES,
-                "limiter_lookahead_frames": limiter_lookahead_frames,
-                "driver_output_latency_min_frames": driver_min,
-                "driver_output_latency_max_frames": driver_max,
-                "min_total_frames": min_total,
-                "max_total_frames": max_total,
-                "min_total_ms": frames_to_ms(min_total),
-                "max_total_ms": frames_to_ms(max_total),
-                "within_budget": (max_total * 1000.0 / sample_rate_hz) <= budget_ms,
-            }
+        ring_target = raw_stats.get("renderRingTargetFrames")
+        lookahead = raw_stats.get("resamplerLookaheadSourceFrames")
+        device_buf = raw_stats.get("deviceBufferFrames")
+        if device_buf is None:
+            device_buf = backend_stats.get("deviceBufferFrames")
+        require(
+            isinstance(ring_target, (int, float))
+            and not isinstance(ring_target, bool)
+            and ring_target >= 0,
+            "runtime WASAPI stats missing valid renderRingTargetFrames",
+        )
+        require(
+            isinstance(lookahead, (int, float))
+            and not isinstance(lookahead, bool)
+            and lookahead >= 0,
+            "runtime WASAPI stats missing valid resamplerLookaheadSourceFrames",
+        )
+        require(
+            isinstance(device_buf, (int, float))
+            and not isinstance(device_buf, bool)
+            and device_buf > 0,
+            "runtime WASAPI stats missing valid deviceBufferFrames",
+        )
+        obs_period = int(device_buf)
+        obs_ring = int(ring_target)
+        obs_lookahead = int(lookahead)
+        obs_hw = obs_period * 2
+        obs_total = (
+            packet_frames
+            + BINAURAL_COMMON_DELAY_FRAMES
+            + limiter_lookahead_frames
+            + obs_lookahead
+            + obs_ring
+            + obs_hw
+        )
+        backends[configured_backend] = {
+            "period_frames": obs_period,
+            "packet_frames": packet_frames,
+            "binaural_delay_frames": BINAURAL_COMMON_DELAY_FRAMES,
+            "limiter_lookahead_frames": limiter_lookahead_frames,
+            "resampler_lookahead_frames": obs_lookahead,
+            "ring_target_frames": obs_ring,
+            "hardware_double_buffer_frames": obs_hw,
+            "min_total_frames": obs_total,
+            "max_total_frames": obs_total,
+            "min_total_ms": frames_to_ms(obs_total),
+            "max_total_ms": frames_to_ms(obs_total),
+            "within_budget": (obs_total * 1000.0 / sample_rate_hz) <= budget_ms,
+        }
 
     selected = backends[configured_backend]
     selected_max_ms = selected["max_total_frames"] * 1000.0 / sample_rate_hz
@@ -924,8 +859,9 @@ def main():
         type=Path,
         default=None,
         help=(
-            "Optional runtime backend output/stats JSON (e.g. wasapi-output.json) "
-            "used instead of nominal constants for backend buffering latency"
+            "Optional runtime WASAPI stats JSON (e.g. wasapi-output.json) used "
+            "instead of nominal constants for wasapi_exclusive_128f buffering "
+            "latency; ASIO backends remain nominal estimates"
         ),
     )
     args = parser.parse_args()

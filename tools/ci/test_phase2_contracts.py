@@ -214,36 +214,29 @@ class Phase2PipelineTests(unittest.TestCase):
                 backend_stats=fallback_report,
             )
 
-        # Runtime ASIO stats with 2-period reserve and 0 lookahead pass; 146f lookahead fails.
-        asio_stats = {
-            "bufferFrames": 128,
-            "asioRingFrames": 256,
-            "resamplerLookaheadSourceFrames": 0,
-            "outputLatencyFrames": 128,
-        }
-        asio_summary = pipeline.backend_buffering_summary(
-            120,
-            48,
-            low_latency_tracked=True,
-            configured_backend="asio_128f",
-            enforce_budget=True,
-            backend_stats=asio_stats,
-        )
-        self.assertEqual(asio_summary["measurement_kind"], "runtime_stats")
-        self.assertTrue(asio_summary["measured"])
-        self.assertEqual(asio_summary["configured_max_frames"], 584)
-        self.assertTrue(asio_summary["within_budget"])
-
-        with self.assertRaises(RuntimeError):
-            pipeline.backend_buffering_summary(
+        # ASIO reports/ABI do not expose configured ring reserve or driver
+        # outputLatencyFrames, so runtime backend_stats is restricted to WASAPI
+        # and ASIO stays explicitly nominal.
+        for asio_backend in ("asio_128f", "asio_64f"):
+            with self.assertRaisesRegex(RuntimeError, "only for wasapi_exclusive_128f"):
+                pipeline.backend_buffering_summary(
+                    120,
+                    48,
+                    low_latency_tracked=True,
+                    configured_backend=asio_backend,
+                    enforce_budget=True,
+                    backend_stats={"deviceBufferFrames": 128},
+                )
+            asio_nominal = pipeline.backend_buffering_summary(
                 120,
                 48,
                 low_latency_tracked=True,
-                configured_backend="asio_128f",
+                configured_backend=asio_backend,
                 enforce_budget=True,
-                backend_stats=asio_stats
-                | {"resamplerLookaheadSourceFrames": 146, "outputLatencyFrames": 256},
             )
+            self.assertEqual(asio_nominal["measurement_kind"], "nominal_estimate")
+            self.assertFalse(asio_nominal["measured"])
+            self.assertTrue(asio_nominal["within_budget"])
 
 
 class Phase2EvidenceTests(unittest.TestCase):
