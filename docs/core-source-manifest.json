@@ -47,8 +47,8 @@
     },
     {
       "path": "AGENTS.md",
-      "bytes": 26991,
-      "sha256": "738b50736798ad2c185c6bed89f7a9c88e399c475af88eb3bf795777e5a6207c"
+      "bytes": 28402,
+      "sha256": "0342ceac00d33c039c6b96515cf6238a5bf64e4b42ca07452708ba0d6f8c0612"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -542,8 +542,8 @@
     },
     {
       "path": "docs/ci.md",
-      "bytes": 22022,
-      "sha256": "22e2adb804f56cc466dbd2b5b50be817007484b6451ad1594942f64c8f6056ad"
+      "bytes": 22621,
+      "sha256": "4fdb47a8e9dc8bfc641b6b017d92dda68d69fd9aa601368d6158f15151a5e313"
     },
     {
       "path": "docs/development.md",
@@ -8493,8 +8493,8 @@
       "path": "tools/ci/test_docs_consistency.py",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "f9be548b5e344ccabc77f51e58c57e07a7b5544d163b050d913322cf9327a2e1",
-      "bytes": 6089
+      "sha256": "9855ba437a339113ac69bdb9fb6e9377b5c35d1ac4a156a4a9e1b826de6a19ea",
+      "bytes": 12864
     },
     {
       "path": "tools/ci/test_merula_identity.py",
