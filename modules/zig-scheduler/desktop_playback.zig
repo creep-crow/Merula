@@ -1269,6 +1269,7 @@ pub fn liveBinauralNeedsPreparation(request: std.json.Value, current: live_binau
 }
 
 const LiveBinauralUpdate = struct {
+    settings: ?live_binaural.Settings = null,
     params: ?live_binaural.Native = null,
     // This value is consumed only when preparing a replacement file set.
     decay_trim_s: ?f32 = null,
@@ -1280,11 +1281,15 @@ fn parseLiveBinaural(arena: std.mem.Allocator, request: std.json.Value, current:
     if (live_binaural.Settings.jsonIssue(value)) |issue| return issue.err;
     const active = current orelse return error.RestartRequiredForStructuralChange;
     var next = std.json.parseFromValueLeaky(live_binaural.Settings, arena, value, .{}) catch return error.InvalidBinauralConfig;
-    // Older host requests may omit both file fields for a scalar-only edit.
-    // A null field in the full controller snapshot explicitly clears it.
+    // Older host requests may omit optional file and extension fields for a
+    // partial scalar edit while still supplying structural mode/tracking state.
+    // A null file field in the full controller snapshot explicitly clears it.
     if (!value.object.contains("sofaFile")) next.sofaFile = active.sofaFile;
     if (!value.object.contains("brirFile")) next.brirFile = active.brirFile;
     if (!value.object.contains("nearFieldDvf")) next.nearFieldDvf = active.nearFieldDvf;
+    if (!value.object.contains("drrFrComp")) next.drrFrComp = active.drrFrComp;
+    if (!value.object.contains("preferenceTiltDbPerOct")) next.preferenceTiltDbPerOct = active.preferenceTiltDbPerOct;
+    if (!value.object.contains("lowLatencyMode")) next.lowLatencyMode = active.lowLatencyMode;
     if (!value.object.contains("decayTrimS") and next.brirFile != null) next.decayTrimS = active.decayTrimS;
     try next.validate();
     if (active.decoder != next.decoder or !active.headTracking.eql(next.headTracking))
@@ -1297,9 +1302,9 @@ fn parseLiveBinaural(arena: std.mem.Allocator, request: std.json.Value, current:
         // owns their storage through every pipeline's commit or discard.
         native.sofa = (try arena.dupeZ(u8, next.sofaFile orelse "")).ptr;
         native.brir = (try arena.dupeZ(u8, next.brirFile orelse "")).ptr;
-        return .{ .params = native, .decay_trim_s = next.decayTrimS };
+        return .{ .settings = next, .params = native, .decay_trim_s = next.decayTrimS };
     }
-    return .{ .params = native };
+    return .{ .settings = next, .params = native };
 }
 
 pub fn applyLiveDspReload(
@@ -1475,13 +1480,9 @@ pub fn PreparedOutput(comptime Pipeline: type) type {
                 };
             }
             if (current != null and @hasDecl(Pipeline, "prepareBinauralExtension")) {
-                const raw_binaural = jsonField(request, "binaural");
                 const processing_has_calibration = request.object.get("processing") != null and jsonField(jsonField(request, "processing"), "headphoneCalibration") != .null;
-                if (raw_binaural == .object or processing_has_calibration or previous_calibration.source != .bypass or previous_calibration.compensationPolicy != .auto) {
-                    const next = if (raw_binaural == .object)
-                        std.json.parseFromValueLeaky(live_binaural.Settings, allocator, raw_binaural, .{}) catch return error.InvalidBinauralConfig
-                    else
-                        current.?;
+                if (headphones.settings != null or processing_has_calibration or previous_calibration.source != .bypass or previous_calibration.compensationPolicy != .auto) {
+                    const next = headphones.settings orelse current.?;
                     var calibration: ?live_binaural.HeadphoneCalibration = if (preserve_convolution) previous_calibration else null;
                     if (request.object.get("processing")) |processing_value| if (processing_value == .object) {
                         if (processing_value.object.get("headphoneCalibration")) |calibration_value| {
@@ -1503,11 +1504,14 @@ pub fn PreparedOutput(comptime Pipeline: type) type {
                     for (pipelines, 0..) |maybe_pipeline, index| if (maybe_pipeline) |pipeline| {
                         self.tlv_pipelines[index] = pipeline;
                         self.tlv_rollback_pipelines[index] = pipeline;
-                        var values: [3]u32 = undefined;
-                        var entries: [3]live_binaural.TlvEntry = undefined;
-                        var rollback_values: [3]u32 = undefined;
-                        var rollback_entries: [3]live_binaural.TlvEntry = undefined;
+                        var values: [5]u32 = undefined;
+                        var entries: [5]live_binaural.TlvEntry = undefined;
+                        var rollback_values: [5]u32 = undefined;
+                        var rollback_entries: [5]live_binaural.TlvEntry = undefined;
                         const capabilities = pipeline.binauralCapabilities() catch 0;
+                        if ((capabilities & (@as(u32, 1) << 12)) == 0 and (next.drrFrComp != 0 or next.preferenceTiltDbPerOct != 0)) {
+                            return error.BinauralReloadUnavailable;
+                        }
                         const count = try live_binaural.buildStartupExtensionEntries(next, calibration, capabilities, values[0..], entries[0..]);
                         if (count != 0) self.tlv_prepared[index] = try pipeline.prepareBinauralExtension(entries[0..count]);
                         const rollback_settings = current orelse next;

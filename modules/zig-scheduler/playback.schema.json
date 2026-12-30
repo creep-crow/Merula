@@ -347,6 +347,20 @@
           "minimum": 0,
           "maximum": 24
         },
+        "drrFrComp": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "default": 0,
+          "description": "Mode 2 physical room low-end coupling below the Schroeder frequency plus wet-only loudspeaker directivity shading derived from room parameters (0 disables)."
+        },
+        "preferenceTiltDbPerOct": {
+          "type": "number",
+          "minimum": -1.2,
+          "maximum": 0.6,
+          "default": 0,
+          "description": "Optional subjective broadband monitoring tilt in dB per octave (pivot 1 kHz) for Mode 2 hybrid spatial playback only; bypasses LFE and measured BRIR (0 disables)."
+        },
         "lfeGainDb": {
           "type": "number",
           "minimum": -24,
