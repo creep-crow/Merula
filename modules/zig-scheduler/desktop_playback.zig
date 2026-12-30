@@ -1216,7 +1216,8 @@ pub fn parseLivePreserveConvolution(root_val: std.json.Value) !bool {
     return optionalBool(proc_val, "preserveConvolution");
 }
 
-fn parsePreviewProfileOnly(root_val: std.json.Value) bool {
+fn parsePreviewProfileOnly(root_val: std.json.Value) !bool {
+    if (root_val != .object) return false;
     return optionalBool(root_val, "previewProfileOnly");
 }
 
@@ -1290,7 +1291,7 @@ fn parseLiveBinaural(arena: std.mem.Allocator, request: std.json.Value, current:
         return error.RestartRequiredForStructuralChange;
     var native = next.native();
     if (!sameBinauralFiles(active, next)) {
-        if (try parseLivePreserveConvolution(request) and !parsePreviewProfileOnly(request)) return error.DspReloadBusy;
+        if ((try parseLivePreserveConvolution(request)) and !(try parsePreviewProfileOnly(request))) return error.DspReloadBusy;
         // Null pointers retain the active pair. A replacement supplies both
         // NUL-terminated strings, including "" to remove a profile. The caller
         // owns their storage through every pipeline's commit or discard.
@@ -1476,15 +1477,19 @@ pub fn PreparedOutput(comptime Pipeline: type) type {
             if (current != null and @hasDecl(Pipeline, "prepareBinauralExtension")) {
                 const raw_binaural = jsonField(request, "binaural");
                 const processing_has_calibration = request.object.get("processing") != null and jsonField(jsonField(request, "processing"), "headphoneCalibration") != .null;
-                if (raw_binaural == .object or processing_has_calibration) {
+                if (raw_binaural == .object or processing_has_calibration or previous_calibration.source != .bypass or previous_calibration.compensationPolicy != .auto) {
                     const next = if (raw_binaural == .object)
                         std.json.parseFromValueLeaky(live_binaural.Settings, allocator, raw_binaural, .{}) catch return error.InvalidBinauralConfig
                     else
                         current.?;
-                    var calibration: ?live_binaural.HeadphoneCalibration = null;
+                    var calibration: ?live_binaural.HeadphoneCalibration = if (preserve_convolution) previous_calibration else null;
                     if (request.object.get("processing")) |processing_value| if (processing_value == .object) {
                         if (processing_value.object.get("headphoneCalibration")) |calibration_value| {
-                            calibration = std.json.parseFromValueLeaky(live_binaural.HeadphoneCalibration, allocator, calibration_value, .{}) catch return error.InvalidBinauralConfig;
+                            if (calibration_value != .null) {
+                                if (live_binaural.HeadphoneCalibration.jsonIssue(calibration_value)) |issue| return issue.err;
+                                calibration = std.json.parseFromValueLeaky(live_binaural.HeadphoneCalibration, allocator, calibration_value, .{}) catch return error.InvalidBinauralConfig;
+                                if (calibration.?.validationIssue()) |issue| return issue.err;
+                            }
                         }
                     };
                     self.tlv_pipelines = try allocator.alloc(?*Pipeline, pipelines.len);

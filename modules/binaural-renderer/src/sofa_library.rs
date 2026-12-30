@@ -1004,18 +1004,18 @@ fn collect_sofa_files_bounded(
         return Err("directory visit limit exceeded".into());
     }
     if is_reparse_or_symlink(dir)? {
+        if depth == 0 {
+            return Err("root directory cannot be a symlink or reparse point".into());
+        }
         return Ok(());
     }
     *visited_dirs += 1;
     for item in fs::read_dir(dir).map_err(|e| e.to_string())? {
-        if paths.len() >= MAX_SCAN_FILES {
-            return Err("file count limit exceeded".into());
-        }
         let path = item.map_err(|e| e.to_string())?.path();
-        if is_reparse_or_symlink(&path)? {
+        let metadata = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        if metadata.file_type().is_symlink() {
             continue;
         }
-        let metadata = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
         if metadata.is_dir() {
             collect_sofa_files_bounded(&path, paths, visited_dirs, depth + 1)?;
         } else if metadata.is_file()
@@ -1024,6 +1024,9 @@ fn collect_sofa_files_bounded(
                 .and_then(|x| x.to_str())
                 .is_some_and(|x| x.eq_ignore_ascii_case("sofa"))
         {
+            if paths.len() >= MAX_SCAN_FILES {
+                return Err("file count limit exceeded".into());
+            }
             paths.push(path);
         }
     }
@@ -1145,6 +1148,9 @@ fn confined_candidate_path(
     } else {
         declared_root.join(candidate)
     };
+    if is_reparse_or_symlink(&joined).unwrap_or(true) {
+        return Ok(None);
+    }
     let canonical = match fs::canonicalize(&joined) {
         Ok(path) => path,
         Err(_) => return Ok(None),
@@ -1211,6 +1217,7 @@ pub fn build_candidates_json_with_options(
         .manifest_path
         .as_deref()
         .and_then(Path::parent)
+        .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let mut approved = options.approved_roots.clone();
     if approved.is_empty() {
@@ -1229,27 +1236,47 @@ pub fn build_candidates_json_with_options(
     }
     paths.sort();
     paths.dedup();
-    let current_path = options
+    let current_path = if let Some(path) = options.current_path.as_deref() {
+        if is_reparse_or_symlink(path)? {
+            return Err("current path is a symlink or reparse point".into());
+        }
+        let canonical = strip_verbatim(fs::canonicalize(path).map_err(|e| e.to_string())?);
+        if !approved.is_empty()
+            && !approved.iter().any(|root| {
+                fs::canonicalize(root)
+                    .ok()
+                    .map(strip_verbatim)
+                    .is_some_and(|base| canonical.starts_with(base))
+            })
+        {
+            return Err("current path escapes approved roots".into());
+        }
+        Some(canonical)
+    } else {
+        None
+    };
+    let current_sha = options
         .current_path
         .as_deref()
-        .and_then(|path| fs::canonicalize(path).ok());
+        .and_then(|path| inspect_file(path).ok())
+        .map(|entry| entry.sha256_hex);
     let mut entries = Vec::new();
     for path in paths {
         if let Ok(entry) = inspect_file(&path)
             && entry.accepted
             && current_path
                 .as_deref()
-                .is_none_or(|current| current != path)
+                .is_none_or(|current| current != &PathBuf::from(&entry.path))
+            && current_sha
+                .as_deref()
+                .is_none_or(|sha| sha != &entry.sha256_hex)
         {
             entries.push(entry);
         }
     }
     let max = options.max_candidates.clamp(2, 12);
-    let plan = cluster_candidates(&entries, max, None);
-    let control_path = options
-        .current_path
-        .as_ref()
-        .and_then(|path| fs::canonicalize(path).ok());
+    let plan = cluster_candidates(&entries, max, current_sha.as_deref());
+    let control_path = current_path.clone();
     let mut out = String::from("{\"plan\":\"");
     let reason = match &plan {
         ClusterPlan::Bypassed { reason } => {
@@ -1263,6 +1290,8 @@ pub fn build_candidates_json_with_options(
     };
     if !reason.is_empty() {
         out.push_str(&json_escape(&reason));
+    }
+    if matches!(plan, ClusterPlan::Bypassed { .. }) {
         out.push('"');
     }
     out.push_str(",\"control\":{\"kind\":\"");
@@ -1371,7 +1400,7 @@ struct JsonParser<'a> {
 }
 
 const JSON_MAX_DEPTH: usize = 32;
-const JSON_MAX_NODES: usize = 16_384;
+const JSON_MAX_NODES: usize = 65_536;
 const JSON_MAX_OBJECT_MEMBERS: usize = 256;
 const JSON_MAX_ARRAY_ELEMENTS: usize = 1_024;
 const JSON_MAX_STRING_BYTES: usize = 65_536;
@@ -1390,6 +1419,7 @@ impl<'a> JsonParser<'a> {
         if self.bytes.len() > JSON_MAX_INPUT_BYTES {
             return Err("JSON input byte limit exceeded".into());
         }
+        std::str::from_utf8(self.bytes).map_err(|_| "JSON input is not UTF-8")?;
         let value = self.value(0)?;
         self.ws();
         if self.pos == self.bytes.len() {
@@ -1444,7 +1474,6 @@ impl<'a> JsonParser<'a> {
         }
         self.pos += 1;
         let mut out = String::new();
-        let mut bytes = 0usize;
         while let Some(&byte) = self.bytes.get(self.pos) {
             self.pos += 1;
             match byte {
@@ -1452,15 +1481,15 @@ impl<'a> JsonParser<'a> {
                 b'\\' => {
                     let escaped = *self.bytes.get(self.pos).ok_or("truncated escape")?;
                     self.pos += 1;
-                    match escaped {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{0008}'),
-                        b'f' => out.push('\u{000c}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
+                    let ch = match escaped {
+                        b'"' => '"',
+                        b'\\' => '\\',
+                        b'/' => '/',
+                        b'b' => '\u{0008}',
+                        b'f' => '\u{000c}',
+                        b'n' => '\n',
+                        b'r' => '\r',
+                        b't' => '\t',
                         b'u' => {
                             let high = self.hex4()?;
                             let code = if (0xd800..=0xdbff).contains(&high) {
@@ -1479,34 +1508,38 @@ impl<'a> JsonParser<'a> {
                             } else {
                                 u32::from(high)
                             };
-                            let ch = char::from_u32(code).ok_or("invalid Unicode escape")?;
-                            bytes = bytes
-                                .checked_add(ch.len_utf8())
-                                .ok_or("JSON string too long")?;
-                            if bytes > JSON_MAX_STRING_BYTES {
-                                return Err("JSON string byte limit exceeded".into());
-                            }
-                            out.push(ch);
+                            char::from_u32(code).ok_or("invalid Unicode escape")?
                         }
                         _ => return Err("invalid JSON escape".into()),
-                    }
-                }
-                0..=0x1f => return Err("control byte in JSON string".into()),
-                _ => {
-                    let tail = std::str::from_utf8(&self.bytes[self.pos - 1..])
-                        .map_err(|_| "invalid UTF-8 in JSON string")?;
-                    let ch = tail.chars().next().ok_or("invalid UTF-8")?;
-                    bytes = bytes
-                        .checked_add(ch.len_utf8())
-                        .ok_or("JSON string too long")?;
-                    if bytes > JSON_MAX_STRING_BYTES {
-                        return Err("JSON string byte limit exceeded".into());
-                    }
-                    if ch.len_utf8() > 1 {
-                        self.pos += ch.len_utf8() - 1;
-                    }
+                    };
                     out.push(ch);
                 }
+                0..=0x1f => return Err("control byte in JSON string".into()),
+                b if b < 0x80 => out.push(char::from(b)),
+                first => {
+                    let width = if first & 0xe0 == 0xc0 {
+                        2
+                    } else if first & 0xf0 == 0xe0 {
+                        3
+                    } else if first & 0xf8 == 0xf0 {
+                        4
+                    } else {
+                        return Err("invalid UTF-8 in JSON string".into());
+                    };
+                    let start = self.pos - 1;
+                    let end = start + width;
+                    let ch =
+                        std::str::from_utf8(self.bytes.get(start..end).ok_or("truncated UTF-8")?)
+                            .map_err(|_| "invalid UTF-8 in JSON string")?
+                            .chars()
+                            .next()
+                            .ok_or("invalid UTF-8")?;
+                    self.pos = end;
+                    out.push(ch);
+                }
+            }
+            if out.len() > JSON_MAX_STRING_BYTES {
+                return Err("JSON string byte limit exceeded".into());
             }
         }
         Err("unterminated JSON string".into())
@@ -2156,14 +2189,15 @@ mod tests {
         let value = parse_json_bounded(r#"{"flag":false,"number":1.25}"#).unwrap();
         assert_eq!(json_bool(json_object_field(&value, "flag")), Some(false));
         assert_eq!(json_number(json_object_field(&value, "number")), Some(1.25));
-        assert!(parse_json_bounded(&"[".repeat(33) + "]".repeat(33)).is_err());
+        assert!(parse_json_bounded(&format!("{}{}", "[".repeat(33), "]".repeat(33))).is_err());
         assert!(
             parse_json_bounded(&format!("\"{}\"", "x".repeat(JSON_MAX_STRING_BYTES + 1))).is_err()
         );
         assert!(
-            parse_json_bounded(
-                &"[".repeat(JSON_MAX_ARRAY_ELEMENTS + 1) + &"]".repeat(JSON_MAX_ARRAY_ELEMENTS + 1)
-            )
+            parse_json_bounded(&format!(
+                "[{}]",
+                vec!["0"; JSON_MAX_ARRAY_ELEMENTS + 1].join(",")
+            ))
             .is_err()
         );
         assert!(parse_json_bounded(&" ".repeat(JSON_MAX_INPUT_BYTES + 1)).is_err());

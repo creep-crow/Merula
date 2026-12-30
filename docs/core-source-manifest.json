@@ -1257,8 +1257,8 @@
     },
     {
       "path": "modules/binaural-renderer/src/bin/merula_binaural_inspect.rs",
-      "sha256": "7081a6018e5519102ab3267a1f9f6ce2599b86c38281f8fc8ccb98502bad5c74",
-      "bytes": 25216,
+      "sha256": "0c8188acd5d7243ea2000cabbc2c20799000a32299b2075026feded9120121ce",
+      "bytes": 36701,
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -1621,8 +1621,8 @@
     },
     {
       "path": "modules/binaural-renderer/src/sofa_library.rs",
-      "sha256": "31798d84b95267cbf5a7f89504c01eb876d761ffddbf6d7b4b2b91d55be95b29",
-      "bytes": 75581,
+      "sha256": "e361523b6f1f3b720a466e6a63a4cd145c6b88461b335fd71f30a76f6b943124",
+      "bytes": 76746,
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -7559,8 +7559,8 @@
       "path": "modules/zig-scheduler/Test-WebHost.py",
       "sourcePath": "modules/zig-scheduler/Test-WebHost.py",
       "sourceSha256": "2af6aabba4ccd5f87bdf88f4d6da7adda11c8518ae42d781be52ee496a3c96ff",
-      "sha256": "04fbe6b4943f9e3a3e27acf376ac96cb3dd35fba433549cc5307df0c9cc16d0f",
-      "bytes": 158956
+      "sha256": "40e21fffeb6bb3d0f2d9363ecafe88d983f3c642f58f5be0b20cfbc52a177977",
+      "bytes": 156559
     },
     {
       "path": "modules/zig-scheduler/_scheduler_test_support.py",
@@ -7601,8 +7601,8 @@
       "path": "modules/zig-scheduler/backend.zig",
       "sourcePath": "modules/zig-scheduler/backend.zig",
       "sourceSha256": "f1bdce7f54ec0f9fa9bb3dd06e7d0b109caf5192a04a833059e59b8de06003a6",
-      "sha256": "ac26a728b4e094fad23dd86cf2617ad277b3372bff2ce4887ff223b8f8f1cae6",
-      "bytes": 298357
+      "sha256": "23a9df9cc62864d36953e47d57870af4dc7b410bfb26c493bfd245eb2da3e1f3",
+      "bytes": 301172
     },
     {
       "path": "modules/zig-scheduler/binaural.zig",
@@ -7643,8 +7643,8 @@
       "path": "modules/zig-scheduler/desktop_playback.zig",
       "sourcePath": "modules/zig-scheduler/desktop_playback.zig",
       "sourceSha256": "d5ea0ff6b4cff3845ee12a4987c6a35aa0f6c58651ea124ce458b8e39b2177e7",
-      "sha256": "a2a5e2bb3b83d06233931c2caa7cb7dae9ed935d92f06056c2980d5a9ff34387",
-      "bytes": 89757
+      "sha256": "a0b8e3dd1bda159a6e70f6f653ed0581b31c9e1506fff9182fa84ed13cb018fc",
+      "bytes": 90273
     },
     {
       "path": "modules/zig-scheduler/desktop_playback_tests.zig",
@@ -7685,8 +7685,8 @@
       "path": "modules/zig-scheduler/host.zig",
       "sourcePath": "modules/zig-scheduler/host.zig",
       "sourceSha256": "fd40873bcdf6a509b686c3a6f9440c1ca3b6cfa0b296d4302d990a744fb1ea90",
-      "sha256": "31b563c0d8b5f48f060df3f61fe595d0c849da7da0f8576d953160009545da06",
-      "bytes": 140967
+      "sha256": "b1100837f8af8523c22848b23805f1794925fa377bc07a67220ed2caaeaae283",
+      "bytes": 141617
     },
     {
       "path": "modules/zig-scheduler/host_teardown.zig",
@@ -7985,10 +7985,10 @@
     },
     {
       "path": "modules/zig-scheduler/signal_levels.zig",
-      "sha256": "4b235e24b98f014b52dd78e231ae893f4a4d01aef0ee66b48144c5301be2aca6",
+      "sha256": "5cfcdc946888895d268381d4090c71b5255b7a2f9c7d6e328937629e3aad1913",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 22581
+      "bytes": 23568
     },
     {
       "path": "modules/zig-scheduler/socket_io.zig",
@@ -7999,8 +7999,8 @@
     },
     {
       "path": "modules/zig-scheduler/sofa_library_web.zig",
-      "sha256": "cbe7817b96a6ffff7fd2e959da818abd55418c5f81ecaa2099443488e04eb892",
-      "bytes": 38635,
+      "sha256": "f56438f9afdfb893fad80efd5c4a5694731de94be10d717b86933ab2cc5f0858",
+      "bytes": 49417,
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -8064,8 +8064,8 @@
       "path": "modules/zig-scheduler/web_host.zig",
       "sourcePath": "modules/zig-scheduler/web_host.zig",
       "sourceSha256": "a4881cb0ab9d5105bddf2605edca9073bc1615b0107f60fc3a0a3b8ca29b2dfb",
-      "sha256": "804a2e1463f40023c625cad986a948851fc552fc7e6c8b3379e4c9bdd5a77ab9",
-      "bytes": 121356
+      "sha256": "2ff2105002fb811f54f03d9976a358c19c607e332a1a3d726210fa74b385e3ac",
+      "bytes": 121608
     },
     {
       "path": "ruff.toml",

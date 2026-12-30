@@ -8,11 +8,15 @@ const u = @import("common.zig");
 const config_file = @import("config_file.zig");
 const backend = @import("backend.zig");
 const validate_binaural = @import("validate_binaural.zig");
+const module_guard = @import("module_guard.zig");
 const c = u.c;
 
 pub const RequestContext = struct {
     home: []const u8,
     root: []const u8,
+    backend_runtime_dir: []const u8,
+    fallback_web_dir: ?[]const u8 = null,
+    allow_runtime_fallback: bool = false,
 };
 
 const ScanState = struct {
@@ -34,29 +38,47 @@ const ScanState = struct {
 var scan_counter = std.atomic.Value(u64).init(0);
 var scan_states: [16]?ScanState = [_]?ScanState{null} ** 16;
 var scan_mutex: std.Thread.Mutex = .{};
+var audition_inflight = std.atomic.Value(usize).init(0);
 
 fn jsonPath(ctx: RequestContext, name: []const u8) ![]u8 {
     return u.join(&.{ ctx.home, name });
 }
 
 fn pathUnderHome(ctx: RequestContext, raw: []const u8) ![]u8 {
-    if (raw.len == 0 or std.mem.startsWith(u8, raw, "\\\\") or std.mem.startsWith(u8, raw, "//")) return error.InvalidPath;
+    if (raw.len == 0 or std.mem.startsWith(u8, raw, "\\") or std.mem.startsWith(u8, raw, "//")) return error.InvalidPath;
     const resolved = try std.fs.path.resolve(u.a, &.{ ctx.home, raw });
     errdefer u.a.free(resolved);
     const home = try std.fs.path.resolve(u.a, &.{ctx.home});
     defer u.a.free(home);
-    if (resolved.len < home.len or !std.ascii.eqlIgnoreCase(resolved[0..home.len], home) or (resolved.len > home.len and resolved[home.len] != '\\' and resolved[home.len] != '/')) return error.InvalidPath;
+    const root = try std.fs.path.resolve(u.a, &.{ctx.root});
+    defer u.a.free(root);
+    const is_under = struct {
+        fn check(path: []const u8, base: []const u8) bool {
+            return path.len >= base.len and std.ascii.eqlIgnoreCase(path[0..base.len], base) and (path.len == base.len or path[base.len] == '\\' or path[base.len] == '/');
+        }
+    };
+    if (!is_under.check(resolved, home) and !is_under.check(resolved, root)) return error.InvalidPath;
+    if (std.fs.cwd().statFile(resolved)) |stat| {
+        if (stat.kind == .file) {
+            const base = if (is_under.check(resolved, home)) home else root;
+            const verified = module_guard.resolveConfinedFileNoReparse(u.a, base, resolved) catch return error.InvalidPath;
+            u.a.free(resolved);
+            return verified;
+        }
+    } else |_| {}
     return resolved;
 }
 
 fn forbiddenPiiKey(key: []const u8) bool {
-    const forbidden = [_][]const u8{ "path", "sofapath", "brirpath", "file", "firfile", "filename", "root", "inputs", "name", "label", "email", "user", "username", "hostname", "devicename", "directory", "folder", "manifest" };
+    const forbidden = [_][]const u8{ "path", "sofapath", "brirpath", "sofafile", "brirfile", "sofa_path", "brir_path", "file", "firfile", "fir_file", "filepath", "fullpath", "filename", "root", "inputs", "name", "label", "email", "user", "username", "hostname", "devicename", "directory", "folder", "manifest", "home", "dir", "uri", "url" };
     for (forbidden) |item| if (std.ascii.eqlIgnoreCase(key, item)) return true;
     return false;
 }
 
 fn pathLike(value: []const u8) bool {
-    return std.mem.indexOf(u8, value, ":\\") != null or std.mem.indexOf(u8, value, ":/") != null or std.mem.startsWith(u8, value, "\\\\") or std.mem.startsWith(u8, value, "/Users/") or std.mem.startsWith(u8, value, "/home/") or (value.len >= 2 and std.ascii.isAlphabetic(value[0]) and value[1] == ':');
+    const lower = std.ascii.allocLowerString(u.a, value) catch return true;
+    defer u.a.free(lower);
+    return std.mem.indexOf(u8, lower, ":\\") != null or std.mem.indexOf(u8, lower, ":/") != null or std.mem.indexOf(u8, lower, "\\") != null or std.mem.indexOf(u8, lower, "/users/") != null or std.mem.indexOf(u8, lower, "/home/") != null or std.mem.indexOf(u8, lower, "/tmp/") != null or std.mem.indexOf(u8, lower, "/var/") != null or std.mem.indexOf(u8, lower, "/etc/") != null or std.mem.startsWith(u8, lower, "~/") or std.mem.startsWith(u8, lower, "file://") or std.mem.indexOf(u8, lower, "..\\") != null or std.mem.indexOf(u8, lower, "../") != null or std.mem.endsWith(u8, lower, ".sofa") or std.mem.endsWith(u8, lower, ".wav");
 }
 
 fn containsPii(value: u.Value) bool {
@@ -173,6 +195,8 @@ fn libraryExists(path: []const u8, id: []const u8) bool {
 }
 
 fn removeLibrary(path: []const u8, id: []const u8, expected_revision: ?u64) !u64 {
+    var lock = try config_file.WriteLock.acquire(path);
+    defer lock.release();
     const bytes = try u.read(path);
     defer u.a.free(bytes);
     var document = try u.parse(bytes);
@@ -189,11 +213,13 @@ fn removeLibrary(path: []const u8, id: []const u8, expected_revision: ?u64) !u64
     const revision = old_revision + 1;
     const output = try u.json(.{ .revision = revision, .libraries = kept.items });
     defer u.a.free(output);
-    try writeLocked(path, output);
+    try u.write(path, output);
     return revision;
 }
 
 fn patchLibrary(path: []const u8, id: []const u8, body: []const u8) !u64 {
+    var lock = try config_file.WriteLock.acquire(path);
+    defer lock.release();
     const bytes = try u.read(path);
     defer u.a.free(bytes);
     var document = try u.parse(bytes);
@@ -202,8 +228,8 @@ fn patchLibrary(path: []const u8, id: []const u8, body: []const u8) !u64 {
     defer patch_document.deinit();
     if (patch_document.value != .object) return error.InvalidLibraryPatch;
     const old_revision = u.number(u.field(document.value, "revision")) catch 0;
-    const expected = u.field(patch_document.value, "expectedRevision");
-    if (expected != .null and (u.number(expected) catch std.math.maxInt(u64)) != old_revision) return error.RevisionConflict;
+    const expected = if (u.field(patch_document.value, "expectedRevision") != .null) u.field(patch_document.value, "expectedRevision") else u.field(patch_document.value, "revision");
+    if (expected != .null and (u.number(expected) catch return error.InvalidLibraryPatch) != old_revision) return error.RevisionConflict;
     const libraries = u.field(document.value, "libraries");
     if (libraries != .array) return error.InvalidLibraryFile;
     var found = false;
@@ -226,12 +252,34 @@ fn patchLibrary(path: []const u8, id: []const u8, body: []const u8) !u64 {
     try document.value.object.put("revision", .{ .integer = @intCast(revision) });
     const output = try u.json(document.value);
     defer u.a.free(output);
-    try writeLocked(path, output);
+    try u.write(path, output);
     return revision;
 }
 
 fn inspectExecutable(ctx: RequestContext) ![]u8 {
     return validate_binaural.resolveInspectExecutable(null, ctx.root);
+}
+
+fn runInspectWithTimeout(argv: []const []const u8) !std.process.Child.RunResult {
+    var child = std.process.Child.init(argv, u.a);
+    child.stdin_behavior = .Ignore;
+    child.stdout_behavior = .Pipe;
+    child.stderr_behavior = .Pipe;
+    try child.spawn();
+    const wait_result = c.WaitForSingleObject(child.id, 15_000);
+    if (wait_result == c.WAIT_TIMEOUT) {
+        _ = child.kill() catch {};
+        return error.BinauralInspectTimeout;
+    }
+    if (wait_result == c.WAIT_FAILED) {
+        _ = child.kill() catch {};
+        return error.BinauralInspectFailed;
+    }
+    const term = child.wait() catch return error.BinauralInspectFailed;
+    const stdout = child.stdout.?.readToEndAlloc(u.a, 4 * 1024 * 1024) catch return error.BinauralInspectFailed;
+    errdefer u.a.free(stdout);
+    const stderr = child.stderr.?.readToEndAlloc(u.a, 4 * 1024 * 1024) catch return error.BinauralInspectFailed;
+    return .{ .term = term, .stdout = stdout, .stderr = stderr };
 }
 
 fn inspect(ctx: RequestContext, command: []const u8, body: []const u8) !?[]u8 {
@@ -240,6 +288,7 @@ fn inspect(ctx: RequestContext, command: []const u8, body: []const u8) !?[]u8 {
     var argv = std.ArrayList([]const u8).init(u.a);
     defer argv.deinit();
     var owned_args = std.ArrayList([]u8).init(u.a);
+    defer owned_args.deinit();
     defer for (owned_args.items) |arg| u.a.free(arg);
     if (std.ascii.endsWithIgnoreCase(executable, ".cmd") or std.ascii.endsWithIgnoreCase(executable, ".bat")) {
         try argv.append("cmd.exe");
@@ -322,11 +371,10 @@ fn inspect(ctx: RequestContext, command: []const u8, body: []const u8) !?[]u8 {
             }
         }
     }
-    const result = std.process.Child.run(.{
-        .allocator = u.a,
-        .argv = argv.items,
-        .max_output_bytes = 4 * 1024 * 1024,
-    }) catch return null;
+    const result = runInspectWithTimeout(argv.items) catch |err| switch (err) {
+        error.BinauralInspectTimeout => return error.BinauralInspectTimeout,
+        else => return null,
+    };
     defer u.a.free(result.stderr);
     const success = switch (result.term) {
         .Exited => |code| code == 0,
@@ -359,11 +407,17 @@ fn inspect(ctx: RequestContext, command: []const u8, body: []const u8) !?[]u8 {
         }
     }
     defer if (!std.mem.eql(u8, summary, "{}")) u.a.free(@constCast(summary));
-    const input_name = if (body_document) |*document|
-        u.string(u.field(document.value, "name")) catch
-            u.string(u.field(document.value, "id")) catch "sofa-library"
+    var generated_name: ?[]u8 = null;
+    var input_name: []const u8 = if (body_document) |*document|
+        u.string(u.field(document.value, "name")) catch u.string(u.field(document.value, "id")) catch ""
     else
-        "sofa-library";
+        "";
+    if (input_name.len == 0) {
+        const serial = scan_counter.fetchAdd(1, .monotonic) + 1;
+        generated_name = try std.fmt.allocPrint(u.a, "sofa-library-{d}", .{serial});
+        input_name = generated_name.?;
+    }
+    defer if (generated_name) |name| u.a.free(name);
     const id_json = try u.json(input_name);
     defer u.a.free(id_json);
     const mode = if (body_document) |*document| u.string(u.field(document.value, "mode")) catch "files" else "files";
@@ -407,6 +461,8 @@ fn inspect(ctx: RequestContext, command: []const u8, body: []const u8) !?[]u8 {
 }
 
 fn upsertLibrary(path: []const u8, metadata: []const u8) !u64 {
+    var lock = try config_file.WriteLock.acquire(path);
+    defer lock.release();
     const bytes = try readOrEmpty(path, "libraries");
     defer u.a.free(bytes);
     var existing = try u.parse(bytes);
@@ -431,13 +487,18 @@ fn upsertLibrary(path: []const u8, metadata: []const u8) !u64 {
     const revision = old_revision + 1;
     const output = try u.json(.{ .revision = revision, .libraries = libraries.items });
     defer u.a.free(output);
-    try writeLocked(path, output);
+    try u.write(path, output);
     return revision;
 }
 
 fn normalizeScannedLibrary(metadata: []const u8, forced_id: ?[]const u8, existing_path: []const u8) ![]u8 {
     var document = try u.parse(metadata);
     defer document.deinit();
+    var copied_docs = std.ArrayList(std.json.Parsed(u.Value)).init(u.a);
+    defer {
+        for (copied_docs.items) |*owned| owned.deinit();
+        copied_docs.deinit();
+    }
     if (document.value != .object) return error.InvalidLibraryPatch;
     if (forced_id) |id| try document.value.object.put("id", .{ .string = try document.arena.allocator().dupe(u8, id) });
     if (document.value.object.get("inputs") == null) {
@@ -449,7 +510,15 @@ fn normalizeScannedLibrary(metadata: []const u8, forced_id: ?[]const u8, existin
             if (u.field(old.value, "libraries") == .array) {
                 for (old.value.array.items) |entry| {
                     if (std.mem.eql(u8, u.string(u.field(entry, "id")) catch "", id)) {
-                        if (u.field(entry, "inputs") != .null) try document.value.object.put("inputs", u.field(entry, "inputs"));
+                        for ([_][]const u8{ "inputs", "root", "mode", "name", "enabled", "notes" }) |field_name| {
+                            if (u.field(entry, field_name) != .null and u.field(document.value, field_name) == .null) {
+                                const encoded = try u.json(u.field(entry, field_name));
+                                defer u.a.free(encoded);
+                                const copied = try u.parse(encoded);
+                                try copied_docs.append(copied);
+                                try document.value.object.put(field_name, copied.value);
+                            }
+                        }
                         break;
                     }
                 }
@@ -479,7 +548,13 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
     if (std.mem.eql(u8, tail, "libraries/scan")) {
         if (std.mem.eql(u8, method, "POST")) {
             const id = scanId();
-            const inspected = try inspect(ctx, "inspect-sofa", body);
+            const inspected = inspect(ctx, "inspect-sofa", body) catch |err| switch (err) {
+                error.BinauralInspectTimeout => {
+                    try send(stream, 504, .{ .@"error" = "BinauralInspectTimeout", .scanId = id, .status = "failed" });
+                    return true;
+                },
+                else => null,
+            };
             if (inspected) |metadata| {
                 defer u.a.free(metadata);
                 const revision = try upsertLibrary(libraries_path, metadata);
@@ -490,7 +565,8 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
                 const summary = try u.json(u.field(parsed.value, "summary"));
                 defer u.a.free(summary);
                 try rememberScan(id, "complete", results, summary);
-                try send(stream, 200, .{ .scanId = id, .status = "complete", .results = u.field(parsed.value, "results"), .summary = u.field(parsed.value, "summary"), .library = .{ .revision = revision } });
+                try parsed.value.object.put("revision", .{ .integer = @intCast(revision) });
+                try send(stream, 200, .{ .scanId = id, .status = "complete", .results = u.field(parsed.value, "results"), .summary = u.field(parsed.value, "summary"), .library = parsed.value });
             } else {
                 try rememberScan(id, "failed", "[]", "{}");
                 try send(stream, 502, .{ .@"error" = "BinauralInspectFailed", .scanId = id, .status = "failed" });
@@ -517,10 +593,29 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
         try request.value.object.put("manifest", .{ .string = try request.arena.allocator().dupe(u8, manifest) });
         var approved = std.json.Array.init(request.arena.allocator());
         try approved.append(.{ .string = try request.arena.allocator().dupe(u8, ctx.home) });
+        try approved.append(.{ .string = try request.arena.allocator().dupe(u8, ctx.root) });
+        if (u.read(libraries_path)) |library_bytes| {
+            defer u.a.free(library_bytes);
+            if (u.parse(library_bytes)) |library_doc_value| {
+                var library_doc = library_doc_value;
+                defer library_doc.deinit();
+                if (u.field(library_doc.value, "libraries") == .array) for (u.field(library_doc.value, "libraries").array.items) |library| {
+                    if (u.field(library, "enabled") == .bool and !u.yes(u.field(library, "enabled"))) continue;
+                    for ([_][]const u8{ "root", "path" }) |field_name| if (u.string(u.field(library, field_name)) catch null) |text| try approved.append(.{ .string = try request.arena.allocator().dupe(u8, text) });
+                    if (u.field(library, "inputs") == .array) for (u.field(library, "inputs").array.items) |input| if (input == .string) try approved.append(.{ .string = try request.arena.allocator().dupe(u8, input.string) });
+                };
+            } else |_| {}
+        } else |_| {}
         try request.value.object.put("approvedRoots", .{ .array = approved });
         const normalized = try u.json(request.value);
         defer u.a.free(normalized);
-        const result = try inspect(ctx, "build-candidates", normalized);
+        const result = inspect(ctx, "build-candidates", normalized) catch |err| switch (err) {
+            error.BinauralInspectTimeout => {
+                try send(stream, 504, .{ .@"error" = "BinauralInspectTimeout" });
+                return true;
+            },
+            else => null,
+        };
         if (result) |metadata| {
             defer u.a.free(metadata);
             try backend.sendResponse(stream, 200, "application/json; charset=utf-8", metadata);
@@ -549,8 +644,8 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
                 try request.value.object.put("sofaPath", .{ .string = try request.arena.allocator().dupe(u8, safe) });
             }
         }
-        const reply = backend.requestWeb(ctx.home, null, true, "preview-binaural-profile", request.value) catch |err| {
-            const code: u16 = if (err == error.StalePreviewSession or err == error.BinauralPreviewUnavailable) 409 else 400;
+        const reply = backend.requestWeb(ctx.backend_runtime_dir, ctx.fallback_web_dir, ctx.allow_runtime_fallback, "preview-binaural-profile", request.value) catch |err| {
+            const code: u16 = if (err == error.StalePreviewSession or err == error.BinauralPreviewUnavailable) 409 else if (err == error.BackendUnavailable) 503 else 400;
             try send(stream, code, .{ .@"error" = @errorName(err) });
             return true;
         };
@@ -559,30 +654,73 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
         return true;
     }
     if (std.mem.eql(u8, tail, "selection/audition-audio") and std.mem.eql(u8, method, "POST")) {
+        const inflight = audition_inflight.fetchAdd(1, .acq_rel);
+        if (inflight >= 2) {
+            _ = audition_inflight.fetchSub(1, .acq_rel);
+            try send(stream, 503, .{ .@"error" = "AuditionBusy" });
+            return true;
+        }
+        defer _ = audition_inflight.fetchSub(1, .acq_rel);
         var request = u.parse(body) catch {
             try send(stream, 400, .{ .@"error" = "InvalidRequest" });
             return true;
         };
         defer request.deinit();
+        if (request.value != .object) {
+            try send(stream, 400, .{ .@"error" = "InvalidRequest" });
+            return true;
+        }
+        for ([_][]const u8{ "sofaPath", "brirPath" }) |key| if (u.field(request.value, key) != .null) {
+            const safe = pathUnderHome(ctx, u.string(u.field(request.value, key)) catch "") catch {
+                try send(stream, 400, .{ .@"error" = "InvalidPath" });
+                return true;
+            };
+            defer u.a.free(safe);
+            try request.value.object.put(key, .{ .string = try request.arena.allocator().dupe(u8, safe) });
+        };
+        if (request.value.object.getPtr("hptf")) |hptf_ptr| if (hptf_ptr.* == .object and hptf_ptr.object.get("firFile") != null) {
+            const safe = pathUnderHome(ctx, u.string(hptf_ptr.object.get("firFile").?) catch "") catch {
+                try send(stream, 400, .{ .@"error" = "InvalidPath" });
+                return true;
+            };
+            defer u.a.free(safe);
+            try hptf_ptr.object.put("firFile", .{ .string = try request.arena.allocator().dupe(u8, safe) });
+        };
         const tmp_dir = try jsonPath(ctx, "tmp-audition");
         defer u.a.free(tmp_dir);
         try std.fs.cwd().makePath(tmp_dir);
-        const nonce = c.GetTickCount64();
-        const request_path = try u.fmt("{s}\\request-{d}.json", .{ tmp_dir, nonce });
+        var nonce_bytes: [16]u8 = undefined;
+        std.crypto.random.bytes(&nonce_bytes);
+        const nonce = std.fmt.fmtSliceHexLower(&nonce_bytes);
+        const request_path = try u.fmt("{s}\\request-{s}.json", .{ tmp_dir, nonce });
         defer u.a.free(request_path);
-        const output_path = try u.fmt("{s}\\output-{d}.wav", .{ tmp_dir, nonce });
+        const output_path = try u.fmt("{s}\\output-{s}.wav", .{ tmp_dir, nonce });
         defer u.a.free(output_path);
         try u.write(request_path, body);
         defer u.remove(request_path);
         try request.value.object.put("request", .{ .string = try request.arena.allocator().dupe(u8, request_path) });
         try request.value.object.put("output", .{ .string = try request.arena.allocator().dupe(u8, output_path) });
-        _ = inspect(ctx, "render-audition", try u.json(request.value)) catch null;
+        const request_json = try u.json(request.value);
+        defer u.a.free(request_json);
+        const inspected = inspect(ctx, "render-audition", request_json) catch |err| switch (err) {
+            error.BinauralInspectTimeout => {
+                try send(stream, 504, .{ .@"error" = "BinauralInspectTimeout" });
+                return true;
+            },
+            else => null,
+        };
+        if (inspected) |result| u.a.free(result) else {
+            try send(stream, 502, .{ .@"error" = "BinauralInspectFailed" });
+            return true;
+        }
+        defer u.remove(output_path);
         const audio = u.read(output_path) catch {
             try send(stream, 502, .{ .@"error" = "BinauralInspectFailed" });
             return true;
         };
         defer u.a.free(audio);
-        if (audio.len > 4 * 1024 * 1024 or audio.len < 12 or !std.mem.eql(u8, audio[0..4], "RIFF") or !std.mem.eql(u8, audio[8..12], "WAVE")) {
+        const riff_valid = audio.len >= 44 and std.mem.eql(u8, audio[0..4], "RIFF") and std.mem.eql(u8, audio[8..12], "WAVE") and (@as(u64, std.mem.readInt(u32, audio[4..8], .little)) + 8 == audio.len);
+        if (audio.len > 4 * 1024 * 1024 or !riff_valid) {
             try send(stream, 502, .{ .@"error" = "InvalidWave" });
             return true;
         }
@@ -595,22 +733,48 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
             return true;
         };
         defer request.deinit();
+        if (request.value != .object) {
+            try send(stream, 400, .{ .@"error" = "InvalidRequest" });
+            return true;
+        }
+        for ([_][]const u8{ "leftFiles", "rightFiles" }) |key| if (request.value.object.getPtr(key)) |files_ptr| if (files_ptr.* == .array) {
+            for (files_ptr.array.items, 0..) |item, index| {
+                const safe = pathUnderHome(ctx, u.string(item) catch "") catch {
+                    try send(stream, 400, .{ .@"error" = "InvalidPath" });
+                    return true;
+                };
+                defer u.a.free(safe);
+                files_ptr.array.items[index] = .{ .string = try request.arena.allocator().dupe(u8, safe) };
+            }
+        };
         const output_dir = try jsonPath(ctx, "calibrations");
         defer u.a.free(output_dir);
         try std.fs.cwd().makePath(output_dir);
-        const output_path = try u.fmt("{s}\\personal-l1-{d}.wav", .{ output_dir, c.GetTickCount64() });
+        var nonce_bytes: [16]u8 = undefined;
+        std.crypto.random.bytes(&nonce_bytes);
+        const output_path = try u.fmt("{s}\\personal-l1-{s}.wav", .{ output_dir, std.fmt.fmtSliceHexLower(&nonce_bytes) });
         defer u.a.free(output_path);
         const request_path = try u.fmt("{s}.json", .{output_path});
         defer u.a.free(request_path);
         try u.write(request_path, body);
         defer u.remove(request_path);
-        defer u.remove(output_path);
+        var keep_output = false;
+        defer if (!keep_output) u.remove(output_path);
         try request.value.object.put("request", .{ .string = try request.arena.allocator().dupe(u8, request_path) });
         try request.value.object.put("output", .{ .string = try request.arena.allocator().dupe(u8, output_path) });
-        const reply = inspect(ctx, "compile-personal-l1", try u.json(request.value)) catch null orelse {
+        const request_json = try u.json(request.value);
+        defer u.a.free(request_json);
+        const reply = inspect(ctx, "compile-personal-l1", request_json) catch |err| switch (err) {
+            error.BinauralInspectTimeout => {
+                try send(stream, 504, .{ .@"error" = "BinauralInspectTimeout" });
+                return true;
+            },
+            else => null,
+        } orelse {
             try send(stream, 502, .{ .@"error" = "CalibrationCompilerUnavailable" });
             return true;
         };
+        keep_output = true;
         defer u.a.free(reply);
         try backend.sendResponse(stream, 200, "application/json; charset=utf-8", reply);
         return true;
@@ -643,7 +807,7 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
             return true;
         }
     }
-    if (std.mem.startsWith(u8, tail, "libraries/") and !std.mem.startsWith(u8, tail, "libraries/scan")) {
+    if (std.mem.startsWith(u8, tail, "libraries/") and !std.mem.eql(u8, tail, "libraries/scan") and !std.mem.startsWith(u8, tail, "libraries/scan/")) {
         const rest = tail["libraries/".len..];
         if (std.mem.endsWith(u8, rest, "/rescan") and std.mem.count(u8, rest, "/") == 1) {
             if (std.mem.eql(u8, method, "POST")) {
@@ -654,7 +818,31 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
                     return true;
                 }
                 const scan_id = scanId();
-                const inspected = try inspect(ctx, "inspect-sofa", body) orelse {
+                var scan_body: []u8 = try u.a.dupe(u8, body);
+                defer u.a.free(scan_body);
+                if (body.len == 0 or std.mem.eql(u8, std.mem.trim(u8, body, " \r\n\t"), "{}")) {
+                    const stored = try u.read(libraries_path);
+                    defer u.a.free(stored);
+                    var stored_doc = try u.parse(stored);
+                    defer stored_doc.deinit();
+                    if (u.field(stored_doc.value, "libraries") != .array) return error.InvalidLibraryFile;
+                    for (stored_doc.value.array.items) |entry| if (std.mem.eql(u8, u.string(u.field(entry, "id")) catch "", id)) {
+                        const inputs = u.field(entry, "inputs");
+                        const mode = u.field(entry, "mode");
+                        const root = u.field(entry, "root");
+                        const encoded = try u.json(.{ .mode = mode, .root = root, .inputs = inputs, .name = u.field(entry, "name"), .enabled = u.field(entry, "enabled"), .notes = u.field(entry, "notes") });
+                        u.a.free(scan_body);
+                        scan_body = encoded;
+                        break;
+                    };
+                }
+                const inspected = inspect(ctx, "inspect-sofa", scan_body) catch |err| switch (err) {
+                    error.BinauralInspectTimeout => {
+                        try send(stream, 504, .{ .@"error" = "BinauralInspectTimeout", .scanId = scan_id, .status = "failed" });
+                        return true;
+                    },
+                    else => null,
+                } orelse {
                     try send(stream, 502, .{ .@"error" = "BinauralInspectFailed", .scanId = scan_id, .status = "failed" });
                     return true;
                 };
@@ -669,7 +857,8 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
                 defer u.a.free(summary);
                 try rememberScan(scan_id, "complete", results, summary);
                 const revision = try upsertLibrary(libraries_path, normalized);
-                try send(stream, 200, .{ .scanId = scan_id, .status = "complete", .library = .{ .id = id, .revision = revision }, .changed = true, .results = u.field(parsed.value, "results"), .summary = u.field(parsed.value, "summary") });
+                try parsed.value.object.put("revision", .{ .integer = @intCast(revision) });
+                try send(stream, 200, .{ .scanId = scan_id, .status = "complete", .library = parsed.value, .changed = true, .results = u.field(parsed.value, "results"), .summary = u.field(parsed.value, "summary") });
                 return true;
             }
         } else if (std.mem.indexOfScalar(u8, rest, '/') == null) {
@@ -779,6 +968,8 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
                 return true;
             }
         }
+        var history_lock = try config_file.WriteLock.acquire(history_path);
+        defer history_lock.release();
         var existing: []const u8 = "[]";
         var owns_existing = false;
         if (u.read(history_path)) |bytes| {

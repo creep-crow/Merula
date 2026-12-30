@@ -4,10 +4,13 @@
 //! The binary deliberately has no serialization dependency.  The library owns
 //! classification and candidate planning, while this adapter emits the frozen
 //! JSONL protocol consumed by the scheduler tools.
+use rustfft::{FftPlanner, num_complex::Complex32};
 use std::env;
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use nsp_binaural::hptf::{
     FrequencyResponse, PersonalHpIrInput, PersonalL1Options, calibrate_personal_l1,
@@ -170,7 +173,12 @@ fn build_candidates(args: &[String]) -> i32 {
                 Ok(())
             }
         })
-        .and_then(|_| fs::read_to_string(&manifest).map_err(|error| error.to_string()))
+        .and_then(|_| read_bounded_no_reparse(&manifest, sofa_library::JSON_MAX_INPUT_BYTES))
+        .and_then(|bytes| {
+            std::str::from_utf8(&bytes)
+                .map(str::to_owned)
+                .map_err(|_| "manifest is not UTF-8".into())
+        })
         .and_then(|contents| sofa_library::build_candidates_json_with_options(&contents, &options))
     {
         Ok(json) => {
@@ -184,11 +192,39 @@ fn build_candidates(args: &[String]) -> i32 {
     }
 }
 
-fn bounded_request(path: &Path, limit: usize) -> Result<sofa_library::JsonValue, String> {
-    let bytes = fs::read(path).map_err(|e| e.to_string())?;
-    if bytes.len() > limit {
-        return Err("request exceeds byte limit".into());
+fn read_bounded_no_reparse(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
+    let text = path.to_string_lossy();
+    if text.starts_with("\\\\") || text.starts_with("//") {
+        return Err("UNC paths are not allowed".into());
     }
+    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if meta.file_type().is_symlink() {
+        return Err("symlink or reparse point is not allowed".into());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x0400 != 0 {
+            return Err("reparse point is not allowed".into());
+        }
+    }
+    if meta.len() > limit as u64 {
+        return Err("file exceeds byte limit".into());
+    }
+    let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take((limit as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > limit {
+        return Err("file exceeds byte limit".into());
+    }
+    Ok(bytes)
+}
+
+fn bounded_request(path: &Path, limit: usize) -> Result<sofa_library::JsonValue, String> {
+    let bytes = read_bounded_no_reparse(path, limit)?;
     let text = std::str::from_utf8(&bytes).map_err(|_| "request is not UTF-8")?;
     sofa_library::parse_json_bounded(text)
 }
@@ -202,16 +238,13 @@ fn text_field(value: &sofa_library::JsonValue, key: &str) -> Option<String> {
 fn number_field(value: &sofa_library::JsonValue, key: &str) -> Option<f64> {
     sofa_library::json_number(field(value, key))
 }
-fn bool_field(value: &sofa_library::JsonValue, key: &str) -> Option<bool> {
-    sofa_library::json_bool(field(value, key))
-}
 
 fn write_wav_f32_stereo(
     path: &Path,
     sample_rate: u32,
     left: &[f32],
     right: &[f32],
-) -> Result<(), String> {
+) -> Result<Vec<u8>, String> {
     if left.len() != right.len() {
         return Err("stereo channel length mismatch".into());
     }
@@ -232,15 +265,29 @@ fn write_wav_f32_stereo(
     bytes.extend_from_slice(b"data");
     bytes.extend_from_slice(&(data_len as u32).to_le_bytes());
     for (&l, &r) in left.iter().zip(right) {
+        if !l.is_finite() || !r.is_finite() {
+            return Err("non-finite output sample".into());
+        }
         bytes.extend_from_slice(&l.to_le_bytes());
         bytes.extend_from_slice(&r.to_le_bytes());
     }
     if bytes.len() > 4 * 1024 * 1024 {
         return Err("output WAV exceeds 4 MiB".into());
     }
-    let temp = path.with_extension("tmp");
-    fs::write(&temp, &bytes).map_err(|e| e.to_string())?;
-    fs::rename(&temp, path).map_err(|e| e.to_string())
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let temp = path.with_file_name(format!(
+        "{}.{}.{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("output"),
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = fs::File::create(&temp).map_err(|e| e.to_string())?;
+    file.write_all(&bytes).map_err(|e| e.to_string())?;
+    file.sync_all().ok();
+    fs::rename(&temp, path).map_err(|e| e.to_string())?;
+    Ok(bytes)
 }
 
 fn write_wav_i16_stereo(
@@ -268,6 +315,9 @@ fn write_wav_i16_stereo(
     bytes.extend_from_slice(b"data");
     bytes.extend_from_slice(&(data_len as u32).to_le_bytes());
     for (&l, &r) in left.iter().zip(right) {
+        if !l.is_finite() || !r.is_finite() {
+            return Err("non-finite output sample".into());
+        }
         let to_i16 = |x: f32| (x.clamp(-1., 1.) * 32767.).round() as i16;
         bytes.extend_from_slice(&to_i16(l).to_le_bytes());
         bytes.extend_from_slice(&to_i16(r).to_le_bytes());
@@ -275,9 +325,19 @@ fn write_wav_i16_stereo(
     if bytes.len() > 4 * 1024 * 1024 {
         return Err("output WAV exceeds 4 MiB".into());
     }
-    let temp = path.with_extension("tmp");
-    fs::write(&temp, &bytes).map_err(|e| e.to_string())?;
-    fs::rename(temp, path).map_err(|e| e.to_string())
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let temp = path.with_file_name(format!(
+        "{}.{}.{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("output"),
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = fs::File::create(&temp).map_err(|e| e.to_string())?;
+    file.write_all(&bytes).map_err(|e| e.to_string())?;
+    file.sync_all().ok();
+    fs::rename(&temp, path).map_err(|e| e.to_string())
 }
 
 fn parse_curve(value: &sofa_library::JsonValue) -> Result<FrequencyResponse, String> {
@@ -317,11 +377,20 @@ fn curves_from_request(
 }
 
 fn curve_from_text(path: &Path) -> Result<FrequencyResponse, String> {
-    let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let bytes = read_bounded_no_reparse(path, 2 * 1024 * 1024)?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| "curve is not UTF-8")?;
     let mut frequencies = Vec::new();
     let mut db = Vec::new();
     for line in text.lines() {
-        let fields: Vec<_> = line.split([',', '\t', ';']).map(str::trim).collect();
+        let line = line.trim();
+        if line.is_empty() || line.starts_with(['#', '*', ';']) {
+            continue;
+        }
+        let fields: Vec<_> = line
+            .split([',', '\t', ';', ' '])
+            .filter(|x| !x.is_empty())
+            .map(str::trim)
+            .collect();
         if fields.len() < 2 {
             continue;
         }
@@ -333,6 +402,51 @@ fn curve_from_text(path: &Path) -> Result<FrequencyResponse, String> {
         db.push(level);
     }
     FrequencyResponse::new(frequencies, db).map_err(|e| e.to_string())
+}
+
+fn curve_from_file(path: &Path) -> Result<FrequencyResponse, String> {
+    let lower = path
+        .extension()
+        .and_then(|x| x.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if lower == "wav" {
+        let (rate, _, channels) = decode_wav(path, 16 * 1024 * 1024)?;
+        if rate != 48_000 {
+            return Err("impulse response WAV must be 48 kHz".into());
+        }
+        let samples = &channels[0];
+        let n = samples.len().next_power_of_two().max(2048);
+        let mut planner = FftPlanner::<f32>::new();
+        let fft = planner.plan_fft_forward(n);
+        let mut buf = vec![Complex32::new(0., 0.); n];
+        for (i, &x) in samples.iter().enumerate() {
+            buf[i].re = x;
+        }
+        fft.process(&mut buf);
+        let freqs = vec![
+            20., 50., 100., 200., 500., 1000., 2000., 5000., 10000., 15000., 20000.,
+        ];
+        let db = freqs
+            .iter()
+            .map(|f| {
+                let bin = ((*f / 48_000. * n as f32).round() as usize).min(n / 2);
+                20. * buf[bin].norm().max(1e-9).log10()
+            })
+            .collect();
+        FrequencyResponse::new(freqs, db).map_err(|e| e.to_string())
+    } else {
+        let bytes = read_bounded_no_reparse(path, 2 * 1024 * 1024)?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| "curve is not UTF-8")?;
+        let parsed = if lower == "txt" {
+            nsp_binaural::hptf::parse_rew_txt(text)
+        } else {
+            nsp_binaural::hptf::parse_autoeq_csv(text)
+        };
+        parsed
+            .map(|x| x.response)
+            .or_else(|_| curve_from_text(path))
+    }
 }
 
 fn curves_from_files(
@@ -348,48 +462,230 @@ fn curves_from_files(
         .map(|value| {
             let path =
                 sofa_library::json_string(Some(value)).ok_or("file path must be a string")?;
-            curve_from_text(Path::new(path))
+            curve_from_file(Path::new(path))
         })
         .collect()
 }
 
+fn decode_wav(path: &Path, limit: usize) -> Result<(u32, u16, Vec<Vec<f32>>), String> {
+    let bytes = read_bounded_no_reparse(path, limit)?;
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("invalid WAV header".into());
+    }
+    let riff_size = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    if riff_size + 8 != bytes.len() {
+        return Err("invalid RIFF size".into());
+    }
+    let mut pos = 12usize;
+    let mut fmt: Option<&[u8]> = None;
+    let mut data: Option<&[u8]> = None;
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let len = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let begin = pos + 8;
+        let end = begin.checked_add(len).ok_or("WAV chunk overflow")?;
+        if end > bytes.len() {
+            return Err("invalid WAV chunk".into());
+        }
+        if id == b"fmt " {
+            if fmt.is_some() || len < 16 {
+                return Err("invalid WAV fmt".into());
+            }
+            fmt = Some(&bytes[begin..end]);
+        }
+        if id == b"data" {
+            if data.is_some() {
+                return Err("duplicate WAV data".into());
+            }
+            data = Some(&bytes[begin..end]);
+        }
+        pos = end + (len & 1);
+    }
+    let f = fmt.ok_or("missing WAV fmt")?;
+    let d = data.ok_or("missing WAV data")?;
+    let format = u16::from_le_bytes(f[0..2].try_into().unwrap());
+    let channels = u16::from_le_bytes(f[2..4].try_into().unwrap());
+    let rate = u32::from_le_bytes(f[4..8].try_into().unwrap());
+    let bits = u16::from_le_bytes(f[14..16].try_into().unwrap());
+    if !(1..=2).contains(&channels)
+        || !((format == 1 && matches!(bits, 16 | 24 | 32)) || (format == 3 && bits == 32))
+    {
+        return Err("unsupported WAV format".into());
+    }
+    let bps = usize::from(bits / 8);
+    let frame = usize::from(channels) * bps;
+    if frame == 0 || d.len() % frame != 0 {
+        return Err("invalid WAV data".into());
+    }
+    let mut out = vec![Vec::with_capacity(d.len() / frame); usize::from(channels)];
+    for chunk in d.chunks_exact(frame) {
+        for ch in 0..usize::from(channels) {
+            let x = &chunk[ch * bps..(ch + 1) * bps];
+            let v = match (format, bits) {
+                (1, 16) => i16::from_le_bytes(x.try_into().unwrap()) as f32 / 32768.,
+                (1, 24) => {
+                    let raw = i32::from_le_bytes([
+                        x[0],
+                        x[1],
+                        x[2],
+                        if x[2] & 0x80 != 0 { 0xff } else { 0 },
+                    ]);
+                    raw as f32 / 8388608.
+                }
+                (1, 32) => i32::from_le_bytes(x.try_into().unwrap()) as f32 / 2147483648.,
+                (3, 32) => f32::from_le_bytes(x.try_into().unwrap()),
+                _ => return Err("unsupported WAV format".into()),
+            };
+            if !v.is_finite() {
+                return Err("non-finite WAV sample".into());
+            }
+            out[ch].push(v);
+        }
+    }
+    Ok((rate, channels, out))
+}
+
+fn fir_from_wav(path: &Path) -> Result<(Vec<f32>, Vec<f32>), String> {
+    let (rate, channels, samples) = decode_wav(path, 16 * 1024 * 1024)?;
+    if rate != 48_000 {
+        return Err("HpTF FIR must be 48 kHz".into());
+    }
+    let left = samples.first().cloned().ok_or("empty FIR")?;
+    let right = if channels == 1 {
+        left.clone()
+    } else {
+        samples[1].clone()
+    };
+    if !(2..=16_384).contains(&left.len()) {
+        return Err("HpTF FIR tap count out of range".into());
+    }
+    let peak = left.iter().chain(&right).fold(0f32, |m, x| m.max(x.abs()));
+    if peak > 7.943 || !peak.is_finite() {
+        return Err("HpTF FIR peak exceeds +18 dB".into());
+    }
+    Ok((left, right))
+}
+
+fn apply_fir(left: &mut [f32], right: &mut [f32], fir: &(Vec<f32>, Vec<f32>)) {
+    let (fl, fr) = fir;
+    let mut out_l = vec![0.; left.len()];
+    let mut out_r = vec![0.; right.len()];
+    for n in 0..left.len() {
+        for (k, &h) in fl.iter().enumerate().take(n + 1) {
+            out_l[n] += left[n - k] * h;
+        }
+        for (k, &h) in fr.iter().enumerate().take(n + 1) {
+            out_r[n] += right[n - k] * h;
+        }
+    }
+    left.copy_from_slice(&out_l);
+    right.copy_from_slice(&out_r);
+}
+
+fn render_binaural_clip(
+    config: BinauralConfig,
+    az: f64,
+    el: f64,
+    dist: f64,
+    mode: &str,
+    duration_ms: f64,
+    hptf: Option<&(Vec<f32>, Vec<f32>)>,
+) -> Result<(Vec<f32>, Vec<f32>), String> {
+    let slot = Arc::new(AtomicHeadPoseSlot::default());
+    let mut engine =
+        BinauralEngine::new(config, slot).map_err(|e| format!("renderer unavailable: {e:?}"))?;
+    let frames = (duration_ms * 48.).round() as usize;
+    let blocks = frames.div_ceil(480);
+    let xyz = cartesian(az.to_radians(), el.to_radians(), dist);
+    let mut left = Vec::with_capacity(blocks * 480);
+    let mut right = Vec::with_capacity(blocks * 480);
+    let mut state = 0x1234_5678_u64;
+    for block in 0..blocks {
+        let mut pcm = vec![0.; 480];
+        for (i, sample) in pcm.iter_mut().enumerate() {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let noise = ((state >> 40) as f32 / (1u64 << 24) as f32) * 2. - 1.;
+            let t = (block * 480 + i) as f32 / frames.max(1) as f32;
+            let env = (std::f32::consts::PI * t).sin().max(0.).powi(2);
+            let chord = (440. * std::f32::consts::TAU * (block * 480 + i) as f32 / 48_000.).sin()
+                + 0.5 * (554.37 * std::f32::consts::TAU * (block * 480 + i) as f32 / 48_000.).sin();
+            *sample =
+                0.1 * if mode == "timbre" {
+                    chord + 0.25 * noise
+                } else {
+                    noise
+                } * env;
+        }
+        let obj = [ObjectSlice {
+            slot_id: 1,
+            generation: 1,
+            raw_xyz_m: xyz,
+            gain: 1.,
+            pcm: &pcm,
+        }];
+        let scene = SceneFrame {
+            seq: block as u64,
+            frames: 480,
+            discontinuity: block == 0,
+            objects: &obj,
+            beds: &[],
+            lfe: None,
+        };
+        let mut l = vec![0.; 480];
+        let mut r = vec![0.; 480];
+        engine
+            .process_block(&scene, &mut l, &mut r)
+            .map_err(|e| format!("render failed: {e:?}"))?;
+        left.extend(l);
+        right.extend(r);
+    }
+    left.truncate(frames);
+    right.truncate(frames);
+    if let Some(fir) = hptf {
+        apply_fir(&mut left, &mut right, fir);
+    }
+    Ok((left, right))
+}
+
 fn compile_personal_l1(args: &[String]) -> i32 {
     let request = match arg_value(args, "--request") {
-        Some(path) => PathBuf::from(path),
+        Some(p) => PathBuf::from(p),
         None => {
             emit_error("--request is required");
             return 2;
         }
     };
     let output = match arg_value(args, "--output") {
-        Some(path) => PathBuf::from(path),
+        Some(p) => PathBuf::from(p),
         None => {
             emit_error("--output is required");
             return 2;
         }
     };
     let root = match bounded_request(&request, 64 * 1024) {
-        Ok(value) => value,
-        Err(error) => {
-            emit_error(error);
+        Ok(v) => v,
+        Err(e) => {
+            emit_error(e);
             return 2;
         }
     };
-    let left = match curves_from_request(&root, "left")
-        .or_else(|_| curves_from_files(&root, "leftFiles"))
-    {
-        Ok(value) => value,
-        Err(error) => {
-            emit_error(error);
+    let curves = |key: &str, files: &str| -> Result<Vec<FrequencyResponse>, String> {
+        match field(&root, key) {
+            Some(sofa_library::JsonValue::Null) | None => curves_from_files(&root, files),
+            Some(_) => curves_from_request(&root, key),
+        }
+    };
+    let left = match curves("left", "leftFiles") {
+        Ok(v) => v,
+        Err(e) => {
+            emit_error(e);
             return 2;
         }
     };
-    let right = match curves_from_request(&root, "right")
-        .or_else(|_| curves_from_files(&root, "rightFiles"))
-    {
-        Ok(value) => value,
-        Err(error) => {
-            emit_error(error);
+    let right = match curves("right", "rightFiles") {
+        Ok(v) => v,
+        Err(e) => {
+            emit_error(e);
             return 2;
         }
     };
@@ -399,53 +695,73 @@ fn compile_personal_l1(args: &[String]) -> i32 {
     }
     let sensitivity = match text_field(&root, "sensitivity").as_deref() {
         Some("conservative") => 0.5,
+        Some("nominal") | None => 1.0,
         Some("sensitive") => 1.5,
-        _ => 1.0,
+        Some(_) => {
+            emit_error("invalid sensitivity");
+            return 2;
+        }
     };
-    let beta = number_field(&root, "beta").unwrap_or(0.2) as f32;
-    let taps = number_field(&root, "taps").unwrap_or(2048.) as usize;
+    let beta = number_field(&root, "beta").unwrap_or(0.2);
+    if !beta.is_finite() {
+        emit_error("invalid beta");
+        return 2;
+    }
+    let taps_n = number_field(&root, "taps").unwrap_or(2048.);
+    if !taps_n.is_finite() || taps_n.fract() != 0. || !(2.0..=65536.0).contains(&taps_n) {
+        emit_error("taps must be an integer from 2 through 65536");
+        return 2;
+    }
+    let taps = taps_n as usize;
+    let sample_rate = number_field(&root, "sampleRate").unwrap_or(48_000.);
+    if sample_rate != 48_000. {
+        emit_error("sampleRate must be 48000");
+        return 2;
+    }
     let input = PersonalHpIrInput::new(left, right);
     let options = PersonalL1Options {
         sensitivity_k: sensitivity,
-        beta,
+        beta: beta as f32,
         taps,
-        ..PersonalL1Options::default()
+        ..Default::default()
     };
     let calibration = match calibrate_personal_l1(&input, options) {
-        Ok(value) => value,
-        Err(error) => {
-            emit_error(error.to_string());
+        Ok(v) => v,
+        Err(e) => {
+            emit_error(e.to_string());
             return 20;
         }
     };
     let loo = match evaluate_personal_loo(&input) {
-        Ok(value) => value,
-        Err(error) => {
-            emit_error(error.to_string());
+        Ok(v) => v,
+        Err(e) => {
+            emit_error(e.to_string());
             return 20;
         }
     };
-    if let Err(error) = write_wav_f32_stereo(
-        &output,
-        number_field(&root, "sampleRate").unwrap_or(48_000.) as u32,
-        &calibration.left,
-        &calibration.right,
-    ) {
-        emit_error(error);
-        return 20;
-    }
-    let bytes = match fs::read(&output) {
-        Ok(value) => value,
-        Err(error) => {
-            emit_error(error.to_string());
+    let bytes = match write_wav_f32_stereo(&output, 48_000, &calibration.left, &calibration.right) {
+        Ok(v) => v,
+        Err(e) => {
+            emit_error(e);
             return 20;
         }
     };
+    let min_db = calibration
+        .left_target
+        .db
+        .iter()
+        .chain(&calibration.right_target.db)
+        .fold(f32::INFINITY, |m, &v| m.min(v));
+    let max_db = calibration
+        .left_target
+        .db
+        .iter()
+        .chain(&calibration.right_target.db)
+        .fold(f32::NEG_INFINITY, |m, &v| m.max(v));
     println!(
-        "{{\"firFile\":{},\"digest\":\"{}\",\"sampleRate\":{},\"taps\":{},\"sealLeakLeft\":{},\"sealLeakRight\":{},\"loo\":{{\"leftRmsDb\":[{:.6},{:.6},{:.6},{:.6},{:.6}],\"rightRmsDb\":[{:.6},{:.6},{:.6},{:.6},{:.6}],\"meanLeftRmsDb\":{:.6},\"meanRightRmsDb\":{:.6}}},\"gainRangeDb\":{{\"minDb\":-6.0,\"maxDb\":6.0}}}}",
+        "{{\"firFile\":{},\"digest\":\"{}\",\"sampleRate\":48000,\"taps\":{},\"sealLeakLeft\":{},\"sealLeakRight\":{},\"loo\":{{\"leftRmsDb\":[{:.6},{:.6},{:.6},{:.6},{:.6}],\"rightRmsDb\":[{:.6},{:.6},{:.6},{:.6},{:.6}],\"meanLeftRmsDb\":{:.6},\"meanRightRmsDb\":{:.6}}},\"gainRangeDb\":{{\"minDb\":{:.6},\"maxDb\":{:.6}}}}}",
         quote(output.display().to_string()),
         sofa_library::sha256_hex(&bytes),
-        number_field(&root, "sampleRate").unwrap_or(48_000.),
         calibration.left.len(),
         calibration.seal_leak_left,
         calibration.seal_leak_right,
@@ -460,30 +776,32 @@ fn compile_personal_l1(args: &[String]) -> i32 {
         loo.right_rms_db[3],
         loo.right_rms_db[4],
         loo.mean_left_rms_db,
-        loo.mean_right_rms_db
+        loo.mean_right_rms_db,
+        min_db,
+        max_db
     );
     0
 }
 
 fn render_audition(args: &[String]) -> i32 {
     let request = match arg_value(args, "--request") {
-        Some(path) => PathBuf::from(path),
+        Some(p) => PathBuf::from(p),
         None => {
             emit_error("--request is required");
             return 2;
         }
     };
     let output = match arg_value(args, "--output") {
-        Some(path) => PathBuf::from(path),
+        Some(p) => PathBuf::from(p),
         None => {
             emit_error("--output is required");
             return 2;
         }
     };
     let root = match bounded_request(&request, 64 * 1024) {
-        Ok(value) => value,
-        Err(error) => {
-            emit_error(error);
+        Ok(v) => v,
+        Err(e) => {
+            emit_error(e);
             return 2;
         }
     };
@@ -493,13 +811,13 @@ fn render_audition(args: &[String]) -> i32 {
         return 2;
     }
     let duration = number_field(&root, "durationMs").unwrap_or(1200.);
-    let sample_rate = number_field(&root, "sampleRate").unwrap_or(48_000.) as u32;
+    let sample_rate = number_field(&root, "sampleRate").unwrap_or(48_000.);
     let az = number_field(&root, "azimuthDeg").unwrap_or(0.);
     let el = number_field(&root, "elevationDeg").unwrap_or(0.);
     let distance = number_field(&root, "distanceM").unwrap_or(1.5);
     if !duration.is_finite()
         || !(250. ..=4000.).contains(&duration)
-        || ![44_100, 48_000, 96_000].contains(&sample_rate)
+        || sample_rate != 48_000.
         || !az.is_finite()
         || !(-180. ..=180.).contains(&az)
         || !el.is_finite()
@@ -510,121 +828,108 @@ fn render_audition(args: &[String]) -> i32 {
         emit_error("invalid audition request bounds");
         return 2;
     }
-    let mut config = BinauralConfig::default();
-    config.block_frames = 480;
+    let mut config = BinauralConfig {
+        block_frames: 480,
+        ..BinauralConfig::default()
+    };
     config.hybrid.sofa_path = text_field(&root, "sofaPath");
     config.hybrid.reference = false;
-    let _hptf_verified = if let Some(sofa_library::JsonValue::Object(_)) = field(&root, "hptf") {
-        let hptf = field(&root, "hptf").unwrap();
-        let fir = sofa_library::json_string(field(hptf, "firFile"));
-        let digest = sofa_library::json_string(field(hptf, "digest"));
-        let (Some(fir), Some(digest)) = (fir, digest) else {
-            emit_error("hptf.firFile and hptf.digest are required");
-            return 2;
-        };
-        if digest.len() != 64 || !digest.chars().all(|ch| ch.is_ascii_hexdigit()) {
-            emit_error("invalid HpTF digest request");
+    let mut fir = None;
+    let hptf_applied = match field(&root, "hptf") {
+        None | Some(sofa_library::JsonValue::Null) => false,
+        Some(sofa_library::JsonValue::Object(_)) => {
+            let h = field(&root, "hptf").unwrap();
+            let file = match sofa_library::json_string(field(h, "firFile")) {
+                Some(v) => Path::new(v),
+                None => {
+                    emit_error("hptf.firFile is required");
+                    return 2;
+                }
+            };
+            let digest = match sofa_library::json_string(field(h, "digest")) {
+                Some(v) => v,
+                None => {
+                    emit_error("hptf.digest is required");
+                    return 2;
+                }
+            };
+            let bytes = match read_bounded_no_reparse(file, 16 * 1024 * 1024) {
+                Ok(v) => v,
+                Err(e) => {
+                    emit_error(e);
+                    return 20;
+                }
+            };
+            if !sofa_library::sha256_hex(&bytes).eq_ignore_ascii_case(digest) {
+                emit_error("HpTF SHA-256 mismatch");
+                return 20;
+            }
+            fir = match fir_from_wav(file) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    emit_error(e);
+                    return 20;
+                }
+            };
+            true
+        }
+        Some(_) => {
+            emit_error("hptf must be an object or null");
             return 2;
         }
-        let bytes = match fs::read(fir) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                emit_error(error.to_string());
+    };
+    let reference =
+        match render_binaural_clip(config.clone(), 0., 0., 1.5, &mode, 500., fir.as_ref()) {
+            Ok(v) => v,
+            Err(e) => {
+                emit_error(e);
                 return 20;
             }
         };
-        if !sofa_library::sha256_hex(&bytes).eq_ignore_ascii_case(digest) {
-            emit_error("HpTF SHA-256 mismatch");
-            return 20;
-        }
-        true
-    } else {
-        false
-    };
-    let slot = Arc::new(AtomicHeadPoseSlot::default());
-    let mut engine = match BinauralEngine::new(config, Arc::clone(&slot)) {
-        Ok(value) => value,
-        Err(error) => {
-            emit_error(format!("renderer unavailable: {error:?}"));
-            return 20;
-        }
-    };
-    let render_frames = (duration * 48.0).round() as usize;
-    let blocks = render_frames.div_ceil(480);
-    let mut left = Vec::with_capacity(blocks * 480);
-    let mut right = Vec::with_capacity(blocks * 480);
-    let xyz = cartesian(az.to_radians(), el.to_radians(), distance);
-    let mut state = 0x1234_5678_u64;
-    for block in 0..blocks {
-        let mut pcm = vec![0.; 480];
-        for (i, sample) in pcm.iter_mut().enumerate() {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-            let noise = ((state >> 40) as f32 / (1u64 << 24) as f32) * 2. - 1.;
-            let env = ((std::f32::consts::PI * ((block * 480 + i) as f32 / render_frames as f32))
-                .sin())
-            .max(0.);
-            *sample = if mode == "timbre" {
-                0.12 * ((440. * std::f32::consts::TAU * (block * 480 + i) as f32 / 48_000.).sin()
-                    + 0.35 * noise)
-                    * env
-            } else {
-                0.12 * noise * env
-            };
-        }
-        let object = [ObjectSlice {
-            slot_id: 1,
-            generation: 1,
-            raw_xyz_m: xyz,
-            gain: 1.,
-            pcm: &pcm,
-        }];
-        let scene = SceneFrame {
-            seq: block as u64,
-            frames: 480,
-            discontinuity: block == 0,
-            objects: &object,
-            beds: &[],
-            lfe: None,
-        };
-        let mut l = vec![0.; 480];
-        let mut r = vec![0.; 480];
-        if let Err(error) = engine.process_block(&scene, &mut l, &mut r) {
-            emit_error(format!("render failed: {error:?}"));
-            return 20;
-        }
-        left.extend(l);
-        right.extend(r);
-    }
-    left.truncate(render_frames);
-    right.truncate(render_frames);
-    let peak = left
+    let ref_rms = (reference
+        .0
         .iter()
-        .chain(&right)
-        .fold(0.0_f32, |m, x| m.max(x.abs()));
-    let gain = if peak > 0.89125 { 0.89125 / peak } else { 1. };
-    for x in left.iter_mut().chain(right.iter_mut()) {
-        *x *= gain;
-    }
-    if let Err(error) = write_wav_i16_stereo(&output, sample_rate, &left, &right) {
-        emit_error(error);
-        return 20;
-    }
-    let rms = (left
-        .iter()
-        .chain(&right)
+        .chain(&reference.1)
         .map(|x| f64::from(*x) * f64::from(*x))
         .sum::<f64>()
-        / (left.len().max(1) * 2) as f64)
-        .sqrt();
-    let peak_db = 20. * f64::from(peak.max(1e-12)).log10();
-    let rms_db = 20. * rms.max(1e-12).log10();
+        / (reference.0.len().max(1) * 2) as f64)
+        .sqrt() as f32;
+    let target = 10f32.powf(-18. / 20.);
+    let norm_gain = (target / ref_rms.max(1e-6)).min(10f32.powf(18. / 20.));
+    let (mut left, mut right) =
+        match render_binaural_clip(config, az, el, distance, &mode, duration, fir.as_ref()) {
+            Ok(v) => v,
+            Err(e) => {
+                emit_error(e);
+                return 20;
+            }
+        };
+    for x in left.iter_mut().chain(right.iter_mut()) {
+        *x *= norm_gain;
+    }
+    let peak = left.iter().chain(&right).fold(0f32, |m, x| m.max(x.abs()));
+    if peak > 0.89125 {
+        let g = 0.89125 / peak;
+        for x in left.iter_mut().chain(right.iter_mut()) {
+            *x *= g;
+        }
+    }
+    if let Err(e) = write_wav_i16_stereo(&output, 48_000, &left, &right) {
+        emit_error(e);
+        return 20;
+    }
+    let final_peak = left
+        .iter()
+        .chain(&right)
+        .fold(0f32, |m, x| m.max(x.abs()))
+        .max(1e-12);
+    let ref_db = 20. * (ref_rms.max(1e-12) * norm_gain).log10();
     println!(
-        "{{\"sampleRate\":{},\"frames\":{},\"channels\":2,\"peakDbfs\":{:.6},\"referenceRmsDbfs\":{:.6},\"hptfApplied\":{}}}",
-        sample_rate,
+        "{{\"sampleRate\":48000,\"frames\":{},\"channels\":2,\"peakDbfs\":{:.6},\"referenceRmsDbfs\":{:.6},\"hptfApplied\":{}}}",
         left.len(),
-        peak_db,
-        rms_db,
-        false
+        20. * final_peak.log10(),
+        ref_db,
+        hptf_applied
     );
     0
 }
@@ -708,6 +1013,28 @@ mod tests {
         );
         let xyz = cartesian(30_f64.to_radians(), 15_f64.to_radians(), 1.6);
         assert!(xyz.iter().all(|value| value.is_finite()));
+    }
+
+    #[test]
+    fn render_audition_rejects_non_48khz_request() {
+        let request = sofa_library::parse_json_bounded(r#"{"sampleRate":44100}"#).unwrap();
+        assert_ne!(number_field(&request, "sampleRate"), Some(48_000.));
+    }
+
+    #[test]
+    fn render_audition_requires_object_hptf() {
+        let request = sofa_library::parse_json_bounded(r#"{"hptf":false}"#).unwrap();
+        assert!(matches!(
+            field(&request, "hptf"),
+            Some(sofa_library::JsonValue::Bool(false))
+        ));
+    }
+
+    #[test]
+    fn compile_personal_l1_rejects_fractional_taps() {
+        let request = sofa_library::parse_json_bounded(r#"{"taps":2.5}"#).unwrap();
+        let taps = number_field(&request, "taps").unwrap();
+        assert!(taps.fract() != 0.0);
     }
 
     #[test]

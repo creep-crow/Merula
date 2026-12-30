@@ -1819,6 +1819,7 @@ fn status(ctx: Context, stream: std.net.Stream) !void {
         .fsa = .{ .known = known, .stale = !known or c.GetTickCount64() -| snapshot.observedMs > 10000, .pid = snapshot.pid, .mode = snapshot.mode, .availableModes = snapshot.available, .locked = snapshot.locked != 0, .starting = snapshot.starting != 0, .nspCode = snapshot.nspCode, .endpoint = endpoint, .message = message },
         .backend = if (observed) |value| value.value else @as(u.Value, .null),
         .activeConfigurationRevision = active_revision,
+        .binauralPreview = if (obs_val) |value| u.field(value, "binauralPreview") else @as(u.Value, .null),
         .pendingConfigurationRevision = pending_revision,
         .dspReloadError = dsp_reload_error,
         .profileRollback = if (rollback) |*r| Revisions{ .failed = &r.failed, .restored = &r.restored } else null,
@@ -1993,7 +1994,7 @@ fn handle(ctx: Context, stream: std.net.Stream) !void {
         if (!is_get and size != 0 and !json_type) return send(stream, 415, .{ .@"error" = "ContentTypeRequired" });
         if (size > http_request.max_body_bytes) return send(stream, 413, .{ .@"error" = "BodyTooLarge" });
         const body = if (size == 0) "" else try http_request.readBodyInto(&io, &buffer, head, size);
-        const routed = sofa_library_web.dispatch(.{ .home = ctx.home, .root = ctx.root }, stream, method, route_path, body) catch |err| {
+        const routed = sofa_library_web.dispatch(.{ .home = ctx.home, .root = ctx.root, .backend_runtime_dir = ctx.backend_runtime_dir, .fallback_web_dir = ctx.fallback_web_dir, .allow_runtime_fallback = ctx.allow_runtime_fallback }, stream, method, route_path, body) catch |err| {
             return send(stream, 500, .{ .@"error" = @errorName(err), .domain = "binaural-library" });
         };
         if (routed) return;
