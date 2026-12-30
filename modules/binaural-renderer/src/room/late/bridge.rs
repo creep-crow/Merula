@@ -5,7 +5,7 @@
 //! ray reads both incident SN3D pressure and the live scattering return at
 //! the appropriate history offset. The six distinct specular arrivals stay
 //! separate and are never gated.
-use super::{HISTORY, Lane, MIXING, Readout, Return, SAMPLE_RATE_HZ};
+use super::{Ears, HISTORY, Lane, MIXING, Readout, SAMPLE_RATE_HZ};
 
 const CELL: usize = SAMPLE_RATE_HZ as usize / 1500;
 const STEPS: usize = 10;
@@ -18,8 +18,9 @@ struct Ray {
     advance: usize,
     line: usize,
     jitter: [usize; 2],
+    #[cfg_attr(not(test), allow(dead_code))]
     sign: f32,
-    scatter: f32,
+    signed_scatter: f32,
     diffuse: f32,
 }
 
@@ -61,12 +62,15 @@ impl Bridge {
                 if draw() & 1 == 0 {
                     jitter.swap(0, 1);
                 }
+                debug_assert!(jitter[0] <= 31 && jitter[1] <= 31);
+                let sign = if draw() & 1 == 0 { 1. } else { -1. };
+                let scatter = cos.max(0.);
                 Ray {
                     advance,
                     line: i * 5 % 8,
                     jitter,
-                    sign: if draw() & 1 == 0 { 1. } else { -1. },
-                    scatter: cos.max(0.),
+                    sign,
+                    signed_scatter: scatter * sign,
                     diffuse,
                 }
             })
@@ -82,58 +86,107 @@ impl Bridge {
     pub(super) fn sample(
         &self,
         time: usize,
-        history: &[Return],
-        incident: &[[f32; 8]],
+        history_ears: &[Ears],
+        history_silence: &[u32],
+        incident: &[f32],
         read: &Readout,
     ) -> [f32; 2] {
+        let ears: &[Ears; HISTORY] = history_ears.try_into().unwrap();
+        let silences: &[u32; HISTORY] = history_silence.try_into().unwrap();
+        let (lines, _) = incident.as_chunks::<HISTORY>();
+        let lines: &[[f32; HISTORY]; 8] = lines.try_into().unwrap();
+
         let mut out = [0.; 2];
         // The final ray is purely diffuse. It fixes the exact support of
         // the response for draining; the other taps all arrive earlier.
         let head = time.wrapping_sub(1);
         let count = (read.onset - read.wall) / CELL;
-        for (i, ray) in self.rays[..=count].iter().enumerate() {
-            let lag = read.onset - ray.advance;
-            if time <= lag {
-                continue;
+        let mut scatter_acc = [0.; 2];
+        if time > read.onset + 31 && count >= STEPS {
+            let base_idx = (head - read.onset) % HISTORY;
+            let mut idx = base_idx;
+            for ray in &self.rays[..STEPS] {
+                let silence = silences[idx] as usize;
+                if silence <= read.duration {
+                    let b = diffuse_pressure(ears[idx], silence, read);
+                    out[0] += ray.diffuse * b[0];
+                    out[1] += ray.diffuse * b[1];
+                }
+                idx += CELL;
+                if idx >= HISTORY {
+                    idx -= HISTORY;
+                }
             }
-            let at = head - lag;
-            let mut a = [0.; 2];
-            if i != 0 {
-                for (ear, jitter) in a.iter_mut().zip(ray.jitter) {
-                    if at >= jitter {
-                        *ear =
-                            incident[(at - jitter) % HISTORY][ray.line] * ray.sign * read.scatter;
+            let mut idx = base_idx + CELL;
+            if idx >= HISTORY {
+                idx -= HISTORY;
+            }
+            for ray in &self.rays[1..=count] {
+                let ring = &lines[ray.line & 7];
+                let d0 = ray.jitter[0] & 31;
+                let d1 = ray.jitter[1] & 31;
+                let j0 = if idx >= d0 {
+                    idx - d0
+                } else {
+                    idx + HISTORY - d0
+                };
+                let j1 = if idx >= d1 {
+                    idx - d1
+                } else {
+                    idx + HISTORY - d1
+                };
+                let w = ray.signed_scatter;
+                scatter_acc[0] += ring[j0] * w;
+                scatter_acc[1] += ring[j1] * w;
+                idx += CELL;
+                if idx >= HISTORY {
+                    idx -= HISTORY;
+                }
+            }
+        } else {
+            for (i, ray) in self.rays[..=count].iter().enumerate() {
+                let lag = read.onset - ray.advance;
+                if time <= lag {
+                    continue;
+                }
+                let at = head - lag;
+                if i != 0 {
+                    let ring = &lines[ray.line & 7];
+                    let w = ray.signed_scatter;
+                    for (ear, jitter) in scatter_acc.iter_mut().zip(ray.jitter) {
+                        if at >= jitter {
+                            *ear += ring[(at - jitter) % HISTORY] * w;
+                        }
+                    }
+                }
+                if i < STEPS {
+                    let idx = at % HISTORY;
+                    let silence = silences[idx] as usize;
+                    if silence <= read.duration {
+                        let b = diffuse_pressure(ears[idx], silence, read);
+                        out[0] += ray.diffuse * b[0];
+                        out[1] += ray.diffuse * b[1];
                     }
                 }
             }
-            let b = if i < STEPS {
-                let value = &history[at % HISTORY];
-                diffuse_pressure(value, read)
-            } else {
-                [0.; 2]
-            };
-            for ear in 0..2 {
-                out[ear] += ray.scatter * a[ear] + ray.diffuse * b[ear];
-            }
         }
+        out[0] += scatter_acc[0] * read.scatter;
+        out[1] += scatter_acc[1] * read.scatter;
         out
     }
 }
 
 #[inline]
-fn diffuse_pressure(value: &Return, read: &Readout) -> [f32; 2] {
-    if value.silence as usize > read.duration {
-        return [0.; 2];
-    }
+fn diffuse_pressure(ears: Ears, silence: usize, read: &Readout) -> [f32; 2] {
     // Bound an otherwise infinite IIR tail. Start the release only during
     // silence, at the very end of the requested decay.
-    let fade = if value.silence as usize + super::RELEASE > read.duration {
-        let u = (read.duration + 1 - value.silence as usize) as f32 / super::RELEASE as f32;
+    let fade = if silence + super::RELEASE > read.duration {
+        let u = (read.duration + 1 - silence) as f32 / super::RELEASE as f32;
         u * u * (3. - 2. * u)
     } else {
         1.
     };
-    value.ears.map(|ear: Lane| {
+    ears.0.map(|ear: Lane| {
         let x = (ear[read.lane] * read.gains[0] + ear[read.lane + 1] * read.gains[1]) * fade;
         if x.abs() >= 1e-24 { x } else { 0. }
     })

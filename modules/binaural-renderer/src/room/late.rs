@@ -44,8 +44,10 @@ const TRIM: Lane = [0.034_452_61, 0.024_006_83, 0.017_075_48, 0.012_178_19];
 
 // The latest wall is bounded by the validated 12 m layout. A read cursor has
 // space for over 85 ms, including head-centre and jitter offsets.
+const LINES: usize = 8;
 const HISTORY: usize = 3072;
 const MAX_DECAY: usize = length(800_000);
+const SILENT_COUNT: u32 = (MAX_DECAY + 1) as u32;
 const RELEASE: usize = length(5_000);
 
 pub(super) struct Readout {
@@ -108,25 +110,21 @@ impl Readout {
     }
 }
 
+#[repr(C, align(32))]
 #[derive(Clone, Copy)]
-struct Return {
-    ears: [Lane; 2],
-    silence: u32,
-}
+struct Ears([Lane; 2]);
 
-impl Return {
-    const SILENT: Self = Self {
-        ears: [[0.; LANES]; 2],
-        silence: (MAX_DECAY + 1) as u32,
-    };
+impl Ears {
+    const ZERO: Self = Self([[0.; LANES]; 2]);
 }
 
 pub(super) struct Late {
     network: scatter::Network,
     bridge: bridge::Bridge,
-    incident: Vec<[f32; 8]>,
+    incident: Vec<f32>,
     dvn: velvet::Velvet,
-    history: Vec<Return>,
+    history_ears: Vec<Ears>,
+    history_silence: Vec<u32>,
     time: usize,
     active: usize,
     silence: usize,
@@ -138,9 +136,10 @@ impl Late {
         Self {
             network: scatter::Network::new(),
             bridge: bridge::Bridge::new(),
-            incident: vec![[0.; 8]; HISTORY],
+            incident: vec![0.; LINES * HISTORY],
             dvn: velvet::Velvet::new(),
-            history: vec![Return::SILENT; HISTORY],
+            history_ears: vec![Ears::ZERO; HISTORY],
+            history_silence: vec![SILENT_COUNT; HISTORY],
             time: 0,
             active: 0,
             silence: MAX_DECAY + 1,
@@ -151,8 +150,9 @@ impl Late {
     #[cfg(test)]
     pub(super) fn working_set_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
-            + self.incident.capacity() * std::mem::size_of::<[f32; 8]>()
-            + self.history.capacity() * std::mem::size_of::<Return>()
+            + self.incident.capacity() * std::mem::size_of::<f32>()
+            + self.history_ears.capacity() * std::mem::size_of::<Ears>()
+            + self.history_silence.capacity() * std::mem::size_of::<u32>()
             + self.network.working_set_bytes()
             + self.dvn.working_set_bytes()
     }
@@ -184,22 +184,27 @@ impl Late {
         if self.time == 0 && silent {
             return;
         }
-        self.silence = if silent { self.silence + 1 } else { 0 };
-        let slot = &mut self.history[self.time % HISTORY];
+        self.silence = if silent {
+            self.silence.saturating_add(1)
+        } else {
+            0
+        };
+        let slot = self.time % HISTORY;
         let sample = project(source);
-        self.incident[self.time % HISTORY] = sample;
+        for (line, val) in sample.into_iter().enumerate() {
+            self.incident[line * HISTORY + slot] = val;
+        }
         if self.silence > MAX_DECAY {
             if self.active != 0 {
                 self.network.reset();
                 self.active = 0;
             }
-            *slot = Return::SILENT;
+            self.history_ears[slot] = Ears::ZERO;
+            self.history_silence[slot] = SILENT_COUNT;
         } else {
             let field = self.network.step(self.active, sample);
-            *slot = Return {
-                ears: self.dvn.pickup(self.active, sample, field),
-                silence: self.silence as u32,
-            };
+            self.history_ears[slot] = Ears(self.dvn.pickup(self.active, sample, field));
+            self.history_silence[slot] = self.silence as u32;
             self.active = self.active.wrapping_add(1);
         }
         self.time = self.time.wrapping_add(1);
@@ -210,8 +215,13 @@ impl Late {
         if self.time <= read.wall {
             return [0.; 2];
         }
-        self.bridge
-            .sample(self.time, &self.history, &self.incident, read)
+        self.bridge.sample(
+            self.time,
+            &self.history_ears,
+            &self.history_silence,
+            &self.incident,
+            read,
+        )
     }
 }
 
@@ -336,6 +346,130 @@ mod tests {
             for read in [&r, &q] {
                 assert_eq!(late.sample(read), empty.sample(read));
             }
+        }
+    }
+
+    #[test]
+    fn soa_startup_steady_state_reset_silence_saturation_and_room_crossfade() {
+        assert_eq!(std::mem::align_of::<Ears>(), 32);
+        assert_eq!(std::mem::size_of::<Ears>(), 32);
+
+        let small = Readout::new(0.28, 796);
+        let large = Readout::new(0.8, 2600);
+        let mut a = Late::new();
+        let mut b = Late::new();
+        let mut combined = Late::new();
+        let frames = HISTORY * 2 + 512;
+        let mut max_err = 0_f32;
+        let mut energy = 0_f64;
+
+        // Exercise startup, the exact onset + 31 -> onset + 32 fast-path
+        // transition, and multi-wrap steady-state operation.
+        for t in 0..frames {
+            let phase = t as f32 * 0.037;
+            let sa = [
+                (phase * 1.1).sin() * 0.2,
+                (phase * 1.7).cos() * 0.15,
+                (phase * 0.9).sin() * 0.1,
+                (phase * 2.3).cos() * 0.05,
+            ];
+            let sb = [
+                (phase * 0.6).cos() * 0.12,
+                -(phase * 1.3).sin() * 0.08,
+                (phase * 1.9).cos() * 0.07,
+                -(phase * 0.4).sin() * 0.04,
+            ];
+            a.push(sa);
+            b.push(sb);
+            combined.push(std::array::from_fn(|i| sa[i] + sb[i]));
+            for read in [&small, &large] {
+                let pa = a.sample(read);
+                let pb = b.sample(read);
+                let pc = combined.sample(read);
+                for ear in 0..2 {
+                    assert!(pc[ear].is_finite());
+                    let expected = pa[ear] + pb[ear];
+                    let err = (expected - pc[ear]).abs();
+                    let tol = 1e-5 + 1e-5 * expected.abs();
+                    assert!(err <= tol, "t={t} ear={ear} err={err} tol={tol}");
+                    max_err = max_err.max(err);
+                    energy += f64::from(pc[ear]) * f64::from(pc[ear]);
+                }
+            }
+        }
+        assert!(energy > 1e-3, "expected non-trivial late energy: {energy}");
+
+        // After deep steady-state traffic, reset() leaves stale ring memory in
+        // place; startup guards must keep output bit-identical to a fresh Late.
+        combined.reset();
+        let mut fresh = Late::new();
+        for t in 0..large.mixing_frame() + 256 {
+            let x = if t % 97 == 5 {
+                [0.4, -0.25, 0.15, -0.1]
+            } else {
+                [0.; 4]
+            };
+            combined.push(x);
+            fresh.push(x);
+            for read in [&small, &large] {
+                assert_eq!(combined.sample(read), fresh.sample(read), "t={t}");
+            }
+        }
+
+        // Long idle silence must saturate silence counters above MAX_DECAY
+        // without overflowing u32 or leaking stale ears.
+        let mut idle = Late::new();
+        idle.set_horizon(usize::MAX);
+        idle.push([1., 0.5, -0.25, 0.1]);
+        for _ in 0..MAX_DECAY + HISTORY + 64 {
+            idle.push([0.; 4]);
+        }
+        assert_eq!(idle.sample(&small), [0.; 2]);
+        assert_eq!(idle.sample(&large), [0.; 2]);
+        assert!(idle.history_silence.iter().all(|&s| s == SILENT_COUNT));
+
+        // Room crossfade exercises two concurrent Bridge::sample readouts per
+        // frame, including a queued third bank, and reset determinism.
+        let mut cfg = crate::BinauralConfig::reference().hybrid;
+        cfg.externalization = 1.0;
+        let mut room = crate::room::Room::new(&cfg);
+        let send: Vec<[f32; 4]> = (0..120)
+            .map(|n| {
+                let p = n as f32 * 0.05;
+                [p.sin() * 0.25, p.cos() * 0.2, (p * 1.3).sin() * 0.1, 0.05]
+            })
+            .collect();
+        let mut block = [[0_f32; 2]; 120];
+        let mut crossfade_energy = 0_f64;
+        for step in 0..40 {
+            if step == 10 {
+                cfg.room_dims_m = [5.8, 6.2, 3.4];
+                cfg.rt60_mid_s = 0.55;
+                room.configure(&cfg);
+            } else if step == 12 {
+                cfg.room_dims_m = [3.2, 4.1, 2.5];
+                cfg.rt60_mid_s = 0.18;
+                room.configure(&cfg);
+            }
+            block.fill([0.; 2]);
+            room.add(&send, &mut block, &crate::HeadPose::default());
+            for frame in block {
+                assert!(frame[0].is_finite() && frame[1].is_finite());
+                crossfade_energy += f64::from(frame[0]).powi(2) + f64::from(frame[1]).powi(2);
+            }
+        }
+        assert!(crossfade_energy > 1e-3);
+
+        room.reset();
+        let mut fresh_room = crate::room::Room::new(&cfg);
+        let mut out_reset = [[0_f32; 2]; 120];
+        let mut out_fresh = [[0_f32; 2]; 120];
+        for _ in 0..30 {
+            out_reset.fill([0.; 2]);
+            out_fresh.fill([0.; 2]);
+            room.add(&send, &mut out_reset, &crate::HeadPose::default());
+            fresh_room.add(&send, &mut out_fresh, &crate::HeadPose::default());
+            assert_eq!(out_reset, out_fresh);
         }
     }
 }

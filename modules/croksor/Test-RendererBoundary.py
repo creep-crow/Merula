@@ -3,7 +3,6 @@
 No endpoint, driver, or production deployment. Build the bridge first.
 """
 
-import ctypes as C
 import hashlib
 import json
 import math
@@ -13,6 +12,7 @@ import time
 from _test_harness import (
     REPO_ROOT as ROOT,
     add_llvm_dll_directory,
+    finish_pipeline_report,
     load_croksor_library,
 )
 
@@ -57,11 +57,7 @@ def render(lib, name, scaled=1, lira=False):
     try:
         for seq, raw in enumerate(packets):
             assert lib.nsp_pipeline_submit(handle, seq, 1, raw, len(raw)) == 0
-        size = lib.nsp_pipeline_finish(handle, None, 0)
-        assert size > 0
-        buf = C.create_string_buffer(size)
-        lib.nsp_pipeline_finish(handle, buf, size)
-        report = json.loads(buf.value)
+        report = finish_pipeline_report(lib, handle)
         assert report["passed"], report
         if lib is new:
             assert (report["renderer"], report["rendererMode"]) == (

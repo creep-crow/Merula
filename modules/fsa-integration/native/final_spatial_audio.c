@@ -710,6 +710,7 @@ static unsigned __stdcall worker(void *unused) {
     LONG generation=-1;
     int nsp_locked=0,nsp_fault=0,nsp_announced=0,nsp_fault_notified=0;ULONGLONG nsp_due=0,route_due=0;
     int previous_spatial=NSP_SPATIAL_MISSING;
+    NSP_SpatialFormat previous_spatial_format=NSP_SPATIAL_FMT_NONE;
     ULONGLONG pipeline_due=0;int pipeline_first=1;
     HANDLE events[]={stop,wake};
     while(WaitForSingleObject(stop,0)!=WAIT_OBJECT_0) {
@@ -854,6 +855,7 @@ static unsigned __stdcall worker(void *unused) {
             LONG request=InterlockedExchange(&nsp_requested,0);
             int code;
             int spatial=NSP_SPATIAL_MISSING;
+            NSP_SpatialFormat spatial_format=NSP_SPATIAL_FMT_NONE;
             if(request==1 && !nsp_locked) {
                 if(!nsp_playback_output_ready(ini)){
                     log_line(L"Merula start blocked: output device not configured; opening Configuration",S_OK);
@@ -918,7 +920,7 @@ static unsigned __stdcall worker(void *unused) {
                     if(FAILED(endpoint_read) || wcscmp(default_endpoint.endpoint,profiles[0].endpoint))read=E_FAIL;
                 }
                 if(nsp_verified(code,SUCCEEDED(read) && pipeline_selected(&selection),nsp_fault)){
-                    if(!request)spatial=nsp_spatial_output;
+                    if(!request){spatial=nsp_spatial_output;spatial_format=nsp_spatial_format;}
                     InterlockedExchange(&nsp_starting,0);InterlockedExchange(&nsp_fault_state,0);nsp_fault_notified=0;
                     publish(MODE_NSP,UI(spatial==NSP_SPATIAL_WARNING?TXT_NSP_SPATIAL_WARNING:TXT_NSP_FRONTEND_VERIFIED));
                     if(!nsp_announced){InterlockedExchange(&nsp_success_requested,1);nsp_announced=1;PostMessageW(window,WM_STATUS,0,0);}
@@ -941,9 +943,11 @@ static unsigned __stdcall worker(void *unused) {
                     if(code==0 && (FAILED(read) || !pipeline_selected(&selection)) && !nsp_fault){nsp_fault=1;InterlockedExchange(&nsp_fault_state,1);nsp_control(L"emergency-stop");}
                 }
             }
-            if(spatial!=previous_spatial && (spatial==NSP_SPATIAL_WARNING || previous_spatial==NSP_SPATIAL_WARNING))
-                PostMessageW(window,WM_SPATIAL_NOTICE,(WPARAM)spatial,0);
+            if((spatial!=previous_spatial || (spatial==NSP_SPATIAL_WARNING && spatial_format!=previous_spatial_format)) &&
+               (spatial==NSP_SPATIAL_WARNING || previous_spatial==NSP_SPATIAL_WARNING))
+                PostMessageW(window,WM_SPATIAL_NOTICE,(WPARAM)spatial,(LPARAM)spatial_format);
             previous_spatial=spatial;
+            previous_spatial_format=spatial_format;
         }
         InterlockedExchange(&nsp_ui_locked,nsp_locked);
         if(nsp_locked){
@@ -1385,10 +1389,13 @@ static LRESULT CALLBACK wndproc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
         notice.uFlags=NIF_INFO;
         notice.dwInfoFlags=w==NSP_SPATIAL_WARNING?NIIF_WARNING:NIIF_INFO;
         const wchar_t *title=w==NSP_SPATIAL_WARNING?UI(TXT_NSP_SPATIAL_WARNING):L"Merula";
-        const wchar_t *detail=w==NSP_SPATIAL_WARNING?UI(TXT_NSP_SPATIAL_HINT):
-            w==NSP_SPATIAL_CLEAR?UI(TXT_NSP_SPATIAL_CLEAR):L"";
         swprintf(notice.szInfoTitle,64,L"%ls",title);
-        swprintf(notice.szInfo,256,L"%ls",detail);
+        if(w==NSP_SPATIAL_WARNING){
+            fsa_format_spatial_hint(language,(NSP_SpatialFormat)l,notice.szInfo,sizeof(notice.szInfo)/sizeof(notice.szInfo[0]));
+        } else {
+            const wchar_t *detail=w==NSP_SPATIAL_CLEAR?UI(TXT_NSP_SPATIAL_CLEAR):L"";
+            swprintf(notice.szInfo,256,L"%ls",detail);
+        }
         spatial_balloon=Shell_NotifyIconW(NIM_MODIFY,&notice) && w==NSP_SPATIAL_WARNING;
         return 0;
     }
