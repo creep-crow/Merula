@@ -88,7 +88,7 @@ python -m unittest discover -s modules/croksor -p 'test_*.py' -v
 python -m unittest discover -s tools/edid-probe -p 'test_*.py' -v
 python -m unittest discover -s modules/visualization-contract -p 'test_*.py' -v
 (cd modules/visualization-frontend && NPM_CONFIG_UPDATE_NOTIFIER=false npm run test:offline)
-node --test modules/browser-identity/atomic-file.test.mjs
+node --test modules/browser-identity/atomic-file.test.mjs modules/browser-identity/media-internals-cache.test.mjs modules/browser-identity/worker-agent.test.mjs
 python -m pip install --require-hashes --only-binary=:all: --no-deps -r tools/ci/requirements-lsac-tests.txt
 PYTHONPATH=modules/lsac-capture python -m unittest discover -s modules/lsac-capture/tests -p 'test_*.py' -v
 ```
@@ -222,8 +222,9 @@ during the build, and standalone `./tools/ci/Test-Candidate.ps1` (without
 `-ReuseBuiltScheduler` or `-SkipCrossPlatform`) builds `merula-scheduler.exe`
 fresh and executes every suite—including the five cross-platform suites
 (`modules/croksor`, `tools/edid-probe`, `modules/visualization-contract`,
-`modules/visualization-frontend`, and
-`modules/browser-identity/atomic-file.test.mjs`)—so local runs and
+`modules/visualization-frontend`, and `modules/browser-identity` via
+`atomic-file.test.mjs`, `media-internals-cache.test.mjs`, and
+`worker-agent.test.mjs`)—so local runs and
 `.github/workflows/windows-release.yml` retain full default coverage. Passing
 `-SkipCrossPlatform` skips the five Linux-gated suites while keeping
 `modules/pipeline-init`, `modules/telemetry`,
@@ -291,10 +292,14 @@ $llvm = ./tools/Resolve-LlvmBin.ps1 -Tool 'clang.exe','clang++.exe','libunwind.d
 $warningFlags = ./tools/Get-NativeWarningFlags.ps1
 $env:PATH = "$llvm;$env:PATH"
 
-# 1. Mock-WASAPI C++20 suite
+# 1. Mock-WASAPI and spatial-endpoint C++20 suite
 New-Item -ItemType Directory -Force build/ci-test/wasapi | Out-Null
 & "$llvm/clang++.exe" -std=c++20 -O2 @warningFlags -DNSP_WASAPI_MOCK_TEST -DNOMINMAX -Imodules/audio-backends/src -Imodules/audio-backends/tests modules/audio-backends/tests/wasapi_pool_tests.cpp modules/audio-backends/src/wasapi_pool.cpp modules/audio-backends/src/sinc_resampler.cpp -o build/ci-test/wasapi/wasapi_pool_tests.exe
 ./build/ci-test/wasapi/wasapi_pool_tests.exe
+& "$llvm/clang++.exe" -std=c++20 -O2 @warningFlags -DNOMINMAX -Imodules/audio-backends/src modules/audio-backends/tests/spatial_endpoint_guard_tests.cpp modules/audio-backends/src/spatial_endpoint_guard.cpp -o build/ci-test/wasapi/spatial_endpoint_guard_tests.exe
+./build/ci-test/wasapi/spatial_endpoint_guard_tests.exe
+& "$llvm/clang++.exe" -std=c++20 -O2 @warningFlags -DUNICODE -D_UNICODE -DNOMINMAX -DNSP_SPATIAL_ENDPOINT_TEST -Imodules/audio-backends/src modules/audio-backends/tests/spatial_endpoint_windows_tests.cpp modules/audio-backends/src/spatial_endpoint_windows.cpp modules/audio-backends/src/spatial_endpoint_guard.cpp -lole32 -luuid -lruntimeobject -o build/ci-test/wasapi/spatial_endpoint_windows_tests.exe
+./build/ci-test/wasapi/spatial_endpoint_windows_tests.exe
 
 # 2. Sinc resampler C++20 deterministic suite
 New-Item -ItemType Directory -Force build/ci-test/sinc-resampler | Out-Null
@@ -350,11 +355,15 @@ Other individual contract suites:
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/Test-ResolveLlvmBin.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/ci/Test-PrepareWindows.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/ci/Test-InstallLayoutStage.ps1 -Python (python -c "import sys; print(sys.executable)")
 cargo +1.97.1-x86_64-pc-windows-gnullvm test --config tools/aoip/cargo-official-index.toml --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/croksor/Cargo.toml --features aoip-output --target-dir build/ci-test/croksor
+python modules/croksor/Test-GainReuse.py
+python modules/croksor/Test-ZeroGain.py --kernel-only
 cargo +1.97.1-x86_64-pc-windows-gnullvm test --config tools/aoip/cargo-official-index.toml --lib --no-run --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/croksor/Cargo.toml --target-dir build/ci-test/croksor-default
+$env:NSP_RENDER_BRIDGE_TEST_DLL = "$PWD/build/nsp-product/runtime/release/nsp_croksor.dll"
 ./modules/zig-scheduler/Build.ps1 -TargetDirectory build/nsp-product -TestOnly  # omit -TestOnly if merula-scheduler.exe has not been built yet
 $env:NSP_SCHEDULER_TEST_EXE = "$PWD/build/nsp-product/merula-scheduler.exe"
-$env:NSP_RENDER_BRIDGE_TEST_DLL = "$PWD/build/nsp-product/runtime/release/nsp_croksor.dll"
 python modules/zig-scheduler/Test-Scheduler.py
 python modules/zig-scheduler/Test-NativeLibrary.py --probe build/nsp-product/native_library_probe.exe --module build/backend-relocation-20261022/asio/NSP.AsioOutput.dll --runtime-dir build/backend-relocation-20261022/asio --report build/ci-logs/native-library.json
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/ci/Test-WebHostUser.ps1 -Python (python -c "import sys; print(sys.executable)") -HostExecutable $env:NSP_SCHEDULER_TEST_EXE
@@ -398,7 +407,7 @@ Node contract tests (cross-platform with Node 22):
 
 ```bash
 (cd modules/visualization-frontend && npm run test:offline)
-node --test modules/browser-identity/atomic-file.test.mjs
+node --test modules/browser-identity/atomic-file.test.mjs modules/browser-identity/media-internals-cache.test.mjs modules/browser-identity/worker-agent.test.mjs
 ```
 
 ## Updating `docs/core-source-manifest.json`
