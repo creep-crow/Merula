@@ -3,6 +3,7 @@
 #define FSA_LANGUAGE_H
 #include <windows.h>
 #include <wchar.h>
+#include "nsp_state.h"
 
 typedef enum { FSA_EN, FSA_ZH } FSA_Language;
 typedef enum {
@@ -148,7 +149,7 @@ static inline const wchar_t *fsa_text(FSA_Language language,FSA_Text id) {
         ,{L"LSAC requires a 48 kHz 12-to-2 .nbf matrix. Choose a valid file or use binaural rendering.",L"LSAC 需要 48 kHz 的 12→2 .nbf 矩阵。请选择有效文件或切换到双耳渲染。"}
         ,{L"Cannot read the LSAC filter. Check the local .nbf path and read permissions.",L"无法读取 LSAC 滤波器。请检查本地 .nbf 文件的路径和读取权限。"}
         ,{L"Spatial sound may be applied twice",L"空间音效可能被重复应用"}
-        ,{L"Windows spatial sound is active on the shared output. Open Configuration to select WASAPI Exclusive, then save and restart the session.",L"共享输出设备已开启 Windows 空间音效。点击此通知打开配置，选择 WASAPI 独占，保存后重启会话。"}
+        ,{L"%ls is active on the shared output. Click this notification to open Configuration, select WASAPI Exclusive, then save and restart the session.",L"共享输出设备已开启 %ls。点击此通知打开配置，选择 WASAPI 独占，保存后重启会话。"}
         ,{L"The risk of double spatial processing has cleared.",L"重复空间化风险已解除。"}
     };
     if((unsigned)id>=TXT_COUNT) return L"";
@@ -157,6 +158,36 @@ static inline const wchar_t *fsa_text(FSA_Language language,FSA_Text id) {
 static inline void fsa_wappend(wchar_t *out,size_t *pos,size_t limit,const wchar_t *src) {
     if(!src) return;
     while(*src && *pos<limit) out[(*pos)++]=*src++;
+}
+static inline const wchar_t *fsa_spatial_format_label(FSA_Language language,NSP_SpatialFormat format) {
+    switch(format) {
+        case NSP_SPATIAL_FMT_WINDOWS_SONIC: return fsa_text(language,TXT_SONIC);
+        case NSP_SPATIAL_FMT_ATMOS_HEADPHONES: return fsa_text(language,TXT_ATMOS_HEADPHONES);
+        case NSP_SPATIAL_FMT_ATMOS_SPEAKERS: return fsa_text(language,TXT_ATMOS_SPEAKERS);
+        case NSP_SPATIAL_FMT_ATMOS_HT: return fsa_text(language,TXT_ATMOS_HT);
+        case NSP_SPATIAL_FMT_DTS_HEADPHONES: return fsa_text(language,TXT_DTS_HEADPHONES);
+        case NSP_SPATIAL_FMT_DTS_ULTRA: return fsa_text(language,TXT_DTS_ULTRA);
+        case NSP_SPATIAL_FMT_DTS_HT: return fsa_text(language,TXT_DTS_HT);
+        default: return NULL;
+    }
+}
+static inline void fsa_format_spatial_hint(FSA_Language language,NSP_SpatialFormat format,
+                                           wchar_t *out,size_t capacity) {
+    if(!out || capacity==0) return;
+    size_t limit=capacity-1;
+    size_t pos=0;
+    const wchar_t *label=fsa_spatial_format_label(language,format);
+    if(!label || !*label) label=language==FSA_ZH?L"Windows \u7a7a\u95f4\u97f3\u6548":L"Windows spatial sound";
+    const wchar_t *tmpl=fsa_text(language,TXT_NSP_SPATIAL_HINT);
+    const wchar_t *slot=wcsstr(tmpl,L"%ls");
+    if(slot) {
+        for(const wchar_t *p=tmpl;p<slot && pos<limit;p++) out[pos++]=*p;
+        fsa_wappend(out,&pos,limit,label);
+        fsa_wappend(out,&pos,limit,slot+3);
+    } else {
+        fsa_wappend(out,&pos,limit,tmpl);
+    }
+    out[pos]=0;
 }
 static inline size_t fsa_format_capture_filter(FSA_Language language,wchar_t *out,size_t capacity) {
     if(!out || capacity<2) return 0;

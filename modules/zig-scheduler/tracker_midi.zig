@@ -427,7 +427,7 @@ pub const Reader = struct {
     /// message arrives or the bounded 20 ms cadence expires.
     pub fn wait(self: *Reader) !bool {
         _ = self;
-        const result = c.MsgWaitForMultipleObjectsEx(0, null, 20, c.QS_ALLINPUT, c.MWMO_INPUTAVAILABLE);
+        const result = c.MsgWaitForMultipleObjectsEx(0, null, 20, c.QS_POSTMESSAGE, c.MWMO_INPUTAVAILABLE);
         if (result == c.WAIT_TIMEOUT) return false;
         if (result == c.WAIT_OBJECT_0) return true;
         return error.MidiWait;
@@ -677,4 +677,28 @@ test "WinMM rejects stale completions and does not join SysEx fragments across a
     const valid = (try reader.complete(msg, msg.time, 201_000_000)).?;
     try std.testing.expectEqual(@as(u64, 201_000_000), valid.timestamp_ns);
     try std.testing.expectEqual(protocols.ProtocolStats{ .received = 3, .stale = 2 }, reader.stats);
+}
+
+test "WinMM wait wakes immediately on posted thread messages and times out at 20 ms when idle" {
+    var reader = try Reader.open(Fake.library(.normal), Fake.wanted);
+    defer reader.deinit();
+
+    // Posted thread message wakes MsgWaitForMultipleObjectsEx immediately.
+    try Fake.complete(&reader, 0, &Fake.identity, mim_long_data);
+    try std.testing.expect(try reader.wait());
+    const pose = (try reader.read(100)).?;
+    try std.testing.expectEqual(@as(u64, 100), pose.timestamp_ns);
+
+    // Idle queue sleeps in 20 ms intervals (<= 12 iterations in 200 ms) rather than 1,000 Hz polling.
+    const start_ms = c.GetTickCount64();
+    var idle_iterations: usize = 0;
+    while (c.GetTickCount64() - start_ms < 200) {
+        try std.testing.expect(!try reader.wait());
+        idle_iterations += 1;
+    }
+    try std.testing.expect(idle_iterations >= 1 and idle_iterations <= 12);
+
+    // Idle read after 1 second still runs checkIdentity and detects silent unplugs.
+    Fake.state.mode = .removed;
+    try std.testing.expectError(error.MidiDeviceRemoved, reader.read(100 + std.time.ns_per_s));
 }
