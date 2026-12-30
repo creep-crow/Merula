@@ -97,6 +97,7 @@ impl BinauralEngine {
         // Reopening the same assets during a mode change is a scalar edit.
         // Keep the warmup and fade clocks instead of mixing correlated copies.
         if self.mixer.fading()
+            && !replacement.mixer.fading()
             && same_room
             && same_active_assets
             && self.update_scalars_with_plans(
