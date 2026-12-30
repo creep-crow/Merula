@@ -11,6 +11,7 @@ import time
 from _test_harness import (
     REPO_ROOT as ROOT,
     add_llvm_dll_directory,
+    finish_pipeline_report,
     load_croksor_library,
 )
 
@@ -64,10 +65,7 @@ def render(lib, index, name, types, n, lira, tap):
         for seq in range(9):
             raw = packet(types, seq, n)
             assert lib.nsp_pipeline_submit(p, seq, len(types), raw, len(raw)) == 0
-        size = lib.nsp_pipeline_finish(p, None, 0)
-        buf = C.create_string_buffer(size)
-        lib.nsp_pipeline_finish(p, buf, size)
-        report = json.loads(buf.value)
+        report = finish_pipeline_report(lib, p)
         assert report["passed"], report
         pcm = path.read_bytes()
         assert len(pcm) == (9 * n + (512 if lira else 0)) * 12 * 4
