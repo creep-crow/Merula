@@ -1513,7 +1513,8 @@ pub fn validate_playback_config(config: &Path, libraries: Option<&Path>) -> Vali
     }
     let calibration = object_value(&value, "outputProcessing")
         .and_then(|processing| object_value(processing, "headphoneCalibration"));
-    let source = string_value(object_value(calibration, "source")).unwrap_or("bypass");
+    let source =
+        string_value(calibration.and_then(|c| object_value(c, "source"))).unwrap_or("bypass");
     if !matches!(source, "bypass" | "model-5128" | "personal") {
         checks.push(ValidationCheck {
             name: "hptf-source".into(),
@@ -1521,8 +1522,8 @@ pub fn validate_playback_config(config: &Path, libraries: Option<&Path>) -> Vali
             detail: "unknown headphone calibration source".into(),
         });
     } else if source == "model-5128" || source == "personal" {
-        let fir = string_value(object_value(calibration, "firFile"));
-        let digest = string_value(object_value(calibration, "digest"));
+        let fir = string_value(calibration.and_then(|c| object_value(c, "firFile")));
+        let digest = string_value(calibration.and_then(|c| object_value(c, "digest")));
         let (ok, detail) = if let Some(path) = fir {
             match ProfileKind::HptfFir
                 .read(path)
