@@ -117,7 +117,7 @@ mod tests {
             metrics: m.clone(),
         });
         let mut a = Adapter::new(2, 8, 32, rx, m.clone()).unwrap();
-        let (free, returned) = FreePool::new(8);
+        let (free, returned) = FreePool::new(8).unwrap();
         let block = |v| Box::new(Block::new(2, vec![v; 64], free.clone()));
         let mut pcm = [0u8; 192];
         a.prepare(0, 0, 32, &[Some(0), Some(1)], 3, &mut pcm)
@@ -173,7 +173,7 @@ mod tests {
             metrics: m.clone(),
         });
         let mut a = Adapter::new(2, 8, 32, rx, m.clone()).unwrap();
-        let (free, returned) = FreePool::new(8);
+        let (free, returned) = FreePool::new(8).unwrap();
         let block = |v| Box::new(Block::new(2, vec![v; 64], free.clone()));
         let mut pcm = [0u8; 192];
         a.prepare(0, 0, 32, &[Some(0), Some(1)], 3, &mut pcm)
@@ -210,7 +210,7 @@ mod tests {
             metrics: m.clone(),
         });
         let mut a = Adapter::new(2, 8, 32, rx, m.clone()).unwrap();
-        let (free, returned) = FreePool::new(8);
+        let (free, returned) = FreePool::new(8).unwrap();
         let block = |v| Box::new(Block::new(2, vec![v; 64], free.clone()));
         let mut pcm = [0u8; 192];
         a.prepare(0, 0, 32, &[Some(0), Some(1)], 3, &mut pcm)
@@ -280,7 +280,7 @@ mod tests {
             metrics: m.clone(),
         });
         let mut a = Adapter::new(2, 8, 32, rx, m.clone()).unwrap();
-        let (free, returned) = FreePool::new(8);
+        let (free, returned) = FreePool::new(8).unwrap();
         let block = |v| Box::new(Block::new(2, vec![v; 64], free.clone()));
         let mut pcm = [0u8; 192];
         a.prepare(0, 0, 32, &[Some(0), Some(1)], 3, &mut pcm)
@@ -313,7 +313,7 @@ mod tests {
             metrics: m.clone(),
         });
         let mut a = Adapter::new(2, 8, 32, rx, m.clone()).unwrap();
-        let (free, returned) = FreePool::new(8);
+        let (free, returned) = FreePool::new(8).unwrap();
         let block = |v| Box::new(Block::new(2, vec![v; 64], free.clone()));
         let mut pcm = [0u8; 192];
         a.prepare(0, 0, 32, &[Some(0), Some(1)], 3, &mut pcm)

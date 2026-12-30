@@ -701,7 +701,7 @@ mod loopback_recovery_tests {
     const POOL_SIZE: usize = 16;
 
     fn make_pool() -> (Arc<FreePool>, FreePoolConsumer) {
-        let (free_tx, free_rx) = FreePool::new(POOL_SIZE);
+        let (free_tx, free_rx) = FreePool::new(POOL_SIZE).unwrap();
         for _ in 0..POOL_SIZE {
             free_tx
                 .try_push(Box::new(Block::new(
@@ -1412,7 +1412,7 @@ mod loopback_recovery_tests {
                 .unwrap();
                 let prebuffer_blocks = prebuffer_frames / BLOCK_FRAMES;
                 let pool_blocks = prebuffer_blocks + 2;
-                let (free_tx, free_rx) = FreePool::new(pool_blocks);
+                let (free_tx, free_rx) = FreePool::new(pool_blocks).unwrap();
                 for _ in 0..pool_blocks {
                     free_tx
                         .try_push(Box::new(Block::new(

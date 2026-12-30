@@ -1255,7 +1255,7 @@ impl Pipeline {
                 .unwrap();
         }
         let (out_tx, out_rx) = mpsc::sync_channel::<OutputPacket>(capacity);
-        let (out_free_pool, out_free_rx) = crate::output_pool::FreePool::new(capacity + 1);
+        let (out_free_pool, out_free_rx) = crate::output_pool::FreePool::new(capacity + 1)?;
         for _ in 0..capacity + 1 {
             out_free_pool
                 .try_push(Box::new(crate::output_pool::Block::new(
@@ -1435,14 +1435,20 @@ impl Pipeline {
                 }
                 return Err(err.into_message());
             }
+            // Revert MMCSS before EOF tail drain and final disk flush so
+            // `handoff_rx.recv()`, `receive_tail_block` (sleep/timeout
+            // formatting), and `sink.finish()` never run inside an active
+            // MMCSS interval.
+            if !task.handle.is_null() {
+                stats.mmcss_reverted = unsafe { AvRevertMmThreadCharacteristics(task.handle) } != 0;
+                if !stats.mmcss_reverted {
+                    return Err("Output handoff MMCSS revert failed".into());
+                }
+                task.handle = std::ptr::null_mut();
+            }
             if let Some(sink) = pool_sink.as_mut() {
                 let mut first = stats.frames;
                 let Ok(rx) = handoff_rx.recv() else {
-                    if !task.handle.is_null()
-                        && unsafe { AvRevertMmThreadCharacteristics(task.handle) } != 0
-                    {
-                        task.handle = std::ptr::null_mut();
-                    }
                     return Err("Output pool closed before tail drain".into());
                 };
                 let _ = writer_free_rx.insert(rx);
@@ -1462,25 +1468,12 @@ impl Pipeline {
                     }
                     levels.observe(&block.data[..frames * channels], channels);
                     if let Err(err) = sink.publish(block.into_inner(), first, frames, true) {
-                        if !task.handle.is_null()
-                            && unsafe { AvRevertMmThreadCharacteristics(task.handle) } != 0
-                        {
-                            task.handle = std::ptr::null_mut();
-                        }
                         return Err(err.into_message());
                     }
                     first += frames as u64;
                 }
                 levels.flush();
                 sink.finish()?;
-            }
-            // Final disk flush is outside the realtime handoff lifetime.
-            if !task.handle.is_null() {
-                stats.mmcss_reverted = unsafe { AvRevertMmThreadCharacteristics(task.handle) } != 0;
-                if !stats.mmcss_reverted {
-                    return Err("Output handoff MMCSS revert failed".into());
-                }
-                task.handle = std::ptr::null_mut();
             }
             drop(writer_free_rx.take());
             // Audio handoff and all DSP tails are complete before recorder drain.
@@ -1786,7 +1779,22 @@ impl Pipeline {
                 stats.metadata.add(metadata);
                 stats.dsp.add(dsp);
             }
-            if stats.error.is_none() && deferred_acquire_error.is_none() {
+            // Revert MMCSS before EOF tail drain (`engine.finish()`,
+            // `limit_binaural_tail`, `receive_tail_block`, and error string
+            // formatting) so active MMCSS intervals never sleep or allocate.
+            if !task.handle.is_null() {
+                stats.mmcss_reverted = unsafe { AvRevertMmThreadCharacteristics(task.handle) } != 0;
+                if stats.mmcss_reverted {
+                    task.handle = std::ptr::null_mut();
+                } else {
+                    stats.error = Some("Renderer MMCSS revert failed".into());
+                    worker_failed.store(1, Ordering::Release);
+                }
+            }
+            if let Some(err) = deferred_acquire_error {
+                stats.error.get_or_insert_with(|| err.into_message());
+            }
+            if stats.error.is_none() {
                 let result = (|| -> Result<(), String> {
                     let tail = engine.finish()?;
                     if !tail.is_empty() && matches!(engine.as_ref(), Backend::Binaural(_)) {
@@ -1820,18 +1828,6 @@ impl Pipeline {
                     stats.error = Some(e);
                     worker_failed.store(1, Ordering::Release);
                 }
-            }
-            if !task.handle.is_null() {
-                stats.mmcss_reverted = unsafe { AvRevertMmThreadCharacteristics(task.handle) } != 0;
-                if stats.mmcss_reverted {
-                    task.handle = std::ptr::null_mut();
-                } else {
-                    stats.error = Some("Renderer MMCSS revert failed".into());
-                    worker_failed.store(1, Ordering::Release);
-                }
-            }
-            if let Some(err) = deferred_acquire_error {
-                stats.error.get_or_insert_with(|| err.into_message());
             }
             // Hand exclusive consumer ownership to the writer before closing
             // `out_tx` so EOF DSP tail drain never blocks; if the writer

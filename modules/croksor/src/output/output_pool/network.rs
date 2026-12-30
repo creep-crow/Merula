@@ -1988,7 +1988,7 @@ mod tests {
         Box::new(Block::new(channels, data, tx.clone()))
     }
     fn pool() -> (Arc<FreePool>, FreePoolConsumer) {
-        FreePool::new(16)
+        FreePool::new(16).unwrap()
     }
     fn push(s: &mut Source, first: u64, frames: usize, b: Box<Block>) {
         assert!(s.push(first, frames, false, b).is_ok());
@@ -2408,7 +2408,7 @@ mod tests {
             ((TOTAL_OUT as f64) * STEP) as usize + SINC_HALF_WIDTH + BLOCK_FRAMES * 2;
 
         let run_stream = |gen_sample: &dyn Fn(f64) -> f64| -> Vec<(f64, f64)> {
-            let (tx, rx) = FreePool::new(64);
+            let (tx, rx) = FreePool::new(64).unwrap();
             let mut s = Source::new(1, 32).unwrap();
             let f = s.add_flow(0).unwrap();
             let mut pushed = 0usize;
@@ -2574,7 +2574,7 @@ mod tests {
 
     #[test]
     fn resampled_spans_match_per_span_calls_across_slope_and_unity_transitions() {
-        let (tx, _rx) = FreePool::new(8);
+        let (tx, _rx) = FreePool::new(8).unwrap();
         let mut s = Source::new(2, 4).unwrap();
         let f_multi = s.add_flow(0).unwrap();
         let f_single = s.add_flow(0).unwrap();
@@ -2682,7 +2682,7 @@ mod tests {
 
     #[test]
     fn non_finite_parity_mapped_unmapped_partial_block_and_history() {
-        let (tx, rx) = FreePool::new(16);
+        let (tx, rx) = FreePool::new(16).unwrap();
         let mut s = Source::new(4, 8).unwrap();
         let f = s.add_flow(0).unwrap();
 
@@ -2854,7 +2854,7 @@ mod tests {
         ];
 
         for &(channels, mapping) in cases {
-            let (tx, rx) = FreePool::new(64);
+            let (tx, rx) = FreePool::new(64).unwrap();
             let mut s = Source::new(channels, 32).unwrap();
             let f = s.add_flow(0).unwrap();
 
@@ -2941,7 +2941,7 @@ mod tests {
         // Exact reviewer regression case: 8-channel identity map, uncommitted packet retried
         // after another flow advances and reclaims blocks into the 48-frame history ring.
         {
-            let (tx, rx) = FreePool::new(16);
+            let (tx, rx) = FreePool::new(16).unwrap();
             let mut s = Source::new(8, 8).unwrap();
             let flow_a = s.add_flow(0).unwrap();
             let flow_b = s.add_flow(0).unwrap();
@@ -3052,7 +3052,7 @@ mod tests {
             (16, &[Some(15), None, Some(8), Some(1), Some(12), Some(3)]),
         ];
         for &(channels, mapping) in cases {
-            let (tx, rx) = FreePool::new(16);
+            let (tx, rx) = FreePool::new(16).unwrap();
             let mut s = Source::new(channels, 8).unwrap();
             let flow_a = s.add_flow(0).unwrap();
             let flow_b = s.add_flow(0).unwrap();
@@ -3155,7 +3155,7 @@ mod tests {
         ];
 
         for &flow_count in &[2usize, 4usize] {
-            let (tx, _rx) = FreePool::new(64);
+            let (tx, _rx) = FreePool::new(64).unwrap();
             let mut s = Source::new(CHANNELS, 32).unwrap();
             let mut flows = Vec::new();
             for _ in 0..flow_count {
@@ -3237,7 +3237,7 @@ mod tests {
         }
 
         for &depth in &[8usize, 16usize, 32usize] {
-            let (tx, _rx) = FreePool::new(64);
+            let (tx, _rx) = FreePool::new(64).unwrap();
             let mut s = Source::new(CHANNELS, 64).unwrap();
             let _lagging = s.add_flow(0).unwrap();
             let f0 = s.add_flow(0).unwrap();

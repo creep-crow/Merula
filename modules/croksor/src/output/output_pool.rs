@@ -177,39 +177,37 @@ fn ensure_reclaimer_started_with<F>(
     slot: &OnceLock<std::thread::Thread>,
     init_lock: &Mutex<()>,
     spawn: F,
-) -> bool
+) -> std::io::Result<()>
 where
     F: FnOnce() -> std::io::Result<std::thread::Thread>,
 {
     if slot.get().is_some() {
-        return true;
+        return Ok(());
     }
     let _guard = init_lock
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if slot.get().is_some() {
-        return true;
+        return Ok(());
     }
-    match spawn() {
-        Ok(thread) => {
-            let _ = slot.set(thread);
-            true
-        }
-        Err(_) => false,
-    }
+    let thread = spawn()?;
+    let _ = slot.set(thread);
+    Ok(())
 }
 
 /// Ensures the persistent non-RT reclaimer daemon thread is running.
 /// Called on non-RT [`FreePool::new`] so the thread is already live before any
 /// [`Block`] can be constructed or retired from an MMCSS real-time thread.
-/// Transient thread-spawn failures are not cached so subsequent calls retry.
-fn ensure_reclaimer_started() {
-    let _ = ensure_reclaimer_started_with(&RECLAIMER_THREAD, &RECLAIMER_INIT_LOCK, || {
+/// Transient thread-spawn failures are not cached and are propagated to the
+/// caller so pool/pipeline creation fails closed and subsequent calls can retry.
+fn ensure_reclaimer_started() -> Result<(), String> {
+    ensure_reclaimer_started_with(&RECLAIMER_THREAD, &RECLAIMER_INIT_LOCK, || {
         std::thread::Builder::new()
             .name("croksor-pool-reclaimer".to_string())
             .spawn(reclaimer_loop)
             .map(|handle| handle.thread().clone())
-    });
+    })
+    .map_err(|err| format!("Failed to start output pool reclaimer thread: {err}"))
 }
 
 /// Defers deallocation of `block` off real-time (MMCSS) threads via a wait-free,
@@ -294,6 +292,7 @@ impl fmt::Debug for FreePool {
 /// Intentionally `Send` and `!Sync` (via `Cell<usize>`) so consumer ownership
 /// can be transferred from the render worker to the writer thread at EOF while
 /// statically preventing concurrent multi-consumer pops.
+#[derive(Debug)]
 pub struct FreePoolConsumer {
     pool: Arc<FreePool>,
     head: Cell<usize>,
@@ -369,9 +368,21 @@ impl PublishError {
 
 impl FreePool {
     /// Creates a bounded lock-free free-list with exact `capacity` (`>= 1`).
-    pub fn new(capacity: usize) -> (Arc<Self>, FreePoolConsumer) {
+    /// Fails closed if the persistent non-RT reclaimer thread cannot start,
+    /// guaranteeing every live [`FreePool`] has an active off-RT reclaimer.
+    pub fn new(capacity: usize) -> Result<(Arc<Self>, FreePoolConsumer), String> {
+        Self::new_with_reclaimer(capacity, ensure_reclaimer_started)
+    }
+
+    fn new_with_reclaimer<F>(
+        capacity: usize,
+        start_reclaimer: F,
+    ) -> Result<(Arc<Self>, FreePoolConsumer), String>
+    where
+        F: FnOnce() -> Result<(), String>,
+    {
         assert!(capacity > 0, "FreePool capacity must be > 0");
-        ensure_reclaimer_started();
+        start_reclaimer()?;
         drain_retired_blocks();
         let slots: Vec<AtomicPtr<Block>> = (0..capacity)
             .map(|_| AtomicPtr::new(ptr::null_mut()))
@@ -386,7 +397,7 @@ impl FreePool {
             pool: Arc::clone(&pool),
             head: Cell::new(0),
         };
-        (pool, consumer)
+        Ok((pool, consumer))
     }
 
     /// Attempts to push `block` into the free-list without blocking or allocating.
@@ -618,6 +629,7 @@ impl Block {
 
 // Both renderer and output DSP drains need a spare block. A stalled device
 // can still own every lease (and hence every Arc<FreePool>) even after input stops.
+// Non-RT EOF helper: must only be called after reverting MMCSS.
 pub(crate) const TAIL_STALL_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) fn receive_tail_block(
     pool: &FreePoolConsumer,
@@ -825,7 +837,7 @@ mod tail_tests {
     #[test]
     fn binaural_tail_only_retires_blocks_above_device_capacity() {
         for capacity in [1, 8, 31, 32, 64, 256] {
-            let (tx, pool) = FreePool::new(capacity + 1);
+            let (tx, pool) = FreePool::new(capacity + 1).unwrap();
             for _ in 0..=capacity {
                 tx.try_push(Box::new(Block::new(2, Vec::new(), Arc::clone(&tx))))
                     .unwrap();
@@ -842,7 +854,7 @@ mod tail_tests {
 
     #[test]
     fn tail_pool_times_out_with_unreturned_lease_and_accepts_late_release() {
-        let (recycle, pool) = FreePool::new(1);
+        let (recycle, pool) = FreePool::new(1).unwrap();
         let block = Box::new(Block::new(2, vec![0.; 960], recycle));
         let token = Box::into_raw(block);
         let timeout = Duration::from_millis(10);
@@ -866,7 +878,7 @@ mod tail_tests {
         const PER_PRODUCER: usize = 512;
         const CAPACITY: usize = 16;
 
-        let (pool_tx, pool_rx) = FreePool::new(CAPACITY);
+        let (pool_tx, pool_rx) = FreePool::new(CAPACITY).unwrap();
         let (work_tx, work_rx) = sync_channel::<Box<Block>>(CAPACITY);
         for i in 0..CAPACITY {
             pool_tx
@@ -913,7 +925,7 @@ mod tail_tests {
         let _guard = GLOBAL_COUNTER_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let (tx, pool) = FreePool::new(1);
+        let (tx, pool) = FreePool::new(1).unwrap();
         tx.try_push(Box::new(Block::new(2, vec![1.0; 8], Arc::clone(&tx))))
             .unwrap();
 
@@ -953,7 +965,7 @@ mod tail_tests {
             -42
         }
 
-        let (tx, pool) = FreePool::new(2);
+        let (tx, pool) = FreePool::new(2).unwrap();
         let block = Box::new(Block::new(2, vec![0.5; 16], Arc::clone(&tx)));
         let ptr_before = std::ptr::from_ref(block.as_ref());
         drop(tx);
@@ -984,7 +996,7 @@ mod tail_tests {
         let _guard = GLOBAL_COUNTER_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let (tx, pool) = FreePool::new(2);
+        let (tx, pool) = FreePool::new(2).unwrap();
         let weak = Arc::downgrade(&tx);
         let b1 = Box::new(Block::new(2, vec![1.0; 8], Arc::clone(&tx)));
         let b2 = Box::new(Block::new(2, vec![2.0; 8], Arc::clone(&tx)));
@@ -1017,7 +1029,7 @@ mod tail_tests {
     fn paused_producer_after_cursor_reservation_does_not_stall_consumer() {
         use std::sync::Barrier;
 
-        let (tx, pool) = FreePool::new(4);
+        let (tx, pool) = FreePool::new(4).unwrap();
         let b1 = Box::new(Block::new(2, vec![1.0; 4], Arc::clone(&tx)));
         let b2 = Box::new(Block::new(2, vec![2.0; 4], Arc::clone(&tx)));
         drop(tx);
@@ -1062,7 +1074,7 @@ mod tail_tests {
     fn consumer_drop_does_not_hang_with_paused_producer() {
         use std::sync::Barrier;
 
-        let (tx, pool) = FreePool::new(4);
+        let (tx, pool) = FreePool::new(4).unwrap();
         let weak = Arc::downgrade(&tx);
         let b1 = Box::new(Block::new(2, vec![1.0; 4], Arc::clone(&tx)));
         let b2 = Box::new(Block::new(2, vec![2.0; 4], Arc::clone(&tx)));
@@ -1108,7 +1120,7 @@ mod tail_tests {
     #[test]
     fn eof_consumer_handoff_drains_tail_and_handles_early_exit() {
         // Normal EOF handoff: render worker transfers FreePoolConsumer before closing output.
-        let (tx, consumer) = FreePool::new(2);
+        let (tx, consumer) = FreePool::new(2).unwrap();
         for v in [1.0_f32, 2.0_f32] {
             tx.try_push(Box::new(Block::new(2, vec![v; 4], Arc::clone(&tx))))
                 .unwrap();
@@ -1140,7 +1152,7 @@ mod tail_tests {
         assert_eq!(writer.join().unwrap(), 2);
 
         // Early error exit: handoff channel dropped without sending does not block writer.
-        let (tx2, consumer2) = FreePool::new(1);
+        let (tx2, consumer2) = FreePool::new(1).unwrap();
         tx2.try_push(Box::new(Block::new(2, vec![0.0; 4], Arc::clone(&tx2))))
             .unwrap();
         drop(tx2);
@@ -1166,7 +1178,7 @@ mod tail_tests {
             .unwrap_or_else(|e| e.into_inner());
         const BURST: usize = 256;
 
-        let (tx, pool) = FreePool::new(1);
+        let (tx, pool) = FreePool::new(1).unwrap();
         let weak = Arc::downgrade(&tx);
         tx.try_push(Box::new(Block::new(2, vec![1.0; 4], Arc::clone(&tx))))
             .unwrap();
@@ -1219,7 +1231,7 @@ mod tail_tests {
         let _guard = GLOBAL_COUNTER_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let (tx, pool) = FreePool::new(2);
+        let (tx, pool) = FreePool::new(2).unwrap();
         let weak = Arc::downgrade(&tx);
         let b1 = Box::new(Block::new(2, vec![1.0; 8], Arc::clone(&tx)));
         let b2 = Box::new(Block::new(2, vec![2.0; 8], Arc::clone(&tx)));
@@ -1258,7 +1270,7 @@ mod tail_tests {
         let _guard = GLOBAL_COUNTER_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let (tx, pool) = FreePool::new(4);
+        let (tx, pool) = FreePool::new(4).unwrap();
         let weak = Arc::downgrade(&tx);
         for i in 0..4 {
             tx.try_push(Box::new(Block::new(2, vec![i as f32; 8], Arc::clone(&tx))))
@@ -1289,7 +1301,7 @@ mod tail_tests {
         const PRODUCERS: usize = 4;
         const PER_PRODUCER: usize = 1024;
 
-        let (tx, pool) = FreePool::new(1);
+        let (tx, pool) = FreePool::new(1).unwrap();
         let weak = Arc::downgrade(&tx);
         // Seal the pool so every `recycle_rt` routes through wait-free `defer_drop_rt`.
         drop(pool);
@@ -1346,31 +1358,45 @@ mod tail_tests {
         let slot: OnceLock<std::thread::Thread> = OnceLock::new();
         let lock = Mutex::new(());
 
+        let err = ensure_reclaimer_started_with(&slot, &lock, || {
+            Err(std::io::Error::other("transient thread spawn failure"))
+        })
+        .unwrap_err();
         assert!(
-            !ensure_reclaimer_started_with(&slot, &lock, || {
-                Err(std::io::Error::other("transient thread spawn failure"))
-            }),
-            "transient spawn failure must report false"
+            err.to_string().contains("transient thread spawn failure"),
+            "transient spawn failure must propagate error"
         );
         assert!(
             slot.get().is_none(),
             "transient spawn failure must not permanently cache None"
         );
 
-        assert!(
-            ensure_reclaimer_started_with(&slot, &lock, || Ok(std::thread::current())),
-            "subsequent attempt must retry and publish the reclaimer thread"
-        );
+        ensure_reclaimer_started_with(&slot, &lock, || Ok(std::thread::current()))
+            .expect("subsequent attempt must retry and publish the reclaimer thread");
         assert_eq!(
             slot.get().map(|t| t.id()),
             Some(std::thread::current().id())
         );
 
+        ensure_reclaimer_started_with(&slot, &lock, || {
+            panic!("fast path must not re-invoke spawn once initialized")
+        })
+        .expect("initialized slot must take the lock-free fast path");
+    }
+
+    #[test]
+    fn free_pool_new_fails_closed_when_reclaimer_startup_fails() {
+        let err = FreePool::new_with_reclaimer(2, || {
+            Err("Failed to start output pool reclaimer thread: resource unavailable".to_string())
+        })
+        .unwrap_err();
         assert!(
-            ensure_reclaimer_started_with(&slot, &lock, || {
-                panic!("fast path must not re-invoke spawn once initialized")
-            }),
-            "initialized slot must take the lock-free fast path"
+            err.contains("Failed to start output pool reclaimer thread"),
+            "FreePool::new must fail closed when reclaimer thread startup fails, got: {err}"
         );
+
+        let (pool, consumer) = FreePool::new_with_reclaimer(2, || Ok(())).unwrap();
+        drop(pool);
+        assert_eq!(consumer.try_pop().unwrap_err(), PopError::Closed);
     }
 }

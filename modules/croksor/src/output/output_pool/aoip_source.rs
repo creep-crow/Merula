@@ -1561,7 +1561,7 @@ mod tests {
     fn setup() -> (Publisher, Adapter, Arc<FreePool>, FreePoolConsumer) {
         let (tx, rx) = sync_channel(8);
         let m = Arc::new(Metrics::default());
-        let (recycle, returned) = FreePool::new(16);
+        let (recycle, returned) = FreePool::new(16).unwrap();
         (
             Publisher {
                 tx,
@@ -1717,7 +1717,7 @@ mod tests {
                 template[f * channels + c] = if c % 2 == 0 { sine as f32 } else { ramp as f32 };
             }
         }
-        let (free_tx, free_rx) = FreePool::new(40);
+        let (free_tx, free_rx) = FreePool::new(40).unwrap();
         for _ in 0..40 {
             free_tx
                 .try_push(Box::new(Block::new(
@@ -1883,7 +1883,7 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(2, 2, 32, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = FreePool::new(8);
+        let (free_tx, free_rx) = FreePool::new(8).unwrap();
         let mut pcm = [0u8; 32 * 2 * 3];
         adapter
             .prepare(0, 0, 32, &[Some(0), Some(1)], 3, &mut pcm)
@@ -1926,7 +1926,7 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(CHANNELS, 32, PREBUFFER, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = FreePool::new(POOL_SIZE);
+        let (free_tx, free_rx) = FreePool::new(POOL_SIZE).unwrap();
         for _ in 0..POOL_SIZE {
             free_tx
                 .try_push(Box::new(Block::new(
@@ -2149,7 +2149,7 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(2, 2, 32, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = FreePool::new(POOL_SIZE);
+        let (free_tx, free_rx) = FreePool::new(POOL_SIZE).unwrap();
         for _ in 0..POOL_SIZE {
             free_tx
                 .try_push(Box::new(Block::new(2, vec![0.5; 32 * 2], free_tx.clone())))
@@ -2228,7 +2228,7 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(2, 8, 32, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = FreePool::new(POOL_SIZE);
+        let (free_tx, free_rx) = FreePool::new(POOL_SIZE).unwrap();
         for _ in 0..POOL_SIZE {
             free_tx
                 .try_push(Box::new(Block::new(2, vec![0.5; 32 * 2], free_tx.clone())))
@@ -2318,7 +2318,7 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(2, 8, 32, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = FreePool::new(POOL_SIZE);
+        let (free_tx, free_rx) = FreePool::new(POOL_SIZE).unwrap();
         for _ in 0..POOL_SIZE {
             free_tx
                 .try_push(Box::new(Block::new(2, vec![0.25; 32 * 2], free_tx.clone())))
@@ -2400,7 +2400,7 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(CHANNELS, 8, PREBUFFER, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = FreePool::new(4);
+        let (free_tx, free_rx) = FreePool::new(4).unwrap();
 
         let make_block = |base_frame: usize| {
             let mut data = vec![0.0f32; BLOCK_FRAMES * CHANNELS];
@@ -2524,7 +2524,7 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(2, 8, 32, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = FreePool::new(POOL_SIZE);
+        let (free_tx, free_rx) = FreePool::new(POOL_SIZE).unwrap();
         for _ in 0..POOL_SIZE {
             free_tx
                 .try_push(Box::new(Block::new(2, vec![0.25; 32 * 2], free_tx.clone())))
@@ -2583,7 +2583,7 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(2, 32, prebuffer, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = FreePool::new(40);
+        let (free_tx, free_rx) = FreePool::new(40).unwrap();
         for _ in 0..40 {
             free_tx
                 .try_push(Box::new(Block::new(
@@ -2689,7 +2689,7 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(2, 32, PREBUFFER, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = FreePool::new(40);
+        let (free_tx, free_rx) = FreePool::new(40).unwrap();
         for _ in 0..40 {
             free_tx
                 .try_push(Box::new(Block::new(
@@ -2761,7 +2761,7 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(2, 8, 32, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = FreePool::new(POOL_SIZE);
+        let (free_tx, free_rx) = FreePool::new(POOL_SIZE).unwrap();
         for _ in 0..POOL_SIZE {
             free_tx
                 .try_push(Box::new(Block::new(2, vec![0.25; 32 * 2], free_tx.clone())))
@@ -2933,7 +2933,7 @@ mod tests {
                 template[f * CHANNELS + c] = if c % 2 == 0 { sine as f32 } else { ramp as f32 };
             }
         }
-        let (free_tx, free_rx) = FreePool::new(POOL_SIZE);
+        let (free_tx, free_rx) = FreePool::new(POOL_SIZE).unwrap();
         for _ in 0..POOL_SIZE {
             free_tx
                 .try_push(Box::new(Block::new(
@@ -3226,7 +3226,7 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(CHANNELS, 32, 960, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = FreePool::new(POOL_SIZE);
+        let (free_tx, free_rx) = FreePool::new(POOL_SIZE).unwrap();
         for _ in 0..POOL_SIZE {
             let mut data = vec![0.0f32; BLOCK_FRAMES * CHANNELS];
             for f in 0..BLOCK_FRAMES {
@@ -3339,7 +3339,7 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(CHANNELS, 32, 960, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = FreePool::new(POOL_SIZE);
+        let (free_tx, free_rx) = FreePool::new(POOL_SIZE).unwrap();
         for _ in 0..POOL_SIZE {
             let mut data = vec![0.0f32; BLOCK_FRAMES * CHANNELS];
             for f in 0..BLOCK_FRAMES {
@@ -3465,7 +3465,7 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(CHANNELS, CAPACITY, PREBUFFER, rx, metrics.clone()).unwrap();
-        let (recycle_tx, _recycle_rx) = FreePool::new(8);
+        let (recycle_tx, _recycle_rx) = FreePool::new(8).unwrap();
 
         let make_block = |val: f32| {
             Box::new(Block::new(
@@ -3597,7 +3597,7 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(CHANNELS, CAPACITY, PREBUFFER, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = FreePool::new(POOL_SIZE);
+        let (free_tx, free_rx) = FreePool::new(POOL_SIZE).unwrap();
         for _ in 0..POOL_SIZE {
             free_tx
                 .try_push(make_frame_indexed_block(
@@ -3749,7 +3749,7 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(CHANNELS, CAPACITY, PREBUFFER, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = FreePool::new(POOL_SIZE);
+        let (free_tx, free_rx) = FreePool::new(POOL_SIZE).unwrap();
         for i in 0..POOL_SIZE {
             free_tx
                 .try_push(make_frame_indexed_block(
@@ -3866,7 +3866,7 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(CHANNELS, CAPACITY, PREBUFFER, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = FreePool::new(POOL_SIZE);
+        let (free_tx, free_rx) = FreePool::new(POOL_SIZE).unwrap();
         for i in 0..POOL_SIZE {
             free_tx
                 .try_push(make_frame_indexed_block(
@@ -3998,7 +3998,7 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(CHANNELS, CAPACITY, PREBUFFER, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = FreePool::new(POOL_SIZE);
+        let (free_tx, free_rx) = FreePool::new(POOL_SIZE).unwrap();
         for i in 0..POOL_SIZE {
             free_tx
                 .try_push(make_frame_indexed_block(
@@ -4136,7 +4136,7 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(CHANNELS, CAPACITY, PREBUFFER, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = FreePool::new(POOL_SIZE);
+        let (free_tx, free_rx) = FreePool::new(POOL_SIZE).unwrap();
         for i in 0..POOL_SIZE {
             free_tx
                 .try_push(make_frame_indexed_block(
@@ -4258,7 +4258,7 @@ mod tests {
             };
             let mut adapter =
                 Adapter::new(CHANNELS, capacity, PREBUFFER, rx, metrics.clone()).unwrap();
-            let (free_tx, free_rx) = FreePool::new(4);
+            let (free_tx, free_rx) = FreePool::new(4).unwrap();
 
             let map_a: [Option<usize>; 8] = std::array::from_fn(Some);
             let map_b: [Option<usize>; 4] = std::array::from_fn(|i| Some(8 + i));
@@ -4390,7 +4390,7 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(CHANNELS, CAPACITY, PREBUFFER, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = FreePool::new(4);
+        let (free_tx, free_rx) = FreePool::new(4).unwrap();
 
         let map_a: [Option<usize>; 8] = std::array::from_fn(Some);
         let map_b: [Option<usize>; 4] = std::array::from_fn(|i| Some(8 + i));
@@ -4532,7 +4532,7 @@ mod tests {
             };
             let mut adapter =
                 Adapter::new(CHANNELS, ADAPTER_DEPTH, PREBUFFER, rx, metrics.clone()).unwrap();
-            let (free_tx, free_rx) = FreePool::new(POOL_BLOCKS);
+            let (free_tx, free_rx) = FreePool::new(POOL_BLOCKS).unwrap();
 
             let mut payload_a = vec![0u8; FPP_A * 8 * 3];
             let mut payload_b = vec![0u8; FPP_B * 4 * 3];
@@ -4709,7 +4709,7 @@ mod tests {
         };
         let mut adapter =
             Adapter::new(CHANNELS, ADAPTER_DEPTH, PREBUFFER, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = FreePool::new(POOL_BLOCKS);
+        let (free_tx, free_rx) = FreePool::new(POOL_BLOCKS).unwrap();
 
         let mut payload_a = vec![0u8; FPP * 8 * 3];
         let mut payload_b = vec![0u8; FPP * 4 * 3];
@@ -4806,7 +4806,7 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(CHANNELS, CAPACITY, PREBUFFER, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = FreePool::new(4);
+        let (free_tx, free_rx) = FreePool::new(4).unwrap();
 
         let map_a: [Option<usize>; 8] = std::array::from_fn(Some);
         let map_b: [Option<usize>; 4] = std::array::from_fn(|i| Some(8 + i));
@@ -4924,7 +4924,7 @@ mod tests {
             };
             let mut adapter =
                 Adapter::new(CHANNELS, CAPACITY, prebuffer, rx, metrics.clone()).unwrap();
-            let (free_tx, free_rx) = FreePool::new(POOL_SIZE);
+            let (free_tx, free_rx) = FreePool::new(POOL_SIZE).unwrap();
             for i in 0..POOL_SIZE {
                 free_tx
                     .try_push(make_frame_indexed_block(
@@ -5117,7 +5117,7 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(CHANNELS, CAPACITY, PREBUFFER, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = FreePool::new(POOL_SIZE);
+        let (free_tx, free_rx) = FreePool::new(POOL_SIZE).unwrap();
         for i in 0..POOL_SIZE {
             free_tx
                 .try_push(make_frame_indexed_block(
@@ -5243,7 +5243,7 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(CHANNELS, CAPACITY, PREBUFFER, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = FreePool::new(4);
+        let (free_tx, free_rx) = FreePool::new(4).unwrap();
 
         let map_0: [Option<usize>; 4] = [Some(0), Some(1), Some(2), Some(3)];
         let map_1: [Option<usize>; 4] = [Some(4), Some(5), Some(6), Some(7)];
@@ -5313,7 +5313,7 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(CHANNELS, CAPACITY, PREBUFFER, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = FreePool::new(32);
+        let (free_tx, free_rx) = FreePool::new(32).unwrap();
         let map = [Some(0), Some(1)];
         let mut payload = vec![0u8; FPP * CHANNELS * 3];
 
@@ -5529,7 +5529,7 @@ mod tests {
             tx,
             metrics: metrics.clone(),
         };
-        let (recycle, returned) = FreePool::new(65);
+        let (recycle, returned) = FreePool::new(65).unwrap();
         let mut adapter = Adapter::new(12, 32, 32, rx, metrics.clone()).unwrap();
         fn value(frame: u64, ch: usize) -> i32 {
             ((frame as i32) * 12 + ch as i32 + 1) * 8
@@ -5604,7 +5604,7 @@ mod tests {
             tx,
             metrics: metrics.clone(),
         };
-        let (recycle, returned) = FreePool::new(64);
+        let (recycle, returned) = FreePool::new(64).unwrap();
         let mut adapter = Adapter::new(CHANNELS, CAPACITY, PREBUFFER, rx, metrics.clone()).unwrap();
 
         let map0: [Option<usize>; 6] = std::array::from_fn(Some);
@@ -5752,7 +5752,7 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(2, 2, 32, rx, metrics.clone()).unwrap();
-        let (free_tx, _free_rx) = FreePool::new(8);
+        let (free_tx, _free_rx) = FreePool::new(8).unwrap();
         prepare(&mut adapter, 2, 0, 32).unwrap();
         prepare(&mut adapter, 5, 0, 32).unwrap();
         for i in 0..4u64 {
