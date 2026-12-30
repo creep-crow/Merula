@@ -2208,8 +2208,8 @@
       "path": "modules/croksor/Test-LiraOutputPool.py",
       "sourcePath": "modules/croksor/Test-LiraOutputPool.py",
       "sourceSha256": "93252cbe40e983f6e4436e089567cbd4f3316505cde2a0e22430bcb764463723",
-      "sha256": "a0b629284468d7f09dda0150060efb58718ae40b920ff8f1afc3a9ad3e915a51",
-      "bytes": 4450
+      "sha256": "a16f867c7763c79bd4f37efc0b1a3603ed4f4728ac1d5e55bbf6480aaea13cc1",
+      "bytes": 4211
     },
     {
       "path": "modules/croksor/Test-ObjectOutput.py",
@@ -2222,8 +2222,8 @@
       "path": "modules/croksor/Test-OutputLayouts.py",
       "sourcePath": "modules/croksor/Test-OutputLayouts.py",
       "sourceSha256": "4e57519276f8bb9b07128a024c7b15d2e23247c7df148318a6cc1f9395aa760c",
-      "sha256": "cb2d49b4118c253b0662a7c424cdfc15e4ab98cfee3fb5f4b746aa7d35b5e7c1",
-      "bytes": 7671
+      "sha256": "ca877e73babc8969d70c87813b5a9c6d0888423935a0935d3711c1696b68c445",
+      "bytes": 7138
     },
     {
       "path": "modules/croksor/Test-RadiusMapping.py",
@@ -2236,22 +2236,22 @@
       "path": "modules/croksor/Test-RadiusPipeline.py",
       "sourcePath": "modules/croksor/Test-RadiusPipeline.py",
       "sourceSha256": "5b2f3069b05c202b83b8a63eac6b278eb4dc50de7e1e5f16f524dfe2bf72cfe6",
-      "sha256": "82dbe48e93c0d0c9047071d6de2d45e2e133771cce02b5b3f26707e553daeda1",
-      "bytes": 7454
+      "sha256": "82b14e347fa35b26dc36b7eb99a7431fc46c1539dc890e16a71be1d1211ef8c8",
+      "bytes": 7074
     },
     {
       "path": "modules/croksor/Test-RecordingIsolation.py",
       "sourcePath": "modules/croksor/Test-RecordingIsolation.py",
       "sourceSha256": "71231d10bb82a4b092c2721a323830f645c12b48a9af14a5cbc8341cfce335e2",
-      "sha256": "437ba6f2dd7b7a6b86c9ea4969aefb5a2b63095969d9eb4f17973df9d1b4179d",
-      "bytes": 5918
+      "sha256": "e673606929695ad97828ca609b1866160d38d2aefcd093e9476fb18570f16741",
+      "bytes": 5615
     },
     {
       "path": "modules/croksor/Test-RendererBoundary.py",
       "sourcePath": "modules/croksor/Test-RendererBoundary.py",
       "sourceSha256": "a07ae23af183c40f418c78cc60ae8f975318bfbe5009190dc52ccebaba0d4570",
-      "sha256": "c48f76578845844e58c804f8517ff1e9d5493fba7466480c9f4b11b7bb7c1365",
-      "bytes": 3534
+      "sha256": "67fbbb1c514e235c01d3badef1c0888a183650c68133887df047c695f182cd31",
+      "bytes": 3266
     },
     {
       "path": "modules/croksor/Test-SharedGeometry.py",
@@ -2264,8 +2264,8 @@
       "path": "modules/croksor/Test-SpatialRenderer.py",
       "sourcePath": "modules/croksor/Test-SpatialRenderer.py",
       "sourceSha256": "75955f758d034b819c7b87ddf1813a9995289eb2ab00e6f357df154d338f01ad",
-      "sha256": "d722c56d5f76c0ace3c00c2aeb114d3055e25e0692bd2b21a6262a786bdde956",
-      "bytes": 14571
+      "sha256": "12f52747c3ad6e36e0abfa1df6bf35b8bd158283b57cde9e181a809d6c0ddd7c",
+      "bytes": 13972
     },
     {
       "path": "modules/croksor/Test-ZeroGain.py",
@@ -2283,10 +2283,10 @@
     },
     {
       "path": "modules/croksor/_test_harness.py",
-      "sha256": "9bd0786e79fc3e84a19903f559aa9c8b39221422671eb82f526d39900c4fd206",
+      "sha256": "e686bfbb87c13fe457276ad5da12ad6d28052e2af7002a4d9e30099dc4b1793a",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 5233
+      "bytes": 5715
     },
     {
       "path": "modules/croksor/abi-exports.json",
@@ -2648,17 +2648,17 @@
     },
     {
       "path": "modules/croksor/test_harness.py",
-      "sha256": "dbf20f744ba586915f48d5dd8fa21764e5f2703c8f701c1851137e81e344eb86",
+      "sha256": "3473f00d196bbd4e9a3cb4f5f72709bd89227508adbfca3b489e19359bd237c1",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 5267
+      "bytes": 8360
     },
     {
       "path": "modules/croksor/test_lira_discontinuity.py",
-      "sha256": "9486e6d82467e1ff04e432e5bf5f3e25c879a478336dfc7d3905e09409e23fd8",
+      "sha256": "4f3d0b3f481db8271d27cffc653ef4276891876a59cadb3e5ef5beb9f29c9a35",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 12033
+      "bytes": 11351
     },
     {
       "path": "modules/croksor/test_pcm_ingress_unified.py",
