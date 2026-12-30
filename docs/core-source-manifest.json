@@ -6706,7 +6706,7 @@
       "sourcePath": "modules/visualization-frontend/app.js",
       "sourceSha256": "2f22ff5906e4be5f2fc2f93c811aed6cc9337278901456ed196aed15f573ed2a",
       "sha256": "734140e2dbc4d4e32f4c6ad07a4687146511257cf70bcfacc129808e19f77c83",
-      "bytes": 134279
+      "bytes": 137669
     },
     {
       "path": "modules/visualization-frontend/assets/README.md",
@@ -7363,8 +7363,8 @@
     {
       "path": "modules/visualization-frontend/test-render-performance.js",
       "sourcePath": "modules/visualization-frontend/test-render-performance.js",
-      "sha256": "8adca6f30f98aeee8fc8c89343a5e36a3d28fe22f3749c0f2594a651b6d2b443",
-      "bytes": 30930
+      "sha256": "0effe682bf8428393c05530c58bf1e381e215c19bde4f2fba994f3bf4f84a10a",
+      "bytes": 37335
     },
     {
       "path": "modules/visualization-frontend/test-sofa-library.js",
@@ -7455,7 +7455,7 @@
       "sourcePath": "modules/visualization-frontend/test-weak-field.js",
       "sourceSha256": "5cc3a0f683df8c80131bff249755d34bd6c8c4f1e82436dcbd44360284356119",
       "sha256": "606af6b05866c45cc17b3947035850ec3980ef3eb957ad14e082a9b8a6902de8",
-      "bytes": 16599
+      "bytes": 26704
     },
     {
       "path": "modules/visualization-frontend/tokens.css",
@@ -7504,7 +7504,7 @@
       "sourcePath": "modules/visualization-frontend/weak-field.js",
       "sourceSha256": "9cca6ff55d32af3a7a5d448c7eedd3385670f56a44901b2b600e120cf7450703",
       "sha256": "6c60dafeb92e7917a26ecdc03f7ee4c15cc45b4120910f177583d71aac0946b7",
-      "bytes": 19686
+      "bytes": 41934
     },
     {
       "path": "modules/zig-scheduler/Build.ps1",

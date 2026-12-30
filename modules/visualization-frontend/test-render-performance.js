@@ -759,10 +759,11 @@ for(const hz of [60,75,120,144]){
     assert.equal(rebuildCalls,5,'weak echo creation invalidates topology cache');
 
     // Pause toggle invalidates topology cache and subsequent paused redraws hit cache.
+    const rebuildsBeforePause=rebuildCalls;
     h.getEl('pause').click();
-    const rebuildsAfterPauseClick=rebuildCalls;
+    assert.equal(rebuildCalls,rebuildsBeforePause+1,'pause toggle invalidates topology cache and rebuilds once');
     h.tick(2760);
-    assert(rebuildCalls>=rebuildsAfterPauseClick,'pause toggle invalidates topology cache');
+    assert.equal(rebuildCalls,rebuildsBeforePause+1,'subsequent paused tick hits topology cache without rebuilding');
     h.getEl('pause').click();
 
     // Scope switch invalidates topology cache immediately.
