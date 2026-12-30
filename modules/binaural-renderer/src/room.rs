@@ -107,6 +107,7 @@ impl Bank {
         self.dims = c.room_dims_m;
     }
 
+    #[inline]
     fn sample(&mut self, early: &early::Early, late: &late::Late, progress: f32) -> [f32; 2] {
         let [a, b] = early.read(&mut self.walls, progress);
         let [l, r] = late.sample(&self.late);
@@ -133,6 +134,7 @@ pub(crate) struct Room {
     target: f32,
     gain_left: usize,
     active: bool,
+    slice_pose: Option<early::SlicePose>,
     early: early::Early,
     late: late::Late,
 }
@@ -176,6 +178,7 @@ impl Room {
             target: gain,
             gain_left: 0,
             active: false,
+            slice_pose: None,
             early: early::Early::new(c.head_radius_m),
             late: late::Late::new(),
         }
@@ -183,6 +186,7 @@ impl Room {
 
     pub fn set_radius(&mut self, radius: f32) {
         self.early.radius = f64::from(radius);
+        self.slice_pose = None;
     }
 
     pub(super) fn accepts(&self, c: &HybridSpatialConfig) -> bool {
@@ -221,6 +225,7 @@ impl Room {
     }
 
     pub fn reset(&mut self) {
+        self.slice_pose = None;
         if self.queued {
             self.banks.swap(0, 2);
         } else if self.fade != 0 {
@@ -261,7 +266,10 @@ impl Room {
             if bed.is_some() {
                 self.early.bed(position, pcm, envelope);
             } else {
-                self.early.emit(shape, key, position, pcm, envelope, pose);
+                let slice = *self
+                    .slice_pose
+                    .get_or_insert_with(|| early::SlicePose::new(shape, pose, self.early.radius));
+                self.early.emit(slice, key, position, pcm, envelope);
             }
         }
     }
@@ -291,6 +299,10 @@ impl Room {
             return;
         }
         self.active = true;
+        let direction = self
+            .slice_pose
+            .take()
+            .map_or_else(|| early::right(pose), |slice| slice.right());
         let count = self.bank_count();
         self.late.set_horizon(self.late_tail());
         let step = 1. / frames.len() as f32;
@@ -300,50 +312,72 @@ impl Room {
             self.early.collect(end - offset);
             if offset == 0 {
                 for bank in &mut self.banks[..count] {
-                    self.early.begin(&mut bank.walls, pose);
+                    self.early.begin(&mut bank.walls, direction);
                 }
             }
-            for (local, (&x, y)) in send[offset..end]
-                .iter()
-                .zip(&mut frames[offset..end])
-                .enumerate()
-            {
-                let i = offset + local;
-                if self.gain_left != 0 {
-                    self.gain += (self.target - self.gain) / self.gain_left as f32;
-                    self.gain_left -= 1;
+            if self.fade == 0 {
+                let bank = &mut self.banks[0];
+                let level = bank.correction.as_ref().map_or(1., |c| c.level);
+                let [early_l, early_r] =
+                    self.early
+                        .read_block(&mut bank.walls, end - offset, offset, step);
+                for (local, (&x, y)) in send[offset..end]
+                    .iter()
+                    .zip(&mut frames[offset..end])
+                    .enumerate()
+                {
+                    if self.gain_left != 0 {
+                        self.gain += (self.target - self.gain) / self.gain_left as f32;
+                        self.gain_left -= 1;
+                    }
+                    self.late.push(x.map(clean));
+                    let [l, r] = self.late.sample(&bank.late);
+                    y[0] += (early_l[local] * level + l) * self.gain;
+                    y[1] += (early_r[local] * level + r) * self.gain;
                 }
-                self.late.push(x.map(clean));
-                let progress = ((i + 1) as f32 * step).min(1.);
-                let mut wet = self.banks[0].sample(&self.early, &self.late, progress);
-                if self.fade != 0 {
-                    let next = self.banks[1].sample(&self.early, &self.late, progress);
-                    // Both readouts use the same wave history. Preserve unity
-                    // for the correlated component of their room returns.
-                    let t = (FADE + 1 - self.fade) as f32 / FADE as f32;
-                    let weight = t * t * (3. - 2. * t);
-                    for (a, b) in wet.iter_mut().zip(next) {
-                        *a += (b - *a) * weight;
+            } else {
+                for (local, (&x, y)) in send[offset..end]
+                    .iter()
+                    .zip(&mut frames[offset..end])
+                    .enumerate()
+                {
+                    let i = offset + local;
+                    if self.gain_left != 0 {
+                        self.gain += (self.target - self.gain) / self.gain_left as f32;
+                        self.gain_left -= 1;
                     }
-                    if self.queued {
-                        self.early.read(&mut self.banks[2].walls, progress);
-                    }
-                    self.fade -= 1;
-                    if self.fade == 0 {
-                        self.banks.swap(0, 1);
-                        if self.queued {
-                            self.banks.swap(1, 2);
-                            self.queued = false;
-                            self.fade = FADE;
+                    self.late.push(x.map(clean));
+                    let progress = ((i + 1) as f32 * step).min(1.);
+                    let mut wet = self.banks[0].sample(&self.early, &self.late, progress);
+                    if self.fade != 0 {
+                        let next = self.banks[1].sample(&self.early, &self.late, progress);
+                        // Both readouts use the same wave history. Preserve unity
+                        // for the correlated component of their room returns.
+                        let t = (FADE + 1 - self.fade) as f32 / FADE as f32;
+                        let weight = t * t * (3. - 2. * t);
+                        for (a, b) in wet.iter_mut().zip(next) {
+                            *a += (b - *a) * weight;
                         }
-                        // Expire hidden lanes immediately. A new selection
-                        // may arrive right on the next block boundary.
-                        self.late.set_horizon(self.late_tail());
+                        if self.queued {
+                            self.early.read(&mut self.banks[2].walls, progress);
+                        }
+                        self.fade -= 1;
+                        if self.fade == 0 {
+                            self.banks.swap(0, 1);
+                            if self.queued {
+                                self.banks.swap(1, 2);
+                                self.queued = false;
+                                self.fade = FADE;
+                            }
+                            // Expire hidden lanes immediately. A new selection
+                            // may arrive right on the next block boundary.
+                            self.late.set_horizon(self.late_tail());
+                        }
                     }
+                    y[0] += wet[0] * self.gain;
+                    y[1] += wet[1] * self.gain;
+                    self.early.advance();
                 }
-                y[0] += wet[0] * self.gain;
-                y[1] += wet[1] * self.gain;
-                self.early.advance();
             }
             offset = end;
         }

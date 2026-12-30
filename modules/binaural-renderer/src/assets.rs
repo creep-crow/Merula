@@ -237,7 +237,7 @@ pub(crate) fn prepare(
         // file. Never retain personal measurements in the global cache.
         let bytes = ProfileKind::Sofa
             .read(path)
-            .map_err(|e| BinauralError::SofaLoadFailed(e.to_string()))?;
+            .map_err(|e| BinauralError::SofaLoadFailed(format!("SOFA read: {e}")))?;
         if bytes.as_slice() != H7 {
             let mut hash = DefaultHasher::new();
             hash.write(&bytes);

@@ -9,30 +9,14 @@ use std::{f64::consts::TAU, sync::Arc};
 
 #[path = "support/diffuse_power.rs"]
 mod diffuse_power;
+#[path = "support/scene_harness.rs"]
+mod scene_harness;
 #[path = "support/holdout_sphere.rs"]
 mod sphere;
+use scene_harness::render_array as render;
 
 const N: usize = 480;
 const MODES: [DecoderMode; 2] = [DecoderMode::MagLsPc, DecoderMode::BiMagLs];
-
-fn frame() -> SceneFrame<'static> {
-    SceneFrame {
-        seq: 0,
-        frames: N,
-        discontinuity: false,
-        objects: &[],
-        beds: &[],
-        lfe: None,
-    }
-}
-
-fn render(engine: &mut BinauralEngine, scene: &SceneFrame<'_>) -> [[f32; 2]; N] {
-    let mut l = [f32::NAN; N];
-    let mut r = [f32::NAN; N];
-    engine.process_block(scene, &mut l, &mut r).unwrap();
-    assert!(l.iter().chain(&r).all(|x| x.is_finite()));
-    std::array::from_fn(|i| [l[i], r[i]])
-}
 
 fn transfer(ir: &[[f32; 2]], hz: f64) -> [Complex64; 2] {
     let z = Complex64::from_polar(1., -TAU * hz / 48_000.);
@@ -133,18 +117,18 @@ fn check_path(engine: &mut BinauralEngine, cfg: &BinauralConfig, direct: bool) {
             gain: 1.,
             pcm: &impulse,
         };
-        let samples = render(
+        let samples = render::<N>(
             engine,
             &SceneFrame {
                 objects: &[source],
                 discontinuity: true,
-                ..frame()
+                ..scene_harness::empty_frame(N)
             },
         );
         let m = engine.metrics();
         assert_eq!(m.active_direct_objects, u32::from(direct));
         assert_eq!(m.overflow_hoa_objects, u32::from(!direct));
-        let tail = render(engine, &frame());
+        let tail = render::<N>(engine, &scene_harness::empty_frame(N));
         let ir: Vec<_> = samples.into_iter().chain(tail).collect();
         for ear in 0..2 {
             diffuse.add(ir.iter().map(|x| x[ear]), 1. / sphere::TEST_ROWS as f64);
@@ -237,7 +221,7 @@ fn g5_ten_in_eleven_spherical_head_holdout() {
             cfg.hybrid.near_field_dvf = false;
             cfg.hybrid.externalization = 0.;
             cfg.hybrid.max_direct_objects = 0;
-            let mut engine = BinauralEngine::new(cfg.clone(), Arc::default()).unwrap();
+            let mut engine = scene_harness::engine(cfg.clone());
             check_path(&mut engine, &cfg, false);
             cfg.hybrid.max_direct_objects = 1;
             assert!(engine.update(&cfg));
@@ -280,26 +264,26 @@ fn g2_lfe_is_bit_exact_over_a_full_turn_with_an_active_rotation_control() {
                 SceneFrame {
                     seq: step,
                     beds: &lfe,
-                    ..frame()
+                    ..scene_harness::empty_frame(N)
                 }
             } else {
                 SceneFrame {
                     seq: step,
                     lfe: Some(&bass),
-                    ..frame()
+                    ..scene_harness::empty_frame(N)
                 }
             };
-            let y = render(&mut only, &scene);
+            let y = render::<N>(&mut only, &scene);
             for (pair, x) in y.into_iter().zip(bass) {
                 assert_eq!(pair.map(f32::to_bits), [x.to_bits(); 2]);
             }
             assert_eq!(only.metrics().active_bed_channels, 0);
-            let control = render(
+            let control = render::<N>(
                 &mut witness,
                 &SceneFrame {
                     seq: step,
                     beds: &pilot,
-                    ..frame()
+                    ..scene_harness::empty_frame(N)
                 },
             );
             // A fixed centre speaker has to cross from right to left.
@@ -322,7 +306,10 @@ fn g2_lfe_is_bit_exact_over_a_full_turn_with_an_active_rotation_control() {
             }
         }
         for _ in 0..=only.tail_frames().div_ceil(N) {
-            assert_eq!(render(&mut only, &frame()), [[0.; 2]; N]);
+            assert_eq!(
+                render::<N>(&mut only, &scene_harness::empty_frame(N)),
+                [[0.; 2]; N]
+            );
         }
     }
 }

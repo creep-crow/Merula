@@ -743,7 +743,7 @@ fn rapid_reselection_coalesces_and_bad_assets_never_replace_current_output() {
         file(ext, bytes, |path| {
             let mut bad = v3(REPLACE_PROFILES);
             bad.base.base.brir = path;
-            assert!(unsafe { s.live.prepare_reload(bad.ptr()) }.is_none());
+            assert!(unsafe { s.live.prepare_reload(bad.ptr()) }.is_err());
         });
     }
     let data = output(&mut s, 7);
@@ -823,7 +823,7 @@ fn mixed_ffi_discards_or_rejects_overtaken_file_preparations_before_dsp_publicat
     );
     assert_eq!(
         file("sofa", b"bad", |p| prepare(0.1, p)).0,
-        ERR_INVALID_BINAURAL_CONFIG
+        ERR_BINAURAL_SOFA_PARSE_FAILED
     );
     assert_eq!(live.profiles.committed(), revision);
     // A slow file preparation must also yield to a newer *scalar* edit.

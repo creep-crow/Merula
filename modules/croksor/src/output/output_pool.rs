@@ -5,7 +5,7 @@ use std::{
     ffi::c_void,
     fmt, ptr,
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -42,12 +42,113 @@ const _: () = assert!(std::mem::align_of::<Block>() >= 2);
 
 const MAX_PUSH_PASSES: usize = 4;
 const RECLAIMER_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const RECLAIMER_INCONSISTENT_BACKOFF: Duration = Duration::from_millis(1);
 
 #[repr(align(64))]
 struct CachePadded<T>(T);
 
-static RETIRED_HEAD: CachePadded<AtomicPtr<Block>> = CachePadded(AtomicPtr::new(ptr::null_mut()));
+#[repr(C)]
+#[derive(Debug)]
+struct RetiredNode {
+    next: AtomicPtr<RetiredNode>,
+}
+
+// Persistent sentinel node for Vyukov's intrusive MPSC retirement queue.
+// Never freed; exclusively re-pushed by the single non-RT consumer when detached.
+static RETIRED_STUB: CachePadded<RetiredNode> = CachePadded(RetiredNode {
+    next: AtomicPtr::new(ptr::null_mut()),
+});
+
+#[inline]
+fn retired_stub_ptr() -> *mut RetiredNode {
+    (&raw const RETIRED_STUB.0).cast_mut()
+}
+
+// Producer-side head of the wait-free Vyukov intrusive MPSC retirement queue.
+// Producers perform a single unconditional `swap` + `Release` link store:
+// zero CAS loops and immune to ABA because a node cannot be freed while any
+// producer still holds it as `prev` (its `next` pointer remains null until the
+// producer links it).
+static RETIRED_HEAD: CachePadded<AtomicPtr<RetiredNode>> =
+    CachePadded(AtomicPtr::new((&raw const RETIRED_STUB.0).cast_mut()));
+
+struct RetiredConsumer {
+    tail: *mut RetiredNode,
+}
+
+// SAFETY: `RetiredConsumer` is exclusively accessed under `RETIRED_CONSUMER`
+// on non-RT threads, and `tail` always points to `'static` `RETIRED_STUB` or
+// a heap-allocated `Block` owned by the retirement queue.
+unsafe impl Send for RetiredConsumer {}
+
+static RETIRED_CONSUMER: Mutex<RetiredConsumer> = Mutex::new(RetiredConsumer {
+    tail: (&raw const RETIRED_STUB.0).cast_mut(),
+});
+
 static RECLAIMER_THREAD: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
+
+/// Wait-free Vyukov MPSC intrusive enqueue: a single unconditional `swap` on
+/// `RETIRED_HEAD` followed by a `Release` link store on `(*prev).next`.
+///
+/// Returns `true` when the queue transitioned out of the stub-only state.
+#[inline]
+fn push_retired_node(node: *mut RetiredNode) -> bool {
+    // SAFETY: `node` is exclusively owned by this thread (a detached `Box<Block>`
+    // or `RETIRED_STUB` exclusively owned by the single consumer during re-push).
+    unsafe { (*node).next.store(ptr::null_mut(), Ordering::Relaxed) };
+    let prev = RETIRED_HEAD.0.swap(node, Ordering::AcqRel);
+    // SAFETY: `prev` cannot be freed (or re-pushed if `prev == RETIRED_STUB`)
+    // until this `Release` store publishes `node` into `(*prev).next`, because
+    // the consumer only advances past `prev` after observing a non-null
+    // `(*prev).next` with `Acquire` ordering.
+    unsafe { (*prev).next.store(node, Ordering::Release) };
+    prev == retired_stub_ptr()
+}
+
+enum PopRetired {
+    Node(*mut Block),
+    Empty,
+    Inconsistent,
+}
+
+impl RetiredConsumer {
+    fn try_pop(&mut self) -> PopRetired {
+        let stub = retired_stub_ptr();
+        let mut cur = self.tail;
+        // SAFETY: `cur` is either `'static` `RETIRED_STUB` or a retired `Block`
+        // owned by the retirement queue.
+        let mut next = unsafe { (*cur).next.load(Ordering::Acquire) };
+        if cur == stub {
+            if next.is_null() {
+                if RETIRED_HEAD.0.load(Ordering::Acquire) != stub {
+                    return PopRetired::Inconsistent;
+                }
+                return PopRetired::Empty;
+            }
+            self.tail = next;
+            cur = next;
+            next = unsafe { (*cur).next.load(Ordering::Acquire) };
+        }
+        if !next.is_null() {
+            self.tail = next;
+            return PopRetired::Node(cur.cast::<Block>());
+        }
+        let head = RETIRED_HEAD.0.load(Ordering::Acquire);
+        if cur != head {
+            return PopRetired::Inconsistent;
+        }
+        // `cur == head` and `cur != stub`, so `stub` is completely detached and
+        // exclusively owned by this consumer. Re-push `stub` so `cur` receives a
+        // successor link and can be popped safely.
+        push_retired_node(stub);
+        next = unsafe { (*cur).next.load(Ordering::Acquire) };
+        if !next.is_null() {
+            self.tail = next;
+            return PopRetired::Node(cur.cast::<Block>());
+        }
+        PopRetired::Inconsistent
+    }
+}
 
 /// Ensures the persistent non-RT reclaimer daemon thread is running.
 /// Called on non-RT [`FreePool::new`] so the thread is already live before any
@@ -57,10 +158,23 @@ fn ensure_reclaimer_started() {
         std::thread::Builder::new()
             .name("croksor-pool-reclaimer".to_string())
             .spawn(|| {
+                let mut inconsistent_spins = 0usize;
                 loop {
-                    if drain_retired_blocks() > 0 {
+                    let (drained, inconsistent) = drain_retired_blocks_inner();
+                    if drained > 0 {
+                        inconsistent_spins = 0;
                         continue;
                     }
+                    if inconsistent {
+                        if inconsistent_spins < 8 {
+                            inconsistent_spins += 1;
+                            std::thread::yield_now();
+                        } else {
+                            std::thread::park_timeout(RECLAIMER_INCONSISTENT_BACKOFF);
+                        }
+                        continue;
+                    }
+                    inconsistent_spins = 0;
                     std::thread::park_timeout(RECLAIMER_POLL_INTERVAL);
                 }
             })
@@ -69,51 +183,55 @@ fn ensure_reclaimer_started() {
     });
 }
 
-/// Defers deallocation of `block` off real-time (MMCSS) threads by pushing it
-/// onto an unbounded lock-free intrusive Treiber stack and waking the
-/// persistent non-RT reclaimer thread. Never allocates, never locks, never
-/// overflows, and never drops `Block`/`Vec`/`Arc` inline on the caller.
+/// Defers deallocation of `block` off real-time (MMCSS) threads via a wait-free,
+/// ABA-free Vyukov intrusive MPSC stub-node queue and wakes the persistent
+/// non-RT reclaimer thread. Never retries in a CAS loop, never allocates, never
+/// locks, never overflows, and never drops `Block`/`Vec`/`Arc` inline on the caller.
 fn defer_drop_rt(block: Box<Block>) {
-    let raw = Box::into_raw(block);
-    let mut head = RETIRED_HEAD.0.load(Ordering::Relaxed);
-    loop {
-        // SAFETY: `raw` is exclusively owned by this thread until the CAS succeeds.
-        unsafe { (*raw).retired_next.store(head, Ordering::Relaxed) };
-        match RETIRED_HEAD
-            .0
-            .compare_exchange_weak(head, raw, Ordering::Release, Ordering::Relaxed)
-        {
-            Ok(_) => break,
-            Err(observed) => head = observed,
-        }
-    }
+    let node = Box::into_raw(block).cast::<RetiredNode>();
+    let was_stub = push_retired_node(node);
     RETIRED_DEFERRED.fetch_add(1, Ordering::Relaxed);
-    if head.is_null()
-        && let Some(Some(reclaimer)) = RECLAIMER_THREAD.get()
-    {
+    if was_stub && let Some(Some(reclaimer)) = RECLAIMER_THREAD.get() {
         reclaimer.unpark();
     }
 }
 
-/// Reclaims any blocks currently queued on the lock-free retirement stack.
-/// Invoked automatically by the persistent non-RT reclaimer thread and also
-/// called eagerly on non-RT lifecycle boundaries (pool creation, consumer
-/// teardown, EOF drain, and post-MMCSS-revert exit paths).
-pub fn drain_retired_blocks() -> usize {
-    if RETIRED_HEAD.0.load(Ordering::Acquire).is_null() {
-        return 0;
-    }
-    let mut cur = RETIRED_HEAD.0.swap(ptr::null_mut(), Ordering::AcqRel);
+fn drain_retired_blocks_inner() -> (usize, bool) {
+    let mut consumer = RETIRED_CONSUMER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut drained = 0;
-    while !cur.is_null() {
-        // SAFETY: `AcqRel` swap acquires all `Release` pushes on `RETIRED_HEAD`
-        // and grants this thread exclusive ownership of the detached list.
-        let next = unsafe { (*cur).retired_next.load(Ordering::Relaxed) };
-        drop(unsafe { Box::from_raw(cur) });
-        cur = next;
-        drained += 1;
+    let mut inconsistent_retries = 0usize;
+    const MAX_INCONSISTENT_RETRIES: usize = 16;
+    loop {
+        match consumer.try_pop() {
+            PopRetired::Node(raw) => {
+                inconsistent_retries = 0;
+                // SAFETY: `try_pop` only returns non-stub `Block` pointers after
+                // observing a non-null `next` with `Acquire` ordering, guaranteeing
+                // no producer can touch `raw` again and granting exclusive ownership.
+                drop(unsafe { Box::from_raw(raw) });
+                drained += 1;
+            }
+            PopRetired::Empty => return (drained, false),
+            PopRetired::Inconsistent => {
+                if inconsistent_retries < MAX_INCONSISTENT_RETRIES {
+                    inconsistent_retries += 1;
+                    std::thread::yield_now();
+                    continue;
+                }
+                return (drained, true);
+            }
+        }
     }
-    drained
+}
+
+/// Reclaims any blocks currently queued on the wait-free retirement queue.
+/// Invoked automatically by the persistent non-RT reclaimer thread and also
+/// called eagerly on non-RT lifecycle boundaries (pool creation and
+/// post-MMCSS-revert exit paths). Must never be called on an active MMCSS thread.
+pub fn drain_retired_blocks() -> usize {
+    drain_retired_blocks_inner().0
 }
 
 /// Bounded lock-free MPSC free-list for preallocated output [`Block`]s.
@@ -408,42 +526,47 @@ impl Drop for FreePoolConsumer {
     fn drop(&mut self) {
         // Seal the pool in a single strictly bounded O(capacity) pass with
         // zero spinning. Any producer whose CAS linearized before our swap on
-        // slot `i` has its block returned here and dropped; any producer whose
-        // CAS attempts after our swap observes `CLOSED_SENTINEL` and defers
-        // reclamation cleanly.
+        // slot `i` has its block deferred via wait-free `defer_drop_rt` so
+        // consumer teardown never drops `Box<Block>` inline or acquires the
+        // non-RT reclaimer mutex; any producer whose CAS attempts after our
+        // swap observes `CLOSED_SENTINEL` and defers reclamation cleanly.
         self.pool.closed.0.store(true, Ordering::Release);
         for slot in self.pool.slots.iter() {
             let prev = slot.swap(CLOSED_SENTINEL, Ordering::AcqRel);
             if !prev.is_null() && prev != CLOSED_SENTINEL {
-                drop(unsafe { Box::from_raw(prev) });
+                defer_drop_rt(unsafe { Box::from_raw(prev) });
             }
         }
-        drain_retired_blocks();
     }
 }
 
+#[repr(C)]
 #[derive(Debug)]
 pub struct Block {
+    retired_node: RetiredNode,
     pub channels: usize,
     pub data: Vec<f32>,
     pub recycle: Arc<FreePool>,
-    retired_next: AtomicPtr<Block>,
 }
+
+const _: () = assert!(std::mem::offset_of!(Block, retired_node) == 0);
 
 impl Block {
     pub fn new(channels: usize, data: Vec<f32>, recycle: Arc<FreePool>) -> Self {
         Self {
+            retired_node: RetiredNode {
+                next: AtomicPtr::new(ptr::null_mut()),
+            },
             channels,
             data,
             recycle,
-            retired_next: AtomicPtr::new(ptr::null_mut()),
         }
     }
 
     /// Returns this block to its owning [`FreePool`] without cloning or
     /// dropping `Arc<FreePool>` or deallocating heap memory on the real-time
-    /// path. On `Full` or `Closed`, reclamation is deferred via
-    /// [`defer_drop_rt`] onto the unbounded intrusive retirement stack and
+    /// path. On `Full` or `Closed`, reclamation is deferred via wait-free
+    /// [`defer_drop_rt`] onto the Vyukov intrusive MPSC retirement queue and
     /// freed off the RT path by the persistent non-RT reclaimer thread.
     pub fn recycle_rt(self: Box<Self>) -> Result<(), RecycleError> {
         let pool = Arc::as_ptr(&self.recycle);
@@ -471,7 +594,6 @@ pub(crate) fn receive_tail_block(
     pool: &FreePoolConsumer,
     timeout: Duration,
 ) -> Result<Box<Block>, String> {
-    drain_retired_blocks();
     match pool.try_pop() {
         Ok(block) => return Ok(block),
         Err(PopError::Closed) => return Err("Output pool closed during tail drain".to_string()),
@@ -656,15 +778,19 @@ impl Sink {
 #[cfg(test)]
 mod tail_tests {
     use super::*;
-    use std::sync::{Mutex, Weak, mpsc::sync_channel};
+    use std::sync::{Weak, mpsc::sync_channel};
 
     static GLOBAL_COUNTER_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-    fn wait_for_reclaim(weak: &Weak<FreePool>, timeout: Duration) {
+    fn wait_for_strong_count(weak: &Weak<FreePool>, target: usize, timeout: Duration) {
         let deadline = Instant::now() + timeout;
-        while weak.strong_count() > 0 && Instant::now() < deadline {
+        while weak.strong_count() > target && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    fn wait_for_reclaim(weak: &Weak<FreePool>, timeout: Duration) {
+        wait_for_strong_count(weak, 0, timeout);
     }
 
     #[test]
@@ -837,8 +963,10 @@ mod tail_tests {
         drop(tx);
 
         let token = Box::into_raw(b2);
-        // Dropping the consumer seals the ring and drains `b1`.
+        // Dropping the consumer seals the ring and defers `b1` off-RT.
         drop(pool);
+        drain_retired_blocks();
+        wait_for_strong_count(&weak, 1, Duration::from_secs(2));
         assert_eq!(weak.strong_count(), 1);
 
         // Late FFI release after teardown defers `b2` off the RT path without
@@ -1074,6 +1202,7 @@ mod tail_tests {
         // Simulate full pipeline teardown including the final post-join drain.
         drop(pool);
         drain_retired_blocks();
+        wait_for_strong_count(&weak, 1, Duration::from_secs(2));
         assert_eq!(weak.strong_count(), 1);
 
         // Late FFI release arrives AFTER the final lifecycle drain.
@@ -1093,6 +1222,94 @@ mod tail_tests {
             weak.strong_count(),
             0,
             "post-drain late release must not leak Block or Arc<FreePool>"
+        );
+    }
+
+    #[test]
+    fn consumer_drop_defers_queued_blocks_off_rt_and_reclaims_automatically() {
+        let _guard = GLOBAL_COUNTER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (tx, pool) = FreePool::new(4);
+        let weak = Arc::downgrade(&tx);
+        for i in 0..4 {
+            tx.try_push(Box::new(Block::new(2, vec![i as f32; 8], Arc::clone(&tx))))
+                .unwrap();
+        }
+        drop(tx);
+
+        let deferred_before = RETIRED_DEFERRED.load(Ordering::Relaxed);
+        drop(pool);
+        assert!(
+            RETIRED_DEFERRED.load(Ordering::Relaxed) >= deferred_before + 4,
+            "FreePoolConsumer::drop must defer all queued blocks off-RT rather than dropping inline"
+        );
+
+        wait_for_reclaim(&weak, Duration::from_secs(2));
+        assert_eq!(
+            weak.strong_count(),
+            0,
+            "persistent non-RT reclaimer must reclaim blocks deferred by FreePoolConsumer::drop"
+        );
+    }
+
+    #[test]
+    fn concurrent_vyukov_retirement_and_reclamation_stress() {
+        let _guard = GLOBAL_COUNTER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        const PRODUCERS: usize = 4;
+        const PER_PRODUCER: usize = 1024;
+
+        let (tx, pool) = FreePool::new(1);
+        let weak = Arc::downgrade(&tx);
+        // Seal the pool so every `recycle_rt` routes through wait-free `defer_drop_rt`.
+        drop(pool);
+
+        let deferred_before = RETIRED_DEFERRED.load(Ordering::Relaxed);
+        let stop_drainer = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop_drainer);
+        let drainer = std::thread::spawn(move || {
+            while !stop_flag.load(Ordering::Acquire) {
+                drain_retired_blocks();
+                std::thread::yield_now();
+            }
+            drain_retired_blocks();
+        });
+
+        let mut handles = Vec::with_capacity(PRODUCERS);
+        for tid in 0..PRODUCERS {
+            let pool_tx = Arc::clone(&tx);
+            handles.push(std::thread::spawn(move || {
+                for i in 0..PER_PRODUCER {
+                    let block = Box::new(Block::new(
+                        2,
+                        vec![(tid * PER_PRODUCER + i) as f32; 8],
+                        Arc::clone(&pool_tx),
+                    ));
+                    assert_eq!(block.recycle_rt(), Err(RecycleError::Closed));
+                }
+            }));
+        }
+        drop(tx);
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        stop_drainer.store(true, Ordering::Release);
+        drainer.join().unwrap();
+        drain_retired_blocks();
+
+        assert!(
+            RETIRED_DEFERRED.load(Ordering::Relaxed)
+                >= deferred_before + (PRODUCERS * PER_PRODUCER) as u64,
+            "every retired block must be accounted for by wait-free defer_drop_rt"
+        );
+        wait_for_reclaim(&weak, Duration::from_secs(2));
+        assert_eq!(
+            weak.strong_count(),
+            0,
+            "all concurrently retired blocks must be reclaimed with zero leaks or corruption"
         );
     }
 }

@@ -1280,6 +1280,10 @@ impl Pipeline {
         let writer = thread::spawn(move || -> Result<WriterStats, String> {
             let mut stats = writer_stats;
             stats.thread_id = unsafe { GetCurrentThreadId() };
+            // Declare `writer_free_rx` before `task` so reverse-declaration drop
+            // order always reverts MMCSS (`RenderTask::drop`) before
+            // `FreePoolConsumer::drop` runs on any early `?` return or unwind.
+            let mut writer_free_rx: Option<crate::output_pool::FreePoolConsumer> = None;
             let mut task = RenderTask {
                 handle: std::ptr::null_mut(),
             };
@@ -1385,7 +1389,7 @@ impl Pipeline {
             }
             if let Some(sink) = pool_sink.as_mut() {
                 let mut first = stats.frames;
-                let Ok(writer_free_rx) = handoff_rx.recv() else {
+                let Ok(rx) = handoff_rx.recv() else {
                     if !task.handle.is_null() {
                         let _ = unsafe { AvRevertMmThreadCharacteristics(task.handle) };
                         task.handle = std::ptr::null_mut();
@@ -1393,11 +1397,12 @@ impl Pipeline {
                     crate::output_pool::drain_retired_blocks();
                     return Err("Output pool closed before tail drain".into());
                 };
+                let _ = writer_free_rx.insert(rx);
                 loop {
                     // EOF only: bounded pool, no new tail allocation. A failed
                     // output consumer returns outstanding leases before joining.
                     let mut block = crate::output_pool::receive_tail_block(
-                        &writer_free_rx,
+                        writer_free_rx.as_ref().unwrap(),
                         crate::output_pool::TAIL_STALL_TIMEOUT,
                     )?;
                     block.data.resize(n as usize * channels, 0.);
@@ -1413,6 +1418,7 @@ impl Pipeline {
                             let _ = unsafe { AvRevertMmThreadCharacteristics(task.handle) };
                             task.handle = std::ptr::null_mut();
                         }
+                        drop(writer_free_rx.take());
                         crate::output_pool::drain_retired_blocks();
                         return Err(err.into_message());
                     }
@@ -1425,11 +1431,13 @@ impl Pipeline {
             if !task.handle.is_null() {
                 stats.mmcss_reverted = unsafe { AvRevertMmThreadCharacteristics(task.handle) } != 0;
                 if !stats.mmcss_reverted {
+                    drop(writer_free_rx.take());
                     crate::output_pool::drain_retired_blocks();
                     return Err("Output handoff MMCSS revert failed".into());
                 }
                 task.handle = std::ptr::null_mut();
             }
+            drop(writer_free_rx.take());
             crate::output_pool::drain_retired_blocks();
             // Audio handoff and all DSP tails are complete before recorder drain.
             recording.finish();
@@ -2409,6 +2417,14 @@ struct NativeOutputReloadConfig {
 }
 const OUTPUT_RELOAD_VERSION: u32 = 4;
 const ERR_INVALID_BINAURAL_CONFIG: i32 = -109;
+const ERR_BINAURAL_SOFA_READ_FAILED: i32 = -112;
+const ERR_BINAURAL_SOFA_TOO_LARGE: i32 = -113;
+const ERR_BINAURAL_SOFA_PARSE_FAILED: i32 = -114;
+const ERR_BINAURAL_BRIR_READ_FAILED: i32 = -115;
+const ERR_BINAURAL_BRIR_TOO_LARGE: i32 = -116;
+const ERR_BINAURAL_BRIR_DECAY_TRIM_UNSUPPORTED: i32 = -117;
+const ERR_BINAURAL_BRIR_INVALID_CHANNELS: i32 = -118;
+const ERR_BINAURAL_BRIR_PARSE_FAILED: i32 = -119;
 
 struct PreparedOutputReload {
     output_updates: Arc<Mutex<()>>,
@@ -2513,8 +2529,9 @@ unsafe fn prepare_output_reload(
         let Some(live) = p.live_binaural.as_ref() else {
             return ERR_INVALID_BINAURAL_CONFIG;
         };
-        let Some(settings) = (unsafe { live.prepare_reload(request.binaural) }) else {
-            return ERR_INVALID_BINAURAL_CONFIG;
+        let settings = match unsafe { live.prepare_reload(request.binaural) } {
+            Ok(settings) => settings,
+            Err(e) => return e.code,
         };
         (request.dsp, Some((Arc::clone(live), settings)))
     } else {
