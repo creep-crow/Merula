@@ -2487,7 +2487,7 @@ pub const Controller = struct {
         defer self.mutex.unlock();
         try self.tickLocked();
     }
-    fn tickLocked(self: *Controller) !void {
+    fn tickLocked(self: *Controller) anyerror!void {
         if (self.process) |*process| {
             if (try u.done(process)) |code| {
                 const clean = code == 0 and self.reportClean(false);
@@ -2545,14 +2545,16 @@ pub const Controller = struct {
                 if (u.parse(bytes)) |document| {
                     var owned = document;
                     defer owned.deinit();
-                    _ = self.commandLockedNoTick("preview-binaural-profile", owned.value) catch |err| {
+                    if (self.commandLockedNoTick("preview-binaural-profile", owned.value)) |res| {
+                        if (res == .immediate) a.free(res.immediate);
+                    } else |err| {
                         if (self.binaural_preview) |*preview| {
                             if (preview.@"error") |old| a.free(old);
                             preview.@"error" = a.dupe(u8, @errorName(err)) catch null;
                             preview.applied = false;
                             preview.restoring = false;
                         }
-                    };
+                    }
                 } else |_| if (self.binaural_preview) |*preview| preview.restoring = false;
             } else if (self.binaural_preview) |*preview| preview.restoring = false;
         }
@@ -3219,7 +3221,7 @@ pub const Controller = struct {
         defer self.mutex.unlock();
         return self.statusLocked();
     }
-    fn statusLocked(self: *Controller) ![]u8 {
+    fn statusLocked(self: *Controller) anyerror![]u8 {
         try self.tickLocked();
         const running = std.mem.eql(u8, self.state, "running");
         if (!running) self.telemetry_live.store(false, .release);
@@ -3279,7 +3281,7 @@ pub const Controller = struct {
         try self.tickLocked();
         return self.commandLockedNoTick(action, value);
     }
-    fn commandLockedNoTick(self: *Controller, action: []const u8, value: u.Value) !CommandResult {
+    fn commandLockedNoTick(self: *Controller, action: []const u8, value: u.Value) anyerror!CommandResult {
         if (std.mem.eql(u8, action, "start-session") or std.mem.eql(u8, action, "stop-session") or std.mem.eql(u8, action, "recover") or std.mem.eql(u8, action, "reload-dsp")) {
             if (!std.mem.eql(u8, action, "reload-dsp") or !u.yes(u.field(value, "previewProfileOnly"))) self.clearBinauralPreview();
         }
@@ -3460,6 +3462,15 @@ pub const Controller = struct {
                 if (!std.mem.eql(u8, supplied, self.binaural_preview.?.preview_id)) return error.StalePreviewSession;
             } else if (!std.mem.eql(u8, operation, "preview")) return error.InvalidRequest;
             const preview_id = if (std.mem.eql(u8, operation, "restore")) self.binaural_preview.?.preview_id else blk: {
+                const supplied = u.string(u.field(value, "previewId")) catch "";
+                var valid = supplied.len >= 1 and supplied.len <= 64;
+                if (valid) for (supplied) |byte| {
+                    if (byte < 0x20 or byte > 0x7e or byte == '"' or byte == '\\') {
+                        valid = false;
+                        break;
+                    }
+                };
+                if (valid) break :blk try a.dupe(u8, supplied);
                 var nonce: [16]u8 = undefined;
                 std.crypto.random.bytes(&nonce);
                 var id_buf: [32]u8 = undefined;

@@ -586,7 +586,7 @@ const Bridge = struct {
     fn rememberCommittedCalibration(self: *Bridge, request: u.Value) void {
         const processing = u.field(request, "processing");
         const value = if (processing == .object) u.field(processing, "headphoneCalibration") else .null;
-        self.freeCalibration(&self.committed_hptf_calibration);
+        freeCalibration(&self.committed_hptf_calibration);
         if (std.json.parseFromValue(binaural.HeadphoneCalibration, a, value, .{})) |parsed_value| {
             var parsed = parsed_value;
             defer parsed.deinit();
@@ -603,9 +603,9 @@ const Bridge = struct {
     }
     fn ownCalibration(value: binaural.HeadphoneCalibration) binaural.HeadphoneCalibration {
         var owned = value;
-        if (value.firFile) |path| owned.firFile = a.dupe(u8, path) catch path;
-        if (value.digest) |digest| owned.digest = a.dupe(u8, digest) catch digest;
-        if (value.reference) |reference| owned.reference = a.dupe(u8, reference) catch reference;
+        if (value.firFile) |path| owned.firFile = a.dupe(u8, path) catch null;
+        if (value.digest) |digest| owned.digest = a.dupe(u8, digest) catch null;
+        if (value.reference) |reference| owned.reference = a.dupe(u8, reference) catch null;
         return owned;
     }
     fn applyDspReload(self: *Bridge, request: u.Value, revision: u64, now: u64) void {

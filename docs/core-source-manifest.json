@@ -7622,8 +7622,8 @@
       "path": "modules/zig-scheduler/backend.zig",
       "sourcePath": "modules/zig-scheduler/backend.zig",
       "sourceSha256": "f1bdce7f54ec0f9fa9bb3dd06e7d0b109caf5192a04a833059e59b8de06003a6",
-      "sha256": "8fe4cb68ae85adf088b6d2aae3369897670ea276b81e5eb09a11f8f1ce827135",
-      "bytes": 301281
+      "sha256": "aea2891771c4ada18e73dbe854852b3282ba920a659b563a9d42f659adf6e66d",
+      "bytes": 301866
     },
     {
       "path": "modules/zig-scheduler/binaural.zig",
@@ -7706,8 +7706,8 @@
       "path": "modules/zig-scheduler/host.zig",
       "sourcePath": "modules/zig-scheduler/host.zig",
       "sourceSha256": "fd40873bcdf6a509b686c3a6f9440c1ca3b6cfa0b296d4302d990a744fb1ea90",
-      "sha256": "15ed3a92d2ccb17ac9273665facac6b33cc38716b2a0808c31d4d5cc9d424cf1",
-      "bytes": 141863
+      "sha256": "676414720aa2a3df8936872872ecba7ee39cbdefee8cad94c860a9f70bf806c2",
+      "bytes": 141851
     },
     {
       "path": "modules/zig-scheduler/host_teardown.zig",
