@@ -969,7 +969,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/transfer.rs",
-      "sha256": "deea8e4b51fb9112994dc43da6fc4900c46e2399b69cd1982b6bdf6a4c6713dd"
+      "sha256": "170cfa4126b18b0c5d2df88048f863ff34c2ce0eaaabec715bcbf5cdc648b562"
     },
     {
       "path": "modules/binaural-renderer/src/upsample.rs",
