@@ -1477,7 +1477,7 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
             return true;
         }
         const manifest_value = u.field(request.value, "manifest");
-            const manifest = if (manifest_value == .string) pathUnderHome(ctx, manifest_value.string, false) catch {
+        const manifest = if (manifest_value == .string) pathUnderHome(ctx, manifest_value.string, false) catch {
             try send(stream, 400, .{ .@"error" = "InvalidPath" });
             return true;
         } else try jsonPath(ctx, "sofa-libraries.json");
