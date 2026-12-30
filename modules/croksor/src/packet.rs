@@ -9,7 +9,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     slice,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, Receiver, SyncSender, TrySendError},
     },
@@ -1066,6 +1066,56 @@ impl OutputBinding {
     }
 }
 impl Pipeline {
+    fn lock_unbound_output(
+        &self,
+    ) -> Result<
+        (
+            MutexGuard<'_, OutputBinding>,
+            MutexGuard<'_, Option<crate::output_pool::Sink>>,
+        ),
+        String,
+    > {
+        if self.tx.is_none() || self.enqueued.load(Ordering::Acquire) != 0 {
+            return err("Configure output before submitting PCM");
+        }
+        let legacy = self.sink.lock().unwrap();
+        let pool = self.pool_sink.lock().unwrap();
+        if !matches!(*legacy, OutputBinding::Open) || pool.is_some() {
+            return err("Output already configured");
+        }
+        Ok((legacy, pool))
+    }
+
+    fn install_native_pool_sink(
+        &self,
+        pool: &mut Option<crate::output_pool::Sink>,
+        mut processor: crate::output_processing::Processor,
+        lsac_eq: Option<nsp_lsac_adapter::loudness::Loudness>,
+        destination: crate::output_pool::Destination,
+        context: usize,
+    ) {
+        let live = processor.attach_live_control();
+        let live_conv = processor.attach_live_convolution();
+        let live_hptf = self
+            .live_binaural
+            .as_ref()
+            .map(|_| processor.attach_live_hptf());
+        let test_signal = processor.attach_test_signal_control();
+        *self.live_dsp.lock().unwrap() = Some(live);
+        *self.live_conv.lock().unwrap() = Some(live_conv);
+        if let Some(live_hptf) = live_hptf {
+            *self.live_hptf.lock().unwrap() = Some(live_hptf);
+        }
+        *self.test_signal.lock().unwrap() = Some(test_signal);
+        *pool = Some(crate::output_pool::Sink {
+            lsac_eq,
+            process: None,
+            native: Some(processor),
+            destination,
+            context,
+        });
+    }
+
     #[cfg(any(feature = "aoip-output", test))]
     fn validate_aoip_layout(&self, channels: u32) -> Result<(), String> {
         if self.notebook_post
@@ -1999,22 +2049,16 @@ pub unsafe extern "C" fn nsp_pipeline_set_output_sink(
     context: *mut c_void,
 ) -> i32 {
     status(|| {
+        let Some(callback) = callback else {
+            return err("Output sink already set or null");
+        };
         if p.is_null() {
             return err("Null pipeline");
         }
         let p = unsafe { &*(p as *const Pipeline) };
-        if p.tx.is_none() || p.enqueued.load(Ordering::Acquire) != 0 {
-            return err("Set sink before submitting PCM");
-        }
-        let mut sink = p.sink.lock().unwrap();
-        if !matches!(*sink, OutputBinding::Open)
-            || callback.is_none()
-            || p.pool_sink.lock().unwrap().is_some()
-        {
-            return err("Output sink already set or null");
-        }
+        let (mut sink, _pool) = p.lock_unbound_output()?;
         *sink = OutputBinding::Legacy(OutputSink {
-            callback: callback.unwrap(),
+            callback,
             context: context as usize,
         });
         Ok(())
@@ -2033,28 +2077,20 @@ pub unsafe extern "C" fn nsp_pipeline_set_pool_output(
     context: *mut c_void,
 ) -> i32 {
     status(|| {
+        let (Some(_), Some(publish)) = (process, publish) else {
+            return err("Pool output already set or null");
+        };
         if p.is_null() {
             return err("Null pipeline");
         }
         let p = unsafe { &*(p as *const Pipeline) };
-        if p.tx.is_none() || p.enqueued.load(Ordering::Acquire) != 0 {
-            return err("Set pool before submitting PCM");
-        }
-        let legacy = p.sink.lock().unwrap();
-        let mut pool = p.pool_sink.lock().unwrap();
-        if !matches!(*legacy, OutputBinding::Open)
-            || pool.is_some()
-            || process.is_none()
-            || publish.is_none()
-        {
-            return err("Pool output already set or null");
-        }
+        let (_legacy, mut pool) = p.lock_unbound_output()?;
         *pool = Some(crate::output_pool::Sink {
             lsac_eq: None,
             process,
             native: None,
             destination: crate::output_pool::Destination::Device {
-                publish: publish.unwrap(),
+                publish,
                 context: context as usize,
             },
             context: context as usize,
@@ -2091,18 +2127,11 @@ pub unsafe extern "C" fn nsp_pipeline_set_native_pool_output_v2(
             return err("Null native output configuration");
         }
         let p = unsafe { &*(p as *const Pipeline) };
-        if p.tx.is_none() || p.enqueued.load(Ordering::Acquire) != 0 {
-            return err("Configure native DSP before PCM");
-        }
-        let legacy = p.sink.lock().unwrap();
-        let mut pool = p.pool_sink.lock().unwrap();
-        if !matches!(*legacy, OutputBinding::Open) || pool.is_some() {
-            return err("Output already configured");
-        }
         let config = unsafe { crate::output_processing::read_config_checked(config) }?;
         if config.channels as usize != p.layout.channels {
             return err("Native DSP/output channel mismatch");
         }
+        let (_legacy, mut pool) = p.lock_unbound_output()?;
         let mut processor =
             crate::output_processing::Processor::new_for_output(config, p.live_binaural.is_some())?;
         let mut lsac_eq = None;
@@ -2118,34 +2147,22 @@ pub unsafe extern "C" fn nsp_pipeline_set_native_pool_output_v2(
             )?);
         }
         processor.enable_live_control(p.unified);
-        let live = processor.attach_live_control();
-        let live_conv = processor.attach_live_convolution();
-        let live_hptf = p
-            .live_binaural
-            .as_ref()
-            .map(|_| processor.attach_live_hptf());
-        let test_signal = processor.attach_test_signal_control();
+        let publish = publish.unwrap();
         if p.unified
-            && let Some(trace) = PcmTrace::from_sink(publish.unwrap(), context)
+            && let Some(trace) = PcmTrace::from_sink(publish, context)
         {
             let _ = p.trace.set(trace);
         }
-        *p.live_dsp.lock().unwrap() = Some(live);
-        *p.live_conv.lock().unwrap() = Some(live_conv);
-        if let Some(live_hptf) = live_hptf {
-            *p.live_hptf.lock().unwrap() = Some(live_hptf);
-        }
-        *p.test_signal.lock().unwrap() = Some(test_signal);
-        *pool = Some(crate::output_pool::Sink {
+        p.install_native_pool_sink(
+            &mut pool,
+            processor,
             lsac_eq,
-            process: None,
-            native: Some(processor),
-            destination: crate::output_pool::Destination::Device {
-                publish: publish.unwrap(),
+            crate::output_pool::Destination::Device {
+                publish,
                 context: context as usize,
             },
-            context: context as usize,
-        });
+            context as usize,
+        );
         Ok(())
     })
 }
@@ -2688,43 +2705,26 @@ pub unsafe extern "C" fn nsp_pipeline_set_aoip_output(
             return err("Null AoIP configuration");
         }
         let p = unsafe { &mut *(p as *mut Pipeline) };
-        if p.tx.is_none() || p.enqueued.load(Ordering::Acquire) != 0 {
-            return err("Configure AoIP before PCM");
-        }
         let dsp = unsafe { crate::output_processing::read_config_checked(config) }?;
         p.validate_aoip_layout(dsp.channels)?;
-        let legacy = p.sink.lock().unwrap();
-        let mut pool = p.pool_sink.lock().unwrap();
-        if !matches!(*legacy, OutputBinding::Open) || pool.is_some() {
-            return err("Output already configured");
-        }
+        let (legacy, mut pool) = p.lock_unbound_output()?;
         let network = crate::output_pool::aoip::Config::from_native(unsafe { *network })?;
         if network.prebuffer_frames > p.capacity.saturating_sub(1) * p.n {
             return err("AoIP prebuffer exceeds available native pool capacity");
         }
-        let mut processor = crate::output_processing::Processor::new(dsp)?;
-        let live = processor.attach_live_control();
-        let live_conv = processor.attach_live_convolution();
-        let live_hptf = p
-            .live_binaural
-            .as_ref()
-            .map(|_| processor.attach_live_hptf());
-        let test_signal = processor.attach_test_signal_control();
+        let processor = crate::output_processing::Processor::new(dsp)?;
         let output = crate::output_pool::aoip::Output::start(network, dsp.channels as usize)?;
-        p.aoip = Some(output.metrics());
-        *p.live_dsp.lock().unwrap() = Some(live);
-        *p.live_conv.lock().unwrap() = Some(live_conv);
-        if let Some(live_hptf) = live_hptf {
-            *p.live_hptf.lock().unwrap() = Some(live_hptf);
-        }
-        *p.test_signal.lock().unwrap() = Some(test_signal);
-        *pool = Some(crate::output_pool::Sink {
-            lsac_eq: None,
-            process: None,
-            native: Some(processor),
-            destination: crate::output_pool::Destination::Aoip(output),
-            context: 0,
-        });
+        let metrics = output.metrics();
+        p.install_native_pool_sink(
+            &mut pool,
+            processor,
+            None,
+            crate::output_pool::Destination::Aoip(output),
+            0,
+        );
+        drop(pool);
+        drop(legacy);
+        p.aoip = Some(metrics);
         Ok(())
     })
 }
@@ -2742,23 +2742,9 @@ pub unsafe extern "C" fn nsp_pipeline_set_aoip_route(
         }
         let p = unsafe { &mut *p.cast::<Pipeline>() };
         let dsp = unsafe { crate::output_processing::read_config_checked(config) }?;
-        if p.tx.is_none() || p.enqueued.load(Ordering::Acquire) != 0 {
-            return err("Bind route before PCM");
-        }
         p.validate_aoip_layout(dsp.channels)?;
-        let legacy = p.sink.lock().unwrap();
-        let mut pool = p.pool_sink.lock().unwrap();
-        if !matches!(*legacy, OutputBinding::Open) || pool.is_some() {
-            return err("Output already configured");
-        }
-        let mut processor = crate::output_processing::Processor::new(dsp)?;
-        let live = processor.attach_live_control();
-        let live_conv = processor.attach_live_convolution();
-        let live_hptf = p
-            .live_binaural
-            .as_ref()
-            .map(|_| processor.attach_live_hptf());
-        let test_signal = processor.attach_test_signal_control();
+        let (legacy, mut pool) = p.lock_unbound_output()?;
+        let processor = crate::output_processing::Processor::new(dsp)?;
         let output = unsafe {
             crate::output_pool::aoip::RoutedOutput::attach(
                 route,
@@ -2767,20 +2753,17 @@ pub unsafe extern "C" fn nsp_pipeline_set_aoip_route(
                 p.capacity.saturating_sub(1) * p.n,
             )
         }?;
-        p.aoip = Some(output.metrics());
-        *p.live_dsp.lock().unwrap() = Some(live);
-        *p.live_conv.lock().unwrap() = Some(live_conv);
-        if let Some(live_hptf) = live_hptf {
-            *p.live_hptf.lock().unwrap() = Some(live_hptf);
-        }
-        *p.test_signal.lock().unwrap() = Some(test_signal);
-        *pool = Some(crate::output_pool::Sink {
-            lsac_eq: None,
-            process: None,
-            native: Some(processor),
-            destination: crate::output_pool::Destination::RoutedAoip(output),
-            context: 0,
-        });
+        let metrics = output.metrics();
+        p.install_native_pool_sink(
+            &mut pool,
+            processor,
+            None,
+            crate::output_pool::Destination::RoutedAoip(output),
+            0,
+        );
+        drop(pool);
+        drop(legacy);
+        p.aoip = Some(metrics);
         Ok(())
     })
 }
@@ -3322,6 +3305,33 @@ pub unsafe extern "C" fn nsp_pipeline_destroy(p: *mut c_void) {
     }));
 }
 
+unsafe fn decode_layout_backend<'a>(
+    n: u32,
+    code: u32,
+    scaled: bool,
+    reference: f64,
+    dll: *const c_char,
+    path: *const c_char,
+) -> Result<(&'a str, Backend), String> {
+    let path = unsafe { CStr::from_ptr(path) }
+        .to_str()
+        .map_err(|e| e.to_string())?;
+    let engine = if dll.is_null() {
+        Backend::Roar(RoarMode::Olr(Engine::new_layout(
+            n, 48000, false, false, scaled, reference, code,
+        )?))
+    } else {
+        let dll = unsafe { CStr::from_ptr(dll) }
+            .to_str()
+            .map_err(|e| e.to_string())?;
+        Backend::Lira(
+            crate::spatial_input::Spatial::new_layout(n, dll, code)?,
+            Mapping::default(),
+        )
+    };
+    Ok((path, engine))
+}
+
 /// Additive layout-aware creation. Legacy exports retain exactly 7.1.4.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsp_pipeline_create_layout(
@@ -3337,28 +3347,8 @@ pub unsafe extern "C" fn nsp_pipeline_create_layout(
         return std::ptr::null_mut();
     }
     catch_unwind(|| -> Result<*mut c_void, String> {
-        let path = unsafe { CStr::from_ptr(path) }
-            .to_str()
-            .map_err(|e| e.to_string())?;
-        let engine = if dll.is_null() {
-            Backend::Roar(RoarMode::Olr(Engine::new_layout(
-                n,
-                48000,
-                false,
-                false,
-                scaled != 0,
-                reference,
-                code,
-            )?))
-        } else {
-            let dll = unsafe { CStr::from_ptr(dll) }
-                .to_str()
-                .map_err(|e| e.to_string())?;
-            Backend::Lira(
-                crate::spatial_input::Spatial::new_layout(n, dll, code)?,
-                Mapping::default(),
-            )
-        };
+        let (path, engine) =
+            unsafe { decode_layout_backend(n, code, scaled != 0, reference, dll, path) }?;
         Pipeline::with_backend(n, capacity as usize, scaled != 0, reference, path, engine)
             .map(|p| Box::into_raw(Box::new(p)).cast())
     })
@@ -3383,28 +3373,8 @@ pub unsafe extern "C" fn nsp_pipeline_create_live(
         return std::ptr::null_mut();
     }
     catch_unwind(|| -> Result<*mut c_void, String> {
-        let path = unsafe { CStr::from_ptr(path) }
-            .to_str()
-            .map_err(|e| e.to_string())?;
-        let engine = if dll.is_null() {
-            Backend::Roar(RoarMode::Olr(Engine::new_layout(
-                n,
-                48000,
-                false,
-                false,
-                scaled != 0,
-                reference,
-                code,
-            )?))
-        } else {
-            let dll = unsafe { CStr::from_ptr(dll) }
-                .to_str()
-                .map_err(|e| e.to_string())?;
-            Backend::Lira(
-                crate::spatial_input::Spatial::new_layout(n, dll, code)?,
-                Mapping::default(),
-            )
-        };
+        let (path, engine) =
+            unsafe { decode_layout_backend(n, code, scaled != 0, reference, dll, path) }?;
         Pipeline::with_recording(
             n,
             capacity as usize,

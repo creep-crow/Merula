@@ -67,6 +67,45 @@ int main(void) {
         assert(*en);
         for(;*en;en++)assert(*en<128);
     }
+    const struct { NSP_SpatialFormat format; FSA_Text label_id; } spatial_formats[]={
+        {NSP_SPATIAL_FMT_WINDOWS_SONIC,TXT_SONIC},
+        {NSP_SPATIAL_FMT_ATMOS_HEADPHONES,TXT_ATMOS_HEADPHONES},
+        {NSP_SPATIAL_FMT_ATMOS_SPEAKERS,TXT_ATMOS_SPEAKERS},
+        {NSP_SPATIAL_FMT_ATMOS_HT,TXT_ATMOS_HT},
+        {NSP_SPATIAL_FMT_DTS_HEADPHONES,TXT_DTS_HEADPHONES},
+        {NSP_SPATIAL_FMT_DTS_ULTRA,TXT_DTS_ULTRA},
+        {NSP_SPATIAL_FMT_DTS_HT,TXT_DTS_HT},
+    };
+    wchar_t hint[256]={0};
+    for(unsigned i=0;i<sizeof(spatial_formats)/sizeof(*spatial_formats);i++) {
+        const wchar_t *en_label=fsa_spatial_format_label(FSA_EN,spatial_formats[i].format);
+        const wchar_t *zh_label=fsa_spatial_format_label(FSA_ZH,spatial_formats[i].format);
+        assert(en_label && !wcscmp(en_label,fsa_text(FSA_EN,spatial_formats[i].label_id)));
+        assert(zh_label && !wcscmp(zh_label,fsa_text(FSA_ZH,spatial_formats[i].label_id)));
+        fsa_format_spatial_hint(FSA_EN,spatial_formats[i].format,hint,256);
+        assert(wcslen(hint)<=255 && wcsstr(hint,en_label)!=NULL);
+        assert(wcsstr(hint,L"Click this notification to open Configuration")!=NULL);
+        assert(wcsstr(hint,L"WASAPI Exclusive")!=NULL);
+        assert(wcsstr(hint,L"save")!=NULL && wcsstr(hint,L"restart")!=NULL);
+        for(const wchar_t *p=hint;*p;p++) assert(*p<128);
+        fsa_format_spatial_hint(FSA_ZH,spatial_formats[i].format,hint,256);
+        assert(wcslen(hint)<=255 && wcsstr(hint,zh_label)!=NULL);
+        assert(wcsstr(hint,L"\u70b9\u51fb\u6b64\u901a\u77e5\u6253\u5f00\u914d\u7f6e")!=NULL);
+        assert(wcsstr(hint,L"WASAPI \u72ec\u5360")!=NULL);
+    }
+    assert(fsa_spatial_format_label(FSA_EN,NSP_SPATIAL_FMT_NONE)==NULL);
+    assert(fsa_spatial_format_label(FSA_ZH,(NSP_SpatialFormat)99)==NULL);
+    fsa_format_spatial_hint(FSA_EN,NSP_SPATIAL_FMT_NONE,hint,256);
+    assert(wcslen(hint)<=255 && wcsstr(hint,L"Windows spatial sound")!=NULL);
+    assert(wcsstr(hint,L"Click this notification to open Configuration")!=NULL);
+    for(const wchar_t *p=hint;*p;p++) assert(*p<128);
+    fsa_format_spatial_hint(FSA_ZH,(NSP_SpatialFormat)99,hint,256);
+    assert(wcslen(hint)<=255 && wcsstr(hint,L"Windows \u7a7a\u95f4\u97f3\u6548")!=NULL);
+    wchar_t small_hint[16]={0};
+    fsa_format_spatial_hint(FSA_EN,NSP_SPATIAL_FMT_ATMOS_HT,small_hint,16);
+    assert(wcslen(small_hint)==15);
+    fsa_format_spatial_hint(FSA_EN,NSP_SPATIAL_FMT_ATMOS_HT,small_hint,1);
+    assert(small_hint[0]==0);
     /* Match the popup's font, left text inset and right padding at common DPIs. */
     HDC dc=CreateCompatibleDC(NULL);assert(dc);
     int dpis[]={96,120,144,192};

@@ -1,7 +1,6 @@
 """Real-library LIRA discontinuity resync and fatal input guardrail tests."""
 
 import ctypes as C
-import json
 import math
 import os
 from pathlib import Path
@@ -16,7 +15,11 @@ _MODULE_DIR = str(Path(__file__).resolve().parent)
 if _MODULE_DIR not in sys.path:
     sys.path.insert(0, _MODULE_DIR)
 
-from _test_harness import REPO_ROOT as ROOT, load_croksor_library  # noqa: E402
+from _test_harness import (  # noqa: E402
+    REPO_ROOT as ROOT,
+    finish_pipeline_report,
+    load_croksor_library,
+)
 
 AUDIO_BACKENDS_SRC = ROOT / "modules/audio-backends/src"
 SPATIAL_SOURCES = [
@@ -244,11 +247,7 @@ class LiraDiscontinuityTests(unittest.TestCase):
                         bridge.nsp_pipeline_submit(pipe, seq, 1, raw, len(raw)),
                         0,
                     )
-                size = bridge.nsp_pipeline_finish(pipe, None, 0)
-                self.assertGreater(size, 0)
-                buf = C.create_string_buffer(size)
-                bridge.nsp_pipeline_finish(pipe, buf, size)
-                report = json.loads(buf.value)
+                report = finish_pipeline_report(bridge, pipe)
                 self.assertTrue(report["passed"], report)
                 self.assertEqual(report["renderer"], "lira")
                 self.assertEqual(report["discontinuities"], 1)
@@ -285,11 +284,7 @@ class LiraDiscontinuityTests(unittest.TestCase):
                 )
                 bad2 = _make_packet(2, frames=frames, gain=-1.0)
                 bridge.nsp_pipeline_submit(pipe, 2, 1, bad2, len(bad2))
-                size = bridge.nsp_pipeline_finish(pipe, None, 0)
-                self.assertGreater(size, 0)
-                buf = C.create_string_buffer(size)
-                bridge.nsp_pipeline_finish(pipe, buf, size)
-                report = json.loads(buf.value)
+                report = finish_pipeline_report(bridge, pipe)
                 self.assertFalse(report["passed"], report)
                 self.assertEqual(report["discontinuities"], 1)
                 self.assertEqual(report["resyncCount"], 0)

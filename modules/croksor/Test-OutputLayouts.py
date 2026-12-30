@@ -13,6 +13,7 @@ from _test_harness import (
     Publish,
     REPO_ROOT as ROOT,
     add_llvm_dll_directory,
+    finish_pipeline_report,
     load_croksor_library,
 )
 
@@ -86,11 +87,7 @@ for row in catalog:
                         )
                         == 0
                     )
-                size = bridge.nsp_pipeline_finish(handle, None, 0)
-                assert size > 0
-                report = C.create_string_buffer(size)
-                assert bridge.nsp_pipeline_finish(handle, report, size) == size
-                result = json.loads(report.value)
+                result = finish_pipeline_report(bridge, handle)
                 assert result["passed"], (name, result)
                 assert (
                     result["outputLayout"] == row["id"]
@@ -149,11 +146,8 @@ def legacy714(dll, renderer, bed, tag, lira):
                 for f in range(480)
             )
             assert dll.nsp_pipeline_submit(handle, seq, len(types), raw, len(raw)) == 0
-        size = dll.nsp_pipeline_finish(handle, None, 0)
-        assert size > 0
-        report = C.create_string_buffer(size)
-        dll.nsp_pipeline_finish(handle, report, size)
-        assert json.loads(report.value)["passed"], (tag, report.value)
+        report = finish_pipeline_report(dll, handle)
+        assert report["passed"], (tag, report)
     finally:
         dll.nsp_pipeline_destroy(handle)
     return path.read_bytes()
