@@ -825,7 +825,7 @@ fn parse_hptf_wave(bytes: &[u8]) -> Option<(u16, usize)> {
         }
         pos = next;
     }
-    if pos != bytes.len {
+    if pos != bytes.len() {
         return None;
     }
     let f = fmt?;
@@ -1148,8 +1148,8 @@ fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
 #[derive(Clone, Debug, PartialEq)]
 enum JsonValue {
     Null,
-    Bool(bool),
-    Number(f64),
+    Bool,
+    Number,
     String(String),
     Array(Vec<JsonValue>),
     Object(Vec<(String, JsonValue)>),
@@ -1160,13 +1160,15 @@ struct JsonParser<'a> {
     pos: usize,
 }
 
+const JSON_MAX_DEPTH: usize = 64;
+
 impl<'a> JsonParser<'a> {
     fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, pos: 0 }
     }
 
     fn parse(mut self) -> Result<JsonValue, String> {
-        let value = self.value()?;
+        let value = self.value(0)?;
         self.ws();
         if self.pos == self.bytes.len() {
             Ok(value)
@@ -1181,15 +1183,18 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn value(&mut self) -> Result<JsonValue, String> {
+    fn value(&mut self, depth: usize) -> Result<JsonValue, String> {
+        if depth >= JSON_MAX_DEPTH {
+            return Err("JSON nesting depth exceeded".into());
+        }
         self.ws();
         match self.bytes.get(self.pos).copied() {
             Some(b'n') => self.literal(b"null", JsonValue::Null),
-            Some(b't') => self.literal(b"true", JsonValue::Bool(true)),
-            Some(b'f') => self.literal(b"false", JsonValue::Bool(false)),
+            Some(b't') => self.literal(b"true", JsonValue::Bool),
+            Some(b'f') => self.literal(b"false", JsonValue::Bool),
             Some(b'"') => Ok(JsonValue::String(self.string()?)),
-            Some(b'[') => self.array(),
-            Some(b'{') => self.object(),
+            Some(b'[') => self.array(depth),
+            Some(b'{') => self.object(depth),
             Some(b'-' | b'0'..=b'9') => self.number(),
             _ => Err("invalid JSON value".into()),
         }
@@ -1331,13 +1336,13 @@ impl<'a> JsonParser<'a> {
             std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| "invalid number")?;
         let number = text.parse::<f64>().map_err(|_| "invalid JSON number")?;
         if number.is_finite() {
-            Ok(JsonValue::Number(number))
+            Ok(JsonValue::Number)
         } else {
             Err("non-finite JSON number".into())
         }
     }
 
-    fn array(&mut self) -> Result<JsonValue, String> {
+    fn array(&mut self, depth: usize) -> Result<JsonValue, String> {
         self.pos += 1;
         let mut values = Vec::new();
         self.ws();
@@ -1346,7 +1351,7 @@ impl<'a> JsonParser<'a> {
             return Ok(JsonValue::Array(values));
         }
         loop {
-            values.push(self.value()?);
+            values.push(self.value(depth + 1)?);
             self.ws();
             match self.bytes.get(self.pos) {
                 Some(b',') => self.pos += 1,
@@ -1359,7 +1364,7 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn object(&mut self) -> Result<JsonValue, String> {
+    fn object(&mut self, depth: usize) -> Result<JsonValue, String> {
         self.pos += 1;
         let mut values = Vec::new();
         self.ws();
@@ -1378,7 +1383,7 @@ impl<'a> JsonParser<'a> {
                 return Err("JSON object colon expected".into());
             }
             self.pos += 1;
-            values.push((key, self.value()?));
+            values.push((key, self.value(depth + 1)?));
             self.ws();
             match self.bytes.get(self.pos) {
                 Some(b',') => self.pos += 1,
@@ -1411,7 +1416,7 @@ fn string_value(value: Option<&JsonValue>) -> Option<&str> {
 
 fn validate_libraries_value(value: &JsonValue) -> Result<Vec<String>, String> {
     let revision = object_value(value, "revision").ok_or("libraries revision is required")?;
-    if !matches!(revision, JsonValue::Number(_)) {
+    if !matches!(revision, JsonValue::Number) {
         return Err("libraries revision must be numeric".into());
     }
     let libraries = match object_value(value, "libraries") {
