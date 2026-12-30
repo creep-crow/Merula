@@ -491,7 +491,56 @@ fn sendRawJson(stream: std.net.Stream, code: u16, bytes: []const u8) !void {
     try sendRawResponse(stream, code, "application/json; charset=utf-8", bytes);
 }
 
-fn pathUnderHome(ctx: RequestContext, raw: []const u8) ![]u8 {
+fn pathIsUnder(path: []const u8, base: []const u8) bool {
+    return path.len >= base.len and std.ascii.eqlIgnoreCase(path[0..base.len], base) and
+        (path.len == base.len or path[base.len] == '\\' or path[base.len] == '/');
+}
+
+/// Return the registered SOFA library root containing an external profile.
+/// Scanning deliberately permits a user-selected directory, so playback and
+/// audition must consult the persisted library rather than limiting files to
+/// the install/runtime roots. The caller owns the returned path.
+fn managedSofaRoot(ctx: RequestContext, resolved: []const u8) !?[]u8 {
+    const manifest = jsonPath(ctx, "sofa-libraries.json") catch return null;
+    defer u.a.free(manifest);
+    const bytes = u.read(manifest) catch return null;
+    defer u.a.free(bytes);
+    var document = u.parse(bytes) catch return null;
+    defer document.deinit();
+    const libraries = u.field(document.value, "libraries");
+    if (libraries != .array) return null;
+    for (libraries.array.items) |library| {
+        if (u.field(library, "enabled") == .bool and !u.yes(u.field(library, "enabled"))) continue;
+        for ([_][]const u8{ "root", "path" }) |field_name| {
+            const raw = u.string(u.field(library, field_name)) catch "";
+            if (raw.len == 0) continue;
+            const base = std.fs.path.resolve(u.a, &.{ ctx.home, raw }) catch continue;
+            if (pathIsUnder(resolved, base)) return base;
+            u.a.free(base);
+        }
+        if (u.field(library, "inputs") == .array) for (u.field(library, "inputs").array.items) |input| {
+            const raw = u.string(input) catch continue;
+            if (raw.len == 0) continue;
+            const input_path = std.fs.path.resolve(u.a, &.{ ctx.home, raw }) catch continue;
+            const parent = std.fs.path.dirname(input_path) orelse {
+                u.a.free(input_path);
+                continue;
+            };
+            if (pathIsUnder(resolved, parent)) {
+                const owned_parent = u.a.dupe(u8, parent) catch {
+                    u.a.free(input_path);
+                    return null;
+                };
+                u.a.free(input_path);
+                return owned_parent;
+            }
+            u.a.free(input_path);
+        };
+    }
+    return null;
+}
+
+fn pathUnderHome(ctx: RequestContext, raw: []const u8, allow_managed_sofa: bool) ![]u8 {
     if (raw.len == 0 or std.mem.startsWith(u8, raw, "\\") or std.mem.startsWith(u8, raw, "//")) return error.InvalidPath;
     const resolved = try std.fs.path.resolve(u.a, &.{ ctx.home, raw });
     errdefer u.a.free(resolved);
@@ -499,22 +548,26 @@ fn pathUnderHome(ctx: RequestContext, raw: []const u8) ![]u8 {
     defer u.a.free(home);
     const root = try std.fs.path.resolve(u.a, &.{ctx.root});
     defer u.a.free(root);
-    const is_under = struct {
-        fn check(path: []const u8, base: []const u8) bool {
-            return path.len >= base.len and std.ascii.eqlIgnoreCase(path[0..base.len], base) and (path.len == base.len or path[base.len] == '\\' or path[base.len] == '/');
-        }
-    };
-    if (!is_under.check(resolved, home) and !is_under.check(resolved, root)) return error.InvalidPath;
-    if (builtin.os.tag == .windows) {
-        if (std.fs.cwd().statFile(resolved)) |stat| {
-            if (stat.kind == .file) {
-                const base = if (is_under.check(resolved, home)) home else root;
+    const in_home = pathIsUnder(resolved, home);
+    const in_root = pathIsUnder(resolved, root);
+    const managed_root = if (allow_managed_sofa and !in_home and !in_root) try managedSofaRoot(ctx, resolved) else null;
+    errdefer if (managed_root) |base| u.a.free(base);
+    if (!in_home and !in_root and managed_root == null) return error.InvalidPath;
+    if (std.fs.cwd().statFile(resolved)) |stat| {
+        if (stat.kind == .file) {
+            if (builtin.os.tag == .windows) {
+                const base = if (in_home) home else if (in_root) root else managed_root.?;
                 const verified = module_guard.resolveConfinedFileNoReparse(u.a, base, resolved) catch return error.InvalidPath;
+                if (managed_root) |owned| u.a.free(owned);
                 u.a.free(resolved);
                 return verified;
             }
-        } else |_| {}
-    }
+            if (managed_root) |owned| u.a.free(owned);
+            return resolved;
+        }
+    } else |_| {}
+    if (managed_root) |owned| u.a.free(owned);
+    if (!in_home and !in_root) return error.InvalidPath;
     return resolved;
 }
 
@@ -2089,7 +2142,7 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
             return true;
         }
         const manifest_value = u.field(request.value, "manifest");
-        const manifest = if (manifest_value == .string) pathUnderHome(ctx, manifest_value.string) catch {
+        const manifest = if (manifest_value == .string) pathUnderHome(ctx, manifest_value.string, false) catch {
             try send(stream, 400, .{ .@"error" = "InvalidPath" });
             return true;
         } else try jsonPath(ctx, "sofa-libraries.json");
@@ -2145,7 +2198,7 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
         }
         if (std.mem.eql(u8, u.string(u.field(request.value, "action")) catch "", "preview")) {
             if (u.field(request.value, "sofaPath") != .null) {
-                const safe = pathUnderHome(ctx, u.string(u.field(request.value, "sofaPath")) catch "") catch {
+                const safe = pathUnderHome(ctx, u.string(u.field(request.value, "sofaPath")) catch "", true) catch {
                     try send(stream, 400, .{ .@"error" = "InvalidPath" });
                     return true;
                 };
@@ -2184,7 +2237,7 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
             return true;
         }
         for ([_][]const u8{ "sofaPath", "brirPath" }) |key| if (u.field(request.value, key) != .null) {
-            const safe = pathUnderHome(ctx, u.string(u.field(request.value, key)) catch "") catch {
+            const safe = pathUnderHome(ctx, u.string(u.field(request.value, key)) catch "", true) catch {
                 try send(stream, 400, .{ .@"error" = "InvalidPath" });
                 return true;
             };
@@ -2192,7 +2245,7 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
             try request.value.object.put(key, .{ .string = try request.arena.allocator().dupe(u8, safe) });
         };
         if (request.value.object.getPtr("hptf")) |hptf_ptr| if (hptf_ptr.* == .object and hptf_ptr.object.get("firFile") != null) {
-            const safe = pathUnderHome(ctx, u.string(hptf_ptr.object.get("firFile").?) catch "") catch {
+            const safe = pathUnderHome(ctx, u.string(hptf_ptr.object.get("firFile").?) catch "", false) catch {
                 try send(stream, 400, .{ .@"error" = "InvalidPath" });
                 return true;
             };
@@ -2254,7 +2307,7 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
         }
         for ([_][]const u8{ "leftFiles", "rightFiles" }) |key| if (request.value.object.getPtr(key)) |files_ptr| if (files_ptr.* == .array) {
             for (files_ptr.array.items, 0..) |item, index| {
-                const safe = pathUnderHome(ctx, u.string(item) catch "") catch {
+                const safe = pathUnderHome(ctx, u.string(item) catch "", false) catch {
                     try send(stream, 400, .{ .@"error" = "InvalidPath" });
                     return true;
                 };

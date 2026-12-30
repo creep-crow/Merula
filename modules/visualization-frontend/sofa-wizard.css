@@ -1,11 +1,26 @@
 ﻿/* Dense SOFA and ear-selection workspace surfaces. */
 .sofa-library-panel,
 .ear-selection-wizard {
+  grid-column: 1 / -1;
   display: grid;
   gap: 0.75rem;
   border-top: 1px solid var(--border-hairline);
   padding-block: 0.75rem;
   color: var(--ink-primary);
+}
+
+/* The library is a workspace below the profile fields. Keeping it across the
+   configuration grid prevents the scan results from becoming a narrow right
+   hand column beside a large empty area. */
+.sofa-library-panel {
+  margin-top: 0.25rem;
+}
+
+/* A popup wizard owns its viewport, while the inline fallback remains usable
+   when a browser blocks window.open. */
+.ear-selection-wizard {
+  width: min(100%, 760px);
+  margin-inline: auto;
 }
 .sofa-library-import,
 .ear-wizard-setup,
