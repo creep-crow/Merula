@@ -1158,6 +1158,13 @@
       "bytes": 1541
     },
     {
+      "path": "modules/binaural-renderer/data/NOTICE-AUTOEQ.md",
+      "sha256": "1c62119870d7277c843d877a015e5b8a674f462cd80bf17d6b6922a1877cd173",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "bytes": 1668
+    },
+    {
       "path": "modules/binaural-renderer/data/NOTICE-RUST.md",
       "sha256": "6107ea6e2c5593914134aa6fa6e57c392e38d47dc2f29f0f8f1d00aec2411e83",
       "origin": "public-maintained",
@@ -1170,6 +1177,20 @@
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 2624
+    },
+    {
+      "path": "modules/binaural-renderer/data/diffuse-field-5128.csv",
+      "sha256": "f906951f4ef7229fee579ca0bb574eec4aeea93f69e1e224ca4f94461836d361",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "bytes": 9041
+    },
+    {
+      "path": "modules/binaural-renderer/data/diffuse-field-gras-kemar.csv",
+      "sha256": "96b0ea7df98adb2024b1261d131360a74825f75e53fb664644a381ffb55ce426",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "bytes": 9047
     },
     {
       "path": "modules/binaural-renderer/data/sadie-h7.sofa",
@@ -1257,8 +1278,8 @@
     },
     {
       "path": "modules/binaural-renderer/src/bin/merula_binaural_inspect.rs",
-      "sha256": "7643f7137945f7dbdaf5835c5192c5785fd278a170aadb0ceb7be4ce860b01de",
-      "bytes": 7083,
+      "sha256": "72986231e6b34259e488d457b79a6f013a8c04e3ebf907adf53b43ea15117a25",
+      "bytes": 9622,
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -1427,8 +1448,15 @@
       "path": "modules/binaural-renderer/src/hptf.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "8a5e14d1a43d4010cf263abb048e667c4f2d7097397ba2e2725ef0f9df361c87",
-      "bytes": 41616
+      "sha256": "76f096aa8077738b993fd3c9b923d724123c3ea4083e72e70270b690963c4de7",
+      "bytes": 40840
+    },
+    {
+      "path": "modules/binaural-renderer/src/hptf/fr_compile.rs",
+      "sha256": "6d22c8490b3d38772fe53ebaf905b28746350d29a541d20eca6918816a286cf0",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "bytes": 80109
     },
     {
       "path": "modules/binaural-renderer/src/hptf/l1_personal.rs",
@@ -1495,10 +1523,10 @@
     },
     {
       "path": "modules/binaural-renderer/src/profile_file.rs",
-      "sha256": "277a46d70644816a87455643c37aa0272508d274d6653ce641c76fcdf46009d4",
+      "sha256": "25da326f1d0cdc56518706002ffcfde5b2e9642670f42f32213cf1a1038c5fe1",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 17129
+      "bytes": 20541
     },
     {
       "path": "modules/binaural-renderer/src/room.rs",
@@ -1800,6 +1828,13 @@
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 19209
+    },
+    {
+      "path": "modules/binaural-renderer/tests/fr_compile_tests.rs",
+      "sha256": "ef6aa1181ad02dc77d136a99316f17177e0feea4653d6073f817a2b79037f3ae",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "bytes": 13906
     },
     {
       "path": "modules/binaural-renderer/tests/mode_alignment.rs",
@@ -6901,8 +6936,8 @@
       "path": "modules/visualization-frontend/configuration.css",
       "sourcePath": "modules/visualization-frontend/configuration.css",
       "sourceSha256": "eeca443b1f3b6cdebea74b469a4f0d83140e0ec7f2bacfc44c572b9486e4a579",
-      "sha256": "88b5559505aec4142c7a5522de04586c1b87258a65d3bc8a8d0649926407355e",
-      "bytes": 32315
+      "sha256": "58a268efac928ba8182207b9afb6e3a9913c67cbc16d53f312a6f85ea2a20398",
+      "bytes": 35058
     },
     {
       "path": "modules/visualization-frontend/configuration.html",
@@ -6915,8 +6950,8 @@
       "path": "modules/visualization-frontend/configuration.js",
       "sourcePath": "modules/visualization-frontend/configuration.js",
       "sourceSha256": "90a6948b7e941d4d10972d22d6b4ede5aa7ddd71da4dfdbf415fbc45c1a412f5",
-      "sha256": "cd2553ec6fdf50b1bf9977aa5221133c22dde89b894d71fb03a8388ae3b3d464",
-      "bytes": 304094
+      "sha256": "b07853adf0b50fad09806feb34d3a9f8021515a50112836ac29303105ba8ac1f",
+      "bytes": 322116
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -6978,8 +7013,8 @@
       "path": "modules/visualization-frontend/i18n-messages.js",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "49716ec5ed0dee977c5f97ea5b658afef0462f3aca0d0dc82d1457ce727685e6",
-      "bytes": 197845
+      "sha256": "634c3ea28f677a8170d8ee751226069063eb1f6f0882d43a1aec07192fa7e0ab",
+      "bytes": 203706
     },
     {
       "path": "modules/visualization-frontend/i18n.js",
@@ -7247,8 +7282,8 @@
       "path": "modules/visualization-frontend/test-configuration-page.js",
       "sourcePath": "modules/visualization-frontend/test-configuration-page.js",
       "sourceSha256": "37b60370ecf58bfc3f9dfc5c7398ec3fdcfc925ec4ec272e1514cb19be83fdd6",
-      "sha256": "26b962fe615d9b5986a32ec37826f5d27e366530f0f6d0de4e6bc98ff25b538d",
-      "bytes": 481907
+      "sha256": "439eaa8a5fc3eec7671e1daa8cb76169614241135de1ac814c65e8625b668c82",
+      "bytes": 489760
     },
     {
       "path": "modules/visualization-frontend/test-configuration.js",
@@ -7559,8 +7594,8 @@
       "path": "modules/zig-scheduler/Test-WebHost.py",
       "sourcePath": "modules/zig-scheduler/Test-WebHost.py",
       "sourceSha256": "2af6aabba4ccd5f87bdf88f4d6da7adda11c8518ae42d781be52ee496a3c96ff",
-      "sha256": "358321932d166278020100798dd8b8342f991ec2f390a6b59e87bd9877cc9e14",
-      "bytes": 154756
+      "sha256": "58eec2017ddd619bfd0b0c1645c27647e042000f779c9d2a25ce6f4621db958e",
+      "bytes": 161909
     },
     {
       "path": "modules/zig-scheduler/_scheduler_test_support.py",
@@ -7704,10 +7739,10 @@
     },
     {
       "path": "modules/zig-scheduler/http_request.zig",
-      "sha256": "2cc97786184a0ba36ac9aacfe99d97330c749d950122b4499d49c28ec0e9ccaa",
+      "sha256": "11bc3442f758499aa5f693f254d168c293511ca08cc3cb14db56acaf4c1709eb",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 24235
+      "bytes": 25555
     },
     {
       "path": "modules/zig-scheduler/layout_presets.zig",
@@ -7999,8 +8034,8 @@
     },
     {
       "path": "modules/zig-scheduler/sofa_library_web.zig",
-      "sha256": "e86d73c328f97918476a6029da72bd6d1d0a19a98523d5ee70e6992d3166853e",
-      "bytes": 23389,
+      "sha256": "004e0c9af14fd64215f98ed78aea8bcf367cd4c1a7cdf7c2b392a446a4a81cd2",
+      "bytes": 35322,
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -8064,8 +8099,8 @@
       "path": "modules/zig-scheduler/web_host.zig",
       "sourcePath": "modules/zig-scheduler/web_host.zig",
       "sourceSha256": "a4881cb0ab9d5105bddf2605edca9073bc1615b0107f60fc3a0a3b8ca29b2dfb",
-      "sha256": "804a2e1463f40023c625cad986a948851fc552fc7e6c8b3379e4c9bdd5a77ab9",
-      "bytes": 121356
+      "sha256": "7e6b630a11791627a7a8eba450eaaa6781949abe7cc829ceeea028c2ff20a6c7",
+      "bytes": 123011
     },
     {
       "path": "ruff.toml",
@@ -8339,10 +8374,10 @@
     },
     {
       "path": "tools/ci/Package-Release.py",
-      "sha256": "e7ac089b4b00acb875d2b769a6a07e8a29ef371c1e6a08e836198e5f439d222b",
+      "sha256": "70f215ba4ce2de6b7e4d4c07fde408ba3d2fa4f63ceb2055820eb86b937b9336",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 25319
+      "bytes": 24709
     },
     {
       "path": "tools/ci/Prepare-Windows.ps1",

@@ -89,22 +89,114 @@ impl ProfileKind {
     }
 }
 
+/// Validate a local absolute path with an allowlisted set of extensions.
+pub fn validate_local_file(path: &str, extensions: &[&str]) -> io::Result<()> {
+    if path.len() > 1024 || !Path::new(path).is_absolute() || path.starts_with("//") {
+        return Err(unsafe_path());
+    }
+    #[cfg(windows)]
+    let relative = match path.as_bytes() {
+        [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => &path[3..],
+        _ => return Err(unsafe_path()),
+    };
+    #[cfg(not(windows))]
+    let relative = path;
+    let mut components = relative.split(['/', '\\']);
+    let name = components.next_back().ok_or_else(unsafe_path)?;
+    if !name.rsplit_once('.').is_some_and(|(stem, ext)| {
+        !stem.trim_matches([' ', '.']).is_empty()
+            && extensions
+                .iter()
+                .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+    }) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Unexpected local file extension",
+        ));
+    }
+    for part in components.chain([name]).filter(|part| !part.is_empty()) {
+        if part.ends_with(['.', ' '])
+            || part.contains([':', '*', '?', '"', '<', '>', '|'])
+            || part.bytes().any(|byte| byte < 32)
+            || reserved_device(part)
+        {
+            return Err(unsafe_path());
+        }
+    }
+    Ok(())
+}
+
+/// Securely read an absolute local file without following links or exceeding `max_bytes`.
+pub fn read_local_file(path: &str, max_bytes: u64, extensions: &[&str]) -> io::Result<Vec<u8>> {
+    validate_local_file(path, extensions)?;
+    read_bounded_max(open_profile(path)?, max_bytes)
+}
+
+/// Read a regular non-reparse CLI input file with a strict byte cap on the opened handle.
+pub fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.file_type().is_file() {
+        return Err(unsafe_path());
+    }
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_SHARE_READ: u32 = 1;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(unsafe_path());
+        }
+        let file = File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let opened = file.metadata()?;
+        if !opened.is_file() || (opened.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0) {
+            return Err(unsafe_path());
+        }
+        file
+    };
+    #[cfg(not(windows))]
+    let file = {
+        let file = File::open(path)?;
+        let opened = file.metadata()?;
+        if !opened.is_file() {
+            return Err(unsafe_path());
+        }
+        file
+    };
+    read_bounded_max(file, max_bytes)
+}
+
 /// Existing output-processing WAVs also share this size guard, while retaining
 /// their own path rules. Only the original file handle is ever read.
 pub fn read_bounded(file: File) -> io::Result<Vec<u8>> {
+    read_bounded_max(file, MAX_PROFILE_BYTES)
+}
+
+fn read_bounded_max(file: File, max_bytes: u64) -> io::Result<Vec<u8>> {
     let info = file.metadata()?;
     if !info.is_file() {
         return Err(unsafe_path());
     }
-    read_sized(file, info.len())
+    read_sized_max(file, info.len(), max_bytes)
 }
 
-fn read_sized(mut reader: impl Read, length: u64) -> io::Result<Vec<u8>> {
-    if length > MAX_PROFILE_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "File exceeds 128 MiB",
-        ));
+#[cfg(test)]
+fn read_sized(reader: impl Read, length: u64) -> io::Result<Vec<u8>> {
+    read_sized_max(reader, length, MAX_PROFILE_BYTES)
+}
+
+fn read_sized_max(mut reader: impl Read, length: u64, max_bytes: u64) -> io::Result<Vec<u8>> {
+    if length > max_bytes {
+        let detail = if max_bytes == MAX_PROFILE_BYTES {
+            "File exceeds 128 MiB".to_owned()
+        } else {
+            format!("File exceeds {max_bytes} bytes")
+        };
+        return Err(io::Error::new(io::ErrorKind::InvalidData, detail));
     }
     // Do not let a growing file cause read_to_end to double the allocation.
     let len = length as usize;

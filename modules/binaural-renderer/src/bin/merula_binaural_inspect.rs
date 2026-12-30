@@ -199,15 +199,97 @@ fn validate_binaural(args: &[String]) -> i32 {
     }
 }
 
+fn compile_hptf_fr(args: &[String]) -> i32 {
+    let bad_args = |detail: &str| {
+        println!(
+            "{}",
+            nsp_binaural::hptf::compile_error_json(&nsp_binaural::hptf::FrCompileError {
+                code: "InvalidArguments".into(),
+                detail: detail.into(),
+            })
+        );
+    };
+    let mut request_file = None;
+    let mut output_dir = None;
+    let mut index = 0;
+    while index < args.len() {
+        let value = match args[index].as_str() {
+            "--request-file" => &mut request_file,
+            "--output-dir" => &mut output_dir,
+            _ => {
+                bad_args("usage: compile-hptf-fr --request-file <path> --output-dir <dir>");
+                return 2;
+            }
+        };
+        index += 1;
+        if index >= args.len() {
+            bad_args("compile-hptf-fr requires a value for each option");
+            return 2;
+        }
+        *value = Some(args[index].clone());
+        index += 1;
+    }
+    let request_file = match request_file {
+        Some(value) => PathBuf::from(value),
+        None => {
+            bad_args("--request-file is required");
+            return 2;
+        }
+    };
+    let output_dir = match output_dir {
+        Some(value) => PathBuf::from(value),
+        None => {
+            bad_args("--output-dir is required");
+            return 2;
+        }
+    };
+    let contents =
+        match nsp_binaural::profile_file::read_regular_file_bounded(&request_file, 1024 * 1024)
+            .map_err(|error| error.to_string())
+            .and_then(|bytes| {
+                String::from_utf8(bytes).map_err(|_| "request file must be UTF-8 text".to_owned())
+            }) {
+            Ok(contents) => contents,
+            Err(error) => {
+                println!(
+                    "{}",
+                    nsp_binaural::hptf::compile_error_json(&nsp_binaural::hptf::FrCompileError {
+                        code: "InvalidOptions".into(),
+                        detail: error,
+                    })
+                );
+                return 20;
+            }
+        };
+    let request = match nsp_binaural::hptf::parse_compile_request_json(&contents) {
+        Ok(request) => request,
+        Err(error) => {
+            println!("{}", nsp_binaural::hptf::compile_error_json(&error));
+            return 20;
+        }
+    };
+    match nsp_binaural::hptf::compile_hptf_fr(&request, &output_dir) {
+        Ok(result) => {
+            println!("{}", nsp_binaural::hptf::compile_result_json(&result));
+            0
+        }
+        Err(error) => {
+            println!("{}", nsp_binaural::hptf::compile_error_json(&error));
+            20
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     let code = match args.get(1).map(String::as_str) {
         Some("inspect-sofa") => inspect_sofa(&args[2..]),
         Some("build-candidates") => build_candidates(&args[2..]),
         Some("validate-binaural") => validate_binaural(&args[2..]),
+        Some("compile-hptf-fr") => compile_hptf_fr(&args[2..]),
         _ => {
             emit_error(
-                "usage: merula-binaural-inspect <inspect-sofa|build-candidates|validate-binaural> ...",
+                "usage: merula-binaural-inspect <inspect-sofa|build-candidates|validate-binaural|compile-hptf-fr> ...",
             );
             2
         }

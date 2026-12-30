@@ -3,6 +3,7 @@ const std = @import("std");
 
 pub const max_header_bytes: usize = 8192;
 pub const max_body_bytes: usize = 65536;
+pub const max_large_body_bytes: usize = 1024 * 1024;
 pub const default_timeout_ms: u32 = 2000;
 
 pub const Header = struct {
@@ -176,7 +177,17 @@ pub fn readBodyInto(reader: anytype, buffer: []u8, head: Head, size: usize) ![]c
 }
 
 pub fn readBodyAlloc(allocator: std.mem.Allocator, reader: anytype, prefetched: []const u8, size: usize) ![]u8 {
-    if (size > max_body_bytes) return error.RequestTooLarge;
+    return readBodyAllocBounded(allocator, reader, prefetched, size, max_body_bytes);
+}
+
+pub fn readBodyAllocBounded(
+    allocator: std.mem.Allocator,
+    reader: anytype,
+    prefetched: []const u8,
+    size: usize,
+    max_bytes: usize,
+) ![]u8 {
+    if (size > max_bytes) return error.RequestTooLarge;
     const body = try allocator.alloc(u8, size);
     errdefer allocator.free(body);
     const have = @min(prefetched.len, size);
@@ -304,6 +315,29 @@ test "readBodyAlloc reads prefetched and fragmented bytes and detects EOF" {
     try std.testing.expectError(
         error.TruncatedRequest,
         readBodyAlloc(std.testing.allocator, &truncated_reader, truncated_head.prefetched, 10),
+    );
+}
+
+test "readBodyAllocBounded accepts a body above the standard limit up to its custom limit" {
+    const size = max_body_bytes + 1024;
+    const custom_limit = max_body_bytes + 2048;
+    const body_bytes = try std.testing.allocator.alloc(u8, size);
+    defer std.testing.allocator.free(body_bytes);
+    @memset(body_bytes, 'x');
+    var reader = ChunkedReader{ .chunks = &.{body_bytes} };
+    const body = try readBodyAllocBounded(std.testing.allocator, &reader, "", size, custom_limit);
+    defer std.testing.allocator.free(body);
+    try std.testing.expectEqual(size, body.len);
+    try std.testing.expectEqual(@as(u8, 'x'), body[0]);
+    try std.testing.expectEqual(@as(u8, 'x'), body[body.len - 1]);
+}
+
+test "readBodyAllocBounded rejects a body above its custom limit" {
+    const limit = max_body_bytes + 1024;
+    var reader = ChunkedReader{ .chunks = &.{} };
+    try std.testing.expectError(
+        error.RequestTooLarge,
+        readBodyAllocBounded(std.testing.allocator, &reader, "", limit + 1, limit),
     );
 }
 

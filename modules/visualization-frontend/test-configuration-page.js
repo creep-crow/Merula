@@ -94,6 +94,9 @@ let nextPlaybackExists=true;
 let profileRollback=null;
 let nextPutError=null,nextLiveApplyError=null,nextGetValidationDetail=null,holdNextActivation=null,holdNextLiveApply=null;
 let sessionRates={},backendError=null,inputHealth=null,dataState=null;
+const compilePosts=[];
+let compileResponse={ok:true,source:'model-5128',firFile:'D:/compiled/fixture.wav',digest:'a'.repeat(64),reference:'Fixture FR'};
+let compileNextError=null;
 let mockEndpoints=[
  {id:'{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}',name:'Speakers (Realtek High Definition Audio)',isDefault:true},
  {id:'{0.0.0.00000000}.{aae198db-ab16-4130-aa7d-095c64105833}',name:'VB-Audio Virtual Cable',isDefault:false},
@@ -138,6 +141,14 @@ globalThis.fetch=async(url,options={})=>{
   midiQueries++;
   if(midiInputsOffline)throw new TypeError('Failed to fetch');
   body={inputsOpened:false,devices:structuredClone(mockMidiDevices)};
+ }
+ else if(url.endsWith('/binaural/calibration/compile-fr')){
+  assert.equal(options.method,'POST');
+  assert.equal(options.headers['X-NSP-Token'],'fixture');
+  assert.equal(options.headers['Content-Type'],'application/json');
+  compilePosts.push({url,headers:structuredClone(options.headers),body:JSON.parse(options.body)});
+  if(compileNextError){const error=compileNextError;compileNextError=null;return {ok:false,status:error.status??400,json:async()=>error.body};}
+  body=structuredClone(compileResponse);
  }
  else if(url.endsWith('/dsp/apply')){
   const request=JSON.parse(options.body);
@@ -1968,6 +1979,88 @@ try{
   assert.equal(input('channelOrder').children.find(o=>o.value==='dvs-speakers').disabled,true);
   assert.ok(Math.abs(20*Math.log10(Number(input('outputProcessing.limiter.ceiling').value))+1)<1e-12);
   assert.equal(input('binaural.mode').value,'hybrid');
+  // Omitted headphone calibration controls show their schema defaults without
+  // creating an extension block in the collected configuration.
+  assert.equal(input('outputProcessing.headphoneCalibration.source').value,'bypass');
+  assert.equal(input('outputProcessing.headphoneCalibration.compensationPolicy').value,'auto');
+  const defaultDirtyState=element('dirtyState').textContent;
+  element('toJson').onclick();
+  const omittedCalibration=JSON.parse(element('rawConfig').value);
+  assert.equal(Object.hasOwn(omittedCalibration.outputProcessing??{},'headphoneCalibration'),false);
+  assert.equal(element('dirtyState').textContent,defaultDirtyState);
+  // Clearing explicit optional strings serializes null so schema validators do
+  // not receive empty paths, digests, or labels.
+  const changeCalibration=(path,value)=>{const control=input(path);control.value=value;control.listeners.input();control.listeners.change();};
+  const validFixtureDigest='0123456789abcdef'.repeat(4);
+  changeCalibration('outputProcessing.headphoneCalibration.digest',validFixtureDigest);
+  changeCalibration('outputProcessing.headphoneCalibration.reference','Fixture reference');
+  element('toJson').onclick();
+  const configuredCalibration=JSON.parse(element('rawConfig').value);
+  assert.equal(configuredCalibration.outputProcessing.headphoneCalibration.digest,validFixtureDigest);
+  assert.equal(configuredCalibration.outputProcessing.headphoneCalibration.reference,'Fixture reference');
+  changeCalibration('outputProcessing.headphoneCalibration.digest','');
+  changeCalibration('outputProcessing.headphoneCalibration.reference','');
+  element('toJson').onclick();
+  const clearedCalibration=JSON.parse(element('rawConfig').value);
+  assert.equal(clearedCalibration.outputProcessing.headphoneCalibration.digest,null);
+  assert.equal(clearedCalibration.outputProcessing.headphoneCalibration.reference,null);
+  // The compiler shelf presets set all five values, and manual edits select
+  // the custom preset.
+  const frPanel=()=>element('fields').querySelector('.fr-compiler');
+  const frField=key=>frPanel().querySelector(`[data-fr-field="${key}"]`);
+  const shelfCases=[
+   ['dfmod',['6.4','125','-1.4','2500','0.7071']],
+   ['harman-oe-2018',['5.5','105','-1.5','2500','0.7071']],
+   ['harman-ie-2019',['9.5','105','-1','2500','0.7071']],
+   ['flat',['0','125','0','2500','0.7071']]
+  ];
+  for(const [preset,values] of shelfCases){
+   frField('shelfPreset').value=preset;frField('shelfPreset').listeners.change();
+   assert.deepEqual(['bassShelfDb','bassShelfHz','trebleShelfDb','trebleShelfHz','shelfQ'].map(frField).map(control=>control.value),values,preset+' shelf preset');
+  }
+  frField('bassShelfDb').value='1.2';frField('bassShelfDb').listeners.input();
+  assert.equal(frField('shelfPreset').value,'custom');
+  // Load a CSV, compile it through the authorized route, populate calibration,
+  // and retain the compiler summary across the saved configuration.
+  const leftFr=frPanel().querySelector('[data-fr-input="left"]');
+  const leftText='20,3.0\\n1000,0.0\\n20000,-2.0\\n';
+  leftFr.files=[{name:'Studio Reference.csv',size:new TextEncoder().encode(leftText).byteLength,text:async()=>leftText}];
+  await leftFr.listeners.change();
+  frField('bassShelfDb').value='6.4';frField('bassShelfDb').listeners.input();
+  frField('bassShelfHz').value='125';frField('bassShelfHz').listeners.input();
+  frField('trebleShelfDb').value='-1.4';frField('trebleShelfDb').listeners.input();
+  frField('trebleShelfHz').value='2500';frField('trebleShelfHz').listeners.input();
+  frField('shelfQ').value='0.7071';frField('shelfQ').listeners.input();
+  frField('shelfPreset').value='dfmod';frField('shelfPreset').listeners.change();
+  frField('taps').value='4096';frField('taps').listeners.change();
+  frField('name').value='Studio Reference';frField('name').listeners.input();
+  const studioDigest='fedcba9876543210'.repeat(4);
+  compileResponse={ok:true,source:'personal',firFile:'D:/compiled/studio.wav',digest:studioDigest,reference:'Studio Reference (5128 DF +6.4/-1.4 dB shelf)',compensationPolicy:'auto',channels:1,sampleRateHz:48000,taps:4096,preampDb:-3.25,detectedFormat:'AutoEq CSV',detectedRig:'5128',curveMode:'raw-5128',shelfPreset:'dfmod',warnings:['Low-frequency extrapolation'],t7:{preOnsetDb:-240,maxGainDb:-0.2,gain1khzDb:-3.25,minPhase:true,passed:true}};
+  const compileButton=frPanel().querySelector('[data-fr-compile="true"]');
+  await compileButton.listeners.click();
+  assert.equal(compilePosts.at(-1).url,'/api/web/binaural/calibration/compile-fr');
+  assert.deepEqual(compilePosts.at(-1).body,{format:'auto',curveMode:'raw-5128',leftText,leftFilename:'Studio Reference.csv',rightText:null,rightFilename:null,targetText:null,targetFilename:null,targetIsInverse:false,shelfPreset:'dfmod',bassShelfDb:6.4,bassShelfHz:125,trebleShelfDb:-1.4,trebleShelfHz:2500,shelfQ:0.7071,taps:4096,maxBoostDb:6.0,name:'Studio Reference'});
+  assert.equal(input('outputProcessing.headphoneCalibration.source').value,'personal');
+  assert.equal(input('outputProcessing.headphoneCalibration.firFile').value,'D:/compiled/studio.wav');
+  assert.equal(input('outputProcessing.headphoneCalibration.digest').value,studioDigest);
+  assert.equal(input('outputProcessing.headphoneCalibration.reference').value,'Studio Reference (5128 DF +6.4/-1.4 dB shelf)');
+  assert.equal(input('outputProcessing.headphoneCalibration.compensationPolicy').value,'auto');
+  assert.match(frPanel().querySelector('.fr-compiler-status').textContent,/Auto-preamp: -3\.25 dB/);
+  assert.match(frPanel().querySelector('.fr-compiler-status').textContent,/T7 verification: passed/);
+  assert.match(frPanel().querySelector('.fr-compiler-status').textContent,/Low-frequency extrapolation/);
+  assert.equal(input('outputProcessing.headphoneCalibration.source')._fieldEdited,true);
+  element('toJson').onclick();
+  const compiledDraft=JSON.parse(element('rawConfig').value);
+  assert.deepEqual(compiledDraft.outputProcessing.headphoneCalibration,{source:'personal',firFile:'D:/compiled/studio.wav',digest:studioDigest,reference:'Studio Reference (5128 DF +6.4/-1.4 dB shelf)',compensationPolicy:'auto'});
+  validatePlayback(compiledDraft);
+  await submit();
+  assert.deepEqual(playback.outputProcessing.headphoneCalibration,compiledDraft.outputProcessing.headphoneCalibration);
+  // A compiler failure is announced without overwriting the existing result.
+  const calibrationBeforeFailure=structuredClone(playback.outputProcessing.headphoneCalibration);
+  compileNextError={status:400,body:{detail:'FR data has no usable frequency rows'}};
+  await compileButton.listeners.click();
+  assert.match(frPanel().querySelector('.fr-compiler-status').textContent,/FR data has no usable frequency rows/);
+  assert.deepEqual({source:input('outputProcessing.headphoneCalibration.source').value,firFile:input('outputProcessing.headphoneCalibration.firFile').value,digest:input('outputProcessing.headphoneCalibration.digest').value,reference:input('outputProcessing.headphoneCalibration.reference').value,compensationPolicy:input('outputProcessing.headphoneCalibration.compensationPolicy').value},calibrationBeforeFailure);
   assert.equal(input('binaural.sofaLibrary').value,'');
   change('binaural.sofaLibrary','[]');
   element('toJson').onclick();

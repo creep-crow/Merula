@@ -280,12 +280,14 @@ async function api(path,options={}){
    error.status=response.status;error.code=data.error;error.field=data.field??null;error.expected=data.expected??null;
    error.dspReloadError=typeof data.dspReloadError==='string'?data.dspReloadError:null;
    error.fault=data.fault??null;error.faultDetail=data.faultDetail??null;
+   error.body=data;
    throw error;
   }
   const error=Error(isJson?`HTTP ${response.status}`:t('config.error.hostApiUnavailable'));
   error.status=response.status;
   error.code=isJson?'HttpError':'WebApiHostOffline';
   error.offline=!isJson||response.status===502||response.status===503||response.status===504;
+  error.body=data;
   throw error;
  }
  if(!isJson){
@@ -346,7 +348,8 @@ async function runAuthorizedRequest(send){
 async function ensureAuthorizedWrite(path,options={}){
  return runAuthorizedRequest(()=>{
   const headers={'Content-Type':'application/json',...(options.headers??{}),'X-NSP-Token':token};
-  return api(path,{...options,headers});
+  const requestPath=path.startsWith('/api/web/')?path.slice('/api/web/'.length):path;
+  return api(requestPath,{...options,headers});
  });
 }
 async function ensureAuthorizedGet(path){
@@ -2305,7 +2308,11 @@ function field(container,path,label,type='number',options=null,note='',offset=0,
  }
  const configured=getPath(working,path);
  const suggestion=getPath(loaded?.formDefaults,path);
- const value=(configured===undefined||(configured===null&&path!=='wasapiUpmix.cpuFallbackDll')||configured==='')?suggestion??configured:configured;
+ const calibrationDefault=path==='outputProcessing.headphoneCalibration.source'?'bypass'
+  :path==='outputProcessing.headphoneCalibration.compensationPolicy'?'auto':undefined;
+ const value=calibrationDefault!==undefined&&(configured===undefined||configured===null)
+  ?calibrationDefault
+  :(configured===undefined||(configured===null&&path!=='wasapiUpmix.cpuFallbackDll')||configured==='')?suggestion??configured:configured;
  input._initialConfigured=configured;
  let unitBinding=null;
  if(unitKind){
@@ -3001,6 +3008,231 @@ function subdisclosure(parentFieldset,key,title){
  details.append(wrap);
  parentFieldset.append(details);
  return body;
+}
+const FR_COMPILER_MAX_BYTES=512*1024;
+const FR_COMPILER_MAX_PAYLOAD_BYTES=1024*1024;
+const FR_SHELF_PRESETS=Object.freeze({
+ flat:{bassShelfDb:0,bassShelfHz:125,trebleShelfDb:0,trebleShelfHz:2500,shelfQ:0.7071},
+ dfmod:{bassShelfDb:6.4,bassShelfHz:125,trebleShelfDb:-1.4,trebleShelfHz:2500,shelfQ:0.7071},
+ 'harman-oe-2018':{bassShelfDb:5.5,bassShelfHz:105,trebleShelfDb:-1.5,trebleShelfHz:2500,shelfQ:0.7071},
+ 'harman-ie-2019':{bassShelfDb:9.5,bassShelfHz:105,trebleShelfDb:-1,trebleShelfHz:2500,shelfQ:0.7071}
+});
+const FR_COMPILER_DEFAULTS=Object.freeze({
+ curveMode:'raw-5128',leftText:'',leftFilename:'',rightText:'',rightFilename:'',targetText:'',targetFilename:'',targetIsInverse:false,
+ shelfPreset:'flat',...FR_SHELF_PRESETS.flat,taps:2048,name:'',statusText:'',statusTone:'',result:null
+});
+function frCompilerDraft(){
+ rendererDrafts.frCompiler??={...FR_COMPILER_DEFAULTS};
+ for(const [key,value] of Object.entries(FR_COMPILER_DEFAULTS))rendererDrafts.frCompiler[key]??=value;
+ return rendererDrafts.frCompiler;
+}
+function frCompilerDisplayNumber(value){
+ const number=Number(value);
+ return Number.isFinite(number)?number.toFixed(2):t('common.unavailable');
+}
+function frCompilerStatus(draft,text,tone=''){
+ draft.statusText=text;draft.statusTone=tone;
+}
+function frCompilerFileStem(filename){
+ return String(filename??'').replace(/\.[^.\\/]+$/,'').trim();
+}
+function frCompilerResponseSummary(response,draft){
+ const format=response?.detectedFormat??response?.format??t('config.fr.unknownFormat');
+ const t7=response?.t7Verification??response?.t7??{};
+ const channelValue=response?.channelCount??response?.channels??(response?.stereo===true||draft.rightText?'stereo':'mono');
+ const isStereo=typeof channelValue==='number'?channelValue>1:String(channelValue).toLowerCase().includes('stereo');
+ const channels=t(isStereo?'config.fr.channelStereo':'config.fr.channelMono');
+ const taps=response?.taps??draft.taps;
+ const preamp=response?.autoPreampDb??response?.autoPreamp?.db??response?.preampDb??response?.preamp;
+ const t7Passed=typeof t7?.passed==='boolean'?t7.passed:typeof t7?.ok==='boolean'?t7.ok:null;
+ const t7Status=t7Passed===false?t('config.fr.t7Failed'):t7Passed===true?t('config.fr.t7Passed'):t('config.fr.t7Checked');
+ const lines=[
+  t('config.fr.successFormat',{format}),
+  t('config.fr.successChannels',{channels,taps}),
+  t('config.fr.successPreamp',{value:frCompilerDisplayNumber(preamp)}),
+  t('config.fr.successT7',{status:t7Status,maxGainDb:frCompilerDisplayNumber(t7?.maxGainDb??response?.maxGainDb),gain1khzDb:frCompilerDisplayNumber(t7?.gain1khzDb??response?.gain1khzDb)})
+ ];
+ for(const warning of Array.isArray(response?.warnings)?response.warnings:[])lines.push(t('config.fr.successWarning',{warning:String(warning)}));
+ lines.push(t('config.fr.saveReminder'));
+ return lines.join('\n');
+}
+function frCompilerErrorMessage(error,response){
+ return error?.body?.detail||error?.body?.error||response?.detail||response?.error||error?.message||t('config.fr.compileFailed');
+}
+function renderFrCompiler(container){
+ const draft=frCompilerDraft();
+ const panel=document.createElement('section');
+ panel.className='fr-compiler';
+ panel.setAttribute('aria-labelledby','frCompilerTitle');
+ const heading=document.createElement('h3');
+ heading.id='frCompilerTitle';
+ heading.textContent=t('config.fr.title');
+ panel.append(heading);
+ const intro=document.createElement('p');
+ intro.className='fr-compiler-intro';
+ intro.textContent=t('config.fr.note');
+ panel.append(intro);
+ const fileGrid=document.createElement('div');
+ fileGrid.className='fr-compiler-file-grid';
+ const makeFileRow=(kind,labelKey)=>{
+  const row=document.createElement('div');row.className='fr-compiler-file-row';
+  const label=document.createElement('label');label.className='fr-compiler-field-label';label.textContent=t(labelKey);
+  const input=document.createElement('input');input.type='file';input.dataset.frInput=kind;
+  input.setAttribute('accept','.csv,.txt,text/csv,text/plain');
+  label.append(input);
+  const selected=document.createElement('span');selected.className='fr-compiler-file-name';
+  selected.textContent=draft[`${kind}Filename`]||t('config.fr.noFile');
+  const clear=document.createElement('button');clear.type='button';clear.className='fr-compiler-clear';clear.textContent=t('config.fr.clear');
+  clear.setAttribute('aria-label',t('config.fr.clearFile',{label:t(labelKey)}));
+  clear.disabled=!draft[`${kind}Filename`];
+  const setFileState=(filename,text)=>{
+   draft[`${kind}Filename`]=filename;draft[`${kind}Text`]=text;
+   selected.textContent=filename||t('config.fr.noFile');clear.disabled=!filename;
+  };
+  let readSequence=0;
+  input.addEventListener('change',async()=>{
+   const sequence=++readSequence;
+   const file=input.files?.[0];
+   if(!file){setFileState('','');return;}
+   if(Number.isFinite(Number(file.size))&&Number(file.size)>FR_COMPILER_MAX_BYTES){
+    setFileState('','');
+    frCompilerStatus(draft,t('config.fr.fileTooLarge',{name:String(file.name??labelKey),size:512}), 'error');
+    status.textContent=draft.statusText;status.dataset.tone=draft.statusTone;
+    return;
+   }
+   try{
+    const text=await file.text();
+    if(sequence!==readSequence)return;
+    const byteLength=new TextEncoder().encode(text).byteLength;
+    if(byteLength>FR_COMPILER_MAX_BYTES){
+     setFileState('','');
+     frCompilerStatus(draft,t('config.fr.fileTooLarge',{name:String(file.name??labelKey),size:512}), 'error');
+    }else{
+     setFileState(String(file.name??''),text);
+     if(draft.statusTone==='error')frCompilerStatus(draft,'','');
+    }
+   }catch(error){
+    setFileState('','');
+    frCompilerStatus(draft,t('config.fr.fileReadFailed',{error:error?.message||t('common.unavailable')}),'error');
+   }
+   status.textContent=draft.statusText;status.dataset.tone=draft.statusTone;
+  });
+  clear.addEventListener('click',()=>{input.value='';setFileState('','');});
+  row.append(label,selected,clear);fileGrid.append(row);
+ };
+ makeFileRow('left','config.fr.leftFile');
+ makeFileRow('right','config.fr.rightFile');
+ panel.append(fileGrid);
+ const controlGrid=document.createElement('div');controlGrid.className='fr-compiler-control-grid';
+ const makeSelect=(key,labelKey,options,parent=controlGrid)=>{
+  const row=document.createElement('label');row.className='fr-compiler-field';
+  const title=document.createElement('span');title.textContent=t(labelKey);
+  const select=document.createElement('select');select.dataset.frField=key;
+  for(const [value,text] of options){const option=document.createElement('option');option.value=value;option.textContent=text;select.append(option);}
+  select.value=String(draft[key]);row.append(title,select);parent.append(row);return select;
+ };
+ const curveMode=makeSelect('curveMode','config.fr.curveMode',[
+  ['raw-5128',t('config.fr.curveRaw5128')],['raw-gras-711',t('config.fr.curveRawGras711')],['raw-custom-target',t('config.fr.curveRawCustomTarget')],['relative-error',t('config.fr.curveRelativeError')],['direct-eq',t('config.fr.curveDirectEq')]
+ ]);
+ const targetRow=document.createElement('div');targetRow.className='fr-compiler-target-row';
+ const targetLabel=document.createElement('label');targetLabel.className='fr-compiler-field-label';targetLabel.textContent=t('config.fr.targetFile');
+ const targetInput=document.createElement('input');targetInput.type='file';targetInput.dataset.frInput='target';targetInput.setAttribute('accept','.csv,.txt,text/csv,text/plain');targetLabel.append(targetInput);
+ const targetSelected=document.createElement('span');targetSelected.className='fr-compiler-file-name';targetSelected.textContent=draft.targetFilename||t('config.fr.noFile');
+ const targetClear=document.createElement('button');targetClear.type='button';targetClear.className='fr-compiler-clear';targetClear.textContent=t('config.fr.clear');targetClear.setAttribute('aria-label',t('config.fr.clearFile',{label:t('config.fr.targetFile')}));targetClear.disabled=!draft.targetFilename;
+ targetRow.append(targetLabel,targetSelected,targetClear);controlGrid.append(targetRow);
+ const targetInverseRow=document.createElement('label');targetInverseRow.className='fr-compiler-checkbox';
+ const targetInverse=document.createElement('input');targetInverse.type='checkbox';targetInverse.dataset.frField='targetIsInverse';targetInverse.checked=Boolean(draft.targetIsInverse);
+ targetInverseRow.append(targetInverse,document.createTextNode?.(t('config.fr.targetInverse'))??(()=>{const span=document.createElement('span');span.textContent=t('config.fr.targetInverse');return span;})());
+ controlGrid.append(targetInverseRow);
+ const targetFileState=(filename,text)=>{draft.targetFilename=filename;draft.targetText=text;targetSelected.textContent=filename||t('config.fr.noFile');targetClear.disabled=!filename;};
+ let targetReadSequence=0;
+ targetInput.addEventListener('change',async()=>{
+  const sequence=++targetReadSequence;const file=targetInput.files?.[0];
+  if(!file){targetFileState('','');return;}
+  if(Number.isFinite(Number(file.size))&&Number(file.size)>FR_COMPILER_MAX_BYTES){targetFileState('','');frCompilerStatus(draft,t('config.fr.fileTooLarge',{name:String(file.name??t('config.fr.targetFile')),size:512}),'error');status.textContent=draft.statusText;status.dataset.tone=draft.statusTone;return;}
+  try{
+   const text=await file.text();if(sequence!==targetReadSequence)return;
+   if(new TextEncoder().encode(text).byteLength>FR_COMPILER_MAX_BYTES){targetFileState('','');frCompilerStatus(draft,t('config.fr.fileTooLarge',{name:String(file.name??t('config.fr.targetFile')),size:512}),'error');}
+   else{targetFileState(String(file.name??''),text);if(draft.statusTone==='error')frCompilerStatus(draft,'','');}
+  }catch(error){targetFileState('','');frCompilerStatus(draft,t('config.fr.fileReadFailed',{error:error?.message||t('common.unavailable')}),'error');}
+  status.textContent=draft.statusText;status.dataset.tone=draft.statusTone;
+ });
+ targetClear.addEventListener('click',()=>{targetInput.value='';targetFileState('','');});
+ const shelfPreset=makeSelect('shelfPreset','config.fr.shelfPreset',[
+  ['flat',t('config.fr.shelfFlat')],['dfmod',t('config.fr.shelfDfmod')],['harman-oe-2018',t('config.fr.shelfHarmanOe')],['harman-ie-2019',t('config.fr.shelfHarmanIe')],['custom',t('config.fr.shelfCustom')]
+ ]);
+ const shelfGrid=document.createElement('div');shelfGrid.className='fr-compiler-shelf-grid';
+ const shelfSpecs=[['bassShelfDb','config.fr.bassShelfDb','-12','12','0.1','dB'],['bassShelfHz','config.fr.bassShelfHz','30','500','1','Hz'],['trebleShelfDb','config.fr.trebleShelfDb','-12','12','0.1','dB'],['trebleShelfHz','config.fr.trebleShelfHz','1000','12000','10','Hz'],['shelfQ','config.fr.shelfQ','0.3','1.5','0.01','']];
+ const shelfInputs=new Map();
+ for(const [key,labelKey,min,max,step,unit] of shelfSpecs){
+  const row=document.createElement('label');row.className='fr-compiler-field';const title=document.createElement('span');title.textContent=t(labelKey);const input=document.createElement('input');input.type='number';input.dataset.frField=key;input.value=String(draft[key]);input.min=min;input.max=max;input.step=step;if(unit)input.dataset.unit=unit;row.append(title,input);shelfGrid.append(row);shelfInputs.set(key,input);
+  const editShelf=()=>{draft[key]=input.value;shelfPreset.value='custom';draft.shelfPreset='custom';};
+  input.addEventListener('input',editShelf);input.addEventListener('change',editShelf);
+ }
+ controlGrid.append(shelfGrid);
+ const outputGrid=document.createElement('div');outputGrid.className='fr-compiler-output-grid';
+ const taps=makeSelect('taps','config.fr.taps',[["1024",'1024'],["2048",'2048'],["4096",'4096']],outputGrid);
+ const nameRow=document.createElement('label');nameRow.className='fr-compiler-field';const nameTitle=document.createElement('span');nameTitle.textContent=t('config.fr.name');const nameInput=document.createElement('input');nameInput.type='text';nameInput.dataset.frField='name';nameInput.value=draft.name;nameRow.append(nameTitle,nameInput);outputGrid.append(nameRow);controlGrid.append(outputGrid);
+ const syncShelfPreset=()=>{const values=FR_SHELF_PRESETS[shelfPreset.value];if(!values)return;Object.assign(draft,values);for(const [key,input] of shelfInputs)input.value=String(draft[key]);};
+ shelfPreset.addEventListener('change',()=>{draft.shelfPreset=shelfPreset.value;syncShelfPreset();});
+ curveMode.addEventListener('change',()=>{draft.curveMode=curveMode.value;targetRow.hidden=curveMode.value!=='raw-custom-target';targetInverseRow.hidden=targetRow.hidden;});
+ targetInverse.addEventListener('change',()=>{draft.targetIsInverse=targetInverse.checked;});
+ taps.addEventListener('change',()=>{draft.taps=Number(taps.value);});
+ nameInput.addEventListener('input',()=>{draft.name=nameInput.value;});
+ targetRow.hidden=curveMode.value!=='raw-custom-target';targetInverseRow.hidden=targetRow.hidden;
+ panel.append(controlGrid);
+ const compile=document.createElement('button');compile.type='button';compile.className='fr-compiler-compile';compile.dataset.frCompile='true';compile.textContent=t('config.fr.compile');
+ const status=document.createElement('p');status.className='fr-compiler-status';status.setAttribute('aria-live','polite');status.setAttribute('role','status');status.dataset.tone=draft.statusTone;status.textContent=draft.statusText;
+ panel.append(compile,status);
+ const readNumber=(key,min,max)=>{
+  const value=Number(draft[key]);
+  if(!Number.isFinite(value)||value<min||value>max)throw Error(t('config.fr.rangeError',{field:t(`config.fr.${key}`),min,max}));
+  return value;
+ };
+ const compileFr=async()=>{
+  const leftText=String(draft.leftText??'');
+  if(!leftText){frCompilerStatus(draft,t('config.fr.leftRequired'),'error');status.textContent=draft.statusText;status.dataset.tone=draft.statusTone;return;}
+  if(draft.curveMode==='raw-custom-target'&&!draft.targetText){frCompilerStatus(draft,t('config.fr.targetRequired'),'error');status.textContent=draft.statusText;status.dataset.tone=draft.statusTone;return;}
+  let bassShelfDb,bassShelfHz,trebleShelfDb,trebleShelfHz,shelfQ;
+  try{
+   bassShelfDb=readNumber('bassShelfDb',-12,12);bassShelfHz=readNumber('bassShelfHz',30,500);trebleShelfDb=readNumber('trebleShelfDb',-12,12);trebleShelfHz=readNumber('trebleShelfHz',1000,12000);shelfQ=readNumber('shelfQ',0.3,1.5);
+  }catch(error){frCompilerStatus(draft,error.message,'error');status.textContent=draft.statusText;status.dataset.tone=draft.statusTone;return;}
+  const trimmedName=String(draft.name??'').trim()||frCompilerFileStem(draft.leftFilename);
+  const payload={format:'auto',curveMode:draft.curveMode,leftText,leftFilename:draft.leftFilename,rightText:draft.rightText||null,rightFilename:draft.rightFilename||null,targetText:draft.curveMode==='raw-custom-target'?(draft.targetText||null):null,targetFilename:draft.curveMode==='raw-custom-target'?(draft.targetFilename||null):null,targetIsInverse:draft.curveMode==='raw-custom-target'?Boolean(draft.targetIsInverse):false,shelfPreset:draft.shelfPreset,bassShelfDb,bassShelfHz,trebleShelfDb,trebleShelfHz,shelfQ,taps:Number(draft.taps),maxBoostDb:6.0,name:trimmedName||null};
+  const bodyText=JSON.stringify(payload);
+  if(new TextEncoder().encode(bodyText).byteLength>FR_COMPILER_MAX_PAYLOAD_BYTES){
+   frCompilerStatus(draft,t('config.fr.payloadTooLarge',{size:1024}),'error');status.textContent=draft.statusText;status.dataset.tone=draft.statusTone;return;
+  }
+  const startLoaded=loaded,startId=id,startDraft=draft;
+  const syncStatusUi=()=>{
+   const liveStatus=$('fields')?.querySelector('.fr-compiler-status')??status;
+   liveStatus.textContent=draft.statusText;liveStatus.dataset.tone=draft.statusTone;
+  };
+  compile.disabled=true;frCompilerStatus(draft,t('config.fr.compiling'),'live');syncStatusUi();
+  try{
+   const response=await ensureAuthorizedWrite('/api/web/binaural/calibration/compile-fr',{method:'POST',body:bodyText});
+   if(loaded!==startLoaded||id!==startId||rendererDrafts.frCompiler!==startDraft)return;
+   if(!response?.ok)throw Object.assign(Error(frCompilerErrorMessage(null,response)),{body:response});
+   const policyInput=findInput('outputProcessing.headphoneCalibration.compensationPolicy');
+   const policy=String(policyInput?.value??'').trim()||'auto';
+   const source=response.source==='personal'||response.source==='model-5128'?response.source:'model-5128';
+   const populated={
+    source,firFile:response.firFile,digest:response.digest,reference:response.reference,compensationPolicy:policy
+   };
+   for(const [key,value] of Object.entries(populated)){
+    const input=findInput(`outputProcessing.headphoneCalibration.${key}`);if(!input)continue;
+    input.value=value==null?'':String(value);input._fieldEdited=true;clearFieldError(input);
+   }
+   draft.result=response;frCompilerStatus(draft,frCompilerResponseSummary(response,draft),'live');
+   syncStatusUi();
+   markDirty();
+  }catch(error){
+   if(loaded!==startLoaded||id!==startId||rendererDrafts.frCompiler!==startDraft)return;
+   frCompilerStatus(draft,frCompilerErrorMessage(error),'error');syncStatusUi();
+  }finally{compile.disabled=false;}
+ };
+ compile.addEventListener('click',()=>compileFr());
+ container.append(panel);
 }
 function syncSchemaVersionMeta(){
  const meta=$('schemaVersionMeta');
@@ -3945,6 +4177,7 @@ function render(){
    field(body,'outputProcessing.headphoneCalibration.compensationPolicy',t('config.binaural.compensationPolicy'),'text',[
     {value:'auto',label:t('config.binaural.compensationAuto')},{value:'bypass-on-brir',label:t('config.binaural.compensationBypass')},{value:'force-apply',label:t('config.binaural.compensationForce')}
    ]);
+   renderFrCompiler(body);
    renderHeadProfile(body);
   }
   renderHeadTracking(headphonePanel);
@@ -6208,6 +6441,12 @@ function collect(options){
   if(path==='wasapiUpmix.enabled'&&!input.checked&&!value.wasapiUpmix)continue;
   if(path==='mediaFoundation.enabled'&&!input.checked&&!value.mediaFoundation)continue;
   if(path==='pcmCapture.sourcePid'&&input.value==='0'&&value.pcmCapture?.sourcePid===undefined)continue;
+  const optionalCalibrationPath=['outputProcessing.headphoneCalibration.firFile','outputProcessing.headphoneCalibration.digest','outputProcessing.headphoneCalibration.reference'].includes(path);
+  if(optionalCalibrationPath&&String(input.value).trim()===''){
+   if((input._initialConfigured===undefined||input._initialConfigured===null)&&!input._fieldEdited)continue;
+   setPath(value,path,null);
+   continue;
+  }
   // Track B headphone extensions are optional. Do not materialize an
   // omitted/null extension merely because the editor rendered its default
   // control value. An explicit user edit is still serialized, including a

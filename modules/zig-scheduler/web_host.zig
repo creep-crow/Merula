@@ -1970,6 +1970,25 @@ fn endpoints(stream: std.net.Stream) !void {
 fn staticRoutePath(path: []const u8) []const u8 {
     return if (std.mem.indexOfScalar(u8, path, '?')) |query| path[0..query] else path;
 }
+const max_discard_body_bytes: usize = http_request.max_large_body_bytes + 256 * 1024;
+const max_discard_duration_ms: i64 = 500;
+fn isJsonContentType(value: ?[]const u8) bool {
+    const ct = value orelse return false;
+    const media = std.mem.trim(u8, if (std.mem.indexOfScalar(u8, ct, ';')) |semi| ct[0..semi] else ct, " \t");
+    return std.ascii.eqlIgnoreCase(media, "application/json");
+}
+fn discardRequestBodyBounded(io: *SocketIO, prefetched: []const u8, size: usize) void {
+    if (size > max_discard_body_bytes) return;
+    var received = @min(prefetched.len, size);
+    var scratch: [4096]u8 = undefined;
+    const deadline_ms = std.time.milliTimestamp() + max_discard_duration_ms;
+    while (received < size) {
+        if (std.time.milliTimestamp() >= deadline_ms) return;
+        const count = io.read(scratch[0..@min(scratch.len, size - received)]) catch return;
+        if (count == 0) return;
+        received += count;
+    }
+}
 fn handle(ctx: Context, stream: std.net.Stream) !void {
     var io = try SocketIO.init(stream, http_request.default_timeout_ms);
     var buffer: [http_request.max_header_bytes + http_request.max_body_bytes]u8 = undefined;
@@ -1979,7 +1998,7 @@ fn handle(ctx: Context, stream: std.net.Stream) !void {
     const validated = try http_request.validateLoopbackHeaders(head, ctx.port);
     if (!validated.isLoopbackAllowed()) return send(stream, 403, .{ .@"error" = "OriginRejected" });
     const authorized = if (validated.nsp_token) |tok| std.mem.eql(u8, tok, ctx.token) else false;
-    const json_type = if (validated.content_type) |ct| std.mem.eql(u8, ct, "application/json") else false;
+    const json_type = isJsonContentType(validated.content_type);
     const size = validated.content_length;
     const is_get = std.mem.eql(u8, method, "GET");
     const is_head = std.mem.eql(u8, method, "HEAD");
@@ -1991,8 +2010,20 @@ fn handle(ctx: Context, stream: std.net.Stream) !void {
         if (!authorized) return send(stream, 403, .{ .@"error" = "WriteAuthorizationRequired" });
         if (is_head) return backend.sendHead(stream, 405, "application/json; charset=utf-8", 0);
         if (!is_get and size != 0 and !json_type) return send(stream, 415, .{ .@"error" = "ContentTypeRequired" });
-        if (size > http_request.max_body_bytes) return send(stream, 413, .{ .@"error" = "BodyTooLarge" });
-        const body = if (size == 0) "" else try http_request.readBodyInto(&io, &buffer, head, size);
+        const is_compile_fr = std.mem.eql(u8, method, "POST") and
+            std.mem.eql(u8, route_path, "/api/web/binaural/calibration/compile-fr");
+        if (is_compile_fr and size > http_request.max_large_body_bytes) {
+            discardRequestBodyBounded(&io, head.prefetched, size);
+            return send(stream, 413, .{ .@"error" = "BodyTooLarge" });
+        }
+        if (size > http_request.max_body_bytes and !is_compile_fr)
+            return send(stream, 413, .{ .@"error" = "BodyTooLarge" });
+        var large_body: ?[]u8 = null;
+        defer if (large_body) |bytes| a.free(bytes);
+        const body: []const u8 = if (size == 0) "" else if (is_compile_fr and size > http_request.max_body_bytes) blk: {
+            large_body = try http_request.readBodyAllocBounded(a, &io, head.prefetched, size, http_request.max_large_body_bytes);
+            break :blk large_body.?;
+        } else try http_request.readBodyInto(&io, &buffer, head, size);
         const routed = sofa_library_web.dispatch(.{ .home = ctx.home, .root = ctx.root }, stream, method, route_path, body) catch |err| {
             return send(stream, 500, .{ .@"error" = @errorName(err), .domain = "binaural-library" });
         };

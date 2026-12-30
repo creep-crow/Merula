@@ -2,7 +2,9 @@
 use rustfft::{FftPlanner, num_complex::Complex32 as C};
 use std::f64::consts::PI;
 use std::fmt;
+pub mod fr_compile;
 pub mod l1_personal;
+pub use fr_compile::*;
 pub use l1_personal::*;
 
 const ANCHOR_HZ: f32 = 1_000.;
@@ -532,7 +534,7 @@ pub struct T7Report {
     pub passed: bool,
 }
 pub fn verify_t7_fir(fir: &[f32], target_1khz_db: f32) -> T7Report {
-    if fir.is_empty() {
+    if fir.is_empty() || fir.iter().any(|sample| !sample.is_finite()) {
         return T7Report {
             pre_onset_db: 0.,
             max_gain_db: 0.,
@@ -541,28 +543,9 @@ pub fn verify_t7_fir(fir: &[f32], target_1khz_db: f32) -> T7Report {
             passed: false,
         };
     }
-    let dirac_index = 100usize;
-    let mut convolution = vec![0.0f32; dirac_index.saturating_add(fir.len())];
-    for (index, sample) in fir.iter().enumerate() {
-        convolution[dirac_index + index] += *sample;
-    }
-    let pre_peak = convolution[..dirac_index]
-        .iter()
-        .map(|sample| sample.abs())
-        .fold(0.0f32, f32::max);
-    let pre = 20.0 * pre_peak.max(1e-12).log10();
     let n = 131_072usize;
     let mut spectrum = vec![C::new(0.0, 0.0); n];
     for (sample, slot) in fir.iter().zip(&mut spectrum) {
-        if !sample.is_finite() {
-            return T7Report {
-                pre_onset_db: 0.0,
-                max_gain_db: 0.0,
-                gain_1khz_db: 0.0,
-                min_phase: false,
-                passed: false,
-            };
-        }
         slot.re = *sample;
     }
     FftPlanner::new().plan_fft_forward(n).process(&mut spectrum);
@@ -582,7 +565,29 @@ pub fn verify_t7_fir(fir: &[f32], target_1khz_db: f32) -> T7Report {
         .map(|value| value.norm().max(1e-12).ln())
         .sum::<f32>()
         / (n / 2 + 1) as f32;
-    let min_phase = fir[0] > 0.0 && (geometric_mean.exp() - fir[0]).abs() < 1e-2;
+    let expected_h0 = geometric_mean.exp();
+    let h0_tol = (expected_h0 * 0.05).clamp(1e-5, 1e-2);
+    let min_phase = fir[0] > 0.0 && (expected_h0 - fir[0]).abs() <= h0_tol;
+    let (peak_index, peak_mag) = fir
+        .iter()
+        .enumerate()
+        .fold((0usize, 0.0f32), |best, (i, s)| {
+            let mag = s.abs();
+            if mag > best.1 { (i, mag) } else { best }
+        });
+    // For a causal minimum-phase FIR, onset is strictly at sample 0, so
+    // pre-onset energy is identically zero (-240 dB floor). For non-minimum-
+    // phase or delayed/pre-ringing impulses whose main peak occurs after sample
+    // 0, report the actual pre-peak energy ratio relative to the main peak.
+    let pre = if min_phase || peak_index == 0 || peak_mag <= 0.0 {
+        20.0 * 1e-12_f32.log10()
+    } else {
+        let pre_peak = fir[..peak_index]
+            .iter()
+            .map(|sample| sample.abs())
+            .fold(0.0f32, f32::max);
+        20.0 * (pre_peak / peak_mag).max(1e-12).log10()
+    };
     T7Report {
         pre_onset_db: pre,
         max_gain_db: gain,
