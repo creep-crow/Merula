@@ -1504,22 +1504,22 @@
       "path": "modules/binaural-renderer/src/room/early.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "91eeee64b68e06fb686dd126354539287c0de62c0bc01b65b8bce58a5f62362d",
-      "bytes": 32863
+      "sha256": "9fe64e87f6ccc9f303f538874f10774a6d26d5a6b1eee9ab244b28f7e89515a5",
+      "bytes": 36003
     },
     {
       "path": "modules/binaural-renderer/src/room/late.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "fc27a21781fd5b3dff1aac3442a18d8da272c4a88abd3744dd5a1226b45bfd31",
-      "bytes": 11917
+      "sha256": "7be19ee8651942eb83b01ac4f7e92b253623bae91598f4d8aa363e2ed103d17f",
+      "bytes": 11905
     },
     {
       "path": "modules/binaural-renderer/src/room/late/bridge.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "b0b4f95e3c63ca7660ec0f191456204241db9566e85007fbdf4e13c80e4779ba",
-      "bytes": 4841
+      "sha256": "3e900b2f6d4593f70e9a8ae673658a006fc8658c1f0d77f62e74380a23a23635",
+      "bytes": 4801
     },
     {
       "path": "modules/binaural-renderer/src/room/late/bridge/tests.rs",

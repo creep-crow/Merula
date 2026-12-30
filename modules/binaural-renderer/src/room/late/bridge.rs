@@ -101,14 +101,13 @@ impl Bridge {
             if i != 0 {
                 for (ear, jitter) in a.iter_mut().zip(ray.jitter) {
                     if at >= jitter {
-                        *ear = incident[(at - jitter) & (HISTORY - 1)][ray.line]
-                            * ray.sign
-                            * read.scatter;
+                        *ear =
+                            incident[(at - jitter) % HISTORY][ray.line] * ray.sign * read.scatter;
                     }
                 }
             }
             let b = if i < STEPS {
-                let value = &history[at & (HISTORY - 1)];
+                let value = &history[at % HISTORY];
                 diffuse_pressure(value, read)
             } else {
                 [0.; 2]

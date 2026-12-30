@@ -44,7 +44,7 @@ const TRIM: Lane = [0.034_452_61, 0.024_006_83, 0.017_075_48, 0.012_178_19];
 
 // The latest wall is bounded by the validated 12 m layout. A read cursor has
 // space for over 85 ms, including head-centre and jitter offsets.
-const HISTORY: usize = 4096;
+const HISTORY: usize = 3072;
 const MAX_DECAY: usize = length(800_000);
 const RELEASE: usize = length(5_000);
 
@@ -185,9 +185,9 @@ impl Late {
             return;
         }
         self.silence = if silent { self.silence + 1 } else { 0 };
-        let slot = &mut self.history[self.time & (HISTORY - 1)];
+        let slot = &mut self.history[self.time % HISTORY];
         let sample = project(source);
-        self.incident[self.time & (HISTORY - 1)] = sample;
+        self.incident[self.time % HISTORY] = sample;
         if self.silence > MAX_DECAY {
             if self.active != 0 {
                 self.network.reset();

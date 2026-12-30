@@ -45,7 +45,7 @@ const BED_BIAS: f64 = 0.8;
 const SIDES: [f64; 2] = [1., -1.];
 type Point = [f64; 3];
 type Key = (u32, u64);
-const RAY_TABLE_CAPACITY: usize = 256;
+const RAY_TABLE_CAPACITY: usize = 2048;
 const _: () =
     assert!(RAY_TABLE_CAPACITY.is_power_of_two() && RAY_TABLE_CAPACITY >= crate::MAX_SCENE_OBJECTS);
 
@@ -169,7 +169,7 @@ struct RaySlot {
     key_gen: u64,
     source: Point,
     key_slot: u32,
-    occupied: bool,
+    epoch: u32,
 }
 
 impl RaySlot {
@@ -177,7 +177,7 @@ impl RaySlot {
         key_gen: 0,
         source: [0.; 3],
         key_slot: 0,
-        occupied: false,
+        epoch: 0,
     };
 }
 
@@ -185,7 +185,9 @@ struct RayTable {
     slots: Box<[RaySlot; RAY_TABLE_CAPACITY]>,
     touched: Box<[u16; RAY_TABLE_CAPACITY]>,
     len: usize,
-    context: RayContext,
+    prev_ctx: RayContext,
+    curr_ctx: RayContext,
+    epoch: u32,
 }
 
 impl RayTable {
@@ -194,7 +196,9 @@ impl RayTable {
             slots: Box::new([RaySlot::EMPTY; RAY_TABLE_CAPACITY]),
             touched: Box::new([0; RAY_TABLE_CAPACITY]),
             len: 0,
-            context: RayContext::default(),
+            prev_ctx: RayContext::default(),
+            curr_ctx: RayContext::default(),
+            epoch: 1,
         }
     }
 
@@ -206,28 +210,37 @@ impl RayTable {
 
     fn clear(&mut self) {
         for &index in &self.touched[..self.len] {
-            self.slots[index as usize].occupied = false;
+            self.slots[index as usize] = RaySlot::EMPTY;
         }
         self.len = 0;
+        self.prev_ctx = RayContext::default();
+        self.curr_ctx = RayContext::default();
+        self.epoch = 1;
     }
 
+    #[cfg(test)]
     fn get(&self, key: Key) -> Option<Ray> {
         let mut index = Self::hash(key);
         for _ in 0..RAY_TABLE_CAPACITY {
             let slot = self.slots[index];
-            if !slot.occupied {
+            if slot.epoch == 0 {
                 return None;
             }
             if slot.key_slot == key.0 && slot.key_gen == key.1 {
+                let context = if slot.epoch == self.epoch {
+                    self.curr_ctx
+                } else {
+                    self.prev_ctx
+                };
                 return Some(Ray {
                     source: slot.source,
-                    listener: self.context.listener,
-                    right: self.context.right,
-                    radius: self.context.radius,
+                    listener: context.listener,
+                    right: context.right,
+                    radius: context.radius,
                     direct: length(std::array::from_fn(|i| {
-                        slot.source[i] - self.context.listener[i]
+                        slot.source[i] - context.listener[i]
                     })),
-                    size: self.context.size,
+                    size: context.size,
                 });
             }
             index = (index + 1) & (RAY_TABLE_CAPACITY - 1);
@@ -235,33 +248,103 @@ impl RayTable {
         None
     }
 
-    fn insert(&mut self, key: Key, ray: Ray) {
-        self.context = RayContext {
+    fn exchange(&mut self, key: Key, ray: Ray) -> Option<Ray> {
+        self.curr_ctx = RayContext {
             listener: ray.listener,
             right: ray.right,
             radius: ray.radius,
             size: ray.size,
         };
         let mut index = Self::hash(key);
+        let previous_epoch = self.epoch.wrapping_sub(1);
+        let prev_ctx = self.prev_ctx;
         for _ in 0..RAY_TABLE_CAPACITY {
             let slot = &mut self.slots[index];
-            if !slot.occupied {
+            if slot.epoch == 0 {
                 if self.len == RAY_TABLE_CAPACITY {
-                    return;
+                    return None;
                 }
                 slot.key_slot = key.0;
                 slot.key_gen = key.1;
                 slot.source = ray.source;
-                slot.occupied = true;
+                slot.epoch = self.epoch;
                 self.touched[self.len] = index as u16;
                 self.len += 1;
-                return;
+                return None;
             }
             if slot.key_slot == key.0 && slot.key_gen == key.1 {
+                let previous = (slot.epoch == previous_epoch).then(|| {
+                    let context = prev_ctx;
+                    Ray {
+                        source: slot.source,
+                        listener: context.listener,
+                        right: context.right,
+                        radius: context.radius,
+                        direct: length(std::array::from_fn(|i| {
+                            slot.source[i] - context.listener[i]
+                        })),
+                        size: context.size,
+                    }
+                });
                 slot.source = ray.source;
-                return;
+                slot.epoch = self.epoch;
+                return previous;
             }
             index = (index + 1) & (RAY_TABLE_CAPACITY - 1);
+        }
+        None
+    }
+
+    fn delete_at(&mut self, mut hole: usize) {
+        let mask = RAY_TABLE_CAPACITY - 1;
+        let mut next = (hole + 1) & mask;
+        loop {
+            let slot = self.slots[next];
+            if slot.epoch == 0 {
+                self.slots[hole] = RaySlot::EMPTY;
+                return;
+            }
+            let home = Self::hash((slot.key_slot, slot.key_gen));
+            let dist_next = next.wrapping_sub(home) & mask;
+            let dist_hole = hole.wrapping_sub(home) & mask;
+            if dist_hole < dist_next {
+                self.slots[hole] = slot;
+                hole = next;
+            }
+            next = (next + 1) & mask;
+        }
+    }
+
+    fn finish(&mut self) {
+        let any_retired = self.touched[..self.len]
+            .iter()
+            .any(|&index| self.slots[index as usize].epoch != self.epoch);
+        if any_retired {
+            let mut i = 0;
+            while i < RAY_TABLE_CAPACITY {
+                let epoch = self.slots[i].epoch;
+                if epoch != 0 && epoch != self.epoch {
+                    self.delete_at(i);
+                } else {
+                    i += 1;
+                }
+            }
+            self.len = 0;
+            for (i, slot) in self.slots.iter().enumerate() {
+                if slot.epoch != 0 {
+                    self.touched[self.len] = i as u16;
+                    self.len += 1;
+                }
+            }
+        }
+        self.prev_ctx = self.curr_ctx;
+        if self.epoch == u32::MAX {
+            for &index in &self.touched[..self.len] {
+                self.slots[index as usize].epoch = 1;
+            }
+            self.epoch = 2;
+        } else {
+            self.epoch += 1;
         }
     }
 }
@@ -681,8 +764,7 @@ pub(super) struct Early {
     lines: Vec<Incident>,
     dispatch: nsp_vector::Dispatch,
     waves: [Vec<f32>; 2],
-    previous: RayTable,
-    current: RayTable,
+    rays: RayTable,
     pos: usize,
     pending: usize,
     pub(super) radius: f64,
@@ -694,8 +776,7 @@ impl Early {
             lines: (0..WALLS).map(|_| Incident::new()).collect(),
             dispatch: nsp_vector::Dispatch::default(),
             waves: std::array::from_fn(|_| vec![0.; MAX_ROOM_CHUNK]),
-            previous: RayTable::new(),
-            current: RayTable::new(),
+            rays: RayTable::new(),
             pos: 0,
             pending: 0,
             radius: f64::from(radius),
@@ -729,14 +810,13 @@ impl Early {
             + incident_heap
             + self.waves.iter().map(Vec::capacity).sum::<usize>() * std::mem::size_of::<f32>()
             + 2 * std::mem::size_of::<RayContext>()
-            + 2 * RAY_TABLE_CAPACITY * (std::mem::size_of::<RaySlot>() + std::mem::size_of::<u16>())
+            + RAY_TABLE_CAPACITY * (std::mem::size_of::<RaySlot>() + std::mem::size_of::<u16>())
     }
 
     pub(super) fn reset(&mut self) {
         self.pos = 0;
         self.pending = 0;
-        self.previous.clear();
-        self.current.clear();
+        self.rays.clear();
         for line in &mut self.lines {
             line.reset();
         }
@@ -751,7 +831,7 @@ impl Early {
             let gain = ((1. + BED_BIAS * side * direction[axis]) / norm) as f32;
             let [first, step] = ramp.map(|x| x * gain / SPATIAL_SCALE);
             for (i, &x) in pcm.iter().enumerate() {
-                input.beds.data[(self.pos + i) & MASK] +=
+                input.beds.data[self.pos.wrapping_add(i) & MASK] +=
                     x * (first + (i + 1) as u32 as f32 * step);
             }
         }
@@ -772,8 +852,7 @@ impl Early {
         pose: &HeadPose,
     ) {
         let ray = Ray::new(shape, position, pose, self.radius);
-        let previous = self.previous.get(key).filter(|old| *old != ray);
-        self.current.insert(key, ray);
+        let previous = self.rays.exchange(key, ray).filter(|old| *old != ray);
         let [start, step] = ramp.map(|x| x / SPATIAL_SCALE);
         let inv = 1. / pcm.len() as f32;
         let mut furthest = 0;
@@ -916,8 +995,7 @@ impl Early {
     }
 
     pub(super) fn finish(&mut self) {
-        std::mem::swap(&mut self.previous, &mut self.current);
-        self.current.clear();
+        self.rays.finish();
     }
 }
 
@@ -945,11 +1023,26 @@ mod ray_table_tests {
         // images are derived from that ray and never consume table slots.
         let count = MAX_SCENE_OBJECTS;
         for i in 0..count {
-            table.insert((i as u32, i as u64), ray(i));
+            assert!(table.exchange((i as u32, i as u64), ray(i)).is_none());
         }
         assert_eq!(table.len, count);
+        table.finish();
+        for i in (1..count).step_by(2) {
+            assert!(
+                table
+                    .exchange((i as u32, i as u64), ray(i + count))
+                    .is_some()
+            );
+        }
+        table.finish();
+        assert_eq!(table.len, count / 2);
         for i in 0..count {
-            assert_eq!(table.get((i as u32, i as u64)).unwrap().source[0], i as f64);
+            let found = table.get((i as u32, i as u64));
+            if i % 2 == 0 {
+                assert!(found.is_none());
+            } else {
+                assert_eq!(found.unwrap().source[0], (i + count) as f64);
+            }
         }
         table.clear();
         assert_eq!(table.len, 0);
