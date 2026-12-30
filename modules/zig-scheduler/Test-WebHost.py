@@ -723,7 +723,7 @@ def test_binaural_library_routes(host_executable, root):
                     {"rounds": [{"sofaPath": "C:\\private\\x.sofa"}]},
                     {"rounds": [{"value": "/home/private/x.wav"}]},
                 ):
-                    code, _, response_body = request(
+                    code, response_body, _ = request(
                         "POST",
                         "/api/web/binaural/selection/summary",
                         json.dumps(payload),
@@ -749,7 +749,7 @@ def test_binaural_library_routes(host_executable, root):
                     headers,
                 )
                 assert code == 400, code
-                selection_code, _, selection_body = request(
+                selection_code, selection_body, _ = request(
                     "POST",
                     "/api/web/binaural/selection/candidates",
                     "{bad",

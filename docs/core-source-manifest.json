@@ -7580,7 +7580,7 @@
       "path": "modules/zig-scheduler/Test-WebHost.py",
       "sourcePath": "modules/zig-scheduler/Test-WebHost.py",
       "sourceSha256": "2af6aabba4ccd5f87bdf88f4d6da7adda11c8518ae42d781be52ee496a3c96ff",
-      "sha256": "2193e479fbfa9dc5d008f6ddbe1c4ed1a5c5e94fdc0a62a12722b8fa91ba92d6",
+      "sha256": "cfe82037752e6dae1ac6209c43fd56c2d6cfb706f721d1b87ad3ab6b3fb46bdb",
       "bytes": 160856
     },
     {
@@ -8020,8 +8020,8 @@
     },
     {
       "path": "modules/zig-scheduler/sofa_library_web.zig",
-      "sha256": "d026ca1c16eef4b8cf6b77d12ed83040d23a6c23a751114e099fa506338e4b40",
-      "bytes": 51770,
+      "sha256": "b6030dc28db4909929bf3f1975f1512a22ee9ce9f575ee454de8c19bd7ae6968",
+      "bytes": 52209,
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },

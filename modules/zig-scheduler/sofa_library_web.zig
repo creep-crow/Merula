@@ -380,7 +380,7 @@ fn inspect(ctx: RequestContext, command: []const u8, body: []const u8) !?[]u8 {
                     try argv.append(path_arg);
                 }
             }
-            if (root == .string) {
+            if (root == .string and root.string.len != 0) {
                 const root_arg = try u.a.dupe(u8, root.string);
                 try owned_args.append(root_arg);
                 try argv.append("--root");
@@ -533,6 +533,8 @@ fn upsertLibrary(path: []const u8, metadata: []const u8) !u64 {
     const old = u.field(existing.value, "libraries");
     if (old == .array) for (old.array.items) |entry| try libraries.append(entry);
     const incoming_id = u.string(u.field(library.value, "id")) catch return error.InvalidLibraryPatch;
+    const revision = old_revision + 1;
+    if (library.value == .object) try library.value.object.put("revision", .{ .integer = @intCast(revision) });
     var replaced = false;
     for (libraries.items) |*entry| {
         if (std.mem.eql(u8, u.string(u.field(entry.*, "id")) catch "", incoming_id)) {
@@ -542,7 +544,6 @@ fn upsertLibrary(path: []const u8, metadata: []const u8) !u64 {
         }
     }
     if (!replaced) try libraries.append(library.value);
-    const revision = old_revision + 1;
     const output = try u.json(.{ .revision = revision, .libraries = libraries.items });
     defer u.a.free(output);
     try u.write(path, output);
@@ -565,8 +566,9 @@ fn normalizeScannedLibrary(metadata: []const u8, forced_id: ?[]const u8, existin
             var old = u.parse(bytes) catch return try u.json(document.value);
             defer old.deinit();
             const id = u.string(u.field(document.value, "id")) catch "";
-            if (u.field(old.value, "libraries") == .array) {
-                for (old.value.array.items) |entry| {
+            const old_libraries = u.field(old.value, "libraries");
+            if (old_libraries == .array) {
+                for (old_libraries.array.items) |entry| {
                     if (std.mem.eql(u8, u.string(u.field(entry, "id")) catch "", id)) {
                         for ([_][]const u8{ "inputs", "root", "mode", "name", "enabled", "notes" }) |field_name| {
                             if (u.field(entry, field_name) != .null and u.field(document.value, field_name) == .null) {
@@ -754,7 +756,9 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
         defer u.a.free(request_path);
         const output_path = try u.fmt("{s}\\output-{s}.wav", .{ tmp_dir, nonce });
         defer u.a.free(output_path);
-        try u.write(request_path, body);
+        const sanitized = try u.json(request.value);
+        defer u.a.free(sanitized);
+        try u.write(request_path, sanitized);
         defer u.remove(request_path);
         try request.value.object.put("request", .{ .string = try request.arena.allocator().dupe(u8, request_path) });
         try request.value.object.put("output", .{ .string = try request.arena.allocator().dupe(u8, output_path) });
@@ -814,7 +818,9 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
         defer u.a.free(output_path);
         const request_path = try u.fmt("{s}.json", .{output_path});
         defer u.a.free(request_path);
-        try u.write(request_path, body);
+        const sanitized = try u.json(request.value);
+        defer u.a.free(sanitized);
+        try u.write(request_path, sanitized);
         defer u.remove(request_path);
         var keep_output = false;
         defer if (!keep_output) u.remove(output_path);
@@ -883,8 +889,9 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
                     defer u.a.free(stored);
                     var stored_doc = try u.parse(stored);
                     defer stored_doc.deinit();
-                    if (u.field(stored_doc.value, "libraries") != .array) return error.InvalidLibraryFile;
-                    for (stored_doc.value.array.items) |entry| if (std.mem.eql(u8, u.string(u.field(entry, "id")) catch "", id)) {
+                    const stored_libraries = u.field(stored_doc.value, "libraries");
+                    if (stored_libraries != .array) return error.InvalidLibraryFile;
+                    for (stored_libraries.array.items) |entry| if (std.mem.eql(u8, u.string(u.field(entry, "id")) catch "", id)) {
                         const inputs = u.field(entry, "inputs");
                         const mode = u.field(entry, "mode");
                         const root = u.field(entry, "root");
