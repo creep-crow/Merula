@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "NspCaptureLayout.h"
+#include "NspPacketHeader.h"
 #ifdef NSP_WORKER_MMCSS
 #include <avrt.h>
 #endif
@@ -148,13 +149,9 @@ static DWORD WINAPI drain(void *arg){
   uint32_t r=(uint32_t)acquire(&c->read_seq),w=(uint32_t)acquire(&c->write_seq);
   if(r==w){if(acquire(&c->stopping))break;DWORD result=WaitForSingleObject(c->event,1000);if(result==WAIT_OBJECT_0)c->wakes++;else if(result!=WAIT_TIMEOUT){InterlockedIncrement(&c->faults);break;}continue;}
   Packet *p=&c->slots[r%CAP];uint64_t sent=ns(c);
-  int n=snprintf(header,sizeof(header),"{\"block\":\"0x%llx\",\"sequence\":%llu,\"ordinal\":%llu,\"bufferIndex\":%u,\"count\":%u,\"stride\":%u,\"threadId\":%u,\"captureQpcNs\":%llu,\"callbackStartQpcNs\":%llu,\"copyDoneQpcNs\":%llu,\"sendQpcNs\":%llu,\"pcmPointer\":\"0x%llx\",\"propertiesPointer\":\"0x%llx\",\"capturedUnixMs\":%llu,\"scope\":\"unmarked-synchronous-owned-copy\",",(unsigned long long)p->block,p->sequence,p->ordinal,p->index,p->count,p->stride,p->tid,p->capture,p->start,p->done,sent,(unsigned long long)p->pcm,(unsigned long long)p->props,p->unix_ms);
-  uint32_t uniform=p->frames[0];for(uint32_t i=1;i<p->count;i++)if(p->frames[i]!=uniform){uniform=0;break;}
-  if(n<0||n>6000){InterlockedIncrement(&c->send_errors);break;}
-  if(uniform)n+=snprintf(header+n,sizeof(header)-n,"\"framesUniform\":%u}",uniform);
-  else {n+=snprintf(header+n,sizeof(header)-n,"\"frames\":[");for(uint32_t i=0;i<p->count;i++)n+=snprintf(header+n,sizeof(header)-n,"%s%u",i?",":"",p->frames[i]);n+=snprintf(header+n,sizeof(header)-n,"]}");}
-  if(n<0||n>=(int)sizeof(header)){InterlockedIncrement(&c->send_errors);break;}
-  int rc=c->send(c->link,header,(uint32_t)n,p->data,p->bytes);
+  uint32_t n=nsp_encode_packet_header(header,(uint32_t)sizeof(header),(uint64_t)p->block,p->sequence,p->ordinal,p->count,p->frames,p->capture,p->done,sent);
+  if(n==0){InterlockedIncrement(&c->send_errors);break;}
+  int rc=c->send(c->link,header,n,p->data,p->bytes);
   if(rc==-2){
    uint64_t retry_start=ns(c);
    for(int attempt=0;attempt<3&&rc==-2&&!acquire(&c->stopping);attempt++){
@@ -162,7 +159,7 @@ static DWORD WINAPI drain(void *arg){
     uint32_t cur_w=(uint32_t)acquire(&c->write_seq);
     if(cur_w-r>=CAP-1){SwitchToThread();}
     else{Sleep(1);}
-    rc=c->send(c->link,header,(uint32_t)n,p->data,p->bytes);
+    rc=c->send(c->link,header,n,p->data,p->bytes);
    }
    if(rc==-2){
     InterlockedIncrement64(&c->backpressure_drops);

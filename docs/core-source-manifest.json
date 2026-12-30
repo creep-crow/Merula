@@ -6020,8 +6020,8 @@
       "path": "modules/native-capture/Native-Capture.c",
       "sourcePath": "modules/native-capture/Native-Capture.c",
       "sourceSha256": "3638abe8fb1561cd55f8a52c992055d2b830947edd6738e2cd6bc7d8c33710c3",
-      "sha256": "c2e88a1524fc71efb3da8e718a0df8f838ac7a0d675fefd7e63e77a5b9e84f51",
-      "bytes": 14444
+      "sha256": "14e4f6bbd8a090b7485c0a7a712243f0bdd103f27a559d04ddb1a0e2e76a2680",
+      "bytes": 13333
     },
     {
       "path": "modules/native-capture/Native-Hook-Control.c",
@@ -6062,6 +6062,13 @@
       "bytes": 3639
     },
     {
+      "path": "modules/native-capture/NspPacketHeader.h",
+      "sha256": "8882547048da038c50aa27e9b0543df125f6166ef1a20db6aaf8a187dd13734b",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "bytes": 4037
+    },
+    {
       "path": "modules/native-capture/README.md",
       "sha256": "d35e7ddacbaf29c3cfa52dd43503e8afe86a775a19cfbf6ef124c71411471c53",
       "origin": "public-maintained",
@@ -6077,10 +6084,10 @@
     },
     {
       "path": "modules/native-capture/test_capture_recovery.c",
-      "sha256": "f9c1750605840b0ee78aaa6f5df4a322d4376a6d55ff5f69b518405ed3b7d5e0",
+      "sha256": "6fb743867b9144df0b7f5e9042ca9f2209e60ce58cbe6f5b51e966306104a7df",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 17737
+      "bytes": 21731
     },
     {
       "path": "modules/native-receiver/Build.ps1",
@@ -6107,8 +6114,8 @@
       "path": "modules/native-receiver/src/lib.rs",
       "sourcePath": "modules/native-receiver/src/lib.rs",
       "sourceSha256": "83527180a8dce7d3ee1fe072a8e344324735e890d4caa4f61c888e0a9043b762",
-      "sha256": "0942a92da4de586d8813ab142adc0a86393b7b0247b7736becc2f05e90d3411f",
-      "bytes": 113605
+      "sha256": "1a9fbf58542a9e16be07409c58a90d2bf0981e40fedbfc5270185080cbcde684",
+      "bytes": 127615
     },
     {
       "path": "modules/pcm-capture/Build.ps1",
@@ -8589,8 +8596,8 @@
       "path": "tools/endpoint-probe/Native-Send.py",
       "sourcePath": "tools/endpoint-probe/Native-Send.py",
       "sourceSha256": "b7a1136771cfa70e05c1bf1dac7f02b7f878d029c295d2e838052b06cac6c697",
-      "sha256": "bdb0dc19f47228541d78888a54f63f06ecf22cd144aadd4274f97b6bc3ee79a6",
-      "bytes": 5248
+      "sha256": "04a033e7f9c82cfcdfa1d9b04ad5ab0851e6e0e64753858e7293e4904e6ff170",
+      "bytes": 7471
     },
     {
       "path": "tools/endpoint-probe/Read-SpatialEndpoints.cpp",

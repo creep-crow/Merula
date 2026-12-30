@@ -103,7 +103,21 @@ static int parse_header_u64(const char *header, uint32_t nh, const char *key, ui
 }
 
 static int parse_header_ordinal(const char *header, uint32_t nh, uint64_t *ordinal_out) {
+    NspPacketHeader hdr;
+    if (nsp_decode_packet_header(header, nh, &hdr, NULL, 0)) {
+        *ordinal_out = hdr.ordinal;
+        return 1;
+    }
     return parse_header_u64(header, nh, "\"ordinal\":", ordinal_out);
+}
+
+static int parse_header_sequence(const char *header, uint32_t nh, uint64_t *seq_out) {
+    NspPacketHeader hdr;
+    if (nsp_decode_packet_header(header, nh, &hdr, NULL, 0)) {
+        *seq_out = hdr.sequence;
+        return 1;
+    }
+    return parse_header_u64(header, nh, "\"sequence\":", seq_out);
 }
 
 static void wait_at_least_ms(const LARGE_INTEGER *hz, uint32_t ms) {
@@ -375,7 +389,7 @@ static int sequence_send(void *ctx, const char *header, uint32_t nh, const void 
         WaitForSingleObject(link->first_call_gate, 5000);
     }
     uint64_t seq = 0;
-    assert(parse_header_u64(header, nh, "\"sequence\":", &seq) == 1);
+    assert(parse_header_sequence(header, nh, &seq) == 1);
     if (link->seq_count < 32) {
         link->sequences[link->seq_count++] = seq;
     }
@@ -491,7 +505,126 @@ static void test_invalid_descriptors_do_not_consume_source_slots(void) {
     nsp_capture_destroy(c);
 }
 
+typedef struct {
+    volatile LONG delivered;
+    uint32_t last_nh;
+    uint8_t last_header[8192];
+    uint32_t count;
+    uint32_t nhs[4];
+    uint8_t headers[4][1024];
+} CaptureHeaderLink;
+
+static int capture_header_send(void *ctx, const char *header, uint32_t nh, const void *data, uint32_t nd) {
+    (void)data;
+    (void)nd;
+    CaptureHeaderLink *link = (CaptureHeaderLink *)ctx;
+    if (link->count < 4 && nh <= sizeof(link->headers[0])) {
+        link->nhs[link->count] = nh;
+        memcpy(link->headers[link->count], header, nh);
+        link->count++;
+    }
+    link->last_nh = nh;
+    if (nh <= sizeof(link->last_header)) {
+        memcpy(link->last_header, header, nh);
+    }
+    InterlockedIncrement(&link->delivered);
+    return 0;
+}
+
+typedef struct {
+    uint8_t storage[0x200];
+    uint8_t desc[0x80];
+    uint8_t props[3 * 32];
+    float pcm[3 * 480];
+} MultiObjectEndpoint;
+
+static void test_default_live_path_emits_binary_headers(void) {
+    NspCaptureLayout layout;
+    init_layout(&layout);
+    uint8_t image_base[16] = {0};
+
+    MultiObjectEndpoint ep;
+    memset(&ep, 0, sizeof(ep));
+    uint8_t *b = ep.storage + 0x20;
+    *(uintptr_t *)b = (uintptr_t)image_base + 0x1000;
+    b[8] = 1;
+    *(uint32_t *)(b + 12) = 2; /* count = 2 uniform objects */
+    *(uint32_t *)(b + 16) = 0;
+    *(uint8_t **)(b + 24) = ep.desc;
+
+    *(uint32_t *)(ep.desc + 0) = 32;
+    *(uint32_t *)(ep.desc + 4) = 480 * 4;
+    *(uint8_t **)(ep.desc + 16) = ep.props;
+    *(uint8_t **)(ep.desc + 32) = (uint8_t *)ep.pcm;
+
+    for (uint32_t k = 0; k < 2; k++) {
+        *(uint32_t *)(ep.props + k * 32 + 0) = k + 1;
+        *(uint32_t *)(ep.props + k * 32 + 4) = 480;
+        *(uint32_t *)(ep.props + k * 32 + 8) = 2;
+    }
+
+    CaptureHeaderLink link;
+    memset(&link, 0, sizeof(link));
+    Capture *c = nsp_capture_create(&layout, image_base, (void *)capture_header_send, &link, 1024ULL * 1024 * 64);
+    assert(c != NULL);
+
+    /* Packet 0: uniform 2-object packet (480, 480) */
+    nsp_capture_packet(c, ep.storage);
+    wait_for_drain(c, 1);
+
+    /* Packet 1: non-uniform 3-object packet (480, 240, 480) */
+    *(uint32_t *)(b + 12) = 3;
+    *(uint32_t *)(ep.props + 0 * 32 + 4) = 480;
+    *(uint32_t *)(ep.props + 1 * 32 + 4) = 240;
+    *(uint32_t *)(ep.props + 2 * 32 + 0) = 3;
+    *(uint32_t *)(ep.props + 2 * 32 + 4) = 480;
+    *(uint32_t *)(ep.props + 2 * 32 + 8) = 2;
+    nsp_capture_packet(c, ep.storage);
+    wait_for_drain(c, 2);
+
+    assert(nsp_capture_stop(c) == 0);
+    assert(c->send_errors == 0);
+    assert(link.count == 2);
+
+    /* Regression check: live path must never emit JSON headers starting with '{'. */
+    assert(link.headers[0][0] != '{');
+    assert(link.headers[1][0] != '{');
+
+    NspPacketHeader h0;
+    assert(link.nhs[0] == sizeof(NspPacketHeader));
+    assert(nsp_decode_packet_header(link.headers[0], link.nhs[0], &h0, NULL, 0) == 1);
+    assert(h0.magic == NSP_HEADER_MAGIC);
+    assert(h0.version == NSP_HEADER_VERSION);
+    assert(h0.flags == 0);
+    assert(h0.block == (uint64_t)(uintptr_t)b);
+    assert(h0.sequence == 0);
+    assert(h0.ordinal == 0);
+    assert(h0.count == 2);
+    assert(h0.frames_uniform == 480);
+    assert(h0.capture_qpc_ns <= h0.copy_done_qpc_ns);
+    assert(h0.copy_done_qpc_ns <= h0.send_qpc_ns);
+
+    NspPacketHeader h1;
+    uint32_t frames[3] = {0, 0, 0};
+    assert(link.nhs[1] == sizeof(NspPacketHeader) + 3 * sizeof(uint32_t));
+    assert(nsp_decode_packet_header(link.headers[1], link.nhs[1], &h1, frames, 3) == 1);
+    assert(h1.magic == NSP_HEADER_MAGIC);
+    assert(h1.version == NSP_HEADER_VERSION);
+    assert(h1.flags == NSP_HEADER_FLAG_NON_UNIFORM);
+    assert(h1.block == (uint64_t)(uintptr_t)b);
+    assert(h1.sequence == 1);
+    assert(h1.ordinal == 1);
+    assert(h1.count == 3);
+    assert(h1.frames_uniform == 0);
+    assert(frames[0] == 480 && frames[1] == 240 && frames[2] == 480);
+    assert(h1.capture_qpc_ns <= h1.copy_done_qpc_ns);
+    assert(h1.copy_done_qpc_ns <= h1.send_qpc_ns);
+
+    nsp_capture_destroy(c);
+}
+
 int main(void) {
+    test_default_live_path_emits_binary_headers();
     test_backpressure_burst_normal_retry_recovery();
     test_backpressure_burst_early_deadline_recovery();
     test_concurrent_callbacks_and_vtable_reprobe();

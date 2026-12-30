@@ -19,6 +19,10 @@ const MAX_RECORDS: usize = 160;
 const PAYLOAD: usize = MAX_RECORDS * (32 + 4096 * 4);
 const SLOT: usize = 12 + HEADER + PAYLOAD;
 const RING: usize = 16 + CAP * SLOT;
+const BINARY_HEADER_MAGIC: u32 = 0x4250_534e; // "NSPB" little-endian
+const BINARY_HEADER_VERSION: u16 = 1;
+const BINARY_HEADER_FLAG_NON_UNIFORM: u16 = 0x0001;
+const BINARY_HEADER_SIZE: usize = 64;
 // Control-thread diagnostic: high 32 bits = stage, low 32 = OS error.
 // 1 arguments, 2 mapping open, 3 event open, 4 view, 5 header,
 // 6 QPC frequency, 7 worker spawn, 8 panic. Zero means start succeeded.
@@ -567,10 +571,26 @@ impl<'de> Deserialize<'de> for Frames {
         d.deserialize_seq(Visitor)
     }
 }
+fn deserialize_hex_u64<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    struct HexBlockVisitor;
+    impl serde::de::Visitor<'_> for HexBlockVisitor {
+        type Value = u64;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("0x-prefixed hexadecimal u64 string")
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<u64, E> {
+            v.strip_prefix("0x")
+                .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+                .ok_or_else(|| E::custom("Invalid block"))
+        }
+    }
+    d.deserialize_str(HexBlockVisitor)
+}
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
-struct Descriptor<'a> {
-    block: &'a str,
+struct Descriptor {
+    #[serde(deserialize_with = "deserialize_hex_u64")]
+    block: u64,
     sequence: u64,
     count: u32,
     frames_uniform: Option<u32>,
@@ -579,6 +599,86 @@ struct Descriptor<'a> {
     copy_done_qpc_ns: u64,
     send_qpc_ns: u64,
 }
+fn decode_binary_header(header: &[u8]) -> Result<Descriptor, &'static str> {
+    if header.len() < BINARY_HEADER_SIZE {
+        return Err("Truncated binary header");
+    }
+    let magic = u32::from_le_bytes(header[0..4].try_into().unwrap());
+    if magic != BINARY_HEADER_MAGIC {
+        return Err("Invalid binary header magic");
+    }
+    let version = u16::from_le_bytes(header[4..6].try_into().unwrap());
+    if version != BINARY_HEADER_VERSION {
+        return Err("Unsupported binary header version");
+    }
+    let flags = u16::from_le_bytes(header[6..8].try_into().unwrap());
+    if flags & !BINARY_HEADER_FLAG_NON_UNIFORM != 0 {
+        return Err("Invalid binary header flags");
+    }
+    let count = u32::from_le_bytes(header[8..12].try_into().unwrap());
+    let frames_uniform = u32::from_le_bytes(header[12..16].try_into().unwrap());
+    let block = u64::from_le_bytes(header[16..24].try_into().unwrap());
+    let sequence = u64::from_le_bytes(header[24..32].try_into().unwrap());
+    let _ordinal = u64::from_le_bytes(header[32..40].try_into().unwrap());
+    let capture_qpc_ns = u64::from_le_bytes(header[40..48].try_into().unwrap());
+    let copy_done_qpc_ns = u64::from_le_bytes(header[48..56].try_into().unwrap());
+    let send_qpc_ns = u64::from_le_bytes(header[56..64].try_into().unwrap());
+
+    if flags & BINARY_HEADER_FLAG_NON_UNIFORM != 0 {
+        if frames_uniform != 0 {
+            return Err("Ambiguous binary frame descriptor");
+        }
+        let count_usize = count as usize;
+        if !(1..=MAX_RECORDS).contains(&count_usize) {
+            return Err("Invalid payload length/count");
+        }
+        let expected_len = BINARY_HEADER_SIZE + count_usize * 4;
+        if header.len() != expected_len {
+            return Err("Invalid binary header length");
+        }
+        let mut frames = Frames {
+            values: [0; MAX_RECORDS],
+            len: count_usize,
+        };
+        for (dst, chunk) in frames.values[..count_usize]
+            .iter_mut()
+            .zip(header[BINARY_HEADER_SIZE..].as_chunks::<4>().0)
+        {
+            *dst = u32::from_le_bytes(*chunk);
+        }
+        Ok(Descriptor {
+            block,
+            sequence,
+            count,
+            frames_uniform: None,
+            frames: Some(frames),
+            capture_qpc_ns,
+            copy_done_qpc_ns,
+            send_qpc_ns,
+        })
+    } else {
+        if header.len() != BINARY_HEADER_SIZE {
+            return Err("Invalid binary header length");
+        }
+        Ok(Descriptor {
+            block,
+            sequence,
+            count,
+            frames_uniform: Some(frames_uniform),
+            frames: None,
+            capture_qpc_ns,
+            copy_done_qpc_ns,
+            send_qpc_ns,
+        })
+    }
+}
+fn decode_header(header: &[u8]) -> Result<Descriptor, String> {
+    match header.first() {
+        Some(&b'{') => serde_json::from_slice::<Descriptor>(header).map_err(|e| e.to_string()),
+        Some(_) => decode_binary_header(header).map_err(str::to_string),
+        None => Err("Empty packet header".into()),
+    }
+}
 fn validate(
     d: &Descriptor,
     bytes: usize,
@@ -586,11 +686,7 @@ fn validate(
     block: Option<u64>,
     last: Option<u64>,
 ) -> Result<(u64, bool), &'static str> {
-    let id = d
-        .block
-        .strip_prefix("0x")
-        .and_then(|v| u64::from_str_radix(v, 16).ok())
-        .ok_or("Invalid block")?;
+    let id = d.block;
     if !(1..=MAX_RECORDS as u32).contains(&d.count)
         || bytes != d.count as usize * (32 + frames as usize * 4)
     {
@@ -768,7 +864,7 @@ fn run(
                     return Err("Invalid slot bounds".into());
                 }
                 let header = unsafe { std::slice::from_raw_parts(ptr.add(12), nh) };
-                let d: Descriptor = serde_json::from_slice(header).map_err(|e| e.to_string())?;
+                let d = decode_header(header)?;
                 let payload = unsafe { std::slice::from_raw_parts(ptr.add(12 + HEADER), nd) };
                 let (
                     block,
@@ -2342,7 +2438,7 @@ mod tests {
         .enumerate()
         {
             let d = Descriptor {
-                block: "0x123",
+                block: 0x123,
                 sequence: seq as u64,
                 count: 2,
                 frames_uniform: Some(1),
@@ -2412,19 +2508,19 @@ mod tests {
             assert_eq!(prop[16..20], x.to_le_bytes());
         };
         let unknown = 1 << 20;
-        send("0x1", 0, 1, 2, 1, 4, -0.25);
-        send("0x2", 0, 2, unknown, 1, 0, 0.); // another route
-        send("0x1", 1, 3, unknown, 1, 1, 0.); // new object with reused ID
-        send("0x1", 2, 4, 2, 1, 4, -0.5);
-        send("0x1", 3, 5, unknown, 2, 0, 0.); // changed ID
-        send("0x1", 4, 6, 2, 2, 4 | 8, 0.25);
-        send("0x1", 5, 7, unknown, 2, 0, 0.); // end of stream
-        send("0x1", 6, 8, 2, 2, 4, -0.75);
-        send("0x1", 7, 9, unknown, 2, 0, f32::NAN);
-        send("0x1", 0, 10, unknown, 2, 0, 0.); // same-address restart
-        send("0x1", 1, 11, 2, 2, 4, 0.75);
-        send("0x2", 1, 12, 2, 2, 4, 1.);
-        send("0x3", 0, 25, unknown, 2, 0, 0.); // recycled route
+        send(0x1, 0, 1, 2, 1, 4, -0.25);
+        send(0x2, 0, 2, unknown, 1, 0, 0.); // another route
+        send(0x1, 1, 3, unknown, 1, 1, 0.); // new object with reused ID
+        send(0x1, 2, 4, 2, 1, 4, -0.5);
+        send(0x1, 3, 5, unknown, 2, 0, 0.); // changed ID
+        send(0x1, 4, 6, 2, 2, 4 | 8, 0.25);
+        send(0x1, 5, 7, unknown, 2, 0, 0.); // end of stream
+        send(0x1, 6, 8, 2, 2, 4, -0.75);
+        send(0x1, 7, 9, unknown, 2, 0, f32::NAN);
+        send(0x1, 0, 10, unknown, 2, 0, 0.); // same-address restart
+        send(0x1, 1, 11, 2, 2, 4, 0.75);
+        send(0x2, 1, 12, 2, 2, 4, 1.);
+        send(0x3, 0, 25, unknown, 2, 0, 0.); // recycled route
     }
 
     #[test]
@@ -2701,5 +2797,432 @@ mod tests {
         assert!(routes.routes[0].discontinuity_pending);
         assert_eq!(routes.live.discontinuities.load(Ordering::Acquire), 2);
         assert_eq!(routes.live.resync_count.load(Ordering::Acquire), 2);
+    }
+
+    fn encode_binary_header(
+        magic: u32,
+        version: u16,
+        flags: u16,
+        count: u32,
+        frames_uniform: u32,
+        block: u64,
+        sequence: u64,
+        ordinal: u64,
+        capture_qpc_ns: u64,
+        copy_done_qpc_ns: u64,
+        send_qpc_ns: u64,
+        extra_frames: &[u32],
+    ) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(BINARY_HEADER_SIZE + extra_frames.len() * 4);
+        buf.extend_from_slice(&magic.to_le_bytes());
+        buf.extend_from_slice(&version.to_le_bytes());
+        buf.extend_from_slice(&flags.to_le_bytes());
+        buf.extend_from_slice(&count.to_le_bytes());
+        buf.extend_from_slice(&frames_uniform.to_le_bytes());
+        buf.extend_from_slice(&block.to_le_bytes());
+        buf.extend_from_slice(&sequence.to_le_bytes());
+        buf.extend_from_slice(&ordinal.to_le_bytes());
+        buf.extend_from_slice(&capture_qpc_ns.to_le_bytes());
+        buf.extend_from_slice(&copy_done_qpc_ns.to_le_bytes());
+        buf.extend_from_slice(&send_qpc_ns.to_le_bytes());
+        for &f in extra_frames {
+            buf.extend_from_slice(&f.to_le_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn binary_header_decodes_valid_uniform_and_non_uniform_packets() {
+        let uniform = encode_binary_header(
+            BINARY_HEADER_MAGIC,
+            BINARY_HEADER_VERSION,
+            0,
+            2,
+            480,
+            0xdead_beef_1234,
+            7,
+            99,
+            1000,
+            1500,
+            2000,
+            &[],
+        );
+        assert_eq!(uniform.len(), BINARY_HEADER_SIZE);
+        assert_ne!(uniform[0], b'{');
+        let d = decode_header(&uniform).unwrap();
+        assert_eq!(d.block, 0xdead_beef_1234);
+        assert_eq!(d.sequence, 7);
+        assert_eq!(d.count, 2);
+        assert_eq!(d.frames_uniform, Some(480));
+        assert!(d.frames.is_none());
+        assert_eq!(d.capture_qpc_ns, 1000);
+        assert_eq!(d.copy_done_qpc_ns, 1500);
+        assert_eq!(d.send_qpc_ns, 2000);
+        assert_eq!(
+            validate(&d, 2 * (32 + 480 * 4), 480, Some(0xdead_beef_1234), Some(6)),
+            Ok((0xdead_beef_1234, false))
+        );
+
+        let extra_frames = [480u32; 128];
+        let non_uniform = encode_binary_header(
+            BINARY_HEADER_MAGIC,
+            BINARY_HEADER_VERSION,
+            BINARY_HEADER_FLAG_NON_UNIFORM,
+            128,
+            0,
+            0x456,
+            10,
+            100,
+            10,
+            20,
+            30,
+            &extra_frames,
+        );
+        assert_eq!(non_uniform.len(), BINARY_HEADER_SIZE + 128 * 4);
+        let d = decode_header(&non_uniform).unwrap();
+        assert_eq!(d.block, 0x456);
+        assert_eq!(d.sequence, 10);
+        assert_eq!(d.count, 128);
+        assert_eq!(d.frames_uniform, None);
+        let frames = d.frames.as_ref().unwrap();
+        assert_eq!(frames.len, 128);
+        assert!(frames.values[..128].iter().all(|&f| f == 480));
+        assert_eq!(
+            validate(&d, 128 * (32 + 480 * 4), 480, Some(0x456), Some(9)),
+            Ok((0x456, false))
+        );
+
+        // Non-uniform packet with a mismatched frame entry fails validate().
+        let mut mixed_frames = [480u32; 4];
+        mixed_frames[2] = 240;
+        let mixed = encode_binary_header(
+            BINARY_HEADER_MAGIC,
+            BINARY_HEADER_VERSION,
+            BINARY_HEADER_FLAG_NON_UNIFORM,
+            4,
+            0,
+            0x456,
+            11,
+            101,
+            10,
+            20,
+            30,
+            &mixed_frames,
+        );
+        let d = decode_header(&mixed).unwrap();
+        assert_eq!(
+            validate(&d, 4 * (32 + 480 * 4), 480, None, None),
+            Err("Frame descriptor mismatch")
+        );
+    }
+
+    #[test]
+    fn binary_header_fails_closed_on_malformed_inputs_and_timestamp_inversions() {
+        assert!(decode_header(&[]).is_err());
+
+        let valid_uniform = encode_binary_header(
+            BINARY_HEADER_MAGIC,
+            BINARY_HEADER_VERSION,
+            0,
+            1,
+            480,
+            0x123,
+            0,
+            0,
+            10,
+            20,
+            30,
+            &[],
+        );
+
+        // Truncated fixed header.
+        for len in [1usize, 4, 32, BINARY_HEADER_SIZE - 1] {
+            assert_eq!(
+                decode_binary_header(&valid_uniform[..len]).unwrap_err(),
+                "Truncated binary header"
+            );
+        }
+
+        // Trailing bytes on uniform header.
+        let mut extra = valid_uniform.clone();
+        extra.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            decode_binary_header(&extra).unwrap_err(),
+            "Invalid binary header length"
+        );
+
+        // Invalid magic.
+        let bad_magic = encode_binary_header(
+            0xdead_beef,
+            BINARY_HEADER_VERSION,
+            0,
+            1,
+            480,
+            0x123,
+            0,
+            0,
+            10,
+            20,
+            30,
+            &[],
+        );
+        assert_eq!(
+            decode_binary_header(&bad_magic).unwrap_err(),
+            "Invalid binary header magic"
+        );
+
+        // Unsupported version.
+        let bad_version = encode_binary_header(
+            BINARY_HEADER_MAGIC,
+            2,
+            0,
+            1,
+            480,
+            0x123,
+            0,
+            0,
+            10,
+            20,
+            30,
+            &[],
+        );
+        assert_eq!(
+            decode_binary_header(&bad_version).unwrap_err(),
+            "Unsupported binary header version"
+        );
+
+        // Unknown flags bit.
+        let bad_flags = encode_binary_header(
+            BINARY_HEADER_MAGIC,
+            BINARY_HEADER_VERSION,
+            0x0002,
+            1,
+            480,
+            0x123,
+            0,
+            0,
+            10,
+            20,
+            30,
+            &[],
+        );
+        assert_eq!(
+            decode_binary_header(&bad_flags).unwrap_err(),
+            "Invalid binary header flags"
+        );
+
+        // Ambiguous non-uniform header with non-zero frames_uniform.
+        let ambiguous = encode_binary_header(
+            BINARY_HEADER_MAGIC,
+            BINARY_HEADER_VERSION,
+            BINARY_HEADER_FLAG_NON_UNIFORM,
+            2,
+            480,
+            0x123,
+            0,
+            0,
+            10,
+            20,
+            30,
+            &[480, 480],
+        );
+        assert_eq!(
+            decode_binary_header(&ambiguous).unwrap_err(),
+            "Ambiguous binary frame descriptor"
+        );
+
+        // Truncated non-uniform frame array.
+        let truncated_non_uniform = encode_binary_header(
+            BINARY_HEADER_MAGIC,
+            BINARY_HEADER_VERSION,
+            BINARY_HEADER_FLAG_NON_UNIFORM,
+            3,
+            0,
+            0x123,
+            0,
+            0,
+            10,
+            20,
+            30,
+            &[480, 480],
+        );
+        assert_eq!(
+            decode_binary_header(&truncated_non_uniform).unwrap_err(),
+            "Invalid binary header length"
+        );
+
+        // Out-of-bounds count (> 160) on non-uniform header.
+        let too_many = encode_binary_header(
+            BINARY_HEADER_MAGIC,
+            BINARY_HEADER_VERSION,
+            BINARY_HEADER_FLAG_NON_UNIFORM,
+            (MAX_RECORDS + 1) as u32,
+            0,
+            0x123,
+            0,
+            0,
+            10,
+            20,
+            30,
+            &[],
+        );
+        assert_eq!(
+            decode_binary_header(&too_many).unwrap_err(),
+            "Invalid payload length/count"
+        );
+
+        // Timestamp inversions fail validate().
+        let inv_copy = encode_binary_header(
+            BINARY_HEADER_MAGIC,
+            BINARY_HEADER_VERSION,
+            0,
+            1,
+            480,
+            0x123,
+            0,
+            0,
+            20,
+            10,
+            30,
+            &[],
+        );
+        let d = decode_header(&inv_copy).unwrap();
+        assert_eq!(
+            validate(&d, 32 + 480 * 4, 480, None, None),
+            Err("Invalid source timestamps")
+        );
+
+        let inv_send = encode_binary_header(
+            BINARY_HEADER_MAGIC,
+            BINARY_HEADER_VERSION,
+            0,
+            1,
+            480,
+            0x123,
+            0,
+            0,
+            10,
+            30,
+            20,
+            &[],
+        );
+        let d = decode_header(&inv_send).unwrap();
+        assert_eq!(
+            validate(&d, 32 + 480 * 4, 480, None, None),
+            Err("Invalid source timestamps")
+        );
+    }
+
+    #[test]
+    fn decode_header_preserves_legacy_json_fallback_and_worker_binary_path() {
+        // Legacy JSON fallback dispatches when the first byte is '{'.
+        let json_hdr = br#"{"block":"0xabc","sequence":5,"count":1,"captureQpcNs":100,"copyDoneQpcNs":150,"sendQpcNs":200,"framesUniform":480}"#;
+        let d = decode_header(json_hdr).unwrap();
+        assert_eq!(d.block, 0xabc);
+        assert_eq!(d.sequence, 5);
+        assert_eq!(d.count, 1);
+        assert_eq!(d.frames_uniform, Some(480));
+        assert_eq!(
+            validate(&d, 32 + 480 * 4, 480, Some(0xabc), Some(4)),
+            Ok((0xabc, false))
+        );
+
+        // Invalid hex block on JSON fallback fails closed.
+        let bad_json = br#"{"block":"not-hex","sequence":0,"count":1,"captureQpcNs":1,"copyDoneQpcNs":1,"sendQpcNs":1,"framesUniform":480}"#;
+        assert!(decode_header(bad_json).is_err());
+
+        // End-to-end worker loop test mixing binary uniform and binary non-uniform packets.
+        struct CountSink {
+            seqs: std::sync::Mutex<Vec<u64>>,
+        }
+        unsafe extern "C" fn record_submit(
+            ctx: *mut c_void,
+            seq: u64,
+            _count: u32,
+            _data: *const u8,
+            _len: usize,
+        ) -> i32 {
+            let sink = unsafe { &*(ctx as *const CountSink) };
+            sink.seqs.lock().unwrap().push(seq);
+            0
+        }
+
+        let mut ring = vec![0u8; RING];
+        let header_words = [0x3150_534eu32, 1, CAP as u32, SLOT as u32];
+        for (i, word) in header_words.iter().enumerate() {
+            ring[i * 4..(i + 1) * 4].copy_from_slice(&word.to_le_bytes());
+        }
+        let json_ring_hdr = br#"{"block":"0x123","sequence":2,"count":1,"captureQpcNs":300,"copyDoneQpcNs":310,"sendQpcNs":320,"framesUniform":480}"#;
+        let packets = [
+            encode_binary_header(
+                BINARY_HEADER_MAGIC,
+                BINARY_HEADER_VERSION,
+                0,
+                1,
+                480,
+                0x123,
+                0,
+                0,
+                100,
+                110,
+                120,
+                &[],
+            ),
+            encode_binary_header(
+                BINARY_HEADER_MAGIC,
+                BINARY_HEADER_VERSION,
+                BINARY_HEADER_FLAG_NON_UNIFORM,
+                1,
+                0,
+                0x123,
+                1,
+                1,
+                200,
+                210,
+                220,
+                &[480],
+            ),
+            json_ring_hdr.to_vec(),
+        ];
+        // Write 3 packets (binary uniform, binary non-uniform, legacy JSON fallback) into the ring.
+        for (idx, hdr) in packets.iter().enumerate() {
+            let base = 16 + idx * SLOT;
+            let payload_len = 32 + 480 * 4;
+            ring[base + 4..base + 8].copy_from_slice(&(hdr.len() as u32).to_le_bytes());
+            ring[base + 8..base + 12].copy_from_slice(&(payload_len as u32).to_le_bytes());
+            ring[base + 12..base + 12 + hdr.len()].copy_from_slice(hdr);
+            let ready = unsafe { &*(ring.as_ptr().add(base) as *const AtomicI32) };
+            ready.store(1, Ordering::Release);
+        }
+
+        let sink = CountSink {
+            seqs: std::sync::Mutex::new(Vec::new()),
+        };
+        let map = Arc::new(Mapping {
+            handle: 0,
+            event: 0,
+            view: ring.as_ptr() as usize,
+        });
+        let received = Arc::new(AtomicU64::new(0));
+        let failed = Arc::new(AtomicBool::new(false));
+        let stats = run(
+            Arc::new(AtomicI32::new(-1)),
+            Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
+            map,
+            Arc::new(AtomicBool::new(true)),
+            received.clone(),
+            failed.clone(),
+            std::ptr::from_ref(&sink) as usize,
+            Submission::Plain(record_submit),
+            480,
+            1_000_000_000,
+            false,
+            false,
+            Statistics::new(),
+        );
+        assert!(stats.error.is_none(), "unexpected error: {:?}", stats.error);
+        assert!(!failed.load(Ordering::Acquire));
+        assert_eq!(received.load(Ordering::Acquire), 3);
+        assert_eq!(*sink.seqs.lock().unwrap(), vec![0, 1, 2]);
     }
 }

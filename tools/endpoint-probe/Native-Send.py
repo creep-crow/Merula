@@ -4,6 +4,7 @@
 import ctypes as C
 import json
 import pathlib
+import struct
 import threading
 import time
 import uuid
@@ -11,6 +12,69 @@ import uuid
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 HEADER = 8192
 PAYLOAD = 160 * (32 + 4096 * 4)
+BINARY_HEADER_MAGIC = 0x4250534E
+BINARY_HEADER_VERSION = 1
+BINARY_HEADER_FLAG_NON_UNIFORM = 0x0001
+BINARY_HEADER_STRUCT = struct.Struct("<IHHIIQQQQQQ")
+BINARY_HEADER_MAX_OBJECTS = 160
+
+
+def decode_packet_header(raw: bytes) -> dict:
+    """Decode an NSP v1 packet header (binary NSPB format or legacy JSON)."""
+    if not raw:
+        raise ValueError("Empty packet header")
+    if raw[0] == ord("{"):
+        return json.loads(raw)
+    if len(raw) < BINARY_HEADER_STRUCT.size:
+        raise ValueError(f"Truncated binary packet header: {len(raw)} bytes")
+    (
+        magic,
+        version,
+        flags,
+        count,
+        frames_uniform,
+        block,
+        sequence,
+        ordinal,
+        capture_qpc_ns,
+        copy_done_qpc_ns,
+        send_qpc_ns,
+    ) = BINARY_HEADER_STRUCT.unpack_from(raw, 0)
+    if magic != BINARY_HEADER_MAGIC:
+        raise ValueError(f"Invalid binary packet header magic: 0x{magic:08x}")
+    if version != BINARY_HEADER_VERSION:
+        raise ValueError(f"Unsupported binary packet header version: {version}")
+    if flags & ~BINARY_HEADER_FLAG_NON_UNIFORM:
+        raise ValueError(f"Invalid binary packet header flags: 0x{flags:04x}")
+    record = {
+        "block": hex(block),
+        "sequence": sequence,
+        "ordinal": ordinal,
+        "count": count,
+        "captureQpcNs": capture_qpc_ns,
+        "copyDoneQpcNs": copy_done_qpc_ns,
+        "sendQpcNs": send_qpc_ns,
+    }
+    if flags & BINARY_HEADER_FLAG_NON_UNIFORM:
+        if frames_uniform != 0:
+            raise ValueError("Ambiguous non-uniform binary header: frames_uniform != 0")
+        if not 1 <= count <= BINARY_HEADER_MAX_OBJECTS:
+            raise ValueError(f"Invalid non-uniform object count: {count}")
+        expected = BINARY_HEADER_STRUCT.size + count * 4
+        if len(raw) != expected:
+            raise ValueError(
+                f"Invalid non-uniform binary header length: {len(raw)} != {expected}"
+            )
+        record["frames"] = list(
+            struct.unpack_from(f"<{count}I", raw, BINARY_HEADER_STRUCT.size)
+        )
+    else:
+        if len(raw) != BINARY_HEADER_STRUCT.size:
+            raise ValueError(
+                f"Invalid uniform binary header length: {len(raw)} != {BINARY_HEADER_STRUCT.size}"
+            )
+        record["framesUniform"] = frames_uniform
+    return record
 
 
 class Receiver:
@@ -97,7 +161,7 @@ class Receiver:
                         raise RuntimeError("Native read: " + str(result))
                     if result:
                         received_at = time.perf_counter_ns()
-                        record = json.loads(C.string_at(header, sizes[0]))
+                        record = decode_packet_header(C.string_at(header, sizes[0]))
                         record["receiverReadQpcNs"] = received_at
                         raw = C.string_at(data, sizes[1])
                         callback(
