@@ -2425,8 +2425,8 @@
       "path": "modules/croksor/src/dsp/convolution.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "1fd2226c183fa76bccb3ba64bff9d6f44c9d8ea37acb56d6b77ac31a6aebe640",
-      "bytes": 108680
+      "sha256": "fcd0c45b96ed48b94f64a9213021ca120e6cedc7a0aa90895f3813b7a0cf013f",
+      "bytes": 104786
     },
     {
       "path": "modules/croksor/src/dsp/joint.rs",
