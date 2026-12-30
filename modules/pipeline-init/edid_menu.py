@@ -190,7 +190,11 @@ def enable(endpoint, output):
             binding=binding,
         )
         result["plan"] = str(transaction / "edid-plan.json")
-        if planned["oldBlock"] == planned["newBlock"]:
+        existing_override = (
+            planned["oldBlock"] == planned["newBlock"]
+            and planned.get("oldBlockHadOverride") is True
+        )
+        if planned["oldBlock"] == planned["newBlock"] and not existing_override:
             raise ValueError(
                 "EDID already declares the requested formats; no useful override can be added"
             )
@@ -198,8 +202,12 @@ def enable(endpoint, output):
         current_binding = endpoint_binding(endpoint, previous=binding)
         if current_binding != binding:
             raise ValueError("Device binding changed before apply")
-        edid.mutate(result["plan"], binding=current_binding)
-        result["overrideApplied"] = True
+        if existing_override:
+            result["overrideApplied"] = False
+            result["overrideAlreadyPresent"] = True
+        else:
+            edid.mutate(result["plan"], binding=current_binding)
+            result["overrideApplied"] = True
         atomic(output / "result.json", result)
         ps(
             Path(__file__).with_name("Reload-Display.ps1"),
@@ -209,21 +217,22 @@ def enable(endpoint, output):
         )
         result["reloaded"] = True
         atomic(output / "result.json", result)
+        verify_failure = (
+            "EDID override was already present and display was reloaded, but HT capability did not become available; see retained transaction"
+            if existing_override
+            else "EDID was written but HT capability did not become available; see retained transaction"
+        )
         try:
             matched, after, last_error = wait_supported(endpoint)
         except Exception as exc:
             result["lastQueryError"] = str(exc)
-            raise RuntimeError(
-                "EDID was written but HT capability did not become available; see retained transaction"
-            ) from exc
+            raise RuntimeError(verify_failure) from exc
         if after is not None:
             result["afterSupport"] = after
         if last_error:
             result["lastQueryError"] = str(last_error)
         if not matched:
-            raise RuntimeError(
-                "EDID was written but HT capability did not become available; see retained transaction"
-            )
+            raise RuntimeError(verify_failure)
         result["verified"] = True
         return result
     except Exception as exc:

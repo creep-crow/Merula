@@ -136,7 +136,13 @@ class MenuTests(unittest.TestCase):
             patch.object(m, "check_default"),
             patch.object(m, "support", return_value=dict(a=False)),
             patch.object(m, "endpoint_binding", return_value=self.binding),
-            patch.object(m.edid, "plan", return_value=dict(oldBlock="a", newBlock="a")),
+            patch.object(
+                m.edid,
+                "plan",
+                return_value=dict(
+                    oldBlock="a", newBlock="a", oldBlockHadOverride=False
+                ),
+            ),
             patch.object(m.edid, "mutate") as mutate,
             patch.object(m, "ps") as reload,
         ):
@@ -144,6 +150,45 @@ class MenuTests(unittest.TestCase):
         self.assertFalse(result["verified"])
         mutate.assert_not_called()
         reload.assert_not_called()
+
+    def test_existing_override_is_reloaded_without_redundant_mutation(self):
+        with (
+            patch.object(m.ctypes.windll.shell32, "IsUserAnAdmin", return_value=1),
+            patch.object(m, "check_default") as check_default,
+            patch.object(
+                m,
+                "support",
+                return_value=dict(atmos=False, dtsx=False),
+            ),
+            patch.object(
+                m,
+                "wait_supported",
+                return_value=(True, dict(atmos=True, dtsx=True), None),
+            ) as wait_supported,
+            patch.object(m, "endpoint_binding", return_value=self.binding) as binding,
+            patch.object(
+                m.edid,
+                "plan",
+                return_value=dict(oldBlock="a", newBlock="a", oldBlockHadOverride=True),
+            ),
+            patch.object(m.edid, "mutate") as mutate,
+            patch.object(m, "ps", return_value="reloaded") as reload,
+        ):
+            result = m.enable(self.endpoint, self.output)
+        self.assertTrue(result["verified"] and result["reloaded"])
+        self.assertFalse(result["overrideApplied"])
+        self.assertTrue(result["overrideAlreadyPresent"])
+        self.assertEqual(result["afterSupport"], dict(atmos=True, dtsx=True))
+        mutate.assert_not_called()
+        reload.assert_called_once_with(
+            m.Path(__file__).with_name("Reload-Display.ps1"),
+            "-InstanceId",
+            self.binding["adapter"],
+            timeout=60,
+        )
+        wait_supported.assert_called_once_with(self.endpoint)
+        self.assertEqual(check_default.call_count, 2)
+        self.assertEqual(binding.call_count, 2)
 
     def test_transport_filter(self):
         self.assertTrue(m.eligible(9, "HDAUDIO", r"{1}.HDAUDIO\device"))
