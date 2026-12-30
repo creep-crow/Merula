@@ -130,7 +130,7 @@ impl Network {
             previous: [[0.; LANES]; LINES],
             // One unified physical pole per line. This replaces the former
             // two-tap shelf and includes ISO 9613-1 air attenuation once.
-            absorption: super::DECAYS.map(|t| unified_hf_air_pole(t, length(FLIGHT[0]), 0)),
+            absorption: super::DECAYS.map(|t| unified_hf_air_pole(t, 160, 0)),
         }
     }
 

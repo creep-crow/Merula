@@ -291,49 +291,61 @@ impl Room {
             return;
         }
         self.active = true;
-        self.early.collect(frames.len());
         let count = self.bank_count();
         self.late.set_horizon(self.late_tail());
-        for bank in &mut self.banks[..count] {
-            self.early.begin(&mut bank.walls, pose);
-        }
         let step = 1. / frames.len() as f32;
-        for (i, (&x, y)) in send.iter().zip(frames).enumerate() {
-            if self.gain_left != 0 {
-                self.gain += (self.target - self.gain) / self.gain_left as f32;
-                self.gain_left -= 1;
+        let mut offset = 0;
+        while offset < frames.len() {
+            let end = (offset + early::MAX_ROOM_CHUNK).min(frames.len());
+            self.early.collect(end - offset);
+            if offset == 0 {
+                for bank in &mut self.banks[..count] {
+                    self.early.begin(&mut bank.walls, pose);
+                }
             }
-            self.late.push(x.map(clean));
-            let progress = ((i + 1) as f32 * step).min(1.);
-            let mut wet = self.banks[0].sample(&self.early, &self.late, progress);
-            if self.fade != 0 {
-                let next = self.banks[1].sample(&self.early, &self.late, progress);
-                // Both readouts use the same wave history. Preserve unity
-                // for the correlated component of their room returns.
-                let t = (FADE + 1 - self.fade) as f32 / FADE as f32;
-                let weight = t * t * (3. - 2. * t);
-                for (a, b) in wet.iter_mut().zip(next) {
-                    *a += (b - *a) * weight;
+            for (local, (&x, y)) in send[offset..end]
+                .iter()
+                .zip(&mut frames[offset..end])
+                .enumerate()
+            {
+                let i = offset + local;
+                if self.gain_left != 0 {
+                    self.gain += (self.target - self.gain) / self.gain_left as f32;
+                    self.gain_left -= 1;
                 }
-                if self.queued {
-                    self.early.read(&mut self.banks[2].walls, progress);
-                }
-                self.fade -= 1;
-                if self.fade == 0 {
-                    self.banks.swap(0, 1);
-                    if self.queued {
-                        self.banks.swap(1, 2);
-                        self.queued = false;
-                        self.fade = FADE;
+                self.late.push(x.map(clean));
+                let progress = ((i + 1) as f32 * step).min(1.);
+                let mut wet = self.banks[0].sample(&self.early, &self.late, progress);
+                if self.fade != 0 {
+                    let next = self.banks[1].sample(&self.early, &self.late, progress);
+                    // Both readouts use the same wave history. Preserve unity
+                    // for the correlated component of their room returns.
+                    let t = (FADE + 1 - self.fade) as f32 / FADE as f32;
+                    let weight = t * t * (3. - 2. * t);
+                    for (a, b) in wet.iter_mut().zip(next) {
+                        *a += (b - *a) * weight;
                     }
-                    // Expire hidden lanes immediately. A new selection
-                    // may arrive right on the next block boundary.
-                    self.late.set_horizon(self.late_tail());
+                    if self.queued {
+                        self.early.read(&mut self.banks[2].walls, progress);
+                    }
+                    self.fade -= 1;
+                    if self.fade == 0 {
+                        self.banks.swap(0, 1);
+                        if self.queued {
+                            self.banks.swap(1, 2);
+                            self.queued = false;
+                            self.fade = FADE;
+                        }
+                        // Expire hidden lanes immediately. A new selection
+                        // may arrive right on the next block boundary.
+                        self.late.set_horizon(self.late_tail());
+                    }
                 }
+                y[0] += wet[0] * self.gain;
+                y[1] += wet[1] * self.gain;
+                self.early.advance();
             }
-            y[0] += wet[0] * self.gain;
-            y[1] += wet[1] * self.gain;
-            self.early.advance();
+            offset = end;
         }
         self.early.finish();
         if !self.rendering() {

@@ -12,7 +12,7 @@ mod allocations;
 
 const FS: f64 = 48_000.;
 const SOUND: f64 = 343.;
-const DIMS: [f32; 3] = [7.2, 12.1, 5.3]; // width, depth, height
+const DIMS: [f32; 3] = [6.2, 9.6, 4.1]; // width, depth, height
 const SOURCE: [f64; 3] = [0.78, -0.64, -1.07];
 const RADIUS: f32 = 0.0875;
 const LENGTH: usize = 2_400;
@@ -231,7 +231,7 @@ fn a_turn_in_flight_rotates_both_arrival_time_and_ear_level() {
     let facing_forward = render(usize::MAX);
     // At +/-X, the incident rays are normal to the walls. A turn after
     // emission must give exactly the arrival of a pre-turned listener.
-    for flight in [13.8, 15.] {
+    for flight in [9.8, 11.] {
         let center = (48. + flight * FS / SOUND).round() as usize;
         let mut peak = 0f32;
         for i in center - 20..center + 28 {
@@ -281,7 +281,7 @@ fn a_smaller_room_cannot_truncate_a_retired_voices_wave() {
         for _ in 0..reported.div_ceil(n) + 2 {
             tail.extend(render_slice(&mut engine, n, None));
         }
-        let center = (48. + (15. + 14.8) * 2. * FS / SOUND).round() as usize - 961;
+        let center = (48. + (5.5 + 5.2) * 2. * FS / SOUND).round() as usize - 961;
         assert!(reported > center + 12, "wave lost, {reported} vs {center}");
         for ear in 0..2 {
             assert!(

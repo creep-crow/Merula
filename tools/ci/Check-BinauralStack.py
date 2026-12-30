@@ -259,10 +259,12 @@ OPTIONAL_VECTOR_CALLERS = {
     "nsp_binaural::direct_path::convolve_static": {
         "nsp_binaural::direct_path::convolve_static",
         VOICE,
+        "<nsp_binaural::direct_path::Voice>::add",
     },
     "nsp_binaural::direct_path::convolve_static<8>": {
         "nsp_binaural::direct_path::convolve_static<8>",
         VOICE,
+        "<nsp_binaural::direct_path::Voice>::add",
     },
     "<nsp_binaural::hoa_fir::Spectrum>::add_product_dispatch": {
         "<nsp_binaural::hoa_fir::Spectrum>::add_product_dispatch",
@@ -537,11 +539,14 @@ def verify_switch(branch, function, record, rdata):
     # A scheduled spill may follow the table-address addition. Only allow
     # a plain register store *inside* the already measured stack frame. It
     # cannot write the target register or the read-only table.
-    op, arg, _ = prefix[-1]
-    spill = re.fullmatch(rf"{REGISTER}, (0x[\da-f]+)\(%rsp\)", arg)
-    if op == "movq" and spill:
+    while prefix:
+        op, arg, _ = prefix[-1]
+        spill = re.fullmatch(rf"{REGISTER}, (0x[\da-f]+)\(%rsp\)", arg)
+        if op != "movq" or spill is None:
+            break
         require(int(spill[1], 16) + 8 <= size, error)
         prefix.pop()
+    require(len(prefix) >= 5, error)
     *prefix, lea, load, add = prefix
     location = re.fullmatch(rf"(-?0x[\da-f]+)\(%rip\), ({REGISTER})", lea[1])
     require(lea[0] == "leaq" and location, error)

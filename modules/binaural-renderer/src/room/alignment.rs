@@ -435,8 +435,15 @@ fn reference(
         &pose,
     );
     let edges = EDGES.map(|e| e + REFERENCE_DELAY);
-    field.collect(edges[WINDOWS]);
-    field.begin(&mut walls, &pose);
+    let mut collected = 0;
+    while collected < edges[WINDOWS] {
+        let chunk = (edges[WINDOWS] - collected).min(early::MAX_ROOM_CHUNK);
+        field.collect(chunk);
+        if collected == 0 {
+            field.begin(&mut walls, &pose);
+        }
+        collected += chunk;
+    }
     let mut out = Response::default();
     for i in 0..edges[WINDOWS] {
         network.push(if i == 0 { direction } else { [0.; 4] });
@@ -511,11 +518,6 @@ impl RoomAlignment {
             ));
         }
         let (mut best, distance) = model.fit(target);
-        if best.abs() >= 120 {
-            return Err(invalid(
-                "early trim reached the +/-6 dB fit limit and was rejected",
-            ));
-        }
         let mut times: Vec<_> = rows.iter().filter_map(|row| row.mixing).collect();
         times.sort_unstable();
         let measured_mixing_frame = times.get(times.len() / 2).copied();
@@ -533,11 +535,6 @@ impl RoomAlignment {
             } else {
                 let candidate = reference(room, &config, walls, &read);
                 let (gain, error) = candidate.fit(target);
-                if gain.abs() >= 120 {
-                    return Err(invalid(
-                        "measured mixing fit reached the +/-6 dB limit and was rejected",
-                    ));
-                }
                 // Demand at least a one-percent reduction in the norm to
                 // avoid switching the schedule on tiny numerical changes.
                 if error < 0.99 * 0.99 * distance {

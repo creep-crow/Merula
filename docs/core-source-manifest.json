@@ -1490,22 +1490,22 @@
       "path": "modules/binaural-renderer/src/room.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "a3814f4df6e2f2065ed4230204a5b742ca0cc9ce849d5e07100b351985f520e7",
-      "bytes": 11439
+      "sha256": "47f948929095ec0feaab6d84cda405206f975f8b81392c645ff23feae30de208",
+      "bytes": 11972
     },
     {
       "path": "modules/binaural-renderer/src/room/alignment.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "6f30fa5afc9d5b7510790d57469604354e9109563f9e556882d315f0ad460d8e",
-      "bytes": 23940
+      "sha256": "554c71adcc8366e3660b6401c26b62276c20ecfed0fbaca10ba3bd285ee45b3e",
+      "bytes": 23781
     },
     {
       "path": "modules/binaural-renderer/src/room/early.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "7949bf887eac5c48b98ec2f8b5c77aa5eab49574efb36724c588a8d757c18193",
-      "bytes": 31982
+      "sha256": "c31e7962d1725d1dec8576487b3212bf787a0afb494a8134f047ccb6080a4c71",
+      "bytes": 32559
     },
     {
       "path": "modules/binaural-renderer/src/room/late.rs",
@@ -1532,8 +1532,8 @@
       "path": "modules/binaural-renderer/src/room/late/scatter.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "062f35fae45d17b2bcd72aaf0813a5eba0285de1b6a25459a7a472fbfdbccdf9",
-      "bytes": 9210
+      "sha256": "6a86b8a9f5a7cdf8746aa793c460160706a2a0f24eadd7d61ed20c661a1d8b1c",
+      "bytes": 9196
     },
     {
       "path": "modules/binaural-renderer/src/room/late/velvet.rs",
@@ -1551,10 +1551,10 @@
     },
     {
       "path": "modules/binaural-renderer/src/routing.rs",
-      "sha256": "56464e986f675f4930119567c0eaaf2880c36af882bbee9c49264e18d5ca9398",
+      "sha256": "fe569863afb23d3bd3ad6bdac916829dcdb7136ac598592d2a7f20ada25a5203",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 31340
+      "bytes": 31259
     },
     {
       "path": "modules/binaural-renderer/src/scene.rs",
@@ -1847,8 +1847,8 @@
       "path": "modules/binaural-renderer/tests/phase2_early.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "e7c65dcef08913de7211c80aa5ab24089e28619fe54b2ba800438a20f5905716",
-      "bytes": 32170
+      "sha256": "cfff15c3e4c463388f7120609268ba65ac139bbf3d335efc7f11fa91493779da",
+      "bytes": 32167
     },
     {
       "path": "modules/binaural-renderer/tests/phase2_integration.rs",
@@ -8157,10 +8157,10 @@
     },
     {
       "path": "tools/ci/Check-BinauralStack.py",
-      "sha256": "75b095d659acbfebc326c338d6b89c155efa15a1286161c96738245397bb5390",
+      "sha256": "77d49651730e8c80cb075c01940b05164bbeda0a9f71dae00eab092c9b7f5a72",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 57295
+      "bytes": 57489
     },
     {
       "path": "tools/ci/Check-Phase2Motion.py",
@@ -8330,10 +8330,10 @@
     },
     {
       "path": "tools/ci/test_binaural_stack.py",
-      "sha256": "8592bf21de7cd482751113fdc4f5ca024db9cda35a3c8b66b8d7f38c42c3cf6c",
+      "sha256": "3e903a6ec5751173cf1eed921915e418b4630dcde43f6411ea4da7de2944e0c7",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 63797
+      "bytes": 64528
     },
     {
       "path": "tools/ci/test_binaural_timing.py",
@@ -8576,7 +8576,7 @@
     },
     {
       "path": "modules/binaural-renderer/tests/room_anti_overfit.rs",
-      "sha256": "60643cebf2642c85782b06546cdd4122bba50d269aff0cdd34a69ab6b0a37c1a",
+      "sha256": "1b422dd6736e0cc484a952762d4b5b41c4451f98b5666b0cc288d78ed5e230e5",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 21756

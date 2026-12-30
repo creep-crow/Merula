@@ -669,6 +669,9 @@ class BinauralStackTests(unittest.TestCase):
             7: stack.VECTOR + stack.BILATERAL_MIX + "::{closure#0}>",
         }
         graph = {0: {1}, 2: {3}, 4: {5}, 6: {7}}
+        names[8] = "<nsp_binaural::direct_path::Voice>::add"
+        names[9] = fma
+        graph[8] = {9}
         for width in (15, 25, 32):
             owner = f"<nsp_binaural::hoa_bus::Motion<{width}>>::mix"
             caller = 10 + width
@@ -1236,7 +1239,7 @@ class BinauralStackTests(unittest.TestCase):
         fn = stack.Function(
             stack.HOA + "flush", [f"{start + n:x}: c3\tretq" for n in (0, 7, 14, 21)]
         )
-        metadata = record(start, 22, 40)
+        metadata = record(start, 22, 0x288)
         prefix = (
             ("cmpq", "$0x3, %rcx", start + 0xF0),
             ("ja", "0x180001007", start + 0xF2),
@@ -1257,11 +1260,15 @@ class BinauralStackTests(unittest.TestCase):
         )
         # The shared-order path can spill a register after resolving the
         # switch target but before entering the selected case.
-        spill = (*split, ("movq", "%rbp, 0x20(%rsp)", start + 0x10C))
+        spill = (
+            *split,
+            ("movq", "%rbp, 0x160(%rsp)", start + 0x10C),
+            ("movq", "%r10, 0x98(%rsp)", start + 0x10D),
+        )
         stack.verify_switch(
             stack.Branch("jmpq", "*%rax", spill), fn, metadata, stack.read_rdata(image)
         )
-        for args in ("%rbp, 0x21(%rsp)", "0x20(%rsp), %rax", "%rbp, 0x20(%rdx)"):
+        for args in ("%rbp, 0x281(%rsp)", "0x20(%rsp), %rax", "%rbp, 0x20(%rdx)"):
             with self.subTest(invalid_spill=args):
                 with self.assertRaisesRegex(ValueError, "unverified switch"):
                     stack.verify_switch(
@@ -1272,6 +1279,21 @@ class BinauralStackTests(unittest.TestCase):
                         metadata,
                         stack.read_rdata(image),
                     )
+        with self.assertRaisesRegex(ValueError, "unverified switch"):
+            stack.verify_switch(
+                stack.Branch(
+                    "jmpq",
+                    "*%rax",
+                    (
+                        *split,
+                        ("movq", "%rbp, 0x160(%rsp)", start + 0x10C),
+                        ("movq", "%r10, 0x288(%rsp)", start + 0x10D),
+                    ),
+                ),
+                fn,
+                metadata,
+                stack.read_rdata(image),
+            )
         clobber = (*split[:2], ("movq", "%rax, %rcx", start + 0xF8), *split[2:])
         with self.assertRaisesRegex(ValueError, "unverified switch"):
             stack.verify_switch(

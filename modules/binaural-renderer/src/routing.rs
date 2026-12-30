@@ -19,10 +19,9 @@ const NONE: usize = usize::MAX;
 const DIRECT: usize = 64;
 const GLIDE_POOL: usize = 12;
 const CHANGE: usize = glide::FADE;
-// Keep a selected voice resident for a quarter second. This is long enough
-// to prevent rapid direct/bus churn while remaining below the 300 ms upper
-// bound used by the handoff contract.
-const RESIDENCE: usize = 250 * crate::SAMPLE_RATE_HZ as usize / 1000;
+// Keep a selected voice resident for 60 ms. This is the minimum dwell
+// required by the Phase 1 handoff contract and pairs with +6 dB hysteresis.
+const RESIDENCE: usize = CHANGE;
 // Only overlap the outer thirds of successive competitive handoffs.
 // A half-fade spacing still pairs the second and fifth 480-frame
 // blocks, each of which can require many weak-ear pressure checks.
@@ -518,7 +517,7 @@ impl Routes {
         let length = (x * x + y * y + z * z).sqrt() as f32;
         let distance = if coincident { 0. } else { length };
         // Frontal transients receive a small preference. A +6 dB power-ratio
-        // hysteresis and a 250 ms residence keep a decaying object stable.
+        // hysteresis and a 60 ms residence keep a decaying object stable.
         let front = (-z as f32 / length.max(1e-6)).clamp(0., 1.);
         let focus = 1. + 0.125 * front * front;
         let power = entry.energy + (energy - previous).max(0.) * 0.25;

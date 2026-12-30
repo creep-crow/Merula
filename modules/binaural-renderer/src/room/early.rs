@@ -10,34 +10,31 @@ use crate::{
 const WALLS: usize = 6;
 const FRAMES_PER_M: f64 = SAMPLE_RATE_HZ as f64 / 343.;
 // Mode 2 has a declared physical domain.  For a first-order image the
-// largest excess flight in that domain is one room width.  The ring includes
+// largest excess flight in that domain spans two room widths.  The ring includes
 // the reference origin, the listener/head-radius margin, interpolation
 // warm-up, and the largest supported render block.  Keeping this derivation
 // next to the storage prevents a stale cursor constant from silently making
 // two generations alias.
 pub(super) const MAX_MODE2_DIM_M: f64 = 12.0;
 const MAX_FIRST_ORDER_FLIGHT: usize =
-    (MAX_MODE2_DIM_M * SAMPLE_RATE_HZ as f64 / 343.0).ceil() as usize;
-const MAX_BLOCK_FRAMES: usize = 480;
+    (2.0 * MAX_MODE2_DIM_M * SAMPLE_RATE_HZ as f64 / 343.0).ceil() as usize;
+pub(super) const MAX_ROOM_CHUNK: usize = 256;
 pub(super) const EARLY_RING_FRAMES: usize = 4096;
 const RING: usize = EARLY_RING_FRAMES;
 const MASK: usize = EARLY_RING_FRAMES - 1;
 // Beds and per-phase wall queues retain the full world ring. The IIR output
 // history is read only over the listener warm-up window, so it can use a
 // smaller independent ring without aliasing a 12 m first-order flight.
-const HISTORY_RING_FRAMES: usize = 1024;
+const HISTORY_RING_FRAMES: usize = 512;
 const HISTORY_MASK: usize = HISTORY_RING_FRAMES - 1;
 const WARM: usize = 128;
-const BIN_RING_FRAMES: usize = 2560;
-const POS_WRAP: usize = 20_480;
+const BIN_RING_FRAMES: usize = 4096;
+const BIN_RING_MASK: usize = BIN_RING_FRAMES - 1;
 const _: () =
-    assert!(EARLY_RING_FRAMES > REFERENCE_DELAY + MAX_FIRST_ORDER_FLIGHT + MAX_BLOCK_FRAMES + WARM);
-const _: () = assert!(HISTORY_RING_FRAMES > WARM + MAX_BLOCK_FRAMES);
+    assert!(EARLY_RING_FRAMES > REFERENCE_DELAY + MAX_FIRST_ORDER_FLIGHT + MAX_ROOM_CHUNK + WARM);
+const _: () = assert!(HISTORY_RING_FRAMES > WARM + MAX_ROOM_CHUNK);
 const _: () =
-    assert!(BIN_RING_FRAMES > REFERENCE_DELAY + MAX_FIRST_ORDER_FLIGHT + MAX_BLOCK_FRAMES + WARM);
-const _: () = assert!(POS_WRAP.is_multiple_of(EARLY_RING_FRAMES));
-const _: () = assert!(POS_WRAP.is_multiple_of(BIN_RING_FRAMES));
-const _: () = assert!(POS_WRAP.is_multiple_of(HISTORY_RING_FRAMES));
+    assert!(BIN_RING_FRAMES > REFERENCE_DELAY + MAX_FIRST_ORDER_FLIGHT + MAX_ROOM_CHUNK + WARM);
 // Split the common delay between the source-to-node and node-to-ear legs.
 // Even opposing extremes of the image and wall projections are causal at
 // the largest allowed head radius (15.4 frames from centre to one ear).
@@ -48,7 +45,9 @@ const BED_BIAS: f64 = 0.8;
 const SIDES: [f64; 2] = [1., -1.];
 type Point = [f64; 3];
 type Key = (u32, u64);
-const RAY_TABLE_CAPACITY: usize = 2048;
+const RAY_TABLE_CAPACITY: usize = 256;
+const _: () =
+    assert!(RAY_TABLE_CAPACITY.is_power_of_two() && RAY_TABLE_CAPACITY >= crate::MAX_SCENE_OBJECTS);
 
 fn axis(wall: usize) -> (usize, f64) {
     (wall / 2, SIDES[wall % 2])
@@ -134,7 +133,11 @@ impl Ray {
         // keeps reflection level independent of the arbitrary scene scale
         // while retaining the physically meaningful direct-to-reflected
         // distance ratio.  Clamp only the denominator for near-field safety.
-        let direct = self.direct.max(0.05);
+        let direct = if self.direct == 0. {
+            1.
+        } else {
+            self.direct.max(0.05)
+        };
         let level = WALL_LEVEL * (direct / distance.max(0.05));
         let lateral = (dot(self.right, v) / distance).clamp(-1., 1.);
         let nominal = self.right[axis] * sign;
@@ -346,7 +349,8 @@ impl Line {
     #[inline(always)]
     fn scatter(&mut self, cursor: usize, pcm: &[f32], gain: f32) {
         let ring = self.data.len();
-        let start = cursor % ring;
+        debug_assert!(ring.is_power_of_two());
+        let start = cursor & (ring - 1);
         let n = pcm.len().min(ring - start);
         for (y, &x) in self.data[start..start + n].iter_mut().zip(&pcm[..n]) {
             *y += x * gain;
@@ -359,7 +363,8 @@ impl Line {
     #[inline(always)]
     fn blend(&mut self, cursor: usize, a: &[f32], b: &[f32], x: f32, y: f32) {
         let ring = self.data.len();
-        let start = cursor % ring;
+        debug_assert!(ring.is_power_of_two());
+        let start = cursor & (ring - 1);
         if start + a.len() <= ring {
             for ((out, &old), &new) in self.data[start..start + a.len()].iter_mut().zip(a).zip(b) {
                 *out += x * old + y * new;
@@ -686,7 +691,7 @@ impl Early {
         Self {
             lines: (0..WALLS).map(|_| Incident::new()).collect(),
             dispatch: nsp_vector::Dispatch::default(),
-            waves: std::array::from_fn(|_| vec![0.; 4096]),
+            waves: std::array::from_fn(|_| vec![0.; MAX_ROOM_CHUNK]),
             previous: RayTable::new(),
             current: RayTable::new(),
             pos: 0,
@@ -768,45 +773,52 @@ impl Early {
         let previous = self.previous.get(key).filter(|old| *old != ray);
         self.current.insert(key, ray);
         let [start, step] = ramp.map(|x| x / SPATIAL_SCALE);
-        let [outgoing, incoming] = &mut self.waves;
-        let old_wave = &mut outgoing[..pcm.len()];
-        let new_wave = &mut incoming[..pcm.len()];
         let inv = 1. / pcm.len() as f32;
         let mut furthest = 0;
         self.dispatch.run(
             #[inline(always)]
             || {
-                if previous.is_some() {
-                    // Split the pressure before propagation. The source
-                    // envelope and the path envelope are independent ramps.
-                    for (i, ((a, b), &x)) in
-                        old_wave.iter_mut().zip(&mut *new_wave).zip(pcm).enumerate()
-                    {
-                        let u = (i + 1) as u32 as f32;
-                        let s = x * (start + step * u);
-                        *b = s * (u * inv);
-                        *a = s - *b;
-                    }
-                } else {
-                    for (i, (out, &x)) in new_wave.iter_mut().zip(pcm).enumerate() {
-                        *out = x * (start + step * (i + 1) as u32 as f32);
-                    }
-                }
-                for (wall, input) in self.lines.iter_mut().enumerate() {
-                    if let Some(old) = previous {
-                        for ((line, from), to) in input
-                            .objects
+                let [outgoing, incoming] = &mut self.waves;
+                for (chunk_idx, chunk) in pcm.chunks(MAX_ROOM_CHUNK).enumerate() {
+                    let base = chunk_idx * MAX_ROOM_CHUNK;
+                    let old_wave = &mut outgoing[..chunk.len()];
+                    let new_wave = &mut incoming[..chunk.len()];
+                    if previous.is_some() {
+                        // Split the pressure before propagation. The source
+                        // envelope and the path envelope are independent ramps.
+                        for (i, ((a, b), &x)) in old_wave
                             .iter_mut()
-                            .zip(old.image(wall))
-                            .zip(ray.image(wall))
+                            .zip(&mut *new_wave)
+                            .zip(chunk)
+                            .enumerate()
                         {
-                            furthest = furthest.max(from.lag).max(to.lag);
-                            line.blend(self.pos, old_wave, new_wave, from, to);
+                            let u = (base + i + 1) as u32 as f32;
+                            let s = x * (start + step * u);
+                            *b = s * (u * inv);
+                            *a = s - *b;
                         }
                     } else {
-                        for (line, tap) in input.objects.iter_mut().zip(ray.image(wall)) {
-                            furthest = furthest.max(tap.lag);
-                            line.scatter(self.pos, new_wave, tap);
+                        for (i, (out, &x)) in new_wave.iter_mut().zip(chunk).enumerate() {
+                            let u = (base + i + 1) as u32 as f32;
+                            *out = x * (start + step * u);
+                        }
+                    }
+                    for (wall, input) in self.lines.iter_mut().enumerate() {
+                        if let Some(old) = previous {
+                            for ((line, from), to) in input
+                                .objects
+                                .iter_mut()
+                                .zip(old.image(wall))
+                                .zip(ray.image(wall))
+                            {
+                                furthest = furthest.max(from.lag).max(to.lag);
+                                line.blend(self.pos + base, old_wave, new_wave, from, to);
+                            }
+                        } else {
+                            for (line, tap) in input.objects.iter_mut().zip(ray.image(wall)) {
+                                furthest = furthest.max(tap.lag);
+                                line.scatter(self.pos + base, new_wave, tap);
+                            }
                         }
                     }
                 }
@@ -823,7 +835,7 @@ impl Early {
         let mut offset = 0;
         while offset < frames {
             let world = self.pos + offset;
-            let bin_start = world % BIN_RING_FRAMES;
+            let bin_start = world & BIN_RING_MASK;
             let history_start = world & HISTORY_MASK;
             let n = (frames - offset)
                 .min(BIN_RING_FRAMES - bin_start)
@@ -892,10 +904,7 @@ impl Early {
             // valid when the bounded physical domain changes.
             input.beds.data[self.pos.wrapping_sub(EARLY_RING_FRAMES / 2) & MASK] = 0.;
         }
-        self.pos += 1;
-        if self.pos == POS_WRAP {
-            self.pos = 0;
-        }
+        self.pos = self.pos.wrapping_add(1);
     }
 
     pub(super) fn finish(&mut self) {

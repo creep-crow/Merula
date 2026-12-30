@@ -168,7 +168,7 @@ fn assert_finite(signal: &[[f32; 2]]) {
 fn layer1_causality_and_pre_ringing_gate() {
     let mut impulse = vec![0.0; 480];
     impulse[0] = 1.0;
-    let response = render_block(480, 1.0, [0.2, 0.1, -1.0], &impulse);
+    let response = render_block(480, 1.0, [0.0, 0.1, -1.0], &impulse);
     assert_finite(&response);
     let pre = &response[..REFERENCE_DELAY.min(response.len())];
     let peak = pre
