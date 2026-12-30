@@ -122,13 +122,16 @@ class WindowsProvider final : public SpatialEndpointProvider {
       }
     }
     // Activating ISpatialAudioClient can itself raise ConfigurationChanged.
-    // Cache even a failed count query. A missing WinRT format (fallback) is
-    // distinct from a successful empty format (spatial audio off).
+    // Do not reset event() here: a real ConfigurationChanged arriving during
+    // objectCount() must wake the monitor, while a self-triggered event with an
+    // unchanged format and cached count will perform one lightweight format
+    // check without re-activating ISpatialAudioClient. Retry objectCount() when
+    // no count is cached yet (including after a prior failure). A missing WinRT
+    // format (fallback) is distinct from a successful empty format (spatial
+    // audio off).
     const bool formatChanged = !observed_ || lastFormat_ != out.activeSpatialAudioFormat;
-    if (formatChanged || !subscribed_) {
+    if (formatChanged || !lastObjectCount_ || !subscribed_) {
       lastObjectCount_ = objectCount();
-      // Drain any self-triggered ConfigurationChanged raised during activation.
-      if (subscribed_ && event()) ResetEvent(event());
       lastFormat_ = out.activeSpatialAudioFormat;
       observed_ = true;
       if (formatChanged) ++formatGeneration_;
