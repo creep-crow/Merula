@@ -85,7 +85,8 @@ static RETIRED_CONSUMER: Mutex<RetiredConsumer> = Mutex::new(RetiredConsumer {
     tail: (&raw const RETIRED_STUB.0).cast_mut(),
 });
 
-static RECLAIMER_THREAD: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
+static RECLAIMER_THREAD: OnceLock<std::thread::Thread> = OnceLock::new();
+static RECLAIMER_INIT_LOCK: Mutex<()> = Mutex::new(());
 
 /// Wait-free Vyukov MPSC intrusive enqueue: a single unconditional `swap` on
 /// `RETIRED_HEAD` followed by a `Release` link store on `(*prev).next`.
@@ -150,35 +151,63 @@ impl RetiredConsumer {
     }
 }
 
+fn reclaimer_loop() {
+    let mut inconsistent_spins = 0usize;
+    loop {
+        let (drained, inconsistent) = drain_retired_blocks_inner();
+        if drained > 0 {
+            inconsistent_spins = 0;
+            continue;
+        }
+        if inconsistent {
+            if inconsistent_spins < 8 {
+                inconsistent_spins += 1;
+                std::thread::yield_now();
+            } else {
+                std::thread::park_timeout(RECLAIMER_INCONSISTENT_BACKOFF);
+            }
+            continue;
+        }
+        inconsistent_spins = 0;
+        std::thread::park_timeout(RECLAIMER_POLL_INTERVAL);
+    }
+}
+
+fn ensure_reclaimer_started_with<F>(
+    slot: &OnceLock<std::thread::Thread>,
+    init_lock: &Mutex<()>,
+    spawn: F,
+) -> bool
+where
+    F: FnOnce() -> std::io::Result<std::thread::Thread>,
+{
+    if slot.get().is_some() {
+        return true;
+    }
+    let _guard = init_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if slot.get().is_some() {
+        return true;
+    }
+    match spawn() {
+        Ok(thread) => {
+            let _ = slot.set(thread);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 /// Ensures the persistent non-RT reclaimer daemon thread is running.
 /// Called on non-RT [`FreePool::new`] so the thread is already live before any
 /// [`Block`] can be constructed or retired from an MMCSS real-time thread.
+/// Transient thread-spawn failures are not cached so subsequent calls retry.
 fn ensure_reclaimer_started() {
-    let _ = RECLAIMER_THREAD.get_or_init(|| {
+    let _ = ensure_reclaimer_started_with(&RECLAIMER_THREAD, &RECLAIMER_INIT_LOCK, || {
         std::thread::Builder::new()
             .name("croksor-pool-reclaimer".to_string())
-            .spawn(|| {
-                let mut inconsistent_spins = 0usize;
-                loop {
-                    let (drained, inconsistent) = drain_retired_blocks_inner();
-                    if drained > 0 {
-                        inconsistent_spins = 0;
-                        continue;
-                    }
-                    if inconsistent {
-                        if inconsistent_spins < 8 {
-                            inconsistent_spins += 1;
-                            std::thread::yield_now();
-                        } else {
-                            std::thread::park_timeout(RECLAIMER_INCONSISTENT_BACKOFF);
-                        }
-                        continue;
-                    }
-                    inconsistent_spins = 0;
-                    std::thread::park_timeout(RECLAIMER_POLL_INTERVAL);
-                }
-            })
-            .ok()
+            .spawn(reclaimer_loop)
             .map(|handle| handle.thread().clone())
     });
 }
@@ -187,11 +216,11 @@ fn ensure_reclaimer_started() {
 /// ABA-free Vyukov intrusive MPSC stub-node queue and wakes the persistent
 /// non-RT reclaimer thread. Never retries in a CAS loop, never allocates, never
 /// locks, never overflows, and never drops `Block`/`Vec`/`Arc` inline on the caller.
-fn defer_drop_rt(block: Box<Block>) {
+pub(crate) fn defer_drop_rt(block: Box<Block>) {
     let node = Box::into_raw(block).cast::<RetiredNode>();
     let was_stub = push_retired_node(node);
     RETIRED_DEFERRED.fetch_add(1, Ordering::Relaxed);
-    if was_stub && let Some(Some(reclaimer)) = RECLAIMER_THREAD.get() {
+    if was_stub && let Some(reclaimer) = RECLAIMER_THREAD.get() {
         reclaimer.unpark();
     }
 }
@@ -638,7 +667,7 @@ pub(crate) fn limit_binaural_tail(
     // Pipeline preallocates queue_capacity + 1 blocks, including the writer's.
     // Smaller pools retain their spare block for double-buffered consumers.
     for _ in DEVICE_SLOTS..=queue_capacity {
-        drop(receive_tail_block(pool, TAIL_STALL_TIMEOUT)?);
+        defer_drop_rt(receive_tail_block(pool, TAIL_STALL_TIMEOUT)?);
     }
     Ok(())
 }
@@ -1144,7 +1173,6 @@ mod tail_tests {
 
         let reclaimer = RECLAIMER_THREAD
             .get()
-            .and_then(|opt| opt.as_ref())
             .expect("persistent non-RT reclaimer thread must be running");
         assert_ne!(
             reclaimer.id(),
@@ -1310,6 +1338,39 @@ mod tail_tests {
             weak.strong_count(),
             0,
             "all concurrently retired blocks must be reclaimed with zero leaks or corruption"
+        );
+    }
+
+    #[test]
+    fn reclaimer_initializer_retries_after_transient_spawn_failure() {
+        let slot: OnceLock<std::thread::Thread> = OnceLock::new();
+        let lock = Mutex::new(());
+
+        assert!(
+            !ensure_reclaimer_started_with(&slot, &lock, || {
+                Err(std::io::Error::other("transient thread spawn failure"))
+            }),
+            "transient spawn failure must report false"
+        );
+        assert!(
+            slot.get().is_none(),
+            "transient spawn failure must not permanently cache None"
+        );
+
+        assert!(
+            ensure_reclaimer_started_with(&slot, &lock, || Ok(std::thread::current())),
+            "subsequent attempt must retry and publish the reclaimer thread"
+        );
+        assert_eq!(
+            slot.get().map(|t| t.id()),
+            Some(std::thread::current().id())
+        );
+
+        assert!(
+            ensure_reclaimer_started_with(&slot, &lock, || {
+                panic!("fast path must not re-invoke spawn once initialized")
+            }),
+            "initialized slot must take the lock-free fast path"
         );
     }
 }

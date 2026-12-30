@@ -760,8 +760,48 @@ impl Packet {
         let _ = pool.try_send(self.data);
     }
 }
+struct DeferredBlock(Option<Box<crate::output_pool::Block>>);
+
+impl DeferredBlock {
+    fn new(block: Box<crate::output_pool::Block>) -> Self {
+        Self(Some(block))
+    }
+
+    fn into_inner(mut self) -> Box<crate::output_pool::Block> {
+        self.0
+            .take()
+            .expect("DeferredBlock must hold a block until consumed")
+    }
+}
+
+impl std::ops::Deref for DeferredBlock {
+    type Target = crate::output_pool::Block;
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+            .as_deref()
+            .expect("DeferredBlock must hold a block while borrowed")
+    }
+}
+
+impl std::ops::DerefMut for DeferredBlock {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0
+            .as_deref_mut()
+            .expect("DeferredBlock must hold a block while borrowed")
+    }
+}
+
+impl Drop for DeferredBlock {
+    fn drop(&mut self) {
+        if let Some(block) = self.0.take() {
+            crate::output_pool::defer_drop_rt(block);
+        }
+    }
+}
+
 struct OutputPacket {
-    data: Box<crate::output_pool::Block>,
+    data: DeferredBlock,
     sequence: u64,
     capture_ns: u64,
     render_ns: u64,
@@ -1280,9 +1320,13 @@ impl Pipeline {
         let writer = thread::spawn(move || -> Result<WriterStats, String> {
             let mut stats = writer_stats;
             stats.thread_id = unsafe { GetCurrentThreadId() };
-            // Declare `writer_free_rx` before `task` so reverse-declaration drop
-            // order always reverts MMCSS (`RenderTask::drop`) before
-            // `FreePoolConsumer::drop` runs on any early `?` return or unwind.
+            // Declare `out_rx` and `writer_free_rx` before `task` so
+            // reverse-declaration drop order always reverts MMCSS
+            // (`RenderTask::drop`) before `out_rx` or `FreePoolConsumer::drop`
+            // runs on any early `?` return or unwind. Any live `DeferredBlock`
+            // or queued `OutputPacket` also defers `Box<Block>` via wait-free
+            // `defer_drop_rt` rather than dropping inline on an MMCSS thread.
+            let out_rx = out_rx;
             let mut writer_free_rx: Option<crate::output_pool::FreePoolConsumer> = None;
             let mut task = RenderTask {
                 handle: std::ptr::null_mut(),
@@ -1291,14 +1335,14 @@ impl Pipeline {
             // it once, even for recording-only sessions with no output sink.
             // Marking it claimed before taking the pool prevents a concurrent
             // setter from mistaking the emptied pool slot for an unbound one.
-            let first = out_rx.recv();
+            let mut next_packet = out_rx.recv().ok();
             let legacy_sink = writer_sink.lock().unwrap().claim();
             let mut pool_sink = writer_pool_sink.lock().unwrap().take();
             let mut levels =
                 writer_progress.meter(pool_sink.as_ref().is_some_and(|sink| sink.native.is_some()));
             let mut last_hptf_gate = [1.0_f32, 1.0_f32];
             let mut loop_publish_error: Option<crate::output_pool::PublishError> = None;
-            for packet in first.into_iter().chain(out_rx) {
+            while let Some(packet) = next_packet.take() {
                 let begin = Instant::now();
                 if let Some(trace) = writer_trace.get() {
                     trace.mark(TraceEvent::WriterBegin, packet.sequence, 0, 0);
@@ -1369,57 +1413,60 @@ impl Pipeline {
                     if let Some(trace) = writer_trace.get() {
                         trace.mark(TraceEvent::DspEnd, packet.sequence, frames as u64, 0);
                     }
-                    if let Err(err) =
-                        sink.publish(block, stats.frames - frames as u64, frames, false)
-                    {
+                    if let Err(err) = sink.publish(
+                        block.into_inner(),
+                        stats.frames - frames as u64,
+                        frames,
+                        false,
+                    ) {
                         loop_publish_error = Some(err);
                         break;
                     }
                 } else {
-                    let _ = block.recycle_rt();
+                    let _ = block.into_inner().recycle_rt();
                 }
+                next_packet = out_rx.recv().ok();
             }
             if let Some(err) = loop_publish_error {
-                if !task.handle.is_null() {
-                    let _ = unsafe { AvRevertMmThreadCharacteristics(task.handle) };
+                if !task.handle.is_null()
+                    && unsafe { AvRevertMmThreadCharacteristics(task.handle) } != 0
+                {
                     task.handle = std::ptr::null_mut();
                 }
-                crate::output_pool::drain_retired_blocks();
                 return Err(err.into_message());
             }
             if let Some(sink) = pool_sink.as_mut() {
                 let mut first = stats.frames;
                 let Ok(rx) = handoff_rx.recv() else {
-                    if !task.handle.is_null() {
-                        let _ = unsafe { AvRevertMmThreadCharacteristics(task.handle) };
+                    if !task.handle.is_null()
+                        && unsafe { AvRevertMmThreadCharacteristics(task.handle) } != 0
+                    {
                         task.handle = std::ptr::null_mut();
                     }
-                    crate::output_pool::drain_retired_blocks();
                     return Err("Output pool closed before tail drain".into());
                 };
                 let _ = writer_free_rx.insert(rx);
                 loop {
                     // EOF only: bounded pool, no new tail allocation. A failed
                     // output consumer returns outstanding leases before joining.
-                    let mut block = crate::output_pool::receive_tail_block(
+                    let mut block = DeferredBlock::new(crate::output_pool::receive_tail_block(
                         writer_free_rx.as_ref().unwrap(),
                         crate::output_pool::TAIL_STALL_TIMEOUT,
-                    )?;
+                    )?);
                     block.data.resize(n as usize * channels, 0.);
                     sink.set_hptf_gate([last_hptf_gate[1], last_hptf_gate[1]]);
                     let frames = sink.process(&mut block, true)?;
                     if frames == 0 {
-                        let _ = block.recycle_rt();
+                        let _ = block.into_inner().recycle_rt();
                         break;
                     }
                     levels.observe(&block.data[..frames * channels], channels);
-                    if let Err(err) = sink.publish(block, first, frames, true) {
-                        if !task.handle.is_null() {
-                            let _ = unsafe { AvRevertMmThreadCharacteristics(task.handle) };
+                    if let Err(err) = sink.publish(block.into_inner(), first, frames, true) {
+                        if !task.handle.is_null()
+                            && unsafe { AvRevertMmThreadCharacteristics(task.handle) } != 0
+                        {
                             task.handle = std::ptr::null_mut();
                         }
-                        drop(writer_free_rx.take());
-                        crate::output_pool::drain_retired_blocks();
                         return Err(err.into_message());
                     }
                     first += frames as u64;
@@ -1431,14 +1478,11 @@ impl Pipeline {
             if !task.handle.is_null() {
                 stats.mmcss_reverted = unsafe { AvRevertMmThreadCharacteristics(task.handle) } != 0;
                 if !stats.mmcss_reverted {
-                    drop(writer_free_rx.take());
-                    crate::output_pool::drain_retired_blocks();
                     return Err("Output handoff MMCSS revert failed".into());
                 }
                 task.handle = std::ptr::null_mut();
             }
             drop(writer_free_rx.take());
-            crate::output_pool::drain_retired_blocks();
             // Audio handoff and all DSP tails are complete before recorder drain.
             recording.finish();
             *recording_result.lock().unwrap() = recording.json();
@@ -1542,9 +1586,11 @@ impl Pipeline {
                     // at preroll. A transient empty pool is backpressure,
                     // not malformed PCM. Bound the wait on this renderer
                     // worker; the capture callback never waits here.
-                    let mut out = out_free_rx
-                        .acquire_rt(std::time::Duration::from_millis(1500))
-                        .map_err(RenderBlockError::Acquire)?;
+                    let mut out = DeferredBlock::new(
+                        out_free_rx
+                            .acquire_rt(std::time::Duration::from_millis(1500))
+                            .map_err(RenderBlockError::Acquire)?,
+                    );
                     if let Some(begin) = pool_begin {
                         worker_unified_stats.output_pool_acquire_max_ns.fetch_max(
                             begin.elapsed().as_nanos().min(u64::MAX as u128) as u64,
@@ -1748,10 +1794,10 @@ impl Pipeline {
                     }
                     let tail_gate = engine.last_hptf_gate();
                     for chunk in tail.chunks(n as usize * channels) {
-                        let mut out = crate::output_pool::receive_tail_block(
+                        let mut out = DeferredBlock::new(crate::output_pool::receive_tail_block(
                             &out_free_rx,
                             crate::output_pool::TAIL_STALL_TIMEOUT,
-                        )?;
+                        )?);
                         out.data.resize(chunk.len(), 0.);
                         out.data.copy_from_slice(chunk);
                         let frames = (chunk.len() / channels) as u64;
@@ -1799,7 +1845,6 @@ impl Pipeline {
                 Ok(Err(e)) => stats.error = Some(e),
                 Err(_) => stats.error = Some("Writer panic".to_string()),
             }
-            crate::output_pool::drain_retired_blocks();
             if let Some(ingress) = &ingress {
                 for (counter, count) in worker_unified_stats
                     .primary_dropped
@@ -1879,7 +1924,9 @@ impl Pipeline {
             }
         };
         // The workers have joined. Reclaim both schedulers, their packet
-        // scratch and the optional upmixer here, outside the render worker.
+        // scratch, any retired output blocks, and the optional upmixer here,
+        // outside the MMCSS worker threads.
+        crate::output_pool::drain_retired_blocks();
         let ingress_discarded = stats.retired_ingress.map_or(0, |i| i.discarded);
         let writer = stats.writer.unwrap_or_else(WriterStats::new);
         let enqueued = self.enqueued.load(Ordering::Acquire);
