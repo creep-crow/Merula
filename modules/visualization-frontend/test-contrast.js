@@ -6,6 +6,7 @@ const stylesheet = name => readFileSync(new URL(name, import.meta.url), 'utf8').
 const tokensCss = stylesheet('./tokens.css');
 const styleCss = stylesheet('./style.css');
 const configCss = stylesheet('./configuration.css');
+const wizardCss = stylesheet('./sofa-wizard.css');
 
 function extractTokens(block) {
   const tokens = {};
@@ -156,6 +157,8 @@ assert.match(styleCss, /\.segmented\s*>\s*:is\(\.active[^{}]*\{[^{}]*color:\s*va
 assert.doesNotMatch(styleCss, /nav\s+small\s*\{[^}]*opacity\s*:/);
 assert.match(configCss, /border(?:-color)?:\s*(?:1px\s+solid\s+)?var\(--border-control\)/);
 assert.doesNotMatch(configCss, /#39545c/i);
+assert.doesNotMatch(wizardCss, /#[0-9a-f]{3,8}/i, 'SOFA wizard CSS uses shared tokens only');
+assert.match(wizardCss, /:focus-visible[^{}]*\{[^}]*outline:\s*2px solid var\(--accent\)/, 'SOFA wizard controls expose focus rings');
 
 function forcedColors(css) {
   const media = css.match(/@media\s*\(\s*forced-colors\s*:\s*active\s*\)\s*\{((?:[^{}]|\{[^{}]*\})*)\}/);
