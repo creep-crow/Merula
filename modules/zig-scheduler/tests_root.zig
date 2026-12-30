@@ -40,4 +40,5 @@ comptime {
     _ = @import("validate_binaural.zig");
     _ = @import("hptf_loader.zig");
     _ = @import("lsac_filter.zig");
+    _ = @import("web_host.zig");
 }

@@ -90,7 +90,7 @@ int wmain(int argc, wchar_t **argv) {
   UINT64 totalSamples = 0;
   UINT64 silentCarrierBytes = 0;
   bool pauseChecked = false, prerollChecked = false;
-  DWORD startedAt = 0;
+  ULONGLONG startedAt = 0;
   LONGLONG base = 0;
   for (UINT32 segment = 0; segment < 2; segment++) {
     check(transform->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0), "Flush");
@@ -102,7 +102,7 @@ int wmain(int argc, wchar_t **argv) {
     bool needInput = false, drained = false;
     auto drain = [&]() {
       for (;;) {
-        if (startedAt && !pauseChecked && GetTickCount() - startedAt > 1400) {
+        if (startedAt && !pauseChecked && GetTickCount64() - startedAt > 1400) {
           check(clock->Pause(), "Pause");
           Sleep(60);
           UINT64 before = 0, after = 0, values = 0;
@@ -121,7 +121,7 @@ int wmain(int argc, wchar_t **argv) {
           printf("{\"pauseStable\":true}\n");
           fflush(stdout);
         }
-        if (startedAt && GetTickCount() - startedAt > 14000) {
+        if (startedAt && GetTickCount64() - startedAt > 14000) {
           fprintf(stderr, "segment watchdog\n");
           exit(4);
         }
@@ -187,7 +187,7 @@ int wmain(int argc, wchar_t **argv) {
           totalSamples += samples;
           output.pSample->Release();
         }
-        if (startedAt && !pauseChecked && GetTickCount() - startedAt > 1400) {
+        if (startedAt && !pauseChecked && GetTickCount64() - startedAt > 1400) {
           check(clock->Pause(), "Pause");
           Sleep(60);
           UINT64 before = 0, after = 0, values = 0;
@@ -206,7 +206,7 @@ int wmain(int argc, wchar_t **argv) {
           printf("{\"pauseStable\":true}\n");
           fflush(stdout);
         }
-        if (startedAt && GetTickCount() - startedAt > 14000) {
+        if (startedAt && GetTickCount64() - startedAt > 14000) {
           fprintf(stderr, "segment watchdog\n");
           exit(4);
         }
@@ -226,7 +226,7 @@ int wmain(int argc, wchar_t **argv) {
           prerollChecked = true;
         }
         check(clock->Start(base), "ClockStart");
-        startedAt = GetTickCount();
+        startedAt = GetTickCount64();
       }
       if (asynchronous) {
         while (!needInput) {
@@ -268,7 +268,7 @@ int wmain(int argc, wchar_t **argv) {
     do {
       Sleep(5);
       check(clock->GetTime(&position), "wait clock");
-      if (GetTickCount() - startedAt > 14000)
+      if (GetTickCount64() - startedAt > 14000)
         exit(5);
     } while (position < end);
     check(clock->Stop(), "ClockStop");

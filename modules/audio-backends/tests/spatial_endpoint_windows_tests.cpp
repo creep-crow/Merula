@@ -54,6 +54,8 @@ struct Endpoint {
   std::atomic<unsigned> reads{0}, adds{0}, removes{0};
   std::atomic<unsigned> objectReads{0};
   std::atomic<bool> blockReads{false}, releaseReads{false}, notifyOnAdd{false};
+  std::atomic<bool> notifyOnObjectCount{false};
+  std::atomic<bool> blockObjectCount{false}, releaseObjectCount{false}, inObjectCount{false};
 
   ComPtr<ConfigurationChanged> capture() {
     std::lock_guard hold(lock);
@@ -160,6 +162,16 @@ std::optional<UINT32> testObjectCount(const std::wstring& endpoint) {
   expect(endpoint == kId, "Win32 lookup did not receive raw endpoint ID");
   ++source.objectReads;
   const auto count = source.count.load();
+  if (source.blockObjectCount) {
+    source.inObjectCount = true;
+    while (!source.releaseObjectCount) Sleep(1);
+    source.inObjectCount = false;
+  }
+  if (source.notifyOnObjectCount) {
+    if (auto signal = source.capture(); signal.Get()) {
+      expect(signal->Invoke(nullptr, nullptr) == S_OK, "self-triggered event failed");
+    }
+  }
   if (count < 0) return std::nullopt;
   return static_cast<UINT32>(count);
 }
@@ -171,11 +183,25 @@ int main() {
     SpatialEndpointMonitor shared(kId, false);
     await(shared, 2, 16, true);
     const auto objectReads = source.objectReads.load();
+    const auto readsBeforeIdle = source.reads.load();
+    expect(objectReads == 1, "initial read should query object count once");
     Sleep(2200);
     expect(source.objectReads == objectReads,
            "unchanged format reactivated the spatial client on timer refresh");
+    expect(source.reads == readsBeforeIdle,
+           "subscribed monitor polled WinRT format on a timer while idle");
+    // A spurious ConfigurationChanged with an unchanged format must reuse the cached count.
+    source.change(kSonic, 16);
+    const auto unchangedDeadline = GetTickCount64() + 1000;
+    while (source.reads.load() == readsBeforeIdle && GetTickCount64() < unchangedDeadline) Sleep(1);
+    expect(source.reads.load() == readsBeforeIdle + 1,
+           "unchanged ConfigurationChanged did not perform a WinRT format check");
+    expect(source.objectReads == objectReads,
+           "unchanged ConfigurationChanged reactivated the spatial client");
     source.change(kAtmos, 0);
     await(shared, 3, 0, true, false, true);
+    expect(source.objectReads == objectReads + 1,
+           "actual format change did not query object count exactly once");
     source.change(kDts, -1);
     await(shared, 4, -1, true);
     source.change(kAtmosSpeakers, 16);
@@ -240,6 +266,70 @@ int main() {
            "self-triggered ConfigurationChanged was not debounced");
   }
   source.notifyOnAdd = false;
+  source.format = kSonic;
+  source.count = 24;
+  source.notifyOnObjectCount = true;
+  {
+    SpatialEndpointMonitor selfTriggering(kId, false);
+    await(selfTriggering, 2, 24, true);
+    const auto objectReads = source.objectReads.load();
+    const auto readsAfterInit = source.reads.load();
+    Sleep(250);
+    expect(source.objectReads == objectReads,
+           "self-triggering testObjectCount re-entered in a loop on startup");
+    expect(source.reads <= readsAfterInit + 1,
+           "self-triggering testObjectCount caused repeated WinRT reads on startup");
+    source.change(kAtmos, 12);
+    await(selfTriggering, 3, 12, true);
+    expect(source.objectReads == objectReads + 1,
+           "format change did not query object count exactly once on self-triggering device");
+    const auto readsAfterChange = source.reads.load();
+    Sleep(250);
+    expect(source.objectReads == objectReads + 1,
+           "self-triggering testObjectCount re-entered in a loop after format change");
+    expect(source.reads <= readsAfterChange + 1,
+           "self-triggering testObjectCount caused repeated WinRT reads after format change");
+  }
+  source.notifyOnObjectCount = false;
+  // A real ConfigurationChanged arriving while objectCount() is executing must not be lost.
+  source.format = kSonic;
+  source.count = 16;
+  source.blockObjectCount = true;
+  source.releaseObjectCount = false;
+  source.inObjectCount = false;
+  {
+    SpatialEndpointMonitor raced(kId, false);
+    const auto blockDeadline = GetTickCount64() + 1500;
+    while (!source.inObjectCount.load() && GetTickCount64() < blockDeadline) Sleep(1);
+    expect(source.inObjectCount.load(), "testObjectCount was not entered while blocked");
+    source.change(kAtmos, 12);
+    source.blockObjectCount = false;
+    source.releaseObjectCount = true;
+    await(raced, 3, 12, true);
+  }
+  source.blockObjectCount = false;
+  source.releaseObjectCount = false;
+  source.inObjectCount = false;
+  // A failed objectCount() query must retry on a subsequent same-format ConfigurationChanged.
+  source.format = kSonic;
+  source.count = -1;
+  {
+    SpatialEndpointMonitor recover(kId, false);
+    await(recover, 2, -1, true);
+    const auto objectReadsAfterFail = source.objectReads.load();
+    source.change(kSonic, 16);
+    await(recover, 2, 16, true);
+    expect(source.objectReads.load() == objectReadsAfterFail + 1,
+           "same-format event after objectCount failure did not retry once");
+    const auto readsAfterRecover = source.reads.load();
+    source.change(kSonic, 16);
+    const auto stableDeadline = GetTickCount64() + 1000;
+    while (source.reads.load() == readsAfterRecover && GetTickCount64() < stableDeadline) Sleep(1);
+    expect(source.reads.load() == readsAfterRecover + 1,
+           "same-format event after recovery did not perform a WinRT format check");
+    expect(source.objectReads.load() == objectReadsAfterFail + 1,
+           "same-format event after recovery unexpectedly re-queried cached object count");
+  }
   source.blockReads = true;
   source.releaseReads = false;
   const auto teardownStart = GetTickCount64();

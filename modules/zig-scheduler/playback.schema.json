@@ -333,6 +333,7 @@
         },
         "roomDimsM": {
           "type": "array",
+          "description": "Virtual room dimensions [width, depth, height] in meters. Schema validation enforces the structural 3-element array and per-axis bounds (2.5-12 m) only; total room volume (width * depth * height in 30-250 m^3) is enforced semantically by Settings.validationIssue() and the native binaural renderer.",
           "items": {
             "type": "number",
             "minimum": 2.5,

@@ -5,13 +5,16 @@ import {sparseMotion} from './navigation-sparse.js';
 import {StationaryReferences} from './navigation-stationary.js';
 import {t} from './i18n.js';
 export const rad = Math.PI / 180;
-export const dot = (a,b)=>a.reduce((s,x,i)=>s+x*b[i],0);
-export const sub = (a,b)=>a.map((x,i)=>x-b[i]);
-export const norm = a=>Math.hypot(...a);
-export const unit = a=>a.map(x=>x/(norm(a)||1));
+export const dot = (a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+export const sub = (a,b)=>[a[0]-b[0],a[1]-b[1],a[2]-b[2]];
+export const norm = a=>Math.hypot(a[0],a[1],a[2]);
+export const unit = a=>{const n=Math.hypot(a[0],a[1],a[2])||1;return [a[0]/n,a[1]/n,a[2]/n];};
 const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
 const identity=()=>[1,0,0,0,1,0,0,0,1];
-export const apply=(r,p)=>[dot(r.slice(0,3),p),dot(r.slice(3,6),p),dot(r.slice(6,9),p)];
+export const apply=(r,p)=>[r[0]*p[0]+r[1]*p[1]+r[2]*p[2],r[3]*p[0]+r[4]*p[1]+r[5]*p[2],r[6]*p[0]+r[7]*p[1]+r[8]*p[2]];
+const scopeKey=m=>{const rid=String(m.routeId),sid=String(m.sessionId),rev=String(m.meterRevision);return `${rid.length}:${rid}:${sid.length}:${sid}:${m.streamEpoch}:${rev.length}:${rev}`;};
+const objectKeyOf=k=>{const sid=String(k.sessionId);return `${sid.length}:${sid}:${k.streamEpoch}:${k.slot}:${k.generation}`;};
+let scaleBuf=new Float64Array(0);
 const multiply=(a,b)=>a.map((_,i)=>[0,1,2].reduce((s,k)=>s+a[Math.floor(i/3)*3+k]*b[k*3+i%3],0));
 export function rotation(yaw,pitch=0){const c=Math.cos(yaw),s=Math.sin(yaw),x=Math.cos(pitch),t=Math.sin(pitch);return [c,s*t,s*x,0,x,-t,-s,c*t,c*x];}
 const directionKeys={front:'nav.dir.forward',back:'nav.dir.back',Left:'nav.dir.left',Right:'nav.dir.right',frontLeft:'nav.dir.frontLeft',frontRight:'nav.dir.frontRight',backLeft:'nav.dir.backLeft',backRight:'nav.dir.backRight'};
@@ -56,21 +59,33 @@ export class Navigation {
   }
   ingest(m,{stableScale=false,sourceSpace=false}={}){
     const positional=stableScale||sourceSpace;
-    const tap=m.taps['decoded-input'],scope=JSON.stringify([m.routeId,m.sessionId,m.streamEpoch,m.meterRevision]);
+    const tap=m.taps['decoded-input'],scope=scopeKey(m);
     if(scope!==this.scope){this.reset();this.scope=scope;}
-    const objects=new Map(tap.objects.filter(o=>o.kind==='dynamic'&&o.spatial.positionValid&&norm(o.spatial.position)>1e-5).map(o=>[JSON.stringify([o.objectKey.sessionId,o.objectKey.streamEpoch,o.objectKey.slot,o.objectKey.generation]),{p:o.spatial.position,e:o.meter.meanSquare||0}]));
+    const objects=new Map(),tapObjects=tap.objects;
+    for(let i=0;i<tapObjects.length;i++){
+      const o=tapObjects[i];
+      if(o.kind!=='dynamic'||!o.spatial.positionValid)continue;
+      const p=o.spatial.position;
+      if(Math.hypot(p[0],p[1],p[2])<=1e-5)continue;
+      objects.set(objectKeyOf(o.objectKey),{p,e:o.meter.meanSquare||0});
+    }
     const previous=this.previous,dt=previous?(m.sourceTimeUs-previous.time)/1e6:0;
     this.previous={objects,time:m.sourceTimeUs,end:m.sourceSequenceRange.endExclusive};
     if(!previous||dt<=0||dt>.25||tap.quality!=='live'||!tap.snapshotComplete||previous.end!==m.sourceSequenceRange.start){this.stationary.reset();this.sparseState=null;this.good=0;this.tracks.clear();this.previousRate=null;this.previousDelta=null;this.flowHistory=[];this.cooperativeHistory=[[],[]];this.previous=tap.quality==='live'&&tap.snapshotComplete?this.previous:null;return this.result=empty(t('nav.reason.interrupted'));}
     const pairs=[];for(const [key,o]of objects){const old=previous.objects.get(key);if(!old)continue;
-      const a=positional?old.p:unit(old.p),b=positional?o.p:unit(o.p),track=this.tracks.get(key),velocity=sub(b,a).map(x=>x/dt);
+      const a=positional?old.p:unit(old.p),b=positional?o.p:unit(o.p),track=this.tracks.get(key);
+      const vx=(b[0]-a[0])/dt,vy=(b[1]-a[1])/dt,vz=(b[2]-a[2])/dt,velocity=[vx,vy,vz];
       const age=Math.min(1,(track?.age||0)/4),coherence=track?.coherence??.65;
-      const acceleration=track?.velocity?norm(sub(velocity,track.velocity))*dt:0;
-      const prior=clamp((.5+.5*age)*coherence/(1+acceleration/(sourceSpace?Math.max(1,norm(a)*.08):stableScale?.2:.06)),.12,1);
+      const tv=track?.velocity,acceleration=tv?Math.hypot(vx-tv[0],vy-tv[1],vz-tv[2])*dt:0;
+      const prior=clamp((.5+.5*age)*coherence/(1+acceleration/(sourceSpace?Math.max(1,Math.hypot(a[0],a[1],a[2])*.08):stableScale?.2:.06)),.12,1);
       pairs.push({key,a,b,e:o.e,prior,velocity});}
     // Preserve range diversity in source-space fits; only collapse truly colocated voice layers.
-    const unique=new Map();for(const p of pairs){const cell=(positional?[...p.a,...p.b].map(x=>Math.round(x*20)):[...unit(p.a),...unit(p.b)].map(x=>Math.round(x*100))).join(',');if(!unique.has(cell))unique.set(cell,p);}
-    const fitPairs=[...unique.values()];
+    const seen=new Set(),fitPairs=[],cellScale=positional?20:100;
+    for(let i=0;i<pairs.length;i++){
+      const p=pairs[i],a=p.a,b=p.b;
+      const cell=`${Math.round(a[0]*cellScale)},${Math.round(a[1]*cellScale)},${Math.round(a[2]*cellScale)},${Math.round(b[0]*cellScale)},${Math.round(b[1]*cellScale)},${Math.round(b[2]*cellScale)}`;
+      if(!seen.has(cell)){seen.add(cell);fitPairs.push(p);}
+    }
     const stationary=sourceSpace?this.stationary.update(pairs,m.sourceTimeUs,fitPairs.length<6):[];
     if(sourceSpace&&stationary.length>=2){
       this.sparseState=null;this.good=0;this.previousDelta=null;this.flowHistory=[];this.cooperativeHistory=[[],[]];
@@ -82,15 +97,30 @@ export class Navigation {
     if(sourceSpace&&fitPairs.length>=2&&fitPairs.length<6)return this.sparse(fitPairs,dt);
     this.sparseState=null;
     if(pairs.length<6){this.good=0;return this.result=empty(t('nav.reason.insufficientObjects'));}
-    const scale=fitPairs.length?fitPairs.map(p=>norm(p.a)).sort((a,b)=>a-b)[Math.floor(fitPairs.length/2)]:1;
+    let scale=1;
+    if(fitPairs.length){
+      if(fitPairs.length>scaleBuf.length)scaleBuf=new Float64Array(Math.max(fitPairs.length,scaleBuf.length?scaleBuf.length*2:64));
+      for(let i=0;i<fitPairs.length;i++){const a=fitPairs[i].a;scaleBuf[i]=Math.hypot(a[0],a[1],a[2]);}
+      scaleBuf.subarray(0,fitPairs.length).sort();
+      scale=scaleBuf[fitPairs.length>>>1];
+    }
     // The recorded raw coordinates retain a useful relative scale, though its physical unit is unverified.
     const gate=sourceSpace?clamp(scale*.05,.35,2):undefined;
     const fitResult=fitPairs.length>=6?robustRegister(fitPairs,{metric:positional,threshold:gate}):null,result=empty(t('nav.reason.inconsistentMotion'));result.pairs=fitPairs.length;result.coordinateMode=sourceSpace?'source':stableScale?'simulation':'direction';
-    let energy=0;for(const p of pairs){energy+=p.e;const v=sub(unit(p.b),unit(p.a));for(let i=0;i<3;i++)result.energyFlow[i]+=p.e*v[i]/dt;}
-    if(energy){result.energyFlow=result.energyFlow.map(x=>x/energy);result.energyAvailable=true;}
+    let energy=0,efx=0,efy=0,efz=0;
+    for(let i=0;i<pairs.length;i++){
+      const p=pairs[i],e=p.e,a=p.a,b=p.b;
+      energy+=e;
+      const na=positional?(Math.hypot(a[0],a[1],a[2])||1):1;
+      const nb=positional?(Math.hypot(b[0],b[1],b[2])||1):1;
+      efx+=e*(b[0]/nb-a[0]/na)/dt;
+      efy+=e*(b[1]/nb-a[1]/na)/dt;
+      efz+=e*(b[2]/nb-a[2]/na)/dt;
+    }
+    if(energy){result.energyFlow[0]=efx/energy;result.energyFlow[1]=efy/energy;result.energyFlow[2]=efz/energy;result.energyAvailable=true;}
     const angle=fitResult?Math.acos(clamp((fitResult.r[0]+fitResult.r[4]+fitResult.r[8]-1)/2,-1,1)):Infinity;
     const plausible=sourceSpace&&fitResult&&!fitResult.degenerate&&fitResult.inlierRatio>=.45&&angle<Math.min(60*rad,dt*12);
-    if(plausible&&(fitResult.confidence<.7||angle>3*rad))result.groupMotion=groupRigidConsensus(fitPairs.map(p=>({...p,prior:1})),scale,gate,fitResult.r);
+    if(plausible&&(fitResult.confidence<.7||angle>3*rad))result.groupMotion=groupRigidConsensus(fitPairs,scale,gate,fitResult.r,{ignorePrior:true});
     result.cooperativeFlow=this.cooperate(plausible?directionalConsensus(fitPairs,fitResult.r,scale,dt):[null,null],m.sourceTimeUs);
     if(result.cooperativeFlow.valid){result.translation=result.cooperativeFlow.scene;result.translationUnit='source-unverified/s';result.visualFlow=result.translation.map(x=>x/Math.max(scale,1)*3);result.reason=t('nav.reason.cooperativeFlow');result.observerMotion={status:'flow-candidate',rotation:null,translation:null,translationVelocity:result.cooperativeFlow.observer};result.sceneMotion={status:'cooperative-flow',rotation:null,translation:result.cooperativeFlow.scene};result.navigationCandidate={valid:true,rotation:null,travel:result.cooperativeFlow.observer,confidence:result.cooperativeFlow.confidence,signals:['multi-direction-flow']};}
     if(!fitResult){this.good=0;return this.result=result;}
@@ -114,12 +144,30 @@ export class Navigation {
     result.observerDeltaRotation=inverse;
     result.observerCandidate=[Math.atan2(inverse[2],inverse[8]),Math.asin(clamp(-inverse[5],-1,1)),Math.atan2(inverse[3],inverse[4])];
     if(result.valid){this.orientation=multiply(r,this.orientation);const yaw=Math.atan2(this.orientation[2],this.orientation[8]);const last=((this.yaw+Math.PI)%(2*Math.PI)+2*Math.PI)%(2*Math.PI)-Math.PI;this.yaw+=Math.atan2(Math.sin(yaw-last),Math.cos(yaw-last));this.pitch=Math.asin(clamp(-this.orientation[5],-1,1));}
-    let flowWeight=0,movers=0;for(const p of pairs){const rotated=apply(r,p.a),residual=sub(sub(p.b,rotated),trans),velocity=residual.map(x=>x/dt);result.residuals.set(p.key,velocity);
-      const flow=sub(unit(rotated),unit(p.a));for(let i=0;i<3;i++)result.commonFlow[i]+=flow[i]/dt/pairs.length;
-      const independent=norm(residual)>fitResult.threshold;if(independent)movers++;
-      const weight=independent?(p.e||0)*clamp(norm(residual)/(fitResult.threshold*2),0,1):0;
-      flowWeight+=weight;for(let i=0;i<3;i++)result.dominantFlow[i]+=velocity[i]*weight;}
-    if(flowWeight>1e-8&&movers>=3&&result.valid){result.dominantFlow=result.dominantFlow.map(x=>x/flowWeight);result.flowAvailable=true;}
+    const r0=r[0],r1=r[1],r2=r[2],r3=r[3],r4=r[4],r5=r[5],r6=r[6],r7=r[7],r8=r[8];
+    const tx=trans[0],ty=trans[1],tz=trans[2],pairCount=pairs.length,thr=fitResult.threshold,thr2=thr*2;
+    let flowWeight=0,movers=0,cfx=0,cfy=0,cfz=0,dfx=0,dfy=0,dfz=0;
+    for(let i=0;i<pairCount;i++){
+      const p=pairs[i],a=p.a,b=p.b,ax=a[0],ay=a[1],az=a[2];
+      const rx=r0*ax+r1*ay+r2*az,ry=r3*ax+r4*ay+r5*az,rz=r6*ax+r7*ay+r8*az;
+      const resx=b[0]-rx-tx,resy=b[1]-ry-ty,resz=b[2]-rz-tz;
+      const vx=resx/dt,vy=resy/dt,vz=resz/dt;
+      result.residuals.set(p.key,[vx,vy,vz]);
+      const nr=Math.hypot(rx,ry,rz)||1,na=positional?(Math.hypot(ax,ay,az)||1):1;
+      cfx+=(rx/nr-ax/na)/dt/pairCount;
+      cfy+=(ry/nr-ay/na)/dt/pairCount;
+      cfz+=(rz/nr-az/na)/dt/pairCount;
+      const resNorm=Math.hypot(resx,resy,resz);
+      if(resNorm>thr){
+        movers++;
+        const weight=(p.e||0)*clamp(resNorm/thr2,0,1);
+        flowWeight+=weight;
+        dfx+=vx*weight;dfy+=vy*weight;dfz+=vz*weight;
+      }
+    }
+    result.commonFlow[0]=cfx;result.commonFlow[1]=cfy;result.commonFlow[2]=cfz;
+    result.dominantFlow[0]=dfx;result.dominantFlow[1]=dfy;result.dominantFlow[2]=dfz;
+    if(flowWeight>1e-8&&movers>=3&&result.valid){result.dominantFlow[0]/=flowWeight;result.dominantFlow[1]/=flowWeight;result.dominantFlow[2]/=flowWeight;result.flowAvailable=true;}
     if(positional&&result.valid){
       if(sourceSpace){
         this.flowHistory.push({time:m.sourceTimeUs,v:trans.map(x=>x/dt),weight:confidence});
