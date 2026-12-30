@@ -7678,8 +7678,8 @@
       "path": "modules/zig-scheduler/host.zig",
       "sourcePath": "modules/zig-scheduler/host.zig",
       "sourceSha256": "fd40873bcdf6a509b686c3a6f9440c1ca3b6cfa0b296d4302d990a744fb1ea90",
-      "sha256": "65eb4d8866380219c3f1ac5b228b3f3f7070d62feab38f3d11ce8c10b89c9adb",
-      "bytes": 140638
+      "sha256": "2dcf0296e8318ee762cfeef15137ef44cbfc0e04e3ba5ba71a9e3aeeea2bad98",
+      "bytes": 140639
     },
     {
       "path": "modules/zig-scheduler/host_teardown.zig",
