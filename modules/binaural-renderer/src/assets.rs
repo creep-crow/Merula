@@ -8,9 +8,9 @@ use crate::{
     profile_file::ProfileKind,
     shared_correction::{self, MagCorrection},
     sofa::Profile,
+    sofa_library::sha256,
     solver,
 };
-use std::hash::{DefaultHasher, Hasher};
 use std::sync::{Arc, OnceLock};
 
 // University of York, SADIE II v2-2, Apache-2.0. See data/NOTICE-SADIE.md.
@@ -40,7 +40,10 @@ pub(crate) struct SpatialHead {
     mag_banks: Arc<MagBanks>,
     // Only a cache discriminator for the render-state handoff. Each load
     // still performs the complete file and profile checks independently.
-    file_key: Option<(usize, u64)>,
+    // Content identity, rather than a pathname or process-random hash.  This
+    // discriminator is used only while handing a prepared control-state to a
+    // new session.  It does not make personal SOFA data globally cached.
+    file_key: Option<[u8; 32]>,
 }
 
 impl SpatialHead {
@@ -239,9 +242,7 @@ pub(crate) fn prepare(
             .read(path)
             .map_err(|e| BinauralError::SofaLoadFailed(format!("SOFA read: {e}")))?;
         if bytes.as_slice() != H7 {
-            let mut hash = DefaultHasher::new();
-            hash.write(&bytes);
-            let key = (bytes.len(), hash.finish());
+            let key = sha256(&bytes);
             let head = Head::new(Some(Profile::from_bytes(bytes)?));
             let (mut spatial, bus) = head.instantiate(cfg, frames)?;
             spatial.file_key = Some(key);

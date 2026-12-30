@@ -42,6 +42,8 @@ fn same_audible_controls(a: &BinauralConfig, b: &BinauralConfig) -> bool {
         && x.rt60_mid_s == y.rt60_mid_s
         && x.room_dims_m == y.room_dims_m
         && x.drr_front_protect_db == y.drr_front_protect_db
+        && x.drr_fr_comp == y.drr_fr_comp
+        && x.preference_tilt_db_per_oct == y.preference_tilt_db_per_oct
         && x.lfe_gain_db == y.lfe_gain_db
 }
 
@@ -87,7 +89,11 @@ impl BinauralEngine {
             && same_room
             && self.head.same_source(&replacement.head)
             && self.room.same_alignment(&replacement.room)
-            && self.update_scalars(&replacement.config)
+            && self.update_scalars_with_plans(
+                &replacement.config,
+                replacement.drr_plan(),
+                replacement.room_plan(),
+            )
         {
             swap(
                 &mut self.config.hybrid.sofa_path,
@@ -120,7 +126,11 @@ impl BinauralEngine {
             if same_room
                 && self.head.same_source(&replacement.head)
                 && self.room.same_alignment(&replacement.room)
-                && self.update_scalars(&replacement.config)
+                && self.update_scalars_with_plans(
+                    &replacement.config,
+                    replacement.drr_plan(),
+                    replacement.room_plan(),
+                )
             {
                 swap(
                     &mut self.config.hybrid.sofa_path,
