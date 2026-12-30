@@ -100,6 +100,7 @@ async function runAppSession({search='',hash='',fetchHandler,autoOpenSocket=true
   const scheduledDelays=[];
   const noticeHistory=[];
   const offlineClassHistory=[];
+  const windowListeners={};
 
   const session=await runAppHarness({
     search,
@@ -108,6 +109,7 @@ async function runAppSession({search='',hash='',fetchHandler,autoOpenSocket=true
     fetchHandler,
     WebSocket:MockWebSocket,
     beforeImport({getEl}){
+      globalThis.window.addEventListener=(type,fn)=>{(windowListeners[type]??=[]).push(fn);};
       const noticeEl=getEl('notice');
       let noticeText='';
       Object.defineProperty(noticeEl,'textContent',{
@@ -150,6 +152,10 @@ async function runAppSession({search='',hash='',fetchHandler,autoOpenSocket=true
     noticeHistory,
     offlineClassHistory,
     fireNextTimeout,
+    async dispatchWindow(type,event){
+      for(const fn of windowListeners[type]??[])await fn(event);
+      await flushMicrotasks();
+    },
     async pollSignalPath(){
       const update=[...intervals.values()].find(timer=>timer.delay===1000);
       assert.ok(update,'signal path polling is active');
@@ -1713,6 +1719,93 @@ for(const expected of [
     ws.onmessage({data:JSON.stringify(makeSteadySnapshot(27))});
     assert.equal(session.getEl('liveStatus').textContent,'已连接','locale change invalidates cached liveStatus text');
     assert.equal(session.getEl('channelCaption').textContent,'12 声道','locale change invalidates cached channelCaption text');
+  }finally{
+    session.cleanup();
+  }
+}
+
+// Scenario: Observatory Signal path inline head-tracking controls, Ctrl+Alt+H shortcut, crossfeed gating, and typed faultDetail.
+{
+  const recenterCalls=[];
+  let statusRecenteredUs=null;
+  let signalPathPayload={
+    rendererLayout:'7.1.4',deviceLayout:'2.0',outputBackend:'wasapi',
+    adapter:'Binaural',binauralMetrics:{mode:1,direct:8,overflow:0,beds:12,fading:0,age_us:500,ild_db:0,ic:0.8},
+    rendererInstances:1,input:{spatialBlocks:[1]},
+    binauralSettings:{mode:'hrtf',profile:'sadie-h7',decoder:'magls-pc',nearFieldDvf:false},
+    headTracking:{source:'opentrack',fresh:true,fault:null,faultDetail:null,recenteredUs:null,frames:100,dropped:0},
+    output:{state:'playing',stats:{writtenFrames:480,mode:'shared'}},
+  };
+  const session=await runAppSession({
+    locale:'en',
+    fetchHandler:async(url,method,options)=>{
+      if(url.endsWith('/v1/capabilities'))return {ok:true,status:200,json:async()=>makeCaps('native-route')};
+      if(url.endsWith('/layout'))return {ok:true,status:200,json:async()=>structuredClone(layout714Json)};
+      if(url.endsWith('/signal-path'))return {ok:true,status:200,json:async()=>structuredClone(signalPathPayload)};
+      if(url==='/api/web/bootstrap')return {ok:true,status:200,json:async()=>({token:'obs-tok'})};
+      if(url==='/api/web/status')return {
+        ok:true,status:200,
+        json:async()=>({backend:{sessionState:'running',session:{id:'obs-sess-1',headTrackingStatus:{fresh:true,fault:null,recenteredUs:statusRecenteredUs}}}}),
+      };
+      if(url==='/api/web/head-tracking/recenter'){
+        assert.equal(method,'POST');
+        assert.equal(options?.headers?.['X-NSP-Token'],'obs-tok');
+        recenterCalls.push(JSON.parse(options?.body??'{}'));
+        return {ok:true,status:200,json:async()=>({queued:true,revisionUs:9000+recenterCalls.length})};
+      }
+      throw new Error(`Unexpected fetch ${method} ${url}`);
+    },
+  });
+  try{
+    const trackingBar=session.getEl('signalPathTracking');
+    const recenterBtn=session.getEl('signalPathRecenter');
+    const feedback=session.getEl('signalPathTrackingFeedback');
+    assert.equal(trackingBar.hidden,false,'signal-path tracking bar is visible when head tracking is active');
+    assert.equal(trackingBar.dataset.tone,'live');
+    assert.equal(recenterBtn.disabled,false,'recenter button is enabled when tracking is fresh in HRTF mode');
+
+    // Click recenter -> POSTs to /api/web/head-tracking/recenter and confirms when status catches up
+    statusRecenteredUs=9001;
+    await recenterBtn.onclick();
+    await flushMicrotasks();
+    assert.deepEqual(recenterCalls,[{sessionId:'obs-sess-1'}]);
+    await session.fireNextTimeout();
+    assert.match(feedback.textContent,/Forward direction set/);
+
+    // Ctrl+Alt+H shortcut respects input-focus guards and triggers recenter on non-input targets
+    let prevented=0;
+    const baseShortcut={key:'h',ctrlKey:true,altKey:true,target:{tagName:'BODY'},preventDefault(){prevented++;}};
+    for(const ignore of [{repeat:true},{isComposing:true},{target:{tagName:'INPUT'}},{target:{tagName:'SELECT'}},{target:{isContentEditable:true}}]){
+      await session.dispatchWindow('keydown',{...baseShortcut,...ignore});
+    }
+    assert.equal(prevented,0,'input-focus and repeat guards ignore Ctrl+Alt+H');
+    statusRecenteredUs=9002;
+    await session.dispatchWindow('keydown',baseShortcut);
+    assert.equal(prevented,1,'Ctrl+Alt+H triggers recenter from Observatory');
+    assert.equal(recenterCalls.length,2);
+    await session.fireNextTimeout();
+
+    // Typed faultDetail surfaces warning tone and specific cause in both tracking bar and diagnostics
+    signalPathPayload={
+      ...signalPathPayload,
+      headTracking:{source:'opentrack',fresh:false,fault:'socket',faultDetail:'udpPortInUse',recenteredUs:null,frames:0,dropped:0},
+    };
+    await session.pollSignalPath();
+    assert.equal(trackingBar.dataset.tone,'warn');
+    assert.equal(recenterBtn.disabled,true);
+    assert.match(feedback.textContent,/UDP port is already in use/);
+
+    // Crossfeed mode disables recenter with fixed-forward copy
+    signalPathPayload={
+      ...signalPathPayload,
+      binauralMetrics:{...signalPathPayload.binauralMetrics,mode:0},
+      binauralSettings:{...signalPathPayload.binauralSettings,mode:'crossfeed'},
+      headTracking:{source:'opentrack',fresh:true,fault:null,faultDetail:null,recenteredUs:null,frames:100,dropped:0},
+    };
+    await session.pollSignalPath();
+    assert.equal(trackingBar.dataset.tone,'');
+    assert.equal(recenterBtn.disabled,true);
+    assert.match(feedback.textContent,/Crossfeed stays fixed/);
   }finally{
     session.cleanup();
   }

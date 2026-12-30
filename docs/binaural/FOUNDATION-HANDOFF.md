@@ -364,11 +364,11 @@ python tools/ci/Measure-Phase2Pipeline.py --output build/ci-logs/phase2-pipeline
 
 - [x] **P2.8a 三模式电平 G7。** 在 [mixer.rs](../../modules/binaural-renderer/src/mixer.rs) 更新完整房间的静态增益标定。用相同节目、门控和尾长做 BS.1770-5 独立复核，三模式集成响度两两相差 ≤0.5 LU。覆盖 20 ms 切换、反向重选和停顿留尾。独立 LFE 不计入模式标定，回加后测限幅与设备重采样输出。重建率至少 192 kHz，最终立体声真峰值 ≤−1.0 dBTP。
 - [x] **P2.8b 实时压力 G8。** 在产品路径组合 160 个对象、17 个床、转头、切换模式、换文件和退场。预热后至少 1,000 块，实时路径零堆分配、零释放、零阻塞等待，热栈 <16 KiB。另做长测，报告调度迟到、实际期限、最坏块和掉块。复跑 G1–G6 相关场景和 §5.2 全量检查。
-- [ ] **P2.8c 真机验证。** 单独记录 Windows 11 四态与换设备结果，三种开启态全部告警，关闭态零误报。用 400 Hz USB-CDC IMU 分测 WASAPI 独占 128 帧和 ASIO，物理运动到声音均须 <15 ms。对齐触发与输出时钟，保留分布和异常。只缺硬件证据时标为 `NOT READY`，已有硬性反例时标为 `BLOCKED`。
+- [ ] **P2.8c 真机验证。** 单独记录 Windows 11 四态与换设备结果，三种开启态全部告警，关闭态零误报。用 400 Hz USB-CDC IMU 分测 WASAPI 独占 128 帧和 ASIO，每个目标后端至少完成 20 次目标试次且共同采集采样率 ≥1000 Hz，物理运动到声音均须 <15 ms。对齐触发与输出时钟，保留分布和异常。只缺硬件证据或有效目标试次不足时标为 `NOT READY`，已有硬性反例时标为 `BLOCKED`。
 
 **真机复核。** 可单独运行[端点只读检查](../../tools/endpoint-probe/Read-SpatialEndpoints.ps1)。在同一目标设备逐态记录 Windows 界面、WinRT 活动格式、动态对象数、页面和托盘告警，核对换设备后旧告警已清除。时延实验用同一采集时钟同步记录物理转动触发和实际耳机输出的首次可辨响应，分别报告设备、缓冲、方向、阈值、原始样本数、分位数、最大值和超期数。不能从姿态年龄推算声学时延，也不能扣掉预测值。
 
-[时延复核工具](../../tools/ci/Check-Phase2Motion.py)只计算已有的同步录音标记。运行 `python tools/ci/Check-Phase2Motion.py --template` 获取 CSV 表头。每次试验一行，`backend` 填 `wasapi-exclusive` 或 `asio`。`capture_hz` 是测量录音采样率，`motion_frame` 与 `response_frame` 为同一录音中的帧号。未检出时保留该行并将相应帧号留空。运行 `python tools/ci/Check-Phase2Motion.py markers.csv --output report.json` 生成新报告。任一目标试次达到 15 ms 即越线，缺后端或缺标记不会通过。原始录音、标记选择、共同时间基准和设备设置需另行复核。
+[时延复核工具](../../tools/ci/Check-Phase2Motion.py)只计算已有的同步录音标记。运行 `python tools/ci/Check-Phase2Motion.py --template` 获取 CSV 表头。每次试验一行，`backend` 填 `wasapi-exclusive` 或 `asio`。`capture_hz` 是测量录音采样率（目标试次须 ≥1000 Hz；非目标配置行按诊断保留），`motion_frame` 与 `response_frame` 为同一录音中的帧号。未检出时保留该行并将相应帧号留空。运行 `python tools/ci/Check-Phase2Motion.py markers.csv --output report.json` 生成新报告。任一目标试次达到 15 ms 即越线，缺后端、缺标记或任一目标后端已完成目标试次不足 20 次不会通过（未检出留空行不计入 20 次门槛）。原始录音、标记选择、共同时间基准和设备设置需另行复核。
 
 每次交接按 §5.2 更新源清单并核验。Loop 2 向 Loop 3 交付房间响应、姿态轨迹、设备矩阵和电平报告，Loop 4 复核阶段结论。发布前按[架构 §7.2](./ARCHITECTURE.md)另行记录经授权的受控听评。
 
