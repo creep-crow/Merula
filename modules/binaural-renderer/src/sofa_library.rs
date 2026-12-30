@@ -513,6 +513,7 @@ fn auditory_distance_one_way(first: &SofaLibraryEntry, second: &SofaLibraryEntry
     let (Some(first_features), Some(second_features)) = (&first.features, &second.features) else {
         return None;
     };
+    let cos_floor = MATCH_TOLERANCE_DEG.to_radians().cos() - 1e-12;
     let mut candidates = Vec::new();
     for (first_index, first_cell) in first_features.direction_features.iter().enumerate() {
         let mut best: Option<(usize, f64)> = None;
@@ -520,6 +521,9 @@ fn auditory_distance_one_way(first: &SofaLibraryEntry, second: &SofaLibraryEntry
             let dot = f64::from(first_cell.direction[0]) * f64::from(second_cell.direction[0])
                 + f64::from(first_cell.direction[1]) * f64::from(second_cell.direction[1])
                 + f64::from(first_cell.direction[2]) * f64::from(second_cell.direction[2]);
+            if dot < cos_floor {
+                continue;
+            }
             let angle = dot.clamp(-1., 1.).acos().to_degrees();
             if angle <= MATCH_TOLERANCE_DEG && best.is_none_or(|(_, d)| angle < d) {
                 best = Some((second_index, angle));
@@ -639,29 +643,37 @@ pub fn cluster_candidates(
             reason: "insufficient eligible candidates".into(),
         };
     }
-    for left in 0..pool.len() {
-        for right in left + 1..pool.len() {
-            if auditory_distance(&pool[left], &pool[right]).is_none() {
+    let n = pool.len();
+    let mut distances = vec![0.0_f32; n * n];
+    for left in 0..n {
+        for right in left + 1..n {
+            let Some(distance) = auditory_distance(&pool[left], &pool[right]) else {
                 return ClusterPlan::Bypassed {
                     reason: "insufficient shared measured-cell coverage".into(),
                 };
-            }
+            };
+            distances[left * n + right] = distance;
+            distances[right * n + left] = distance;
         }
     }
-    let cluster_count = max_candidates.min(pool.len());
+    for index in 0..n {
+        distances[index * n + index] =
+            auditory_distance(&pool[index], &pool[index]).unwrap_or(f32::MAX);
+    }
+    let cluster_count = max_candidates.min(n);
     let mut medoid_indices: Vec<usize> = (0..cluster_count).collect();
     loop {
-        let current_cost = pam_cost(&pool, &medoid_indices);
+        let current_cost = pam_cost(&distances, n, &medoid_indices);
         let mut best = (current_cost, medoid_indices.clone());
         for medoid_slot in 0..medoid_indices.len() {
-            for candidate in 0..pool.len() {
+            for candidate in 0..n {
                 if medoid_indices.contains(&candidate) {
                     continue;
                 }
                 let mut trial = medoid_indices.clone();
                 trial[medoid_slot] = candidate;
                 trial.sort_unstable();
-                let cost = pam_cost(&pool, &trial);
+                let cost = pam_cost(&distances, n, &trial);
                 if cost < best.0
                     || (cost == best.0 && medoid_keys(&pool, &trial) < medoid_keys(&pool, &best.1))
                 {
@@ -675,17 +687,14 @@ pub fn cluster_candidates(
         medoid_indices = best.1;
     }
     let mut result = Vec::new();
-    for entry in pool.iter() {
+    for (entry_idx, entry) in pool.iter().enumerate() {
         let (cluster_id, _) = medoid_indices
             .iter()
             .enumerate()
-            .map(|(index, medoid)| (index + 1, auditory_distance(entry, &pool[*medoid]).unwrap()))
+            .map(|(index, &medoid)| (index + 1, distances[entry_idx * n + medoid]))
             .min_by(|left, right| left.1.total_cmp(&right.1).then(left.0.cmp(&right.0)))
             .unwrap();
-        if medoid_indices
-            .iter()
-            .any(|medoid| std::ptr::eq(entry, &pool[*medoid]))
-        {
+        if medoid_indices.contains(&entry_idx) {
             result.push(ClusterCandidate {
                 eligible_elevation: entry.coverage.eligible_elevation,
                 horizontal_ring_only: entry.coverage.horizontal_ring_only,
@@ -697,13 +706,13 @@ pub fn cluster_candidates(
     ClusterPlan::Clustered { candidates: result }
 }
 
-fn pam_cost(entries: &[SofaLibraryEntry], medoids: &[usize]) -> f32 {
-    entries
-        .iter()
-        .map(|entry| {
+fn pam_cost(distances: &[f32], entry_count: usize, medoids: &[usize]) -> f32 {
+    (0..entry_count)
+        .map(|entry_idx| {
+            let row_offset = entry_idx * entry_count;
             medoids
                 .iter()
-                .map(|medoid| auditory_distance(entry, &entries[*medoid]).unwrap_or(f32::MAX))
+                .map(|&medoid| distances[row_offset + medoid])
                 .fold(f32::MAX, f32::min)
         })
         .sum()
@@ -1872,5 +1881,390 @@ mod tests {
         let mut extensible = hptf_wave(1, 24, 1, &[0, 0, 0, 1, 0, 0], true);
         extensible[38..40].copy_from_slice(&0u16.to_le_bytes());
         assert!(parse_hptf_wave(&extensible).is_none());
+    }
+
+    fn unprefiltered_auditory_distance_one_way(
+        first: &SofaLibraryEntry,
+        second: &SofaLibraryEntry,
+    ) -> Option<f32> {
+        let (Some(first_features), Some(second_features)) = (&first.features, &second.features)
+        else {
+            return None;
+        };
+        let mut candidates = Vec::new();
+        for (first_index, first_cell) in first_features.direction_features.iter().enumerate() {
+            let mut best: Option<(usize, f64)> = None;
+            for (second_index, second_cell) in second_features.direction_features.iter().enumerate()
+            {
+                let dot = f64::from(first_cell.direction[0]) * f64::from(second_cell.direction[0])
+                    + f64::from(first_cell.direction[1]) * f64::from(second_cell.direction[1])
+                    + f64::from(first_cell.direction[2]) * f64::from(second_cell.direction[2]);
+                let angle = dot.clamp(-1., 1.).acos().to_degrees();
+                if angle <= MATCH_TOLERANCE_DEG && best.is_none_or(|(_, d)| angle < d) {
+                    best = Some((second_index, angle));
+                }
+            }
+            if let Some((second_index, angle)) = best {
+                candidates.push((angle, first_index, second_index));
+            }
+        }
+        candidates.sort_by(|left, right| {
+            left.0
+                .total_cmp(&right.0)
+                .then(left.1.cmp(&right.1))
+                .then(left.2.cmp(&right.2))
+        });
+        let mut used_first = std::collections::BTreeSet::new();
+        let mut used_second = std::collections::BTreeSet::new();
+        let pairs = candidates
+            .into_iter()
+            .filter_map(|(_, first_index, second_index)| {
+                if used_first.insert(first_index) && used_second.insert(second_index) {
+                    Some((first_index, second_index))
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        let total_first: f32 = first_features.weights.iter().copied().sum();
+        let total_second: f32 = second_features.weights.iter().copied().sum();
+        let shared_weight: f32 = pairs
+            .iter()
+            .map(|(first_index, second_index)| {
+                first_features.weights[*first_index].min(second_features.weights[*second_index])
+            })
+            .sum();
+        if pairs.len() < 3 || shared_weight / total_first.max(total_second).max(1e-6) < 0.10 {
+            return None;
+        }
+        let mut sum = 0.;
+        let mut weight = 0.;
+        for (first_index, second_index) in pairs {
+            let first_cell = &first_features.direction_features[first_index];
+            let second_cell = &second_features.direction_features[second_index];
+            let mut d = ((first_cell.itd_us - second_cell.itd_us) / 50.0).powi(2)
+                + ((first_cell.ild_db - second_cell.ild_db) / 2.0).powi(2);
+            for band_index in 0..ERB_BANDS {
+                d += ((first_cell.left_erb_db[band_index] - second_cell.left_erb_db[band_index])
+                    / 2.0)
+                    .powi(2)
+                    + ((first_cell.right_erb_db[band_index]
+                        - second_cell.right_erb_db[band_index])
+                        / 2.0)
+                        .powi(2);
+            }
+            let pair_weight = first_features
+                .weights
+                .get(first_index)
+                .copied()
+                .unwrap_or(1.)
+                + second_features
+                    .weights
+                    .get(second_index)
+                    .copied()
+                    .unwrap_or(1.);
+            sum += pair_weight * d / 58.;
+            weight += pair_weight;
+        }
+        let coverage = weight.max(1e-6);
+        let shared = shared_weight / total_first.max(total_second).max(1e-6);
+        Some((sum / coverage).sqrt() + ((1. - shared).max(0.) * 10.))
+    }
+
+    fn unprefiltered_auditory_distance(
+        first: &SofaLibraryEntry,
+        second: &SofaLibraryEntry,
+    ) -> Option<f32> {
+        match (
+            unprefiltered_auditory_distance_one_way(first, second),
+            unprefiltered_auditory_distance_one_way(second, first),
+        ) {
+            (Some(left), Some(right)) => Some((left + right) * 0.5),
+            _ => None,
+        }
+    }
+
+    fn uncached_cluster_candidates(
+        entries: &[SofaLibraryEntry],
+        max_candidates: usize,
+        current: Option<&str>,
+    ) -> ClusterPlan {
+        if max_candidates == 0 {
+            return ClusterPlan::Bypassed {
+                reason: "max-candidates is zero".into(),
+            };
+        }
+        let mut pool: Vec<SofaLibraryEntry> = entries
+            .iter()
+            .filter(|e| {
+                e.accepted
+                    && e.effective_role != SofaRole::Room
+                    && e.subject_kind == SubjectKind::Human
+            })
+            .cloned()
+            .collect();
+        pool.sort_by(|a, b| {
+            a.effective_role
+                .as_str()
+                .cmp(b.effective_role.as_str())
+                .then(a.content_sha256.cmp(&b.content_sha256))
+        });
+        pool.dedup_by(|left, right| {
+            left.effective_role == right.effective_role
+                && left.content_sha256 == right.content_sha256
+        });
+        pool.sort_by(|a, b| {
+            a.subject_id
+                .cmp(&b.subject_id)
+                .then_with(|| a.content_sha256.cmp(&b.content_sha256))
+        });
+        if let Some(cur) = current {
+            pool.retain(|e| e.sha256_hex != cur);
+        }
+        if pool.len() <= 1 {
+            return ClusterPlan::Bypassed {
+                reason: "insufficient eligible candidates".into(),
+            };
+        }
+        for left in 0..pool.len() {
+            for right in left + 1..pool.len() {
+                if unprefiltered_auditory_distance(&pool[left], &pool[right]).is_none() {
+                    return ClusterPlan::Bypassed {
+                        reason: "insufficient shared measured-cell coverage".into(),
+                    };
+                }
+            }
+        }
+        let cluster_count = max_candidates.min(pool.len());
+        let mut medoid_indices: Vec<usize> = (0..cluster_count).collect();
+        loop {
+            let current_cost: f32 = pool
+                .iter()
+                .map(|entry| {
+                    medoid_indices
+                        .iter()
+                        .map(|medoid| {
+                            unprefiltered_auditory_distance(entry, &pool[*medoid])
+                                .unwrap_or(f32::MAX)
+                        })
+                        .fold(f32::MAX, f32::min)
+                })
+                .sum();
+            let mut best = (current_cost, medoid_indices.clone());
+            for medoid_slot in 0..medoid_indices.len() {
+                for candidate in 0..pool.len() {
+                    if medoid_indices.contains(&candidate) {
+                        continue;
+                    }
+                    let mut trial = medoid_indices.clone();
+                    trial[medoid_slot] = candidate;
+                    trial.sort_unstable();
+                    let cost: f32 = pool
+                        .iter()
+                        .map(|entry| {
+                            trial
+                                .iter()
+                                .map(|medoid| {
+                                    unprefiltered_auditory_distance(entry, &pool[*medoid])
+                                        .unwrap_or(f32::MAX)
+                                })
+                                .fold(f32::MAX, f32::min)
+                        })
+                        .sum();
+                    if cost < best.0
+                        || (cost == best.0
+                            && medoid_keys(&pool, &trial) < medoid_keys(&pool, &best.1))
+                    {
+                        best = (cost, trial);
+                    }
+                }
+            }
+            if best.0 >= current_cost {
+                break;
+            }
+            medoid_indices = best.1;
+        }
+        let mut result = Vec::new();
+        for entry in pool.iter() {
+            let (cluster_id, _) = medoid_indices
+                .iter()
+                .enumerate()
+                .map(|(index, medoid)| {
+                    (
+                        index + 1,
+                        unprefiltered_auditory_distance(entry, &pool[*medoid]).unwrap(),
+                    )
+                })
+                .min_by(|left, right| left.1.total_cmp(&right.1).then(left.0.cmp(&right.0)))
+                .unwrap();
+            if medoid_indices
+                .iter()
+                .any(|medoid| std::ptr::eq(entry, &pool[*medoid]))
+            {
+                result.push(ClusterCandidate {
+                    eligible_elevation: entry.coverage.eligible_elevation,
+                    horizontal_ring_only: entry.coverage.horizontal_ring_only,
+                    entry: entry.clone(),
+                    cluster_id,
+                });
+            }
+        }
+        ClusterPlan::Clustered { candidates: result }
+    }
+
+    fn synthetic_subject(
+        id: usize,
+        directions: &[[f32; 3]],
+        itd_offset: f32,
+        ild_offset: f32,
+        erb_bias: f32,
+    ) -> SofaLibraryEntry {
+        let mut sha = [0u8; 32];
+        sha[0] = id as u8;
+        sha[31] = (id as u8).wrapping_mul(31);
+        let weight = 1.0 / directions.len() as f32;
+        let direction_features: Vec<DirectionalFeatures> = directions
+            .iter()
+            .enumerate()
+            .map(|(dir_idx, &direction)| {
+                let mut left_erb_db = [0.0_f32; ERB_BANDS];
+                let mut right_erb_db = [0.0_f32; ERB_BANDS];
+                for band in 0..ERB_BANDS {
+                    let phase = (dir_idx as f32 * 0.13 + band as f32 * 0.27).sin();
+                    left_erb_db[band] = erb_bias + phase * 1.5;
+                    right_erb_db[band] = -erb_bias * 0.5 + phase * 1.2;
+                }
+                DirectionalFeatures {
+                    direction,
+                    itd_us: itd_offset + direction[1] * 250.0,
+                    ild_db: ild_offset + direction[1] * 6.0,
+                    left_erb_db,
+                    right_erb_db,
+                }
+            })
+            .collect();
+        SofaLibraryEntry {
+            path: format!("synthetic-{id}.sofa"),
+            content_sha256: sha,
+            sha256_hex: format!("{id:064x}"),
+            accepted: true,
+            effective_role: SofaRole::HumanHrtf,
+            subject_kind: SubjectKind::Human,
+            subject_id: format!("subj-{id:02}"),
+            provenance: Provenance::default(),
+            coverage: CoverageMetrics {
+                horizontal_ring_only: false,
+                eligible_elevation: true,
+                largest_gap_deg: 10,
+                measured_directions: directions.len(),
+                sample_rates_hz: vec![48_000],
+            },
+            measured_distances_m: vec![1.5; directions.len()],
+            features: Some(HrtfFeatures {
+                values: [0.0; 58],
+                direction_features,
+                weights: vec![weight; directions.len()],
+            }),
+            brir_compensation: None,
+            reason: None,
+        }
+    }
+
+    fn sphere_grid(count: usize, jitter_deg: f64) -> Vec<[f32; 3]> {
+        let golden_angle = std::f64::consts::PI * (3.0 - 5.0_f64.sqrt());
+        (0..count)
+            .map(|idx| {
+                let y = 1.0 - (idx as f64 / (count - 1).max(1) as f64) * 2.0;
+                let radius = (1.0 - y * y).max(0.0).sqrt();
+                let theta = golden_angle * idx as f64 + jitter_deg.to_radians();
+                let x = theta.cos() * radius;
+                let z = theta.sin() * radius;
+                let norm = (x * x + y * y + z * z).sqrt();
+                [(x / norm) as f32, (y / norm) as f32, (z / norm) as f32]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn cached_clustering_and_prefiltered_distance_match_uncached_reference() {
+        let base_grid = sphere_grid(64, 0.0);
+        // Include boundary-angle perturbations right around MATCH_TOLERANCE_DEG (5.0 deg).
+        let boundary_offsets_deg = [0.0, 2.5, 4.999, 5.0, 5.001, -4.999, -5.001, 1.25];
+        let mut entries = Vec::new();
+        for idx in 0..10 {
+            let jitter = boundary_offsets_deg[idx % boundary_offsets_deg.len()];
+            let grid = if idx < 8 {
+                sphere_grid(64, jitter)
+            } else {
+                base_grid.clone()
+            };
+            // Place subjects in distinct clusters plus a tie-breaking pair (8 & 9).
+            let cluster = idx % 3;
+            let (itd, ild, erb) = match idx {
+                8 | 9 => (120.0, 3.0, 4.5),
+                _ => (
+                    (cluster as f32) * 80.0 + (idx as f32) * 7.5,
+                    (cluster as f32) * 2.5 + (idx as f32) * 0.4,
+                    (cluster as f32) * 3.0 - (idx as f32) * 0.3,
+                ),
+            };
+            entries.push(synthetic_subject(idx, &grid, itd, ild, erb));
+        }
+
+        // Verify bit-for-bit parity of cosine-prefiltered auditory_distance.
+        for left in 0..entries.len() {
+            for right in 0..entries.len() {
+                let fast = auditory_distance(&entries[left], &entries[right]);
+                let reference = unprefiltered_auditory_distance(&entries[left], &entries[right]);
+                assert_eq!(
+                    fast.map(f32::to_bits),
+                    reference.map(f32::to_bits),
+                    "distance mismatch for pair ({left}, {right}): fast={fast:?}, ref={reference:?}"
+                );
+            }
+        }
+
+        // Verify exact ClusterPlan parity across multiple max_candidates and current exclusions.
+        for max_candidates in [2, 3, 4] {
+            for current in [None, Some(entries[0].sha256_hex.as_str())] {
+                let fast_plan = cluster_candidates(&entries, max_candidates, current);
+                let ref_plan = uncached_cluster_candidates(&entries, max_candidates, current);
+                match (fast_plan, ref_plan) {
+                    (
+                        ClusterPlan::Clustered { candidates: fast },
+                        ClusterPlan::Clustered {
+                            candidates: expected,
+                        },
+                    ) => {
+                        assert_eq!(fast.len(), expected.len());
+                        for (got, want) in fast.iter().zip(expected.iter()) {
+                            assert_eq!(got.cluster_id, want.cluster_id);
+                            assert_eq!(got.eligible_elevation, want.eligible_elevation);
+                            assert_eq!(got.horizontal_ring_only, want.horizontal_ring_only);
+                            assert_eq!(got.entry.subject_id, want.entry.subject_id);
+                            assert_eq!(got.entry.content_sha256, want.entry.content_sha256);
+                        }
+                    }
+                    (
+                        ClusterPlan::Bypassed { reason: fast },
+                        ClusterPlan::Bypassed { reason: expected },
+                    ) => {
+                        assert_eq!(fast, expected);
+                    }
+                    (got, want) => panic!(
+                        "ClusterPlan variant mismatch for k={max_candidates}: got={got:?}, want={want:?}"
+                    ),
+                }
+            }
+        }
+
+        // Verify early ClusterPlan::Bypassed when a subject lacks shared cell coverage.
+        let disjoint = synthetic_subject(99, &[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], 0.0, 0.0, 0.0);
+        let mut with_disjoint = entries[..3].to_vec();
+        with_disjoint.push(disjoint);
+        assert!(matches!(
+            cluster_candidates(&with_disjoint, 2, None),
+            ClusterPlan::Bypassed { reason } if reason == "insufficient shared measured-cell coverage"
+        ));
     }
 }
