@@ -5,7 +5,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 import crypto from 'node:crypto';
 import {fileURLToPath} from 'node:url';
-import {collectOwners, createPeerConsumer} from './agent.mjs';
+import {buildBindingKey, collectOwners, createBindingPublisher, createPeerConsumer, formatBackendPublishCommand} from './agent.mjs';
 import {selectLogicalOwners} from './media-internals-cache.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -2231,4 +2231,89 @@ test('confirmed discovery failure during an expedited keepalive refresh invalida
   // Retry after 250ms backoff recovers ownership cleanly.
   await worker.clock.advance(300);
   assert.equal(agent.peer.snapshotValid, true);
+});
+
+test('binding publisher deduplicates 100 steady 10 Hz validated heartbeats with 0 redundant sends and sends clear immediately on invalidation', async () => {
+  const sent = [];
+  let backendReady = true;
+  let nextResult = {ok: true};
+  const errors = [];
+  const publisher = createBindingPublisher({
+    isBackendReady: () => backendReady,
+    sendCommand: cmd => {
+      sent.push(cmd);
+      return Promise.resolve(nextResult);
+    },
+    onError: e => errors.push(e),
+  });
+
+  const makeRecord = (validatedQpcNs, tabId = 42, generation = 1) => ({
+    hostPid: 1001,
+    sourcePid: 2002,
+    sourceStarted: 133800000000000000n,
+    queue: 0x1000n,
+    mapping: 0x2000n,
+    control: 0x3000n,
+    validatedQpcNs,
+    keyHi: 0x1122334455667788n,
+    keyLo: 0x99aabbccddeeff00n,
+    browserPid: 3003,
+    tabId,
+    windowId: 7,
+    generation,
+    browserStarted: 133800000000000001n,
+  });
+
+  // Two records differing only in validatedQpcNs must produce identical dedup keys.
+  assert.ok(buildBindingKey([makeRecord(1000n)]).equals(buildBindingKey([makeRecord(999999999n)])));
+  // Different tabId must produce different dedup keys.
+  assert.equal(buildBindingKey([makeRecord(1000n, 42)]).equals(buildBindingKey([makeRecord(1000n, 43)])), false);
+
+  // Initial bind publishes exactly once over TCP (with no timestamp field).
+  assert.equal(publisher.publish([makeRecord(100_000_000n)]), true);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0], formatBackendPublishCommand([makeRecord(100_000_000n)]));
+  assert.ok(sent[0].startsWith('publish $SEQ 1 1001 2002 '));
+
+  // 100 steady-state 10 Hz validated heartbeats (10 seconds) with advancing validatedQpcNs
+  // must trigger 0 additional publish commands.
+  for (let tick = 1; tick <= 100; tick++) {
+    const qpc = BigInt(100_000_000 + tick * 100_000_000);
+    assert.equal(publisher.publish([makeRecord(qpc)]), false, `steady tick ${tick} must be deduplicated`);
+  }
+  assert.equal(sent.length, 1, 'steady 10 Hz heartbeats must produce 0 redundant publish commands');
+
+  // Tab navigation / invalidation immediately sends clear over TCP.
+  assert.equal(publisher.clear(), true);
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1], 'clear $SEQ');
+
+  // Subsequent redundant clear is a no-op.
+  assert.equal(publisher.clear(), false);
+  assert.equal(sent.length, 2);
+
+  // Re-binding a new tab publishes immediately.
+  assert.equal(publisher.publish([makeRecord(11_000_000_000n, 99, 2)]), true);
+  assert.equal(sent.length, 3);
+  assert.ok(sent[2].includes(' 99 7 2 '));
+
+  // Backend-originated invalidation resets state without echoing clear back to backend.
+  assert.equal(publisher.clear({fromBackend: true}), false);
+  assert.equal(sent.length, 3);
+
+  // Failed publish resets dedup cache so the next tick retries.
+  nextResult = {ok: false};
+  assert.equal(publisher.publish([makeRecord(12_000_000_000n, 99, 2)]), true);
+  await Promise.resolve();
+  await Promise.resolve();
+  nextResult = {ok: true};
+  assert.equal(publisher.publish([makeRecord(12_100_000_000n, 99, 2)]), true);
+  assert.equal(sent.length, 5);
+
+  // Backend disconnect resets cache; no sends while disconnected.
+  backendReady = false;
+  publisher.reset();
+  assert.equal(publisher.publish([makeRecord(12_200_000_000n, 99, 2)]), false);
+  assert.equal(sent.length, 5);
+  assert.equal(errors.length, 0);
 });
