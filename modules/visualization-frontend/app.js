@@ -20,7 +20,7 @@ import {isVoiceCategory,visualLayer,voiceArcVisible,voiceArcRadius,voiceArcSegme
 import {createVoiceOverlay} from './voice-labels.js';
 import {listenerLines,listenerFaces,listenerConeFaces,listenerCore} from './assets/toilet-wire.js';
 import {ListenerFollow,DirectPoseState,listenerBoundsCenter,listenerTransform} from './listener-follow.js';
-import {binaspectPoseStatus,renderBinaspectView} from './binaspect-view.js';
+import {binaspectPoseStatus,formatCalibration,renderBinaspectView} from './binaspect-view.js';
 import {prepareListenerOccluders,coveredListenerLine} from './listener-occlusion.js';
 import {createViewProjector,namedView,dragView,keyboardOrbitView,keyboardZoomView} from './view-camera.js';
 import {scenarios,scenarioObjects,metricScenario} from './navigation-scenarios.js';
@@ -108,7 +108,7 @@ let connectButtonState = null;
 let cachedOriginEndpoint = null, cachedOriginValue = '';
 let lastInspectorSelection = undefined, lastInspectorRowCount = -1;
 let latestBinaspect = null;
-let binaspectMeta = {hoaInput: undefined, iamfIngress: undefined};
+let cachedBinaspectMeta = {};
 let lastRenderedBinaspect = null;
 function binaspectMetaKey(value) {
   if (value == null) return '';
@@ -116,7 +116,7 @@ function binaspectMetaKey(value) {
 }
 function resetBinaspectState() {
   latestBinaspect = null;
-  binaspectMeta = {hoaInput: undefined, iamfIngress: undefined};
+  cachedBinaspectMeta = {};
   lastRenderedBinaspect = null;
 }
 function flushBinaspectView() {
@@ -125,38 +125,41 @@ function flushBinaspectView() {
   if (!panel || !panel.open) return;
   const view = $('binaspectView');
   if (!view) return;
-  const {sample, hoaInput, iamfIngress, hoaKey, iamfKey} = latestBinaspect;
+  const {sample, meta, metaKey} = latestBinaspect;
   const sequence = Number.isSafeInteger(sample.sequence) ? sample.sequence : null;
   const locale = getLanguage();
   if (
     sequence !== null &&
     lastRenderedBinaspect !== null &&
     lastRenderedBinaspect.sequence === sequence &&
-    lastRenderedBinaspect.hoaKey === hoaKey &&
-    lastRenderedBinaspect.iamfKey === iamfKey &&
+    lastRenderedBinaspect.metaKey === metaKey &&
     lastRenderedBinaspect.locale === locale
   ) {
     return;
   }
-  const payload =
-    hoaInput !== sample.hoaInput || iamfIngress !== sample.iamfIngress
-      ? {...sample, hoaInput, iamfIngress}
-      : sample;
+  const hasMeta = meta !== null && Object.keys(meta).length > 0;
+  const payload = hasMeta ? {...sample, ...meta} : sample;
   renderBinaspectView(view, payload);
-  lastRenderedBinaspect = sequence !== null ? {sequence, hoaKey, iamfKey, locale} : null;
+  lastRenderedBinaspect = sequence !== null ? {sequence, metaKey, locale} : null;
 }
 function updateBinaspect(sample, meta = null) {
   if (meta) {
-    binaspectMeta = {hoaInput: meta.hoaInput, iamfIngress: meta.iamfIngress};
+    cachedBinaspectMeta = meta;
   }
-  const hoaInput = meta ? meta.hoaInput : sample.hoaInput !== undefined ? sample.hoaInput : binaspectMeta.hoaInput;
-  const iamfIngress = meta ? meta.iamfIngress : sample.iamfIngress !== undefined ? sample.iamfIngress : binaspectMeta.iamfIngress;
+  const activeMeta = cachedBinaspectMeta;
+  const hoaInput = activeMeta.hoaInput !== undefined ? activeMeta.hoaInput : sample.hoaInput;
+  const iamfIngress = activeMeta.iamfIngress !== undefined ? activeMeta.iamfIngress : sample.iamfIngress;
+  const headphoneCalibration = activeMeta.headphoneCalibration !== undefined ? activeMeta.headphoneCalibration : sample.headphoneCalibration;
+  const calibrationSource = activeMeta.calibrationSource !== undefined ? activeMeta.calibrationSource : sample.calibrationSource;
   latestBinaspect = {
     sample,
-    hoaInput,
-    iamfIngress,
-    hoaKey: binaspectMetaKey(hoaInput),
-    iamfKey: binaspectMetaKey(iamfIngress),
+    meta: activeMeta,
+    metaKey: [
+      binaspectMetaKey(hoaInput),
+      binaspectMetaKey(iamfIngress),
+      binaspectMetaKey(headphoneCalibration),
+      binaspectMetaKey(calibrationSource),
+    ].join('\u0000'),
   };
   const panel = $('binaspectPanel');
   if (panel && panel.hidden) panel.hidden = false;
@@ -368,7 +371,7 @@ function accept(m,{validated=false}={}){
   if(m.messageType==='binaspect'){
     state.binaspect=m;
     if(m.directPose) directPoseState.update(m.directPose);
-    state.directPose=directPoseState.snapshot();
+    currentDirectPose();
     updateBinaspect(m);
     return;
   }
@@ -859,11 +862,16 @@ function measuredListenerTransform(pose,height){
     return [listenerCenter[0]+position[0]+rotated[0],listenerCenter[1]+position[1]+rotated[1]+height,listenerCenter[2]+position[2]+rotated[2]];
   };
 }
+function currentDirectPose(){
+  if(directPoseState.pose) state.directPose=directPoseState.snapshot();
+  return state.directPose;
+}
 function posedReference(){
   const {yaw,pitch,roll}=listenerFollow,height=state.listenerHeight;
-  const measured=measuredListenerTransform(state.directPose,height);
+  const directPose=currentDirectPose();
+  const measured=measuredListenerTransform(directPose,height);
   const pose=measured??listenerTransform(listenerCenter,listenerFollow,height);
-  const key=measured?JSON.stringify(state.directPose):'';
+  const key=measured?JSON.stringify({quat:directPose.pose.quat,position:directPose.pose.position}):'';
   if(listenerMesh&&listenerMesh.yaw===yaw&&listenerMesh.pitch===pitch
       &&listenerMesh.roll===roll&&listenerMesh.height===height&&listenerMesh.measuredKey===key)return listenerMesh;
   listenerMesh={yaw,pitch,roll,height,measuredKey:key,pose,lowerRim,core:pose(listenerCore),
@@ -1425,7 +1433,7 @@ function viewFitPoints(now){
       :object.spatial.positionValid?positionAt(value,now):null;
     if(p?.every(Number.isFinite))points.push(p);
   }
-  const pose=measuredListenerTransform(state.directPose,state.listenerHeight)??listenerTransform(listenerCenter,listenerFollow,state.listenerHeight);
+  const pose=measuredListenerTransform(currentDirectPose(),state.listenerHeight)??listenerTransform(listenerCenter,listenerFollow,state.listenerHeight);
   for(const [a,b] of listenerLines){points.push(pose(a),pose(b));}
   return points;
 }
@@ -1989,6 +1997,17 @@ spaciousInspector.addEventListener?.('change',()=>{
   if(!pathPreference)pathPanel.open=spaciousInspector.matches;
 });
 let signalPathTimer;
+function binaspectMetaFromSignalPath(status){
+  const settings=status?.binauralSettings;
+  const calibration=status?.headphoneCalibration ?? settings?.headphoneCalibration;
+  const meta={};
+  if(status?.hoaInput!==undefined)meta.hoaInput=status.hoaInput;
+  if(status?.iamfIngress!==undefined)meta.iamfIngress=status.iamfIngress;
+  if(calibration!==undefined)meta.headphoneCalibration=calibration;
+  const calibrationSource=status?.calibrationSource ?? settings?.calibrationSource ?? calibration?.source;
+  if(calibrationSource!==undefined)meta.calibrationSource=calibrationSource;
+  return meta;
+}
 function frameTotal(frames,seconds){
   if(!Number.isSafeInteger(frames)||frames<0)return null;
   // The driver can change rate on reset. Only the host knows elapsed
@@ -2006,12 +2025,21 @@ function binauralDiagnostics(metrics,settings,tracking,pathStatus=null){
   const missing=t('common.unavailable');
   // Tracker input can be visible before the renderer has consumed a block.
   const tracker=trackerRows(tracking);
-  if(!metrics)return [[t('config.binaural.title'),t('common.waitingSample')],...tracker,[t('app.signal.poseAge'),missing]];
+  const waitingCalibration=formatCalibration(settings?.headphoneCalibration ?? pathStatus?.headphoneCalibration)
+    ?? pathStatus?.calibrationSource
+    ?? settings?.calibrationSource
+    ?? null;
+  if(!metrics)return [[t('config.binaural.title'),t('common.waitingSample')],...(waitingCalibration?[[t('app.binaspect.calibration'),waitingCalibration]]:[]),...tracker,[t('app.signal.poseAge'),missing]];
   const count=n=>Number.isSafeInteger(n)&&n>=0?String(n):'–';
   const {direct,overflow,beds,fading,age_us,ild_db,ic}=metrics;
   const directPose=metrics.directPose ?? tracking?.directPose;
   const decoder=settings?.decoder==='bimagls'?'BiMagLS':settings?.decoder==='magls-pc'?'MagLS-PC':missing;
   const profile=settings?.profile==='sadie-h7'?t('config.binaural.sadie'):settings?.profile==='user-sofa'?t('config.binaural.userSofa'):missing;
+  const calibration=settings?.headphoneCalibration ?? pathStatus?.headphoneCalibration;
+  const calibrationLabel=formatCalibration(calibration)
+    ?? pathStatus?.calibrationSource
+    ?? settings?.calibrationSource
+    ?? null;
   // A zero pose timestamp is the ABI sentinel for no head pose. ILD and IC
   // are raw block readings and can both legitimately be zero.
   return [
@@ -2020,6 +2048,7 @@ function binauralDiagnostics(metrics,settings,tracking,pathStatus=null){
       [t('config.binaural.decoder'),decoder],
       [t('config.binaural.dvf'),typeof settings.nearFieldDvf==='boolean'?t(settings.nearFieldDvf?'common.enabled':'common.notEnabled'):missing],
     ]:[]),
+    ...(calibrationLabel?[[t('app.binaspect.calibration'),calibrationLabel]]:[]),
     [t('app.signal.binauralCounts'),[direct,overflow,beds].map(count).join(' / ')],
     [t('app.signal.modeFade'),fading===1?t('common.active'):fading===0?t('common.idle'):missing],
     ...tracker,
@@ -2043,13 +2072,14 @@ function watchSignalPath(http, generation) {
       const response = await fetch(url, {signal:AbortSignal.timeout(1800), cache:'no-store'});
       const status = response.ok ? await response.json() : null;
       if (generation !== socketGeneration) return;
+      cachedBinaspectMeta=binaspectMetaFromSignalPath(status);
       const input = status?.input;
       $('signalPath').hidden = !status;
       const binaspect = status?.binaspect;
       const binaspectPanel = $('binaspectPanel');
       if (binaspectPanel) {
         if (binaspect) {
-          updateBinaspect(binaspect, {hoaInput: status.hoaInput, iamfIngress: status.iamfIngress});
+          updateBinaspect(binaspect, cachedBinaspectMeta);
         } else if (!binaspectPanel.hidden) {
           binaspectPanel.hidden = true;
         }

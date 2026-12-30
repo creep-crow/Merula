@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {binaspectPoseStatus, binaspectSummary, normalizeHistogram, renderBinaspectView} from './binaspect-view.js';
+import {binaspectPoseStatus, binaspectSummary, normalizeHistogram, renderBinaspectView, TAP_LABELS} from './binaspect-view.js';
 import {directPoseTransform, DirectPoseState} from './listener-follow.js';
 import {flushMicrotasks, runAppHarness} from './test-app-harness.js';
 
@@ -22,6 +22,32 @@ assert.equal(directPoseTransform({quat:[0,0,0,1], position:[0,0,0], valid:false}
 const state = new DirectPoseState({now: () => 1000000});
 state.update({right:[1,0,0],front:[0,1,0],up:[0,0,1],timestampUs:950000});
 assert.equal(state.snapshot().status, 'measured');
+const staleSnapshot = state.snapshot({now: 1100000});
+assert.equal(staleSnapshot.status, 'stale');
+assert.equal(staleSnapshot.pose.stale, true);
+assert.equal(staleSnapshot.pose.provenance, 'stale');
+assert.equal(binaspectSummary({tapPoint:0}).tap, TAP_LABELS[0]);
+assert.equal(binaspectSummary({tapPoint:1, tapName:'custom-tap'}).tap, 'custom-tap');
+assert.equal(
+  binaspectSummary({headphoneCalibration:{source:'model-5128', compensationPolicy:'auto', active:true}}).calibration,
+  'model-5128 / auto',
+);
+assert.equal(
+  binaspectSummary({
+    calibrationSource: 'model-5128',
+    headphoneCalibration: {source: 'model-5128', compensationPolicy: 'bypass-on-brir', active: false},
+  }).calibration,
+  'model-5128 / bypass-on-brir / inactive',
+);
+assert.equal(binaspectSummary({calibrationSource:'personal'}).calibration, 'personal');
+const ageState = new DirectPoseState({now: () => 1000000});
+ageState.update({right:[1,0,0], front:[0,1,0], up:[0,0,1], ageUs:60000});
+assert.equal(ageState.snapshot().poseAgeUs, 60000);
+assert.equal(ageState.snapshot().status, 'measured');
+assert.equal(ageState.snapshot({now: 1050000}).status, 'stale');
+const immediatelyStale = new DirectPoseState({now: () => 1000000});
+immediatelyStale.update({right:[1,0,0], front:[0,1,0], up:[0,0,1], ageUs:120000});
+assert.equal(immediatelyStale.snapshot().status, 'stale');
 const summary = binaspectSummary({flags:2, bandIcLowQ15:16384, spectralEntropyQ16:32768, validRatioQ16:65535});
 assert.equal(summary.directPose.status, 'stale');
 assert.equal(summary.itdHist.length, 400);

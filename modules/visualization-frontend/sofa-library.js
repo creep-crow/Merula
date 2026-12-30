@@ -35,23 +35,49 @@ export function summarizeScanResults(result) {
 }
 
 export class SofaLibraryClient {
-  constructor({base = '/api/web/binaural', fetchImpl = globalThis.fetch, token = null} = {}) {
+  constructor({base = '/api/web/binaural', fetchImpl = globalThis.fetch, token = null, getToken = null, onUnauthorized = null} = {}) {
     this.base = String(base).replace(/\/$/, '');
     this.fetch = fetchImpl;
     this.token = token;
+    this.getToken = typeof getToken === 'function' ? getToken : null;
+    this.onUnauthorized = typeof onUnauthorized === 'function' ? onUnauthorized : null;
     this.activeScans = new Map();
   }
-  headers(extra = {}) { return {'Accept': 'application/json', ...(this.token ? {'X-NSP-Token': this.token} : {}), ...extra}; }
+  currentToken() {
+    try {
+      const current = this.getToken?.();
+      return current ?? this.token;
+    } catch {
+      return this.token;
+    }
+  }
+  headers(extra = {}) { const token = this.currentToken(); return {'Accept': 'application/json', ...(token ? {'X-NSP-Token': token} : {}), ...extra}; }
+  async #withUnauthorizedRetry(operation) {
+    let retried = false;
+    while (true) {
+      try {
+        return await operation();
+      } catch (error) {
+        if (retried || error?.status !== 403 || error?.code !== 'WriteAuthorizationRequired' || !this.onUnauthorized) throw error;
+        retried = true;
+        const refreshed = await this.onUnauthorized(error);
+        if (typeof refreshed === 'string' && refreshed) this.token = refreshed;
+      }
+    }
+  }
   async request(path, options = {}) {
     if (typeof this.fetch !== 'function') throw new Error('fetch is unavailable');
-    const headers = this.headers(options.body !== undefined ? {'Content-Type': 'application/json', ...options.headers} : options.headers);
-    return asJson(await this.fetch(`${this.base}${path}`, {...options, headers}));
+    return this.#withUnauthorizedRetry(async () => {
+      const headers = this.headers(options.body !== undefined ? {'Content-Type': 'application/json', ...options.headers} : options.headers);
+      return asJson(await this.fetch(`${this.base}${path}`, {...options, headers}));
+    });
   }
   libraries() { return this.request('/libraries'); }
+  get(id) { return this.request(`/libraries/${encodeLibraryId(id)}`); }
   async scan(inputs, options = {}) {
     const entries = (Array.isArray(inputs) ? inputs : [inputs]).map(normalizeImportEntry);
     const mode = options.mode ?? (entries.some(entry => entry.kind === 'directory') ? 'directory' : 'files');
-    const request = {mode, inputs: entries.map(entry => entry.path), ...(options.root ? {root: options.root} : {})};
+    const request = {mode, inputs: entries.map(entry => entry.path), ...(options.root ? {root: options.root} : {}), ...(options.name !== undefined ? {name: String(options.name)} : {}), ...(options.enabled !== undefined ? {enabled: Boolean(options.enabled)} : {})};
     const body = await this.request('/libraries/scan', {method: 'POST', body: JSON.stringify(request)});
     if (body?.scanId) this.activeScans.set(body.scanId, {cancelled: false});
     return body;
@@ -65,7 +91,22 @@ export class SofaLibraryClient {
   rescan(id, options = {}) { return this.request(`/libraries/${encodeLibraryId(id)}/rescan`, {method: 'POST', body: JSON.stringify(options)}); }
   update(id, patch) { return this.request(`/libraries/${encodeLibraryId(id)}`, {method: 'PATCH', body: JSON.stringify(patch)}); }
   remove(id, {revision} = {}) { return this.request(`/libraries/${encodeLibraryId(id)}`, {method: 'DELETE', body: JSON.stringify({revision})}); }
-  candidates(payload = {}) { return this.request('/libraries/candidates', {method: 'POST', body: JSON.stringify(payload)}); }
+  candidates(payload = {}) { return this.request('/selection/candidates', {method: 'POST', body: JSON.stringify(payload)}); }
+  async auditionAudio(payload = {}) {
+    if (typeof this.fetch !== 'function') throw new Error('fetch is unavailable');
+    return this.#withUnauthorizedRetry(async () => {
+      const headers = this.headers({'Content-Type': 'application/json', Accept: 'audio/wav, application/json'});
+      const response = await this.fetch(`${this.base}/selection/audition-audio`, {method: 'POST', headers, body: JSON.stringify(payload)});
+      if (!response?.ok) {
+        const body = await response?.json?.().catch?.(() => null);
+        throw Object.assign(new Error(body?.error || `HTTP ${response?.status ?? 0}`), {status: response?.status, body, code: body?.error || (response?.status === 409 ? 'AuditionBusy' : 'RequestFailed')});
+      }
+      return response.arrayBuffer();
+    });
+  }
+  previewProfile(payload = {}) { return this.request('/selection/preview', {method: 'POST', body: JSON.stringify(payload)}); }
+  restorePreview(previewId) { return this.previewProfile({action: 'restore', previewId}); }
+  compilePersonalL1(payload = {}) { return this.request('/calibration/compile-personal-l1', {method: 'POST', body: JSON.stringify(payload)}); }
   selectionSummary(payload = {}) { return this.request('/selection/summary', {method: 'POST', body: JSON.stringify(payload)}); }
   async scanUntilDone(id, {onProgress, signal, intervalMs = 250} = {}) {
     while (true) {

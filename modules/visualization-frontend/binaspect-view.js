@@ -13,6 +13,30 @@ const HISTOGRAM_BINS = 400;
 const METRIC_NAMES = ['ITD_hist', 'ILR_hist', 'ITD_spect_diff'];
 const viewCache = new WeakMap();
 
+// The native analyzer currently publishes the numeric tap point. Keep the
+// diagnostic names in one place so HTTP context and live WebSocket samples
+// render the same stage names without changing the wire contract.
+export const TAP_LABELS = Object.freeze({
+  0: 'binaural-output / post-binaural-pre-hptf',
+  1: 'post-hptf',
+  2: 'pre-binaural',
+  3: 'post-binaural',
+  4: 'pre-hptf',
+  5: 'post-output-processing',
+  6: 'render-ready',
+  7: 'device-output',
+  8: 'analysis-output',
+});
+
+export function formatCalibration(value) {
+  if (typeof value === 'string' && value.trim()) return value;
+  if (!value || typeof value !== 'object') return null;
+  const parts = [value.source, value.compensationPolicy]
+    .filter(part => typeof part === 'string' && part.trim());
+  if (value.active === false) parts.push('inactive');
+  return parts.length ? parts.join(' / ') : null;
+}
+
 export function normalizeHistogram(values, count = HISTOGRAM_BINS) {
   const hasSource = Array.isArray(values) || ArrayBuffer.isView(values);
   const length = hasSource ? Math.min(count, values.length) : 0;
@@ -81,8 +105,8 @@ function binaspectFields(sample = {}) {
   const valid = pose.valid === true || (flags & 0x01) !== 0;
   return {
     sequence: Number.isSafeInteger(sample.sequence) ? sample.sequence : null,
-    tap: sample.tapPoint ?? sample.tap ?? sample.tapName ?? missing(),
-    calibration: sample.calibration ?? sample.calibrationSource ?? missing(),
+    tap: sample.tapName ?? sample.tap ?? (TAP_LABELS[sample.tapPoint] ?? sample.tapPoint) ?? missing(),
+    calibration: formatCalibration(sample.calibration) ?? formatCalibration(sample.headphoneCalibration) ?? formatCalibration(sample.calibrationSource) ?? missing(),
     gate: sample.gate ?? (sample.validRatioQ16 == null ? missing() : percent(Number(sample.validRatioQ16) / 65535)),
     interauralCorrelationLow: finite(sample.bandIcLowQ15) ? sample.bandIcLowQ15 / 32767 : null,
     interauralCorrelationHigh: finite(sample.bandIcHighQ15) ? sample.bandIcHighQ15 / 32767 : null,
