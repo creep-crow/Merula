@@ -426,14 +426,8 @@ fn reference(
             (y / range) as f32,
         ]
     };
-    field.emit(
-        shape,
-        (0, 0),
-        room.source_xyz_m,
-        &[SPATIAL_SCALE],
-        [1., 0.],
-        &pose,
-    );
+    let slice = early::SlicePose::new(shape, &pose, field.radius);
+    field.emit(slice, (0, 0), room.source_xyz_m, &[SPATIAL_SCALE], [1., 0.]);
     let edges = EDGES.map(|e| e + REFERENCE_DELAY);
     let mut out = Response::default();
     let mut offset = 0;
@@ -441,7 +435,7 @@ fn reference(
         let end = (offset + early::MAX_ROOM_CHUNK).min(edges[WINDOWS]);
         field.collect(end - offset);
         if offset == 0 {
-            field.begin(&mut walls, &pose);
+            field.begin(&mut walls, slice.right());
         }
         for i in offset..end {
             network.push(if i == 0 { direction } else { [0.; 4] });
