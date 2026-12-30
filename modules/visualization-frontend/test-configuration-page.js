@@ -6770,3 +6770,225 @@ console.log('PASS context-aware save bar, inline structural guidance, Chinese re
  }
 }
 console.log('PASS plain-language validation errors, localized dropdowns, runtime summary, and locale-neutral frame unit key (en & zh)');
+
+// Isolated regression test: memoized poll reconciliation, gated form collection, O(1) findInput, and single updateSpatialWarning per tick.
+{
+ const previousLanguage=getLanguage();
+ try{
+  setLanguage('en');
+  const els=new Map();
+  let spatialWarningLookups=0;
+  const el=id=>{
+   if(id==='spatialWarning')spatialWarningLookups++;
+   if(!els.has(id))els.set(id,new Element());
+   return els.get(id);
+  };
+  el('configForm').append(el('fields'));
+  el('savePresetInline').hidden=true;
+  el('savePresetAs').setAttribute('aria-expanded','false');
+  const storage=new Map();
+  globalThis.localStorage={getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,String(v)),removeItem:k=>storage.delete(k)};
+  globalThis.document={getElementById:el,createElement:tag=>new Element(tag),hidden:false};
+  globalThis.window={addEventListener(){}};
+  let pollFn=null;
+  globalThis.setTimeout=(fn)=>{pollFn=fn;return 1;};
+  globalThis.clearTimeout=()=>{};
+  globalThis.setInterval=()=>1;
+  globalThis.clearInterval=()=>{};
+
+  const basePlayback={
+   version:1,
+   renderer:'roar',
+   outputBackend:'asio',
+   outputLayout:'7.1.4',
+   sampleRate:48000,
+   bridgeDll:'D:/bridge.dll',
+   asioDll:'D:/asio.dll',
+   rendererDll:'D:/lira.dll',
+   driver:'asio:{fixture}',
+   master:1,
+   channelOrder:'standard',
+   routing:{physicalChannels:Array.from({length:12},(_,i)=>i)},
+   outputProcessing:{
+    bypass:false,
+    trim:Array(12).fill(1),
+    delayFrames:Array(12).fill(0),
+    mute:Array(12).fill(false),
+    invert:Array(12).fill(false),
+    limiter:{enabled:false,ceiling:1,releaseMs:50,lookaheadFrames:0},
+    eq:{enabled:true,preampDb:0,globalBands:[],channelBands:{}}
+   }
+  };
+  let statusState={
+   fsa:{known:true,stale:false,message:'ok',endpoint:'Studio DAC A'},
+   backend:{
+    sessionState:'running',
+    error:null,
+    config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false},
+    session:{endpoint:'Studio DAC A',deviceSampleRate:48000,playback:structuredClone(basePlayback)}
+   },
+   activeConfigurationRevision:'rev-memo-1',
+   pendingConfigurationRevision:null,
+   dspReloadError:null
+  };
+  const jsonHeaders={get:name=>name.toLowerCase()==='content-type'?'application/json; charset=utf-8':null};
+  globalThis.fetch=async(url,opts={})=>{
+   if(url.endsWith('/bootstrap'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({token:'memo-token'})};
+   if(url.endsWith('/drivers'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({drivers:[{name:'Fixture driver',driver:'asio:{fixture}'}]})};
+   if(url.endsWith('/endpoints'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({endpoints:[]})};
+   if(url.endsWith('/presets'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({presets:[]})};
+   if(url.endsWith('/config/playback')&&(opts.method??'GET')==='GET'){
+    return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:'rev-memo-1',config:structuredClone(basePlayback),formDefaults:{pcmCapture:{},wasapiUpmix:{}}})};
+   }
+   if(url.endsWith('/status')){
+    // Return a freshly parsed payload on every tick, matching real fetch().json().
+    return {ok:true,status:200,headers:jsonHeaders,json:async()=>JSON.parse(JSON.stringify(statusState))};
+   }
+   throw Error('Unexpected memoization fixture API '+url);
+  };
+
+  await import(new URL('./configuration.js',import.meta.url).href+`?poll-memo=${Date.now()}`);
+  assert.ok(typeof pollFn==='function','poll timer scheduled after bootstrap');
+  assert.ok(el('runtimeConfig').children.length>=4,'#runtimeConfig populated on initial load');
+  assert.ok(el('runtimeRawJson').textContent.includes('"fullTiming": false'),'#runtimeRawJson populated on initial load');
+  assert.equal(el('save').dataset.mode,'live');
+  assert.equal(el('save').dataset.structural,'false');
+  assert.equal(el('save').disabled,true);
+
+  const initialRuntimeNodes=[...el('runtimeConfig').children];
+  const origStringify=JSON.stringify;
+  const origClone=globalThis.structuredClone;
+  const runtimeConfigEl=el('runtimeConfig');
+  const fieldsEl=el('fields');
+  const origReplace=runtimeConfigEl.replaceChildren.bind(runtimeConfigEl);
+  const origFieldsQsa=fieldsEl.querySelectorAll.bind(fieldsEl);
+  let stringifyCalls=0,cloneCalls=0,replaceCalls=0,fieldsQsaCalls=0;
+  const installCounters=()=>{
+   stringifyCalls=0;cloneCalls=0;replaceCalls=0;fieldsQsaCalls=0;spatialWarningLookups=0;
+   JSON.stringify=(...args)=>{stringifyCalls++;return origStringify(...args);};
+   globalThis.structuredClone=(...args)=>{cloneCalls++;return origClone(...args);};
+   runtimeConfigEl.replaceChildren=(...args)=>{replaceCalls++;return origReplace(...args);};
+   fieldsEl.querySelectorAll=(...args)=>{fieldsQsaCalls++;return origFieldsQsa(...args);};
+  };
+  const restoreCounters=()=>{
+   JSON.stringify=origStringify;
+   globalThis.structuredClone=origClone;
+   runtimeConfigEl.replaceChildren=origReplace;
+   fieldsEl.querySelectorAll=origFieldsQsa;
+  };
+  // Wrap fetch /status serialization using origStringify so mock JSON cloning is not counted.
+  const origFetch=globalThis.fetch;
+  globalThis.fetch=async(url,opts={})=>{
+   if(url.endsWith('/status')){
+    const snapshot=JSON.parse(origStringify(statusState));
+    return {ok:true,status:200,headers:jsonHeaders,json:async()=>snapshot};
+   }
+   return origFetch(url,opts);
+  };
+
+  try{
+   // 1. Three identical poll ticks trigger zero stringify, zero structuredClone, zero replaceChildren, zero #fields querySelectorAll, and 1 updateSpatialWarning per tick.
+   installCounters();
+   await pollFn();
+   await pollFn();
+   await pollFn();
+   assert.equal(replaceCalls,0,'Unchanged poll ticks must not replace #runtimeConfig children');
+   assert.equal(stringifyCalls,0,'Unchanged poll ticks must not call JSON.stringify');
+   assert.equal(cloneCalls,0,'Unchanged poll ticks must not call structuredClone/collect()');
+   assert.equal(fieldsQsaCalls,0,'Unchanged poll ticks must not scan #fields via querySelectorAll');
+   assert.equal(spatialWarningLookups,3,'updateSpatialWarning() must run once per poll tick instead of twice');
+   for(let i=0;i<initialRuntimeNodes.length;i++){
+    assert.equal(runtimeConfigEl.children[i],initialRuntimeNodes[i],'Existing .runtime-item nodes must be preserved');
+   }
+
+   // 2. Changing status fields patches .runtime-item nodes in place without calling replaceChildren.
+   installCounters();
+   statusState.fsa.stale=true;
+   statusState.fsa.endpoint='Studio DAC B';
+   await pollFn();
+   assert.equal(replaceCalls,0,'In-place status update with same item count must not call replaceChildren');
+   assert.equal(stringifyCalls,0,'Status-only change must not re-stringify unchanged backend.config');
+   assert.equal(el('statusDot').dataset.state,'stale','#statusDot reflects stale status');
+   assert.equal(runtimeConfigEl.children[0],initialRuntimeNodes[0],'In-place patch preserves DOM node identity');
+   assert.equal(runtimeConfigEl.children[0].children[1].dataset.tone,'stale','FSA tone updated in place');
+   assert.equal(runtimeConfigEl.children[runtimeConfigEl.children.length-1].children[1].textContent,'Studio DAC B','Active endpoint updated in place');
+
+   // 3. Changing a backend.config property updates #runtimeRawJson once, then memoizes again.
+   installCounters();
+   statusState.backend.config.fullTiming=true;
+   await pollFn();
+   assert.equal(stringifyCalls,1,'backend.config change triggers exactly one JSON.stringify');
+   assert.ok(el('runtimeRawJson').textContent.includes('"fullTiming": true'),'#runtimeRawJson reflects updated backend.config');
+   installCounters();
+   await pollFn();
+   assert.equal(stringifyCalls,0,'Subsequent unchanged tick after backend.config change skips JSON.stringify');
+
+   // 4. Adding a rate row (deviceBufferFrames) changes item count and updates #sessionFormat and #runtimeConfig.
+   installCounters();
+   statusState.backend.session.deviceSampleRate=96000;
+   statusState.backend.session.deviceBufferFrames=480;
+   await pollFn();
+   assert.equal(replaceCalls,1,'Item-count change rebuilds #runtimeConfig');
+   assert.ok(el('sessionFormat').textContent.includes('96\u00a0kHz'),'#sessionFormat reflects updated sample rate');
+   assert.ok(runtimeConfigEl.children.length>initialRuntimeNodes.length,'#runtimeConfig includes new device buffer row');
+
+   // 5. Clearing backend.config switches #runtimeRawJson to noAutoStart fallback.
+   installCounters();
+   statusState.backend.config=null;
+   await pollFn();
+   assert.equal(el('runtimeRawJson').textContent,t('config.runtime.noAutoStart'));
+   assert.equal(stringifyCalls,0,'Null backend.config does not call JSON.stringify');
+
+   // 6. Live edit invalidates structural cache once; subsequent idle poll ticks reuse cached structural=false.
+   restoreCounters();
+   const masterInput=fieldsEl.querySelectorAll('[data-path]').find(item=>item.dataset.path==='master');
+   masterInput.value='0.85';
+   masterInput.listeners.input();
+   assert.equal(el('save').dataset.mode,'live');
+   assert.equal(el('save').dataset.structural,'false');
+   assert.equal(el('save').disabled,false);
+   installCounters();
+   await pollFn();
+   assert.equal(cloneCalls,0,'Idle poll while dirty reuses cached structural=false without collect()');
+   assert.equal(stringifyCalls,0,'Idle poll while dirty skips hasStructuralChanges JSON.stringify');
+
+   // 7. Structural edit invalidates cache and switches Save button to restart mode; subsequent idle poll reuses cached structural=true.
+   restoreCounters();
+   const backendSelect=fieldsEl.querySelectorAll('[data-path]').find(item=>item.dataset.path==='outputBackend');
+   backendSelect.value='aoip';
+   backendSelect.listeners.change();
+   assert.equal(el('save').dataset.mode,'restart');
+   assert.equal(el('save').dataset.structural,'true');
+   assert.equal(el('save').disabled,false);
+   installCounters();
+   await pollFn();
+   assert.equal(cloneCalls,0,'Idle poll with structural edits reuses cached structural=true without collect()');
+   assert.equal(stringifyCalls,0,'Idle poll with structural edits skips JSON.stringify');
+
+   // 8. Toggling raw JSON mode invalidates cache cleanly and updates Save button state.
+   restoreCounters();
+   el('rawConfig').value=JSON.stringify(basePlayback,null,2);
+   el('rawConfig').listeners.input();
+   assert.equal(el('save').disabled,false);
+   el('toJson').onclick();
+   assert.equal(el('save').dataset.mode,'restart');
+
+   // 9. Dynamically added EQ band is indexed in O(1) for findInput without stale misses.
+   const addBandBtn=fieldsEl.querySelectorAll('button').find(b=>b.dataset.eqAddBand==='true');
+   assert.ok(addBandBtn,'EQ add band button present');
+   addBandBtn.listeners.click();
+   const freqInput=fieldsEl.querySelectorAll('input').find(i=>i.dataset.eqField==='outputProcessing.eq.globalBands.0.frequencyHz');
+   assert.ok(freqInput,'Newly added EQ band frequency input rendered');
+   assert.equal(freqInput.attrs['aria-invalid'],undefined);
+   freqInput.value='5';
+   freqInput.listeners.input();
+   assert.equal(freqInput.attrs['aria-invalid'],'true','Dynamic EQ band input validates and is indexed');
+  }finally{
+   restoreCounters();
+  }
+ }finally{
+  setLanguage(previousLanguage);
+  for(const [key,value]of Object.entries(prior))globalThis[key]=value;
+ }
+}
+console.log('PASS memoized poll reconciliation, gated form collection, O(1) field index, and single spatial warning per tick');

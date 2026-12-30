@@ -41,7 +41,12 @@ let gainUnitButtons=[],delayUnitButtons=[],unitFieldBindings=[];
 let rendererDrafts={};
 let masterLabelEl=null,trimHeaderEl=null,delayHeaderEl=null;
 let token='',id='playback',loaded=null,working=null,dirty=false,loading=false,rawDirty=false,routePreview=null,hostConnected=false,tokenRefreshPromise=null;
-let activeSessionRevision=null,pendingSessionRevision=null,dspReloadError=null,sessionRunning=false,activePlaybackBaseline=null,activePlaybackBaselineRevision=null,pendingPlaybackBaseline=null,pendingPlaybackBaselineRevision=null;
+let activeSessionRevision=null,pendingSessionRevision=null,dspReloadError=null,sessionRunning=false,activePlaybackBaseline=null,activePlaybackBaselineRevision=null,activePlaybackBaselineGeneration=0,pendingPlaybackBaseline=null,pendingPlaybackBaselineRevision=null;
+let structuralCacheKey=null,structuralCacheWorking=null,structuralCacheValue=false;
+let lastRuntimeContainer=null,lastRuntimeItems=null,lastRuntimeNodes=null;
+let lastRuntimeRawHasConfig=false,lastRuntimeRawConfig=null;
+const dataPathInputs=new Map();
+const auxFieldInputs=new Map();
 let registeredDrivers=[],registeredEndpoints=[],endpointPickers=[],endpointsRefreshing=false,lastStatus=null;
 let faultActionBusy=false,faultActionKind=null,faultFeedbackText='',faultFeedbackTone='',lastFaultKey=null;
 const CUSTOM_ENDPOINT_VALUE='__custom__';
@@ -827,7 +832,36 @@ function formatEqValidationMessage(detail,fallbackText=''){
  const paramKey=info.prop==='frequencyHz'?'config.eq.colFreq':info.prop==='gainDb'?'config.eq.colGain':'config.eq.colQ';
  return t('config.eq.err.bandInvalid',{scope,band,param:t(paramKey),reason:detail?.message||fallbackText});
 }
-function findInput(path){if(!path)return null;return Array.from($('fields').querySelectorAll('[data-path]')).find(item=>item.dataset.path===path)??Array.from($('fields').querySelectorAll('input')).concat(Array.from($('fields').querySelectorAll('select'))).find(item=>item.dataset?.eqField===path||item.dataset?.convField===path)??null;}
+function indexFieldSubtree(root){
+ if(!root?.children)return;
+ for(const child of root.children){
+  const ds=child.dataset;
+  if(ds){
+   if(ds.path&&!dataPathInputs.has(ds.path))dataPathInputs.set(ds.path,child);
+   const tag=child.tagName?.toLowerCase?.()??child.tag;
+   if((tag==='input'||tag==='select')&&(ds.eqField||ds.convField)){
+    const key=ds.eqField||ds.convField;
+    if(!auxFieldInputs.has(key))auxFieldInputs.set(key,child);
+   }
+  }
+  if(child.children?.length)indexFieldSubtree(child);
+ }
+}
+function rebuildFieldIndex(){
+ dataPathInputs.clear();
+ auxFieldInputs.clear();
+ indexFieldSubtree($('fields'));
+}
+function refreshEqBandFieldIndex(tableWrap){
+ for(const key of auxFieldInputs.keys()){
+  if(key.startsWith('outputProcessing.eq.globalBands.')||key.startsWith('outputProcessing.eq.channelBands.'))auxFieldInputs.delete(key);
+ }
+ indexFieldSubtree(tableWrap);
+}
+function findInput(path){
+ if(!path)return null;
+ return dataPathInputs.get(path)??auxFieldInputs.get(path)??null;
+}
 function fieldErrorId(path){return path?'err-'+String(path).replace(/[^a-zA-Z0-9_-]/g,'-'):'';}
 function clearFieldError(input){
  if(!input)return;
@@ -1327,8 +1361,39 @@ function updateSpatialWarning(){
  const copy=$('spatialWarningDetail');
  if(copy.textContent!==detail)copy.textContent=detail;
 }
+function jsonValuesEqual(a,b){
+ if(a===b)return true;
+ if(!a||!b||typeof a!=='object'||typeof b!=='object')return false;
+ const aArr=Array.isArray(a);
+ if(aArr!==Array.isArray(b))return false;
+ if(aArr){
+  if(a.length!==b.length)return false;
+  for(let i=0;i<a.length;i++){
+   if(!jsonValuesEqual(a[i],b[i]))return false;
+  }
+  return true;
+ }
+ let countA=0;
+ for(const k in a){
+  if(!Object.prototype.hasOwnProperty.call(a,k))continue;
+  countA++;
+  if(!Object.prototype.hasOwnProperty.call(b,k)||!jsonValuesEqual(a[k],b[k]))return false;
+ }
+ let countB=0;
+ for(const k in b){
+  if(Object.prototype.hasOwnProperty.call(b,k))countB++;
+ }
+ return countA===countB;
+}
+let lastRateRowsKey=null,lastRateRowsValue=null;
+function cachedDeviceRateRows(session,configuredRate){
+ const key=`${getLanguage()}\0${session?.deviceRatePolicy??''}\0${session?.requestedDeviceSampleRate??''}\0${session?.deviceSampleRate??''}\0${session?.deviceRateMismatch?1:0}\0${session?.sourceSampleRate??''}\0${session?.configuredDeviceSampleRate??''}\0${configuredRate??''}\0${session?.rendererDelayFrames??''}\0${session?.resamplerLookaheadSourceFrames??''}\0${session?.deviceBufferFrames??''}`;
+ if(key===lastRateRowsKey&&lastRateRowsValue)return lastRateRowsValue;
+ lastRateRowsKey=key;
+ lastRateRowsValue=deviceRateRows(session,configuredRate);
+ return lastRateRowsValue;
+}
 function renderRuntimeSummary(state){
- updateSpatialWarning();
  const container=$('runtimeConfig');
  const rawPre=$('runtimeRawJson');
  if(!container)return;
@@ -1340,9 +1405,9 @@ function renderRuntimeSummary(state){
  const modeLabel=formatBackendLabel(activePlayback?.outputBackend);
  const layoutId=activePlayback?.outputLayout;
  const layoutLabel=activePlayback?.renderer==='binaural'?t('config.binaural.title')+' · 2.0':layoutId?t('config.runtime.layoutValue',{layout:layoutId,count:layoutFor(layoutId).channels.length}):'–';
- const rateRows=deviceRateRows(session,activePlayback?.sampleRate);
+ const baseRateRows=cachedDeviceRateRows(session,activePlayback?.sampleRate);
  const spatial=activeSpatialAudio(session);
- if(spatial)rateRows.push([t('config.spatial.label'),spatial.label,spatial.warning?'stale':null]);
+ const rateRows=spatial?[...baseRateRows,[t('config.spatial.label'),spatial.label,spatial.warning?'stale':null]]:baseRateRows;
  const faulted=isSessionFaultedState(state);
  const health=inputHealthSummary(state?.backend,session?.playback);
  const feedback=$('inputHealthHint');
@@ -1351,21 +1416,24 @@ function renderRuntimeSummary(state){
  const needsSetup=!faulted&&isSetupNeeded();
  const format=$('sessionFormat');
  if(format){
+  let nextFormat;
   if(needsSetup){
-   format.textContent=t('config.status.setupNeeded');
+   nextFormat=t('config.status.setupNeeded');
   }else{
    const name=activePlayback?.outputBackend?formatBackendLabel(activePlayback.outputBackend):null;
    const rate=session?.deviceSampleRate;
    const parts=[formatSessionState(state?.backend?.sessionState),name,
     activePlayback?.renderer==='binaural'?'2.0':layoutId,
     Number.isFinite(rate)&&rate>0?(rate/1000)+' kHz':null];
-   format.textContent=parts.filter(Boolean).join(' · ');
+   nextFormat=parts.filter(Boolean).join(' · ');
   }
+  if(format.textContent!==nextFormat)format.textContent=nextFormat;
  }
  const dot=$('statusDot');
  if(dot&&hostConnected){
   const deviceState=fsa?.known&&fsa.stale?'stale':session&&fsa?.known?'online':'idle';
-  dot.dataset.state=faulted?'error':needsSetup?'setup':deviceState;
+  const nextDotState=faulted?'error':needsSetup?'setup':deviceState;
+  if(dot.dataset.state!==nextDotState)dot.dataset.state=nextDotState;
  }
  const endpointLabel=fsa?.endpoint||state?.backend?.session?.endpoint||'–';
  const items=[
@@ -1376,22 +1444,69 @@ function renderRuntimeSummary(state){
   ...rateRows.map(([label,value,tone])=>({label,value,tone})),
   {label:t('config.runtime.activeEndpoint'),value:endpointLabel}
  ];
- container.replaceChildren();
- for(const item of items){
-  const wrap=document.createElement('div');
-  wrap.className='runtime-item';
-  const label=document.createElement('span');
-  label.className='runtime-label';
-  label.textContent=item.label;
-  const val=document.createElement('span');
-  val.className='runtime-value';
-  if(item.tone)val.dataset.tone=item.tone;
-  val.textContent=item.value;
-  wrap.append(label,val);
-  container.append(wrap);
+ const canPatchInPlace=lastRuntimeContainer===container&&lastRuntimeItems&&lastRuntimeNodes&&
+  lastRuntimeItems.length===items.length&&lastRuntimeNodes.length===items.length&&
+  container.children.length===items.length;
+ if(canPatchInPlace){
+  for(let i=0;i<items.length;i++){
+   const prev=lastRuntimeItems[i];
+   const cur=items[i];
+   const curTone=cur.tone||'';
+   const node=lastRuntimeNodes[i];
+   if(prev.label!==cur.label){
+    node.label.textContent=cur.label;
+    prev.label=cur.label;
+   }
+   if(prev.value!==cur.value){
+    node.val.textContent=cur.value;
+    prev.value=cur.value;
+   }
+   if(prev.tone!==curTone){
+    if(curTone)node.val.dataset.tone=curTone;
+    else delete node.val.dataset.tone;
+    prev.tone=curTone;
+   }
+  }
+ }else{
+  const nextNodes=[];
+  const nextItems=[];
+  const wraps=[];
+  for(const item of items){
+   const tone=item.tone||'';
+   const wrap=document.createElement('div');
+   wrap.className='runtime-item';
+   const label=document.createElement('span');
+   label.className='runtime-label';
+   label.textContent=item.label;
+   const val=document.createElement('span');
+   val.className='runtime-value';
+   if(tone)val.dataset.tone=tone;
+   val.textContent=item.value;
+   wrap.append(label,val);
+   wraps.push(wrap);
+   nextNodes.push({wrap,label,val});
+   nextItems.push({label:item.label,value:item.value,tone});
+  }
+  container.replaceChildren(...wraps);
+  lastRuntimeContainer=container;
+  lastRuntimeNodes=nextNodes;
+  lastRuntimeItems=nextItems;
  }
  if(rawPre){
-  rawPre.textContent=state?.backend?.config?JSON.stringify(state.backend.config,null,2):t('config.runtime.noAutoStart');
+  const backendCfg=state?.backend?.config;
+  if(backendCfg){
+   if(!lastRuntimeRawHasConfig||!jsonValuesEqual(lastRuntimeRawConfig,backendCfg)){
+    const nextRaw=JSON.stringify(backendCfg,null,2);
+    if(rawPre.textContent!==nextRaw)rawPre.textContent=nextRaw;
+    lastRuntimeRawHasConfig=true;
+    lastRuntimeRawConfig=backendCfg;
+   }
+  }else{
+   const fallback=t('config.runtime.noAutoStart');
+   if(rawPre.textContent!==fallback)rawPre.textContent=fallback;
+   lastRuntimeRawHasConfig=false;
+   lastRuntimeRawConfig=null;
+  }
  }
 }
 function updateSyncStatus(){
@@ -1658,7 +1773,23 @@ function updateActionButtons(){
  if($('reload'))$('reload').disabled=Boolean(loaded&&!hostConnected)||loading||presetBusy||writeBusy;
  let structural=false;
  if(id==='playback'&&loaded?.config&&working){
-  try{structural=hasStructuralChanges(activePlaybackBaseline??loaded.config,collect());}catch{structural=false;}
+  const baselineMatchesLoaded=!activePlaybackBaseline||(activePlaybackBaselineRevision!=null&&activePlaybackBaselineRevision===loaded.revision);
+  if(!dirty&&!rawDirty&&baselineMatchesLoaded){
+   structural=false;
+   structuralCacheKey=null;
+   structuralCacheWorking=null;
+   structuralCacheValue=false;
+  }else{
+   const cacheKey=`${id}\0${editGeneration}\0${dirty?1:0}\0${rawDirty?1:0}\0${loaded.revision??''}\0${activePlaybackBaselineRevision??''}\0${activePlaybackBaselineGeneration}`;
+   if(structuralCacheKey===cacheKey&&structuralCacheWorking===working){
+    structural=structuralCacheValue;
+   }else{
+    try{structural=hasStructuralChanges(activePlaybackBaseline??loaded.config,collect());}catch{structural=false;}
+    structuralCacheKey=cacheKey;
+    structuralCacheWorking=working;
+    structuralCacheValue=structural;
+   }
+  }
  }
  const useLive=id==='playback'&&sessionRunning&&!structural;
  const saveBtn=$('save');
@@ -2470,10 +2601,14 @@ function setActivePlaybackBaseline(revision,config){
  if(!revision||!config||typeof config!=='object'||Array.isArray(config))return;
  activePlaybackBaselineRevision=revision;
  activePlaybackBaseline=structuredClone(config);
+ activePlaybackBaselineGeneration++;
 }
 function clearActivePlaybackBaseline(){
- activePlaybackBaseline=null;
- activePlaybackBaselineRevision=null;
+ if(activePlaybackBaseline!==null||activePlaybackBaselineRevision!==null){
+  activePlaybackBaseline=null;
+  activePlaybackBaselineRevision=null;
+  activePlaybackBaselineGeneration++;
+ }
 }
 function setPendingPlaybackBaseline(revision,config){
  if(!revision||!config||typeof config!=='object'||Array.isArray(config))return;
@@ -3362,7 +3497,7 @@ function renderHeadProfile(container){
 function render(){
  recenterUi=null;
  refreshStereoDownmix=null;
- routePreview=null;eqController=null;endpointPickers=[];gainUnitButtons=[];delayUnitButtons=[];unitFieldBindings=[];masterLabelEl=null;trimHeaderEl=null;delayHeaderEl=null;eqFeedbackEl=null;refreshConvolutionUi=null;$('fields').replaceChildren();
+ routePreview=null;eqController=null;endpointPickers=[];gainUnitButtons=[];delayUnitButtons=[];unitFieldBindings=[];masterLabelEl=null;trimHeaderEl=null;delayHeaderEl=null;eqFeedbackEl=null;refreshConvolutionUi=null;dataPathInputs.clear();auxFieldInputs.clear();$('fields').replaceChildren();
  syncSchemaVersionMeta();
  if(!working||id!=='playback')updateNavigator(null);
  if(!working)return;
@@ -3380,6 +3515,7 @@ function render(){
   }
   field(body,'spatialFormat',t('config.field.spatialFormat'),'text',formats.map(({value,key})=>({value,label:t(key)})),t('config.note.spatialFormat'));
   field(body,'fullTiming',t('config.field.fullTiming'),'checkbox',null,t('config.note.fullTiming'));
+  rebuildFieldIndex();
   updateActionButtons();return;
  }
  const channelLabels=deviceChannels(working);
@@ -3861,6 +3997,7 @@ function render(){
  if(working.outputBackend==='wasapi')field(body,'wasapi.dllPath',t('config.field.wasapiDll'),'text');
  field(body,'rendererDll',t('config.field.rendererDll'),'text');
 
+ rebuildFieldIndex();
  updateNavigator(outputPlan,channelLabels);
  updateRoutePreview();
  updateCalibrationHighlights();
@@ -5086,6 +5223,7 @@ function renderParametricEq(channelLabels){
    empty.className='eq-empty';
    empty.textContent=t('config.eq.emptyScope',{scope:scopeDisplayLabel(eqScope)});
    tableWrap.append(empty);
+   refreshEqBandFieldIndex(tableWrap);
    syncScopeErrorIndicators();
    drawGraph();
    return;
@@ -5276,6 +5414,7 @@ function renderParametricEq(channelLabels){
 
   table.append(thead,tbody);
   tableWrap.append(table);
+  refreshEqBandFieldIndex(tableWrap);
   for(const input of Array.from(tableWrap.querySelectorAll('input')).filter(item=>Boolean(item.dataset?.eqField)&&!item.disabled)){
    const prop=input.dataset.eqProp||parseEqFieldPath(input.dataset.eqField)?.prop;
    try{
@@ -6523,7 +6662,7 @@ async function poll(prefetchedStatusResult=null){
  pollInFlight=true;
  if(loaded&&!hostConnected)updateReconnectBannerUi();
  try{
-  const prevRunning=sessionRunning,prevActiveRev=activeSessionRevision,startWriteGen=writeGeneration;
+  const prevRunning=sessionRunning,prevActiveRev=activeSessionRevision,prevBaselineGen=activePlaybackBaselineGeneration,startWriteGen=writeGeneration;
   let state;
   if(prefetchedStatusResult){
    if(prefetchedStatusResult.status==='rejected')throw prefetchedStatusResult.reason;
@@ -6614,7 +6753,7 @@ async function poll(prefetchedStatusResult=null){
    runtime.textContent=t(fsa.known?(fsa.stale?'config.runtime.fsaStale':'config.runtime.fsaOnline'):'config.runtime.fsaUnknown')+' · '+code+(faultSummary?' · '+faultSummary:(fsa.message?' · '+fsa.message:''))+(errorKey?' · '+t(errorKey):'');
   }
   renderFaultRecoveryBanner(state);
-  renderRuntimeSummary(state);updateSyncStatus();updateCalibrationHighlights();updateActionButtons();updateTestSignalUi();
+  renderRuntimeSummary(state);updateSyncStatus();if(prevBaselineGen!==activePlaybackBaselineGeneration)updateCalibrationHighlights();updateActionButtons();updateTestSignalUi();
   flushQueuedSoloSync();
   if((testSignal.active||testSignal.stopPending||testSignal.needsReconcile)&&!testSignal.busy&&id==='playback'){
    if(sessionRunning&&!isActiveDspBypassed()&&testSignal.active&&!testSignal.stopFailed&&!testSignal.stopPending&&!testSignal.needsReconcile&&Date.now()-testSignal.lastLeaseRefreshMs>=TEST_SIGNAL_KEEPALIVE_MS&&testSignal.channel!=null){
@@ -6628,7 +6767,7 @@ async function poll(prefetchedStatusResult=null){
   lastStatus=null;
   renderRuntimeSummary(null);
   if(error?.offline){hostConnected=false;setHostOfflineStatus();updateActionButtons();updateTestSignalUi();}
-  else{$('runtime').textContent=t('config.error.statusFetchFailed',{error:error?.message||''});}
+  else{updateSpatialWarning();$('runtime').textContent=t('config.error.statusFetchFailed',{error:error?.message||''});}
  }finally{
   pollInFlight=false;
   const nextDelay=pollPendingDelay??(recenterRequest?.phase==='pending'?250:2000);
