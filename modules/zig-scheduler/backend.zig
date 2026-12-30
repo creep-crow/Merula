@@ -914,10 +914,17 @@ test "head-recenter belongs to a live tracked headphone session and requires a m
     try std.testing.expectError(error.OwnerConflict, controller.command("head-recenter", wrong.value));
     try std.testing.expectError(error.TrackerUnavailable, controller.command("head-recenter", recenter_request.value));
     const sample = .{ .source = "opentrack", .fresh = true, .fault = null, .ageUs = 3800 };
+    try u.writeJson(report, .{ .headTracking = .{ .source = "opentrack", .fresh = false, .fault = "socket", .faultDetail = "udpPortInUse", .ageUs = null } });
+    const faulted_status = controller.session.?.withOutputStatus(true).headTrackingStatus.?;
+    try std.testing.expect(!faulted_status.fresh);
+    try std.testing.expectEqual(tracker.FaultDetail.udpPortInUse, faulted_status.faultDetail.?);
     try u.writeJson(report, .{ .headTracking = .{ .source = "opentrack", .fresh = false, .fault = "stale", .ageUs = 200_000 } });
     try std.testing.expectError(error.TrackerUnavailable, controller.command("head-recenter", recenter_request.value));
     try u.writeJson(report, .{ .headTracking = sample });
     const playback = &controller.session.?.playback.?;
+    playback.binaural.?.mode = .crossfeed;
+    try std.testing.expectError(error.TrackerCrossfeedFixed, controller.command("head-recenter", recenter_request.value));
+    playback.binaural.?.mode = .hybrid;
     playback.renderer = "roar";
     try std.testing.expectError(error.TrackerUnavailable, controller.command("head-recenter", recenter_request.value));
     playback.renderer = "binaural";
@@ -1192,6 +1199,7 @@ fn unchangedExceptPcmGain(active: Playback, next: Playback) !bool {
 const TrackingStatus = struct {
     fresh: bool,
     fault: ?enum { noData, socket, device, publish, stale },
+    faultDetail: ?tracker.FaultDetail = null,
     recenteredUs: ?u64,
 };
 
@@ -1262,15 +1270,22 @@ const Session = struct {
         var result = TrackingStatus{
             .fresh = fresh.bool,
             .fault = null,
+            .faultDetail = null,
             .recenteredUs = u.number(u.field(report.value, "recenteredUs")) catch null,
         };
         if (result.recenteredUs) |revision| if (revision > tracker.requestTimeUs()) return null;
         const fault = u.field(tracking, "fault");
+        const detail = u.field(tracking, "faultDetail");
         if (fresh.bool) {
-            if (fault != .null or (u.number(u.field(tracking, "ageUs")) catch return null) > 100_000) return null;
+            if (fault != .null or detail != .null or (u.number(u.field(tracking, "ageUs")) catch return null) > 100_000) return null;
         } else {
             const name = u.string(fault) catch return null;
             result.fault = std.meta.stringToEnum(@TypeOf(result.fault.?), name) orelse return null;
+            if (detail != .null) {
+                const detail_name = u.string(detail) catch return null;
+                const parsed_detail = std.meta.stringToEnum(tracker.FaultDetail, detail_name) orelse return null;
+                if (parsed_detail != .none) result.faultDetail = parsed_detail;
+            }
         }
         return result;
     }
@@ -3450,6 +3465,13 @@ pub const Controller = struct {
             if (!std.mem.eql(u8, self.state, "running")) return error.SessionNotRunning;
             if (value.object.count() != 1 or !std.mem.eql(u8, try u.string(u.field(value, "sessionId")), session.id))
                 return error.OwnerConflict;
+            if (session.playback) |profile| {
+                if (profile.binauralEnabled()) {
+                    if (profile.binaural) |hp| {
+                        if (hp.mode == .crossfeed) return error.TrackerCrossfeedFixed;
+                    }
+                }
+            }
             const observed = session.trackingStatus() orelse return error.TrackerUnavailable;
             if (!observed.fresh) return error.TrackerUnavailable;
             const path = try u.join(&.{ session.outputDirectory, "observed", "head-recenter-request.json" });

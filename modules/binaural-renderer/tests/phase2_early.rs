@@ -536,6 +536,88 @@ fn changing_prepared_wall_finishes_is_bounded_and_heap_free() {
 }
 
 #[test]
+fn enabling_externalization_before_set_room_alignment_preserves_sample0_continuity() {
+    let profile = PreparedBrir::from_emitters(vec![recording()], None).unwrap();
+    let mut g = RoomReference::centered(DIMS);
+    g.source_xyz_m = SOURCE;
+    g.listener_xyz_m = [0.2, 0.1, -0.3];
+    let silent = WallAbsorption { low: 1., high: 1. };
+    let mut walls = [silent; 6];
+    walls[0] = WallAbsorption {
+        low: 0.,
+        high: 0.99,
+    };
+    g.walls = Some(walls);
+    let fit = RoomAlignment::from_brir(&profile, g).unwrap();
+
+    for (initial_alignment, next_alignment) in [(None, Some(&fit)), (Some(&fit), None)] {
+        let mut dry_cfg = BinauralConfig::reference();
+        fit.configure(&mut dry_cfg.hybrid);
+        dry_cfg.hybrid.externalization = 0.;
+        dry_cfg.equal_loudness_match = true;
+
+        let mut engine = BinauralEngine::new(dry_cfg.clone(), Arc::default()).unwrap();
+        assert!(engine.set_room_alignment(initial_alignment));
+
+        let pcm = [0.25; 480];
+        let objects = [ObjectSlice {
+            slot_id: 7,
+            generation: 1,
+            raw_xyz_m: SOURCE,
+            gain: 1.,
+            pcm: &pcm,
+        }];
+        let mut l = [0.; 480];
+        let mut r = [0.; 480];
+        let mut seq = 0;
+
+        // Warm up the dry DynamicHybridSpatial stream to steady state.
+        for _ in 0..4 {
+            let scene = SceneFrame {
+                seq,
+                frames: 480,
+                objects: &objects,
+                beds: &[],
+                lfe: None,
+                discontinuity: false,
+            };
+            seq += 1;
+            engine.process_block(&scene, &mut l, &mut r).unwrap();
+        }
+        let dry_tail = [l[479], r[479]];
+        assert!(
+            dry_tail[0].abs() > 0.05 && dry_tail[1].abs() > 0.05,
+            "expected steady dry output, got {dry_tail:?}"
+        );
+
+        let mut wet_cfg = dry_cfg.clone();
+        wet_cfg.hybrid.externalization = 1.;
+
+        allocations::start();
+        assert!(engine.update(&wet_cfg));
+        assert!(engine.set_room_alignment(next_alignment));
+        let scene = SceneFrame {
+            seq,
+            frames: 480,
+            objects: &objects,
+            beds: &[],
+            lfe: None,
+            discontinuity: false,
+        };
+        engine.process_block(&scene, &mut l, &mut r).unwrap();
+        allocations::assert_none();
+
+        for (ear, (&prev, &curr)) in dry_tail.iter().zip([l[0], r[0]].iter()).enumerate() {
+            let rel_step = (curr - prev).abs() / prev.abs();
+            assert!(
+                rel_step < 1e-3,
+                "ear {ear} sample-0 gain step too large: prev={prev} curr={curr} rel_step={rel_step}"
+            );
+        }
+    }
+}
+
+#[test]
 fn each_declared_wall_can_be_isolated_and_aimed_at_the_right_ear() {
     use std::f32::consts::FRAC_1_SQRT_2 as Q;
     let profile = PreparedBrir::from_emitters(vec![recording()], None).unwrap();

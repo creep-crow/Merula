@@ -1,7 +1,7 @@
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 import assert from 'node:assert/strict';
 import {performance} from 'node:perf_hooks';
-import {weightedProcrustes,robustRegister,groupRigidConsensus} from './navigation-core.js';
+import {weightedProcrustes,robustRegister,directionalConsensus,groupRigidConsensus} from './navigation-core.js';
 const norm=a=>Math.hypot(...a),sub=(a,b)=>a.map((x,i)=>x-b[i]);
 const angle=.27,c=Math.cos(angle),s=Math.sin(angle),translate=[.24,-.11,.19];
 const rotate=p=>[c*p[0]+s*p[2],p[1],-s*p[0]+c*p[2]];
@@ -117,6 +117,22 @@ function refGroupRigidConsensus(list,scale,gate,globalRotation){
   return {valid:true,groups:estimates.length,confidence:refClamp(meanRatio*.75+.2-spread,0,1),yaw,pitch,spread};
 }
 
+function refDirectionalConsensus(list,rotation,scale,dt){
+  if(list.length<12||!rotation||dt<=0)return [null,null];
+  const gate=refClamp(scale*.035,.25,1.3),radius=scale,axes=[0,2];
+  return axes.map(axis=>{
+    const samples=list.map(p=>({position:p.a,delta:p.b[axis]-refApply(rotation,p.a)[axis]}));
+    const center=refMedian(samples.map(x=>x.delta)),sign=Math.sign(center);
+    if(!sign||Math.abs(center)<Math.max(.08,scale*.005))return null;
+    const agreeing=samples.filter(x=>Math.abs(x.delta-center)<=gate),vote=samples.filter(x=>x.delta*sign>Math.max(.05,Math.abs(center)*.2));
+    const sectors=new Set(agreeing.map(x=>`${x.position[0]>=0?'R':'L'}${x.position[2]>=0?'B':'F'}${norm(x.position)>=radius?'n':'f'}`));
+    const support=agreeing.length/samples.length,agreement=vote.length/samples.length;
+    const gain=refMedian(samples.map(x=>Math.abs(x.delta)))-refMedian(samples.map(x=>Math.abs(x.delta-center)));
+    if(agreeing.length<12||support<.45||agreement<.58||sectors.size<5||gain<Math.max(.05,scale*.002))return null;
+    return {axis,value:center/dt,confidence:refClamp((support+agreement)*.5*(sectors.size/8)*refClamp(gain/gate,0,1),0,1),support,agreement,sectors:sectors.size};
+  });
+}
+
 function makeSeededScene(count,inlierFraction,{metric=true,seed=0x13579bdf}={}){
   let state=seed>>>0;
   const next=()=>{state=(Math.imul(state,1664525)+1013904223)>>>0;return state/0x100000000;};
@@ -177,14 +193,29 @@ for(const count of [16,64,128]){
     const {actual,expected}=assertRegisterEquivalent(metricScene,{metric:true,threshold:gate},`metric-${count}-${frac}`);
     if(actual&&expected){
       const actualGroup=groupRigidConsensus(metricScene.map(p=>({...p,prior:1})),scale,gate,actual.r);
+      const actualGroupNoClone=groupRigidConsensus(metricScene,scale,gate,actual.r,{ignorePrior:true});
       const expectedGroup=refGroupRigidConsensus(metricScene.map(p=>({...p,prior:1})),scale,gate,expected.r);
-      assert.equal(actualGroup.valid,expectedGroup.valid,`group-${count}-${frac}.valid`);
-      assert.equal(actualGroup.groups,expectedGroup.groups,`group-${count}-${frac}.groups`);
-      assertClose(actualGroup.confidence,expectedGroup.confidence,1e-12,`group-${count}-${frac}.confidence`);
-      if(expectedGroup.valid){
-        assertClose(actualGroup.yaw,expectedGroup.yaw,1e-12,`group-${count}-${frac}.yaw`);
-        assertClose(actualGroup.pitch,expectedGroup.pitch,1e-12,`group-${count}-${frac}.pitch`);
-        assertClose(actualGroup.spread,expectedGroup.spread,1e-12,`group-${count}-${frac}.spread`);
+      for(const [tag,grp] of [['group',actualGroup],['group-ignorePrior',actualGroupNoClone]]){
+        assert.equal(grp.valid,expectedGroup.valid,`${tag}-${count}-${frac}.valid`);
+        assert.equal(grp.groups,expectedGroup.groups,`${tag}-${count}-${frac}.groups`);
+        assertClose(grp.confidence,expectedGroup.confidence,1e-12,`${tag}-${count}-${frac}.confidence`);
+        if(expectedGroup.valid){
+          assertClose(grp.yaw,expectedGroup.yaw,1e-12,`${tag}-${count}-${frac}.yaw`);
+          assertClose(grp.pitch,expectedGroup.pitch,1e-12,`${tag}-${count}-${frac}.pitch`);
+          assertClose(grp.spread,expectedGroup.spread,1e-12,`${tag}-${count}-${frac}.spread`);
+        }
+      }
+      const actualDir=directionalConsensus(metricScene,actual.r,scale,.05);
+      const expectedDir=refDirectionalConsensus(metricScene,expected.r,scale,.05);
+      for(let k=0;k<2;k++){
+        if(expectedDir[k]===null){assert.equal(actualDir[k],null,`dir-${count}-${frac}[${k}]`);continue;}
+        assert(actualDir[k]!==null,`dir-${count}-${frac}[${k}] non-null`);
+        assert.equal(actualDir[k].axis,expectedDir[k].axis);
+        assert.equal(actualDir[k].sectors,expectedDir[k].sectors);
+        assertClose(actualDir[k].value,expectedDir[k].value,1e-12,`dir-${count}-${frac}[${k}].value`);
+        assertClose(actualDir[k].confidence,expectedDir[k].confidence,1e-12,`dir-${count}-${frac}[${k}].confidence`);
+        assertClose(actualDir[k].support,expectedDir[k].support,1e-12,`dir-${count}-${frac}[${k}].support`);
+        assertClose(actualDir[k].agreement,expectedDir[k].agreement,1e-12,`dir-${count}-${frac}[${k}].agreement`);
       }
     }
     const dirScene=makeSeededScene(count,frac,{metric:false,seed:count*2027+Math.round(frac*100)});
