@@ -75,7 +75,7 @@ pub(super) fn right(pose: &HeadPose) -> Point {
     })
 }
 
-#[derive(Clone, Copy, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Shape {
     size: Point,
 }
@@ -85,6 +85,15 @@ impl Shape {
         // Config order is width, depth, height. Windows Y is vertical.
         let [w, d, h] = c.room_dims_m.map(f64::from);
         Self { size: [w, h, d] }
+    }
+
+    pub(super) fn from_dims(dims: [f32; 3]) -> Self {
+        let [w, d, h] = dims.map(f64::from);
+        Self { size: [w, h, d] }
+    }
+
+    pub(super) fn size(self) -> Point {
+        self.size
     }
 
     // The room is a realizable listening enclosure; scene coordinates can
@@ -684,25 +693,24 @@ pub(super) struct Finish {
 
 /// Precompute a bounded family of minimum-phase wall absorbers during
 /// construction. Live scalar edits only select a stable member of the bank.
-pub(super) struct Materials(Vec<Finish>);
+/// Keeping the bounded table inline also makes control-side room-plan edits
+/// allocation-free.
+const MATERIAL_COUNT: usize = 257;
+pub(super) struct Materials([Finish; MATERIAL_COUNT]);
 impl Materials {
     pub(super) fn new() -> Self {
-        Self(
-            (0..=256)
-                .map(|i| {
-                    // Eyring's mean energy reflection factor for a diffuse decay.
-                    let exponent = i as f64 / 32.;
-                    let pressure = (-0.5 * exponent).exp() as f32;
-                    Finish {
-                        pressure,
-                        pole: 0.12 + 0.19 * (1. - pressure),
-                    }
-                })
-                .collect(),
-        )
+        Self(std::array::from_fn(|i| {
+            // Eyring's mean energy reflection factor for a diffuse decay.
+            let exponent = i as f64 / 32.;
+            let pressure = (-0.5 * exponent).exp() as f32;
+            Finish {
+                pressure,
+                pole: 0.12 + 0.19 * (1. - pressure),
+            }
+        }))
     }
 
-    fn select(&self, [x, y, z]: Point, rt60: f32, wall: usize) -> Finish {
+    pub(super) fn select(&self, [x, y, z]: Point, rt60: f32, wall: usize) -> Finish {
         let mean = 0.161 * x * y * z / (2. * (x * y + y * z + x * z) * f64::from(rt60));
         // Opposite side walls have the same finish. A more absorbent floor
         // and rear wall keep the vertical and fore-aft pairs distinguishable.
@@ -713,7 +721,7 @@ impl Materials {
 
     #[cfg(test)]
     pub(super) fn working_set_bytes(&self) -> usize {
-        self.0.capacity() * std::mem::size_of::<Finish>()
+        std::mem::size_of_val(&self.0)
     }
 }
 
@@ -859,9 +867,17 @@ impl Walls {
         }
     }
 
+    #[allow(dead_code)]
     pub(super) fn configure(&mut self, shape: Shape, rt60: f32, materials: &Materials) {
         for (i, node) in self.nodes.iter_mut().enumerate() {
             *node = Node::new(materials.select(shape.size, rt60, i), shape.size[i / 2]);
+        }
+        self.right = None;
+    }
+
+    pub(super) fn configure_precomputed(&mut self, shape: Shape, finishes: [Finish; WALLS]) {
+        for (i, node) in self.nodes.iter_mut().enumerate() {
+            *node = Node::new(finishes[i], shape.size[i / 2]);
         }
         self.right = None;
     }

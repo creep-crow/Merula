@@ -779,8 +779,11 @@ fn input_compensation_check(input: &Hptf5128Import) -> Result<(), FrCompileError
     }
 }
 
-fn resolve_shelf(request: &CompileRequest) -> Result<(ShelfParameters, String), FrCompileError> {
+fn resolve_shelf(
+    request: &CompileRequest,
+) -> Result<(ShelfParameters, String, Vec<String>), FrCompileError> {
     let preset = request.shelf_preset.as_str();
+    let mut warnings = Vec::new();
     let canonical = match preset {
         "flat" => ShelfParameters {
             bass_shelf_db: 0.0,
@@ -788,6 +791,27 @@ fn resolve_shelf(request: &CompileRequest) -> Result<(ShelfParameters, String), 
             treble_shelf_db: 0.0,
             treble_shelf_hz: 2_500.0,
             shelf_q: std::f32::consts::FRAC_1_SQRT_2,
+        },
+        "studio-nearfield" => ShelfParameters {
+            bass_shelf_db: 3.5,
+            bass_shelf_hz: 160.0,
+            treble_shelf_db: -1.5,
+            treble_shelf_hz: 3_000.0,
+            shelf_q: 0.55,
+        },
+        "living-room-speaker" => ShelfParameters {
+            bass_shelf_db: 5.5,
+            bass_shelf_hz: 140.0,
+            treble_shelf_db: -2.2,
+            treble_shelf_hz: 2_800.0,
+            shelf_q: 0.55,
+        },
+        "cinema-atmos" => ShelfParameters {
+            bass_shelf_db: 6.5,
+            bass_shelf_hz: 110.0,
+            treble_shelf_db: -2.5,
+            treble_shelf_hz: 2_500.0,
+            shelf_q: 0.60,
         },
         "dfmod" => ShelfParameters {
             bass_shelf_db: 6.4,
@@ -827,12 +851,12 @@ fn resolve_shelf(request: &CompileRequest) -> Result<(ShelfParameters, String), 
                 shelf_q: request.shelf_q.ok_or_else(|| missing_shelf("shelfQ"))?,
             };
             validate_shelf(result)?;
-            return Ok((result, preset.to_owned()));
+            return Ok((result, preset.to_owned(), warnings));
         }
         _ => {
             return Err(FrCompileError::new(
                 "InvalidOptions",
-                "shelfPreset must be flat, dfmod, harman-oe-2018, harman-ie-2019, or custom",
+                "shelfPreset must be flat, studio-nearfield, living-room-speaker, cinema-atmos, or custom",
             ));
         }
     };
@@ -847,7 +871,12 @@ fn resolve_shelf(request: &CompileRequest) -> Result<(ShelfParameters, String), 
             validate_optional_shelf_value(name, value)?;
         }
     }
-    Ok((canonical, preset.to_owned()))
+    if matches!(preset, "dfmod" | "harman-oe-2018" | "harman-ie-2019") {
+        warnings.push(format!(
+            "shelfPreset '{preset}' is deprecated. Migrate to a speaker target preset such as flat, studio-nearfield, living-room-speaker, or cinema-atmos"
+        ));
+    }
+    Ok((canonical, preset.to_owned(), warnings))
 }
 
 fn validate_optional_shelf_value(name: &str, value: f32) -> Result<(), FrCompileError> {
@@ -1573,7 +1602,7 @@ pub fn compile_hptf_fr(
     } else {
         None
     };
-    let (shelf, shelf_preset) = resolve_shelf(request)?;
+    let (shelf, shelf_preset, shelf_warnings) = resolve_shelf(request)?;
     let (left_curve, source, _, mut warnings) = curve_for_input(
         &left.import,
         target.as_ref(),
@@ -1581,6 +1610,11 @@ pub fn compile_hptf_fr(
         &request.curve_mode,
         request.max_boost_db,
     )?;
+    for warning in shelf_warnings {
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+    }
     let right_curve = if let Some(right) = &right {
         let (curve, _, _, right_warnings) = curve_for_input(
             &right.import,
