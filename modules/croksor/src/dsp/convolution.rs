@@ -7,7 +7,7 @@
 //! - Partition 0 (`h[0..PART_SIZE]`) executes directly in the time domain so algorithmic
 //!   latency is strictly 0 samples regardless of the caller's audio block size.
 //! - Partitions `1..P` execute via overlap-save FFT (`FFT_SIZE = 2 * PART_SIZE`) using the
-//!   conjugate-symmetric half-spectrum (`HALF_BINS = PART_SIZE + 1`) frequency-domain delay line.
+//!   conjugate-symmetric half-spectrum (`PART_SIZE + 1` bins) frequency-domain delay line.
 //! - Audio thread performs zero heap allocations, zero deallocations, zero file I/O, and
 //!   zero mutex waits during `process_frame` and `reset`.
 
@@ -30,8 +30,6 @@ pub const MAX_CONVOLUTION_L1_NORM: f64 = 32.0;
 /// Partition size `B` (FFT size `N = 2 * B = 512`, half-spectrum bins `N/2 + 1 = 257`).
 pub const PART_SIZE: usize = 256;
 pub const FFT_SIZE: usize = PART_SIZE * 2;
-#[allow(dead_code)]
-pub const HALF_BINS: usize = PART_SIZE + 1;
 const HALF_PART: usize = PART_SIZE / 2;
 
 #[inline]
@@ -406,11 +404,7 @@ impl std::fmt::Display for ConvolutionError {
 /// Decoded WAV impulse response buffer (planar: `channels[ch][tap]`).
 #[derive(Debug, Clone)]
 pub struct WavImpulse {
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub sample_rate: u32,
     pub channels: Vec<Vec<f32>>,
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub taps: usize,
 }
 
 const WAVE_FORMAT_PCM: u16 = 0x0001;
@@ -442,7 +436,6 @@ pub fn parse_wav_bytes(bytes: &[u8]) -> Result<WavImpulse, ConvolutionError> {
     }
 
     let mut fmt_channels: Option<usize> = None;
-    let mut fmt_sample_rate: Option<u32> = None;
     let mut fmt_sample_format: Option<SampleFormat> = None;
     let mut fmt_block_align: Option<usize> = None;
     let mut data_slice: Option<&[u8]> = None;
@@ -535,7 +528,6 @@ pub fn parse_wav_bytes(bytes: &[u8]) -> Result<WavImpulse, ConvolutionError> {
             }
 
             fmt_channels = Some(channels);
-            fmt_sample_rate = Some(sample_rate);
             fmt_sample_format = Some(sample_format);
             fmt_block_align = Some(block_align);
         } else if chunk_id == b"data" {
@@ -549,7 +541,6 @@ pub fn parse_wav_bytes(bytes: &[u8]) -> Result<WavImpulse, ConvolutionError> {
     let channels = fmt_channels.ok_or_else(|| {
         ConvolutionError::new(ERR_INVALID_WAV, "WAV file is missing required fmt chunk")
     })?;
-    let sample_rate = fmt_sample_rate.unwrap();
     let sample_format = fmt_sample_format.unwrap();
     let block_align = fmt_block_align.unwrap();
     let data = data_slice.ok_or_else(|| {
@@ -617,11 +608,7 @@ pub fn parse_wav_bytes(bytes: &[u8]) -> Result<WavImpulse, ConvolutionError> {
         }
     }
 
-    Ok(WavImpulse {
-        sample_rate,
-        channels: planar,
-        taps,
-    })
+    Ok(WavImpulse { channels: planar })
 }
 
 /// Reads and validates a 48 kHz WAV impulse response from disk on the control thread.
@@ -979,7 +966,6 @@ impl ChannelConvolver {
     }
 
     #[inline]
-    #[allow(dead_code)]
     fn clone_fresh(&self) -> Self {
         Self {
             active: self.active,
@@ -1376,7 +1362,6 @@ impl ConvolverBank {
 
     /// Control thread only: clones immutable IR spectra and FFT plans into a fresh
     /// zero-state `ConvolverBank` so multiple pipelines can prepare from one loaded snapshot.
-    #[allow(dead_code)]
     pub fn clone_fresh(&self) -> Self {
         Self {
             channels: self
@@ -1584,12 +1569,6 @@ impl StereoMatrixConvolver {
             #[cfg(test)]
             fft_exec_count: 0,
         })
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    #[inline]
-    pub fn max_taps(&self) -> usize {
-        self.max_taps
     }
 
     #[inline]
@@ -2120,9 +2099,8 @@ mod tests {
         ] {
             let bytes = encode_wav(48_000, &ir, tag, bits, ext);
             let parsed = parse_wav_bytes(&bytes).expect("valid WAV should parse");
-            assert_eq!(parsed.sample_rate, 48_000);
             assert_eq!(parsed.channels.len(), 2);
-            assert_eq!(parsed.taps, 4);
+            assert_eq!(parsed.channels[0].len(), 4);
             for (parsed_ch, expected_ch) in parsed.channels.iter().zip(&ir) {
                 assert_eq!(parsed_ch.len(), expected_ch.len());
                 for (&actual, &expected) in parsed_ch.iter().zip(expected_ch) {
@@ -2638,7 +2616,6 @@ mod tests {
 
             let mut ref_bank = ConvolverBank::from_impulses(&bank_refs, true, 0.0).unwrap();
             let mut mimo = StereoMatrixConvolver::from_impulses(ir_slices, 0.0).unwrap();
-            assert_eq!(mimo.max_taps(), ref_bank.max_taps(), "{label}");
             assert_eq!(mimo.tail_frames(), ref_bank.tail_frames(), "{label}");
 
             // Build deterministic stereo stimulus: impulse at frame 0 + pseudo-noise + tail drain.

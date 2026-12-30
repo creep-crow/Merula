@@ -1009,9 +1009,6 @@ pub struct Prepared {
     generation: u64,
     pub(super) first: u64,
     pub(super) end: u64,
-    // Verified by unit tests and part of Prepared metadata.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub payload_bytes: usize,
     pub peak: f32,
     pub clipped_samples: u32,
 }
@@ -1083,13 +1080,6 @@ impl Source {
         self.reclaimed_non_finite.fill(0);
         self.reclaimed_end = 0;
         self.reclaimed_len = 0;
-    }
-
-    /// Evicts and recycles the oldest queued block on queue saturation,
-    /// advancing any lagging flow cursors to the new oldest available frame.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn evict_oldest(&mut self) -> Option<u64> {
-        self.evict_oldest_tracking().map(|(oldest, _)| oldest)
     }
 
     /// Evicts and recycles the oldest queued block on queue saturation,
@@ -1537,7 +1527,6 @@ impl Source {
             generation: flow.generation,
             first: flow.cursor,
             end,
-            payload_bytes: bytes,
             peak: ctx.peak,
             clipped_samples: ctx.clipped_samples,
         })
@@ -1762,7 +1751,6 @@ impl Source {
             generation: flow.generation,
             first: flow.cursor,
             end,
-            payload_bytes: bytes,
             peak,
             clipped_samples,
         })
@@ -2030,7 +2018,6 @@ mod tests {
                 0x40, 0, 0, 0, 0, 0, 0x80, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0x7f, 0xff, 0xff
             ]
         );
-        assert_eq!(p.payload_bytes, 18);
         assert!(rx.try_recv().is_err());
         let mut retry = [0; 18];
         s.prepare_s24(f, 2, &[Some(1), None, Some(0)], &mut retry)
@@ -2207,7 +2194,7 @@ mod tests {
         let f = s.add_flow(0).unwrap();
         push(&mut s, 0, 4, block(1, vec![0.25; 4], &tx));
         push(&mut s, 4, 4, block(1, vec![0.5; 4], &tx));
-        assert_eq!(s.evict_oldest(), Some(4));
+        assert_eq!(s.evict_oldest_tracking().map(|(oldest, _)| oldest), Some(4));
         assert!(rx.try_recv().is_ok());
         assert_eq!(s.cursor(f).unwrap(), 4);
         push(&mut s, 8, 4, block(1, vec![0.75; 4], &tx));
@@ -3224,7 +3211,7 @@ mod tests {
                             crate::has_avx2_fma(),
                         )
                         .unwrap();
-                    black_box(p.payload_bytes);
+                    black_box(p);
                 }
             }
 
@@ -3235,7 +3222,7 @@ mod tests {
                     let p = s
                         .prepare_s24_resampled_spans_impl(fl, &spans, m, &mut payload, false, false)
                         .unwrap();
-                    black_box(p.payload_bytes);
+                    black_box(p);
                 }
             }
             let scalar_us = t0.elapsed().as_secs_f64() * 1e6 / (ITERS as f64);
@@ -3254,7 +3241,7 @@ mod tests {
                             crate::has_avx2_fma(),
                         )
                         .unwrap();
-                    black_box(p.payload_bytes);
+                    black_box(p);
                 }
             }
             let avx2_us = t1.elapsed().as_secs_f64() * 1e6 / (ITERS as f64);
@@ -3288,13 +3275,13 @@ mod tests {
             for _ in 0..500 {
                 let p0 = s.prepare_s24(f0, FPP, &map_lo, &mut payload).unwrap();
                 let p1 = s.prepare_s24(f1, FPP, &map_hi, &mut payload).unwrap();
-                black_box((p0.payload_bytes, p1.payload_bytes));
+                black_box((p0, p1));
             }
             let t0 = Instant::now();
             for _ in 0..20_000 {
                 let p0 = s.prepare_s24(f0, FPP, &map_lo, &mut payload).unwrap();
                 let p1 = s.prepare_s24(f1, FPP, &map_hi, &mut payload).unwrap();
-                black_box((p0.payload_bytes, p1.payload_bytes));
+                black_box((p0, p1));
             }
             let unity_us = t0.elapsed().as_secs_f64() * 1e6 / 20_000.0;
             println!("Unity 16ch (2x8ch, 48fpp, depth={depth}): {unity_us:.2} us/pkt");
