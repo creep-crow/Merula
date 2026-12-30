@@ -7732,7 +7732,7 @@
     },
     {
       "path": "modules/zig-scheduler/module_guard.zig",
-      "sha256": "78d6d8f8ac16687d6d661f2b26b7d0336aac52108459c4ef67e584150f9b2e96",
+      "sha256": "8f74462c49eafe7f4462229ea6d712710f304311aadedfe2a6b04c670cee2a2c",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 81693
@@ -8057,7 +8057,7 @@
       "path": "modules/zig-scheduler/web_host.zig",
       "sourcePath": "modules/zig-scheduler/web_host.zig",
       "sourceSha256": "a4881cb0ab9d5105bddf2605edca9073bc1615b0107f60fc3a0a3b8ca29b2dfb",
-      "sha256": "edbbf2396c6123a7ecdae611157f8a2cd61abd3daab47694384ddd5134de040c",
+      "sha256": "9273c206413d67c0c810a79934998bf0b83d373e14769046edbc9669c0ff967f",
       "bytes": 119072
     },
     {
