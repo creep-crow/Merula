@@ -2317,4 +2317,3 @@ test('binding publisher deduplicates 100 steady 10 Hz validated heartbeats with 
   assert.equal(sent.length, 5);
   assert.equal(errors.length, 0);
 });
-

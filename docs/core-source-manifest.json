@@ -2129,10 +2129,10 @@
     },
     {
       "path": "modules/browser-identity/worker-agent.test.mjs",
-      "sha256": "10340171ad88cccd023c3a5a24d1f82150e97119960453afb6e1eb1080d4aa55",
+      "sha256": "d6353a2ee878019324a3996b2d872a52788169964003492c6225c38139bad660",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 94261
+      "bytes": 94260
     },
     {
       "path": "modules/croksor/Build.ps1",
