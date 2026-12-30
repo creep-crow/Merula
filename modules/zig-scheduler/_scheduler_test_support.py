@@ -2,65 +2,33 @@
 """Shared Windows ACL staging and serve-host lifecycle helpers for Zig scheduler tests."""
 
 from contextlib import contextmanager
-import ctypes
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
 import time
 
-FLAGS = (
-    {"creationflags": subprocess.CREATE_NO_WINDOW}
-    if hasattr(subprocess, "CREATE_NO_WINDOW")
-    else {}
+_TOOLS_DIR = str(Path(__file__).resolve().parents[2] / "tools")
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+
+from windows_acl_staging import (  # noqa: E402
+    ICACLS_SUBPROCESS_FLAGS,
+    is_windows_elevated,
+    run_icacls,
+    stage_trusted_install_subtree,
 )
 
+FLAGS = ICACLS_SUBPROCESS_FLAGS
 
-def is_windows_elevated():
-    if os.name != "nt":
-        return False
-    try:
-        return bool(ctypes.windll.shell32.IsUserAnAdmin())
-    except (AttributeError, OSError):
-        return False
-
-
-def run_icacls(*icacls_args):
-    result = subprocess.run(
-        ["icacls.exe", *icacls_args],
-        capture_output=True,
-        # Redirected icacls output uses the OEM code page even in Python UTF-8 mode.
-        encoding="oem" if os.name == "nt" else "utf-8",
-        errors="backslashreplace",
-        timeout=15,
-        **FLAGS,
-    )
-    if result.returncode != 0:
-        raise AssertionError(
-            f"icacls.exe {' '.join(icacls_args)} failed ({result.returncode}): "
-            f"{result.stderr or result.stdout}"
-        )
-
-
-def stage_trusted_install_subtree(path, install_root):
-    """Match Invoke-InstallLayoutStage.ps1 owner and ACL inheritance on staged subtrees.
-
-    Python 3.13+ TemporaryDirectory passes mode 0o700 on Windows, which creates a
-    protected DACL granting full access to the current user SID instead of inheriting
-    install_root's admin-owned ACL. Reset inheritance and owner on the disposable
-    fixture directory so module_guard.zig evaluates the real staged install ACL.
-    """
-    if not is_windows_elevated():
-        return
-    resolved = Path(path).resolve()
-    resolved_root = Path(install_root).resolve()
-    if not resolved.is_relative_to(resolved_root) or resolved == resolved_root:
-        raise AssertionError(
-            f"Refusing to alter ACL outside staged install root: {resolved}"
-        )
-    run_icacls(str(resolved), "/setowner", "*S-1-5-32-544", "/T", "/Q")
-    run_icacls(str(resolved), "/reset", "/T", "/Q")
+__all__ = (
+    "FLAGS",
+    "is_windows_elevated",
+    "managed_serve_host",
+    "run_icacls",
+    "stage_trusted_install_subtree",
+    "wait_for",
+)
 
 
 def wait_for(predicate, process=None, timeout=15):
