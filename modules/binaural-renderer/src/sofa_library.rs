@@ -12,6 +12,11 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
+    sync::{
+        OnceLock,
+        atomic::{AtomicUsize, Ordering as AtomicOrdering},
+    },
+    thread,
 };
 
 pub const INDEX_VERSION: u32 = 1;
@@ -260,19 +265,106 @@ pub fn sha256_hex(content: &[u8]) -> String {
 }
 
 pub fn inspect_file(path: &Path) -> Result<SofaLibraryEntry, String> {
+    inspect_file_with_features(path, true)
+}
+pub fn inspect_file_metadata(path: &Path) -> Result<SofaLibraryEntry, String> {
+    inspect_file_with_features(path, false)
+}
+fn inspect_file_with_features(
+    path: &Path,
+    compute_auditory_features: bool,
+) -> Result<SofaLibraryEntry, String> {
     let bytes = ProfileKind::Sofa
         .read(path.to_str().ok_or("non-utf8 path")?)
         .map_err(|e| e.to_string())?;
-    inspect_bytes(path.to_string_lossy().into_owned(), &bytes)
+    inspect_bytes_inner(
+        path.to_string_lossy().into_owned(),
+        &bytes,
+        compute_auditory_features,
+    )
 }
 pub fn inspect_path(path: &Path) -> Result<SofaLibraryEntry, String> {
     inspect_file(path)
 }
 
+/// Inspect a sorted batch of SOFA paths in parallel while preserving exact
+/// input ordering for deterministic JSONL emission and deduplication.
+pub fn inspect_paths_parallel(
+    paths: &[PathBuf],
+    compute_auditory_features: bool,
+) -> Vec<Result<SofaLibraryEntry, String>> {
+    if paths.len() <= 1 {
+        return paths
+            .iter()
+            .map(|path| inspect_file_with_features(path, compute_auditory_features))
+            .collect();
+    }
+    let workers = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 8)
+        .min(paths.len());
+    if workers <= 1 {
+        return paths
+            .iter()
+            .map(|path| inspect_file_with_features(path, compute_auditory_features))
+            .collect();
+    }
+    let next = AtomicUsize::new(0);
+    let mut results: Vec<Option<Result<SofaLibraryEntry, String>>> =
+        (0..paths.len()).map(|_| None).collect();
+    let shards: Vec<Vec<(usize, Result<SofaLibraryEntry, String>)>> = thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = next.fetch_add(1, AtomicOrdering::Relaxed);
+                        if idx >= paths.len() {
+                            break;
+                        }
+                        local.push((
+                            idx,
+                            inspect_file_with_features(&paths[idx], compute_auditory_features),
+                        ));
+                    }
+                    local
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap_or_default())
+            .collect()
+    });
+    for shard in shards {
+        for (idx, result) in shard {
+            results[idx] = Some(result);
+        }
+    }
+    results
+        .into_iter()
+        .map(|slot| slot.unwrap_or_else(|| Err("SOFA worker panicked".into())))
+        .collect()
+}
+
 pub fn inspect_bytes(path: String, bytes: &[u8]) -> Result<SofaLibraryEntry, String> {
+    inspect_bytes_inner(path, bytes, true)
+}
+
+fn inspect_bytes_inner(
+    path: String,
+    bytes: &[u8],
+    compute_auditory_features: bool,
+) -> Result<SofaLibraryEntry, String> {
     let digest = sha256(bytes);
     if let Ok(profile) = Profile::from_bytes(bytes.to_vec()) {
-        return Ok(entry_from_profile(path, digest, profile));
+        return Ok(entry_from_profile(
+            path,
+            digest,
+            profile,
+            compute_auditory_features,
+        ));
     }
     if let Ok(room) = RoomProfile::from_bytes(bytes.to_vec()) {
         let p = room.metadata().provenance.clone();
@@ -311,16 +403,23 @@ pub fn inspect_bytes(path: String, bytes: &[u8]) -> Result<SofaLibraryEntry, Str
     Err("SOFA is neither a directional HRIR nor SingleRoomMIMOSRIR room".into())
 }
 
-fn entry_from_profile(path: String, digest: [u8; 32], profile: Profile) -> SofaLibraryEntry {
+fn entry_from_profile(
+    path: String,
+    digest: [u8; 32],
+    profile: Profile,
+    compute_auditory_features: bool,
+) -> SofaLibraryEntry {
     let p = profile.metadata().provenance.clone();
     let (kind, role) = classify_subject(&p, profile.metadata().room_type.as_str());
     let directions = profile.directions()[..profile.measured_kernels().len()].to_vec();
-    let features = compute_features(
-        &directions,
-        profile.measured_areas(),
-        profile.measured_kernels(),
-        profile.measured_total_itd(),
-    );
+    let features = compute_auditory_features.then(|| {
+        compute_features(
+            &directions,
+            profile.measured_areas(),
+            profile.measured_kernels(),
+            profile.measured_total_itd(),
+        )
+    });
     let mut coverage = coverage_for_directions(&directions, profile.measurements());
     coverage.largest_gap_deg = profile.refinement().largest_cap_rad.to_degrees().ceil() as u32;
     SofaLibraryEntry {
@@ -334,7 +433,7 @@ fn entry_from_profile(path: String, digest: [u8; 32], profile: Profile) -> SofaL
         provenance: p,
         coverage,
         measured_distances_m: profile.measured_distances_m().to_vec(),
-        features: Some(features),
+        features,
         brir_compensation: None,
         reason: (role == SofaRole::Rejected)
             .then(|| "unsupported or explicitly room-like HRIR".into()),
@@ -444,33 +543,52 @@ fn erb_centers() -> [f64; ERB_BANDS] {
     }
     out
 }
-fn response_db(ir: &[f32; 128], freq: f64) -> f32 {
+type ErbBasis = [[(f64, f64); 128]; ERB_BANDS];
+
+fn erb_basis() -> &'static ErbBasis {
+    static BASIS: OnceLock<Box<ErbBasis>> = OnceLock::new();
+    BASIS.get_or_init(|| {
+        let centers = erb_centers();
+        let mut table = Box::new([[(0.0, 0.0); 128]; ERB_BANDS]);
+        for band_index in 0..ERB_BANDS {
+            let step = std::f64::consts::TAU * centers[band_index] / SAMPLE_RATE;
+            for sample_index in 0..128 {
+                let phase = step * sample_index as f64;
+                table[band_index][sample_index] = (phase.cos(), -phase.sin());
+            }
+        }
+        table
+    })
+}
+
+fn response_db_with_basis(ir: &[f32; 128], basis: &[(f64, f64); 128]) -> f32 {
     let mut real = 0.;
     let mut imaginary = 0.;
-    for (sample_index, &sample) in ir.iter().enumerate() {
-        let phase = std::f64::consts::TAU * freq * sample_index as f64 / SAMPLE_RATE;
-        real += f64::from(sample) * phase.cos();
-        imaginary -= f64::from(sample) * phase.sin();
+    for sample_index in 0..128 {
+        let sample = f64::from(ir[sample_index]);
+        let (c, neg_s) = basis[sample_index];
+        real += sample * c;
+        imaginary += sample * neg_s;
     }
     (20. * (real.hypot(imaginary).max(1e-12).log10())) as f32
 }
 
-fn broadband_db(ir: &[f32; 128]) -> f32 {
-    let centers = erb_centers();
-    let power = centers
+fn broadband_from_bands(bands: &[f32; ERB_BANDS]) -> f32 {
+    let power = bands
         .iter()
-        .map(|&f| 10f64.powf(f64::from(response_db(ir, f)) / 10.0))
+        .map(|&db| 10f64.powf(f64::from(db) / 10.0))
         .sum::<f64>()
-        / centers.len() as f64;
+        / ERB_BANDS as f64;
     (10.0 * power.max(1e-12).log10()) as f32
 }
+
 fn compute_features(
     dirs: &[[f32; 3]],
     areas: &[f32],
     kernels: &[crate::hrtf::Kernel],
     itds: &[f32],
 ) -> HrtfFeatures {
-    let centers = erb_centers();
+    let basis = erb_basis();
     let mut cells = Vec::with_capacity(kernels.len());
     let mut weights = Vec::with_capacity(kernels.len());
     let sum = areas
@@ -481,14 +599,14 @@ fn compute_features(
         .max(1e-12);
     for direction_index in 0..kernels.len() {
         let kernel = &kernels[direction_index];
-        let l_broad = broadband_db(&kernel.ears[0]);
-        let r_broad = broadband_db(&kernel.ears[1]);
         let mut left = [0.; ERB_BANDS];
         let mut right = [0.; ERB_BANDS];
         for band_index in 0..ERB_BANDS {
-            left[band_index] = response_db(&kernel.ears[0], centers[band_index]);
-            right[band_index] = response_db(&kernel.ears[1], centers[band_index]);
+            left[band_index] = response_db_with_basis(&kernel.ears[0], &basis[band_index]);
+            right[band_index] = response_db_with_basis(&kernel.ears[1], &basis[band_index]);
         }
+        let l_broad = broadband_from_bands(&left);
+        let r_broad = broadband_from_bands(&right);
         let itd = itds.get(direction_index).copied().unwrap_or(kernel.itd) * 1_000_000.
             / SAMPLE_RATE as f32;
         cells.push(DirectionalFeatures {
@@ -520,20 +638,27 @@ fn auditory_distance_one_way(first: &SofaLibraryEntry, second: &SofaLibraryEntry
     let (Some(first_features), Some(second_features)) = (&first.features, &second.features) else {
         return None;
     };
+    let cos_limit = MATCH_TOLERANCE_DEG.to_radians().cos() - 1e-12;
     let mut candidates = Vec::new();
     for (first_index, first_cell) in first_features.direction_features.iter().enumerate() {
+        let fx = f64::from(first_cell.direction[0]);
+        let fy = f64::from(first_cell.direction[1]);
+        let fz = f64::from(first_cell.direction[2]);
         let mut best: Option<(usize, f64)> = None;
         for (second_index, second_cell) in second_features.direction_features.iter().enumerate() {
-            let dot = f64::from(first_cell.direction[0]) * f64::from(second_cell.direction[0])
-                + f64::from(first_cell.direction[1]) * f64::from(second_cell.direction[1])
-                + f64::from(first_cell.direction[2]) * f64::from(second_cell.direction[2]);
-            let angle = dot.clamp(-1., 1.).acos().to_degrees();
-            if angle <= MATCH_TOLERANCE_DEG && best.is_none_or(|(_, d)| angle < d) {
-                best = Some((second_index, angle));
+            let dot = (fx * f64::from(second_cell.direction[0])
+                + fy * f64::from(second_cell.direction[1])
+                + fz * f64::from(second_cell.direction[2]))
+            .clamp(-1., 1.);
+            if dot >= cos_limit && best.is_none_or(|(_, best_dot)| dot > best_dot) {
+                best = Some((second_index, dot));
             }
         }
-        if let Some((second_index, angle)) = best {
-            candidates.push((angle, first_index, second_index));
+        if let Some((second_index, best_dot)) = best {
+            let angle = best_dot.acos().to_degrees();
+            if angle <= MATCH_TOLERANCE_DEG {
+                candidates.push((angle, first_index, second_index));
+            }
         }
     }
     candidates.sort_by(|left, right| {
@@ -646,29 +771,82 @@ pub fn cluster_candidates(
             reason: "insufficient eligible candidates".into(),
         };
     }
-    for left in 0..pool.len() {
-        for right in left + 1..pool.len() {
-            if auditory_distance(&pool[left], &pool[right]).is_none() {
-                return ClusterPlan::Bypassed {
-                    reason: "insufficient shared measured-cell coverage".into(),
-                };
-            }
+    let n = pool.len();
+    let mut dist = vec![0.0f32; n * n];
+    let mut pairs = Vec::with_capacity(n * (n - 1) / 2);
+    for left in 0..n {
+        for right in left + 1..n {
+            pairs.push((left, right));
         }
     }
-    let cluster_count = max_candidates.min(pool.len());
+    let pair_distances: Vec<Option<f32>> = if pairs.len() >= 6 {
+        let workers = thread::available_parallelism()
+            .map(|c| c.get())
+            .unwrap_or(1)
+            .clamp(1, 8)
+            .min(pairs.len());
+        let next = AtomicUsize::new(0);
+        let shards: Vec<Vec<(usize, Option<f32>)>> = thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut local = Vec::new();
+                        loop {
+                            let idx = next.fetch_add(1, AtomicOrdering::Relaxed);
+                            if idx >= pairs.len() {
+                                break;
+                            }
+                            let (left, right) = pairs[idx];
+                            local.push((idx, auditory_distance(&pool[left], &pool[right])));
+                        }
+                        local
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap_or_default())
+                .collect()
+        });
+        let mut flat = vec![None; pairs.len()];
+        for shard in shards {
+            for (idx, value) in shard {
+                flat[idx] = value;
+            }
+        }
+        flat
+    } else {
+        pairs
+            .iter()
+            .map(|&(left, right)| auditory_distance(&pool[left], &pool[right]))
+            .collect()
+    };
+    for (&(left, right), value) in pairs.iter().zip(pair_distances) {
+        let Some(d) = value else {
+            return ClusterPlan::Bypassed {
+                reason: "insufficient shared measured-cell coverage".into(),
+            };
+        };
+        dist[left * n + right] = d;
+        dist[right * n + left] = d;
+    }
+    for i in 0..n {
+        dist[i * n + i] = auditory_distance(&pool[i], &pool[i]).unwrap_or(0.0);
+    }
+    let cluster_count = max_candidates.min(n);
     let mut medoid_indices: Vec<usize> = (0..cluster_count).collect();
     loop {
-        let current_cost = pam_cost(&pool, &medoid_indices);
+        let current_cost = pam_cost(&dist, n, &medoid_indices);
         let mut best = (current_cost, medoid_indices.clone());
         for medoid_slot in 0..medoid_indices.len() {
-            for candidate in 0..pool.len() {
+            for candidate in 0..n {
                 if medoid_indices.contains(&candidate) {
                     continue;
                 }
                 let mut trial = medoid_indices.clone();
                 trial[medoid_slot] = candidate;
                 trial.sort_unstable();
-                let cost = pam_cost(&pool, &trial);
+                let cost = pam_cost(&dist, n, &trial);
                 if cost < best.0
                     || (cost == best.0 && medoid_keys(&pool, &trial) < medoid_keys(&pool, &best.1))
                 {
@@ -682,17 +860,14 @@ pub fn cluster_candidates(
         medoid_indices = best.1;
     }
     let mut result = Vec::new();
-    for entry in pool.iter() {
+    for (entry_idx, entry) in pool.iter().enumerate() {
         let (cluster_id, _) = medoid_indices
             .iter()
             .enumerate()
-            .map(|(index, medoid)| (index + 1, auditory_distance(entry, &pool[*medoid]).unwrap()))
+            .map(|(index, &medoid)| (index + 1, dist[entry_idx * n + medoid]))
             .min_by(|left, right| left.1.total_cmp(&right.1).then(left.0.cmp(&right.0)))
             .unwrap();
-        if medoid_indices
-            .iter()
-            .any(|medoid| std::ptr::eq(entry, &pool[*medoid]))
-        {
+        if medoid_indices.contains(&entry_idx) {
             result.push(ClusterCandidate {
                 eligible_elevation: entry.coverage.eligible_elevation,
                 horizontal_ring_only: entry.coverage.horizontal_ring_only,
@@ -704,13 +879,13 @@ pub fn cluster_candidates(
     ClusterPlan::Clustered { candidates: result }
 }
 
-fn pam_cost(entries: &[SofaLibraryEntry], medoids: &[usize]) -> f32 {
-    entries
-        .iter()
-        .map(|entry| {
+fn pam_cost(dist: &[f32], n: usize, medoids: &[usize]) -> f32 {
+    (0..n)
+        .map(|row| {
+            let base = row * n;
             medoids
                 .iter()
-                .map(|medoid| auditory_distance(entry, &entries[*medoid]).unwrap_or(f32::MAX))
+                .map(|&medoid| dist[base + medoid])
                 .fold(f32::MAX, f32::min)
         })
         .sum()
@@ -1268,8 +1443,8 @@ pub fn build_candidates_json_with_options(
         .and_then(|path| inspect_file(path).ok())
         .map(|entry| entry.sha256_hex);
     let mut entries = Vec::new();
-    for path in paths {
-        if let Ok(entry) = inspect_file(&path)
+    for inspected in inspect_paths_parallel(&paths, true) {
+        if let Ok(entry) = inspected
             && entry.accepted
             && current_path
                 .as_deref()
