@@ -959,6 +959,282 @@ class SignalPathTests(unittest.TestCase):
             self.assertEqual(status["input"], ingress)
             self.assertEqual(status["unifiedSlotProfile"], "dtsxHtCompact")
 
+    def test_signal_path_cache_skips_reopen_and_json_loads_on_unchanged_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            observed = base / "sessions" / "sess1" / "observed"
+            observed.mkdir(parents=True)
+            (observed / "telemetry-routing.json").write_text(
+                json.dumps(
+                    dict(
+                        rendererLayout="7.1.4",
+                        deviceLayout="2.0",
+                        adapter="Binaural",
+                        outputBackend="wasapi",
+                        rendererInstances=1,
+                    )
+                )
+            )
+            (observed / "wasapi-output.json").write_text(
+                json.dumps(
+                    dict(
+                        outputBackend="wasapi",
+                        state="running",
+                        sourceSampleRate=48000,
+                        deviceSampleRate=48000,
+                        deviceBufferFrames=480,
+                        writtenFrames=4800,
+                    )
+                )
+            )
+            (observed / "pcm-capture.json").write_text(
+                json.dumps(
+                    dict(
+                        browserIdentity=True,
+                        attachedSources=1,
+                        capture=dict(slotLimit=8, sources=[dict(active=True)]),
+                    )
+                )
+            )
+            (observed / "browser-identity.json").write_text(
+                json.dumps(dict(state="bound", bindCount=2))
+            )
+            (base / "mft-status.json").write_text(
+                json.dumps(dict(enabled=True, state="watch-ready", exitCode=0))
+            )
+
+            cache = telemetry_service._SignalPathCache()
+            reports = telemetry_service._SignalReports()
+            expected_dict = signal_path(observed, reports)
+            expected_bytes = telemetry_service.encode(expected_dict)
+
+            # Warm the cache (both dict and encoded bytes).
+            first_bytes = telemetry_service.signal_path_bytes(
+                observed, reports, cache=cache
+            )
+            self.assertEqual(first_bytes, expected_bytes)
+            self.assertLessEqual(len(cache._files), 6)
+
+            with (
+                mock.patch.object(
+                    telemetry_service.json,
+                    "loads",
+                    side_effect=AssertionError("json.loads must not run on cache hit"),
+                ),
+                mock.patch(
+                    "builtins.open",
+                    side_effect=AssertionError("open must not run on cache hit"),
+                ),
+                mock.patch.object(
+                    Path,
+                    "open",
+                    side_effect=AssertionError("Path.open must not run on cache hit"),
+                ),
+                mock.patch.object(
+                    telemetry_service,
+                    "encode",
+                    side_effect=AssertionError("encode must not run on cache hit"),
+                ),
+            ):
+                for _ in range(5):
+                    hit_bytes = telemetry_service.signal_path_bytes(
+                        observed, reports, cache=cache
+                    )
+                    hit_dict = signal_path(observed, reports, cache=cache)
+                    self.assertEqual(hit_bytes, expected_bytes)
+                    self.assertEqual(hit_dict, expected_dict)
+
+    def test_signal_path_cache_invalidates_on_file_update_delete_expiry_and_udp_reports(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            observed = base / "sessions" / "sess2" / "observed"
+            observed.mkdir(parents=True)
+            route_file = observed / "telemetry-routing.json"
+            wasapi_file = observed / "wasapi-output.json"
+            asio_file = observed / "asio-output.json"
+            pcm_file = observed / "pcm-capture.json"
+            browser_file = observed / "browser-identity.json"
+            mft_file = base / "mft-status.json"
+
+            now_s = [100.0]
+            reports = telemetry_service._SignalReports(lambda: now_s[0])
+            cache = telemetry_service._SignalPathCache()
+
+            def write_json(path, payload, *, mtime_ns):
+                path.write_text(json.dumps(payload))
+                os.utime(path, ns=(mtime_ns, mtime_ns))
+
+            t0 = 1_700_000_000_000_000_000
+            write_json(
+                route_file,
+                dict(adapter="Binaural", outputBackend="wasapi", rendererInstances=1),
+                mtime_ns=t0,
+            )
+            write_json(
+                wasapi_file,
+                dict(
+                    outputBackend="wasapi",
+                    state="running",
+                    sourceSampleRate=48000,
+                    deviceSampleRate=48000,
+                    writtenFrames=100,
+                ),
+                mtime_ns=t0,
+            )
+            write_json(
+                pcm_file,
+                dict(
+                    browserIdentity=True,
+                    attachedSources=1,
+                    capture=dict(slotLimit=8, sources=[dict(active=True)]),
+                ),
+                mtime_ns=t0,
+            )
+            write_json(browser_file, dict(state="bound", bindCount=1), mtime_ns=t0)
+            write_json(
+                mft_file,
+                dict(enabled=True, state="watch-ready", exitCode=0),
+                mtime_ns=t0,
+            )
+
+            with mock.patch.object(
+                telemetry_service.time, "time_ns", return_value=t0 + 100_000_000
+            ) as clock:
+                first = json.loads(
+                    telemetry_service.signal_path_bytes(observed, reports, cache=cache)
+                )
+                self.assertEqual(first["outputBackend"], "wasapi")
+                self.assertEqual(first["deviceSampleRate"], 48000)
+                self.assertEqual(first["pcm"]["attachedSources"], 1)
+                self.assertEqual(first["browserIdentity"]["bindCount"], 1)
+                self.assertEqual(first["mediaFoundation"]["state"], "watch-ready")
+
+                # Update wasapi-output.json -> invalidates and reflects new rate.
+                write_json(
+                    wasapi_file,
+                    dict(
+                        outputBackend="wasapi",
+                        state="running",
+                        sourceSampleRate=48000,
+                        deviceSampleRate=96000,
+                        writtenFrames=200,
+                    ),
+                    mtime_ns=t0 + 1,
+                )
+                updated = json.loads(
+                    telemetry_service.signal_path_bytes(observed, reports, cache=cache)
+                )
+                self.assertEqual(updated["deviceSampleRate"], 96000)
+
+                # Expire wasapi-output.json (>1.5s) while route/pcm/browser/mft stay fresh.
+                clock.return_value = t0 + 1_500_000_002
+                expired = json.loads(
+                    telemetry_service.signal_path_bytes(observed, reports, cache=cache)
+                )
+                self.assertIsNone(expired["deviceSampleRate"])
+
+                # Future-dated file must also be rejected even if previously cached.
+                clock.return_value = t0 - 1
+                self.assertIsNone(
+                    telemetry_service.signal_path_bytes(observed, reports, cache=cache)
+                )
+
+                # Restore clock and switch backend to ASIO.
+                clock.return_value = t0 + 100_000_000
+                write_json(
+                    route_file,
+                    dict(adapter="Binaural", outputBackend="asio", rendererInstances=1),
+                    mtime_ns=t0 + 2,
+                )
+                write_json(
+                    asio_file,
+                    dict(
+                        outputBackend="asio",
+                        state="playing",
+                        sourceSampleRate=48000,
+                        deviceSampleRate=44100,
+                    ),
+                    mtime_ns=t0 + 2,
+                )
+                asio = json.loads(
+                    telemetry_service.signal_path_bytes(observed, reports, cache=cache)
+                )
+                self.assertEqual(asio["outputBackend"], "asio")
+                self.assertEqual(asio["deviceSampleRate"], 44100)
+
+                # Delete wasapi-output.json, asio-output.json, pcm-capture.json, browser-identity.json, mft-status.json.
+                wasapi_file.unlink()
+                asio_file.unlink()
+                pcm_file.unlink()
+                browser_file.unlink()
+                mft_file.unlink()
+                after_delete = json.loads(
+                    telemetry_service.signal_path_bytes(observed, reports, cache=cache)
+                )
+                self.assertIsNone(after_delete["deviceSampleRate"])
+                self.assertIsNone(after_delete["pcm"])
+                self.assertIsNone(after_delete["browserIdentity"])
+                self.assertIsNone(after_delete["mediaFoundation"])
+
+                # Corrupt / duplicate-key / oversized replacement must invalidate.
+                route_file.write_text(
+                    '{"outputBackend":"asio","outputBackend":"wasapi"}'
+                )
+                os.utime(route_file, ns=(t0 + 3, t0 + 3))
+                self.assertIsNone(
+                    telemetry_service.signal_path_bytes(observed, reports, cache=cache)
+                )
+
+                route_file.write_text("{" + " " * 32768 + "}")
+                os.utime(route_file, ns=(t0 + 4, t0 + 4))
+                self.assertIsNone(
+                    telemetry_service.signal_path_bytes(observed, reports, cache=cache)
+                )
+
+                # Restore route and verify UDP NSPL / NSPR / NSPB invalidation & expiry.
+                write_json(
+                    route_file,
+                    dict(
+                        adapter="Binaural", outputBackend="wasapi", rendererInstances=1
+                    ),
+                    mtime_ns=t0 + 5,
+                )
+                base_resp = json.loads(
+                    telemetry_service.signal_path_bytes(observed, reports, cache=cache)
+                )
+                self.assertIsNone(base_resp["postDsp"])
+                self.assertIsNone(base_resp["binaspect"])
+
+                reports.accept(_level(4800, 0, 0.5, 0.75))
+                with_level = json.loads(
+                    telemetry_service.signal_path_bytes(observed, reports, cache=cache)
+                )
+                self.assertEqual(with_level["postDsp"]["frames"], 4800)
+
+                reports.accept(_route(1, outputBackend="asio"))
+                with_wire = json.loads(
+                    telemetry_service.signal_path_bytes(observed, reports, cache=cache)
+                )
+                self.assertEqual(with_wire["outputBackend"], "asio")
+
+                reports.accept(_binaspect(1))
+                with_binaspect = json.loads(
+                    telemetry_service.signal_path_bytes(observed, reports, cache=cache)
+                )
+                self.assertEqual(with_binaspect["binaspect"]["sequence"], 1)
+
+                # Advance UDP clock past 2.5s -> all UDP reports expire and invalidate cache.
+                now_s[0] = 103.0
+                after_udp_expiry = json.loads(
+                    telemetry_service.signal_path_bytes(observed, reports, cache=cache)
+                )
+                self.assertIsNone(after_udp_expiry["postDsp"])
+                self.assertIsNone(after_udp_expiry["binaspect"])
+                self.assertEqual(after_udp_expiry["outputBackend"], "wasapi")
+                self.assertLessEqual(len(cache._files), 6)
+
 
 def TelemetryService(**kwargs):
     # Test services must never take over the live frontend's telemetry port.
@@ -1575,6 +1851,179 @@ class ServiceTests(unittest.TestCase):
                 parent.close()
                 child.close()
                 worker.join(timeout=5)
+
+    def test_http_signal_path_caches_parsed_files_and_encoded_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            observed = base / "sessions" / "http1" / "observed"
+            observed.mkdir(parents=True)
+            route_file = observed / "telemetry-routing.json"
+            wasapi_file = observed / "wasapi-output.json"
+            pcm_file = observed / "pcm-capture.json"
+            browser_file = observed / "browser-identity.json"
+            mft_file = base / "mft-status.json"
+
+            route_file.write_text(
+                json.dumps(
+                    dict(
+                        rendererLayout="7.1.4",
+                        deviceLayout="2.0",
+                        adapter="Binaural",
+                        outputBackend="wasapi",
+                        rendererInstances=1,
+                    )
+                )
+            )
+            wasapi_file.write_text(
+                json.dumps(
+                    dict(
+                        outputBackend="wasapi",
+                        state="running",
+                        sourceSampleRate=48000,
+                        deviceSampleRate=48000,
+                        deviceBufferFrames=480,
+                        writtenFrames=480,
+                    )
+                )
+            )
+            pcm_file.write_text(
+                json.dumps(
+                    dict(
+                        browserIdentity=True,
+                        attachedSources=1,
+                        capture=dict(slotLimit=8, sources=[dict(active=True)]),
+                    )
+                )
+            )
+            browser_file.write_text(json.dumps(dict(state="bound", bindCount=1)))
+            mft_file.write_text(
+                json.dumps(dict(enabled=True, state="watch-ready", exitCode=0))
+            )
+
+            parent, child = multiprocessing.Pipe()
+            secret = b"P" * 32
+            loads_calls = []
+            encode_calls = []
+            real_loads = telemetry_service.json.loads
+            real_encode = telemetry_service.encode
+
+            def spy_loads(*args, **kwargs):
+                loads_calls.append(1)
+                return real_loads(*args, **kwargs)
+
+            def spy_encode(value):
+                encode_calls.append(value)
+                return real_encode(value)
+
+            with (
+                mock.patch.object(
+                    telemetry_service.json, "loads", side_effect=spy_loads
+                ),
+                mock.patch.object(telemetry_service, "encode", side_effect=spy_encode),
+            ):
+                worker = threading.Thread(
+                    target=telemetry_service.run,
+                    args=(
+                        child,
+                        secret,
+                        ("http://127.0.0.1:8865",),
+                        False,
+                        0,
+                        "2.0",
+                        str(observed),
+                    ),
+                    daemon=True,
+                )
+                worker.start()
+                udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                try:
+                    self.assertTrue(parent.poll(5), "Telemetry thread startup timeout")
+                    info = parent.recv()
+                    self.assertNotIn("error", info)
+                    url = info["url"] + "/v1/routes/native-route/signal-path"
+
+                    # First request parses all 5 files and encodes once.
+                    with urlopen(
+                        Request(url, headers={"Origin": "http://127.0.0.1:8865"}),
+                        timeout=2,
+                    ) as first:
+                        self.assertEqual(first.status, 200)
+                        first_bytes = first.read()
+                        self.assertEqual(first.headers.get("Cache-Control"), "no-store")
+                        self.assertEqual(first.headers.get("Connection"), "close")
+                        self.assertEqual(
+                            first.headers.get("Access-Control-Allow-Origin"),
+                            "http://127.0.0.1:8865",
+                        )
+                    self.assertEqual(len(loads_calls), 5)
+                    self.assertEqual(len(encode_calls), 1)
+
+                    loads_calls.clear()
+                    encode_calls.clear()
+
+                    # Repeated unchanged polls return byte-identical JSON with 0 parses and 0 encodes.
+                    for _ in range(3):
+                        with urlopen(url, timeout=2) as reply:
+                            self.assertEqual(reply.status, 200)
+                            body = reply.read()
+                            self.assertEqual(
+                                reply.headers.get("Cache-Control"), "no-store"
+                            )
+                        self.assertEqual(body, first_bytes)
+                    self.assertEqual(len(loads_calls), 0)
+                    self.assertEqual(len(encode_calls), 0)
+
+                    # Modifying one file re-parses only that file and re-encodes once.
+                    wasapi_file.write_text(
+                        json.dumps(
+                            dict(
+                                outputBackend="wasapi",
+                                state="running",
+                                sourceSampleRate=48000,
+                                deviceSampleRate=96000,
+                                deviceBufferFrames=960,
+                                writtenFrames=960,
+                            )
+                        )
+                    )
+                    bump = time.time_ns()
+                    os.utime(wasapi_file, ns=(bump, bump))
+                    with urlopen(url, timeout=2) as reply:
+                        self.assertEqual(reply.status, 200)
+                        updated = real_loads(reply.read())
+                    self.assertEqual(updated["deviceSampleRate"], 96000)
+                    self.assertEqual(len(loads_calls), 1)
+                    self.assertEqual(len(encode_calls), 1)
+
+                    loads_calls.clear()
+                    encode_calls.clear()
+
+                    # A newer UDP level report invalidates response bytes without re-parsing files.
+                    udp.sendto(secret + _level(9600, 0, 0.25, 0.5), info["udp"])
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline:
+                        with urlopen(url, timeout=2) as reply:
+                            polled = real_loads(reply.read())
+                        if polled["postDsp"] and polled["postDsp"]["frames"] == 9600:
+                            break
+                        time.sleep(0.01)
+                    else:
+                        self.fail(
+                            "UDP level report did not invalidate signal-path cache"
+                        )
+                    self.assertEqual(len(loads_calls), 0)
+                    self.assertEqual(len(encode_calls), 1)
+                finally:
+                    udp.close()
+                    try:
+                        parent.send("stop")
+                        if parent.poll(2):
+                            parent.recv()
+                    except OSError:
+                        pass
+                    parent.close()
+                    child.close()
+                    worker.join(timeout=5)
 
     def test_flush_validates_and_encodes_snapshot_outside_global_lock(self):
         parent, child = multiprocessing.Pipe()

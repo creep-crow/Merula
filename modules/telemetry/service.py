@@ -568,6 +568,7 @@ class _SignalReports:
         self._level_at = self._route_at = 0
         self._binaspect = None
         self._binaspect_at = 0
+        self._binaspect_version = 0
 
     def accept(self, payload):
         if payload[:4] == b"NSPB":
@@ -596,6 +597,7 @@ class _SignalReports:
                 ):
                     self._binaspect = sample
                     self._binaspect_at = self.clock()
+                    self._binaspect_version += 1
             return
         if payload[:4] == b"NSPR" and 4 < len(payload) <= 8192:
             with self._lock:
@@ -660,6 +662,130 @@ class _SignalReports:
             if self._binaspect is None or not 0 <= now - self._binaspect_at < 2.5:
                 return None
             return copy.deepcopy(self._binaspect)
+
+    def binaspect_snapshot(self):
+        with self._lock:
+            now = self.clock()
+            if self._binaspect is None or not 0 <= now - self._binaspect_at < 2.5:
+                return None, None
+            return self._binaspect_version, self._binaspect
+
+
+_WASAPI_STATS_FIELDS = tuple(
+    (
+        "mode state sourceSampleRate requestedDeviceSampleRate deviceSampleRate "
+        "endpointSampleRate deviceBits validBits deviceFloat deviceBufferFrames "
+        "devicePeriodMs reportedStreamLatencyMs receivedFrames writtenFrames "
+        "writtenSeconds releasedBlocks blocks continuityGaps resamplerLookaheadSourceFrames "
+        "silenceFrames overflow queueHighWater nativeCopiesBeforeWasapi recoveries "
+        "clockPpm clockPhaseMs clockResets unityBypassFrames sincResampledFrames phase stallPhase hr"
+    ).split()
+)
+_WASAPI_STATS_LABELS = {
+    "mode": ("shared", "exclusive"),
+    "state": ("running", "recovering", "faulted"),
+}
+_WASAPI_LOUDNESS_FIELDS = tuple(
+    "hardwareAttenuationDb referenceSplDb estimatedSplDb".split()
+)
+_DISK_INPUT_FIELDS = tuple(
+    (
+        "objectTapTruncatedRecords objectTapTruncatedBlocks expansionDrops objectBudgetDrops "
+        "preparedSpatialSlots preparedPcmSlots pcmBlocks spatialIncompleteBatches spatialLateBlocks "
+        "spatialDuplicateBlocks spatialUntimedBlocks spatialOver500WithLateInput outputPoolAcquireMaxNs "
+        "mixedBlocks discardedBlocks queueRejected backpressureDrops rendererFailed pcmUpmixLoaded "
+        "upmixedPcmBlocks upmixedWithSpatialBlocks pcmUpmixFallbackBlocks"
+    ).split()
+)
+_DISK_INPUT_ARRAYS = tuple(
+    (
+        "spatialBlocks pcmBlocksByLane spatialSealBucketsUs200300400500Over "
+        "spatialWindowClosuresUs200300400500 primarySameByLane primaryPreviousByLane primaryDroppedByLane"
+    ).split()
+)
+_LIMITER_FIELDS = tuple(
+    (
+        "gainDb appliedGainDb masterDb ceilingDbfs lookaheadMs prePeakDbfs postPeakDbfs "
+        "peakHoldDbfs reductionDb maxReductionDb limitedPercent frames detector"
+    ).split()
+)
+_LIMITER_ARRAYS = ("loudnessGainDb",)
+_LIMITER_LABELS = {"detector": ("linked-true-peak-4x", "linked-sample-peak")}
+_PCM_UPMIX_WORKER_FIELDS = tuple(
+    (
+        "configuredBackend inferenceBackend cpuStandbyReady cpuFailover candidateAvailable "
+        "latencyFrames latencyMs upmixDelayMs srcFilterDelayFrames modelHops meanInferenceUs "
+        "maxInferenceUs availableBlocks fallbackBlocks warmupBlocks inputDrops errors resets "
+        "postDrops queueHighWater handoffPcmCopiedBytes experimentalDirect48 mmcssRegistered "
+        "postMmcssRegistered inferenceMmcssRegistered inferenceEfficientCorePreferred "
+        "postEfficientCorePreferred nonfiniteVocalHops lastFallbackAgeUs"
+    ).split()
+)
+_PCM_UPMIX_WORKER_LABELS = {
+    "configuredBackend": ("cpu", "npu"),
+    "inferenceBackend": (
+        "CPU-ORT",
+        "DirectML/CPU-ORT",
+        "GPU-OpenVINO",
+        "CPU-OpenVINO",
+        "NPU-OpenVINO-shared-fixed",
+        "NPU-OpenVINO",
+    ),
+}
+_RENDER_WAKE_FIELDS = tuple(
+    (
+        "timerMode highResolutionCreateError standardCreateError timedWaits eventWakes timerWakes "
+        "fallbackWaits fallbackTimeouts timerArmAttempts timerArmFailures waitFailures notifyFailures "
+        "lastTimerArmError lastWaitError lastWaitResult lastNotifyError deadlineWakes deadlineOverrunNsTotal deadlineOverrunNsMax"
+    ).split()
+)
+_RENDER_WAKE_LABELS = {
+    "timerMode": ("highResolution", "standard", "millisecondFallback")
+}
+_BINAURAL_METRICS_FIELDS = tuple(
+    "mode direct overflow beds fading age_us ild_db ic".split()
+)
+_MFT_FIELDS = tuple("enabled state exitCode".split())
+_MFT_LABELS = {
+    "state": (
+        "disabled",
+        "watch-ready",
+        "invalid-config",
+        "untrusted-controller",
+        "unavailable",
+        "error",
+    )
+}
+_RECEIVER_ROUTES_FIELDS = tuple(
+    "capacityDrops recycledRoutes staleSourceDrops backpressureDrops discontinuities resyncCount registeredSlots slotLimit".split()
+)
+_RECEIVER_ROUTES_ARRAYS = ("leases",)
+_BROWSER_IDENTITY_FIELDS = tuple("state bindCount".split())
+_BROWSER_IDENTITY_LABELS = {
+    "state": (
+        "starting",
+        "awaiting-browser-connection",
+        "backend-error",
+        "recovering-diagnostic-page",
+        "awaiting-physical-stream",
+        "bound",
+        "unbound",
+        "stopped",
+    )
+}
+_WIRE_COMPARE_KEYS = (
+    "rendererLayout",
+    "deviceLayout",
+    "adapter",
+    "outputBackend",
+    "rendererInstances",
+)
+_REPORT_REQUIRED_KEYS = frozenset(
+    ("state", "stats", "sourceSampleRate", "receivedFrames", "writtenFrames")
+)
+_EMPTY_SKIP_KEYS = frozenset(
+    ("output", "pcm", "mediaFoundation", "browserIdentity", "iamfIngress", "hoaInput")
+)
 
 
 def _device_status(report, backend, *, binaural=False):
@@ -751,20 +877,12 @@ def _device_status(report, backend, *, binaural=False):
             writtenSeconds=duration("writtenSeconds"),
             stats=_measurements(
                 stats,
-                "mode state sourceSampleRate requestedDeviceSampleRate deviceSampleRate "
-                "endpointSampleRate deviceBits validBits deviceFloat deviceBufferFrames "
-                "devicePeriodMs reportedStreamLatencyMs receivedFrames writtenFrames "
-                "writtenSeconds releasedBlocks blocks continuityGaps resamplerLookaheadSourceFrames "
-                "silenceFrames overflow queueHighWater nativeCopiesBeforeWasapi recoveries "
-                "clockPpm clockPhaseMs clockResets unityBypassFrames sincResampledFrames phase stallPhase hr",
-                labels={
-                    "mode": ("shared", "exclusive"),
-                    "state": ("running", "recovering", "faulted"),
-                },
+                _WASAPI_STATS_FIELDS,
+                labels=_WASAPI_STATS_LABELS,
             ),
             loudness=_measurements(
                 report.get("loudness"),
-                "hardwareAttenuationDb referenceSplDb estimatedSplDb",
+                _WASAPI_LOUDNESS_FIELDS,
             )
             if backend == "wasapi"
             else None,
@@ -798,12 +916,16 @@ def _spatial_audio(report):
     return dict(raw)
 
 
-def _measurements(record, fields, *, arrays="", labels=None):
+def _measurements(record, fields, *, arrays=(), labels=None):
     """Pick named scalar measurements, not files, process identities or error text."""
     if not isinstance(record, dict):
         return None
+    if isinstance(fields, str):
+        fields = fields.split()
+    if isinstance(arrays, str):
+        arrays = arrays.split()
     result = {}
-    for key in fields.split():
+    for key in fields:
         if key not in record:
             continue
         value = record[key]
@@ -811,7 +933,7 @@ def _measurements(record, fields, *, arrays="", labels=None):
             result[key] = value if value in labels[key] else None
         elif value is None or type(value) is bool or _finite(value):
             result[key] = value
-    for key in arrays.split():
+    for key in arrays:
         values = record.get(key)
         if isinstance(values, list) and len(values) <= 8 and all(map(_finite, values)):
             result[key] = values
@@ -824,13 +946,8 @@ def _disk_input(raw):
     result = (
         _measurements(
             raw,
-            "objectTapTruncatedRecords objectTapTruncatedBlocks expansionDrops objectBudgetDrops "
-            "preparedSpatialSlots preparedPcmSlots pcmBlocks spatialIncompleteBatches spatialLateBlocks "
-            "spatialDuplicateBlocks spatialUntimedBlocks spatialOver500WithLateInput outputPoolAcquireMaxNs "
-            "mixedBlocks discardedBlocks queueRejected backpressureDrops rendererFailed pcmUpmixLoaded "
-            "upmixedPcmBlocks upmixedWithSpatialBlocks pcmUpmixFallbackBlocks",
-            arrays="spatialBlocks pcmBlocksByLane spatialSealBucketsUs200300400500Over "
-            "spatialWindowClosuresUs200300400500 primarySameByLane primaryPreviousByLane primaryDroppedByLane",
+            _DISK_INPUT_FIELDS,
+            arrays=_DISK_INPUT_ARRAYS,
         )
         or {}
     )
@@ -839,45 +956,25 @@ def _disk_input(raw):
             "limiter",
             _measurements(
                 raw.get("limiter"),
-                "gainDb appliedGainDb masterDb ceilingDbfs lookaheadMs prePeakDbfs postPeakDbfs "
-                "peakHoldDbfs reductionDb maxReductionDb limitedPercent frames detector",
-                arrays="loudnessGainDb",
-                labels={"detector": ("linked-true-peak-4x", "linked-sample-peak")},
+                _LIMITER_FIELDS,
+                arrays=_LIMITER_ARRAYS,
+                labels=_LIMITER_LABELS,
             ),
         ),
         (
             "pcmUpmixWorker",
             _measurements(
                 raw.get("pcmUpmixWorker"),
-                "configuredBackend inferenceBackend cpuStandbyReady cpuFailover candidateAvailable "
-                "latencyFrames latencyMs upmixDelayMs srcFilterDelayFrames modelHops meanInferenceUs "
-                "maxInferenceUs availableBlocks fallbackBlocks warmupBlocks inputDrops errors resets "
-                "postDrops queueHighWater handoffPcmCopiedBytes experimentalDirect48 mmcssRegistered "
-                "postMmcssRegistered inferenceMmcssRegistered inferenceEfficientCorePreferred "
-                "postEfficientCorePreferred nonfiniteVocalHops lastFallbackAgeUs",
-                labels={
-                    "configuredBackend": ("cpu", "npu"),
-                    "inferenceBackend": (
-                        "CPU-ORT",
-                        "DirectML/CPU-ORT",
-                        "GPU-OpenVINO",
-                        "CPU-OpenVINO",
-                        "NPU-OpenVINO-shared-fixed",
-                        "NPU-OpenVINO",
-                    ),
-                },
+                _PCM_UPMIX_WORKER_FIELDS,
+                labels=_PCM_UPMIX_WORKER_LABELS,
             ),
         ),
         (
             "renderWake",
             _measurements(
                 raw.get("renderWake"),
-                "timerMode highResolutionCreateError standardCreateError timedWaits eventWakes timerWakes "
-                "fallbackWaits fallbackTimeouts timerArmAttempts timerArmFailures waitFailures notifyFailures "
-                "lastTimerArmError lastWaitError lastWaitResult lastNotifyError deadlineWakes deadlineOverrunNsTotal deadlineOverrunNsMax",
-                labels={
-                    "timerMode": ("highResolution", "standard", "millisecondFallback")
-                },
+                _RENDER_WAKE_FIELDS,
+                labels=_RENDER_WAKE_LABELS,
             ),
         ),
     ):
@@ -901,70 +998,156 @@ def _binaural_settings(route):
     )
 
 
-def signal_path(directory, reports=None):
+def _finite_value(raw):
     # A bad measurement must not break strict JSON encoding of the whole route.
-    def finite_value(raw):
-        value = float(raw)
-        return value if math.isfinite(value) else None
+    value = float(raw)
+    return value if math.isfinite(value) else None
 
-    def read(name, max_age=3, *, root=directory):
-        if root is None:
-            return None
-        try:
-            with (root / name).open("rb") as stream:
-                stat = os.fstat(stream.fileno())
-                age = time.time_ns() - stat.st_mtime_ns
-                if not 0 <= age <= max_age * 1_000_000_000:
-                    return None
-                data = stream.read(32769)
-            if len(data) <= 32768:
-                value = json.loads(
-                    data,
-                    parse_float=finite_value,
-                    parse_constant=finite_value,
-                    object_pairs_hook=_unique_keys,
-                )
-                if isinstance(value, dict):
-                    return value
-        except (OSError, ValueError, RecursionError):
-            return None
+
+def _read_observed_json(path, max_age):
+    """Open, validate freshness via fstat, and parse a single observed JSON dict."""
+    try:
+        with Path(path).open("rb") as stream:
+            stat = os.fstat(stream.fileno())
+            age = time.time_ns() - stat.st_mtime_ns
+            if not 0 <= age <= max_age * 1_000_000_000:
+                return None, None, False
+            sig = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
+            data = stream.read(32769)
+        if len(data) <= 32768:
+            value = json.loads(
+                data,
+                parse_float=_finite_value,
+                parse_constant=_finite_value,
+                object_pairs_hook=_unique_keys,
+            )
+            if isinstance(value, dict):
+                return value, sig, True
+    except (OSError, ValueError, RecursionError):
+        return None, None, False
+    return None, None, False
+
+
+def _observed_paths(directory):
+    if directory is None:
         return None
-
-    route = read("telemetry-routing.json") or {}
-    # A full same-session host report contains additional counters. The
-    # authenticated projection works when the runtime ACL hides that report.
-    wire, level = reports.snapshot() if reports else (None, None)
-    binaspect = reports.binaspect() if reports else None
-    if wire and not all(
-        route.get(key) == wire[key]
-        for key in (
-            "rendererLayout",
-            "deviceLayout",
-            "adapter",
-            "outputBackend",
-            "rendererInstances",
+    mft_path = (
+        str(directory.parent.parent.parent / "mft-status.json")
+        if (
+            directory.name.lower() == "observed"
+            and directory.parent.parent.name.lower() == "sessions"
         )
+        else None
+    )
+    return (
+        str(directory / "telemetry-routing.json"),
+        str(directory / "asio-output.json"),
+        str(directory / "wasapi-output.json"),
+        str(directory / "pcm-capture.json"),
+        str(directory / "browser-identity.json"),
+        mft_path,
+    )
+
+
+class _SignalPathCache:
+    """Stat-validated file and encoded response cache scoped to one active directory."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._directory = None
+        self._paths = None
+        self._files = {}
+        self._response = None
+
+    def resolve_paths(self, directory):
+        with self._lock:
+            if directory is self._directory or directory == self._directory:
+                return self._paths
+        paths = _observed_paths(directory)
+        with self._lock:
+            if directory is not self._directory and directory != self._directory:
+                self._directory = directory
+                self._paths = paths
+                self._files.clear()
+                self._response = None
+            return self._paths
+
+    def read_file(self, path, max_age):
+        if path is None:
+            return None, None
+        try:
+            stat = os.stat(path)
+        except OSError:
+            with self._lock:
+                self._files.pop(path, None)
+            return None, None
+        age = time.time_ns() - stat.st_mtime_ns
+        if not 0 <= age <= max_age * 1_000_000_000:
+            return None, None
+        sig = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
+        with self._lock:
+            entry = self._files.get(path)
+        if entry is not None and entry[0] == sig:
+            return entry[1], sig
+        value, fstat_sig, ok = _read_observed_json(path, max_age)
+        with self._lock:
+            if ok:
+                existing = self._files.get(path)
+                if existing is None or fstat_sig[0] >= existing[0][0]:
+                    self._files[path] = (fstat_sig, value)
+            else:
+                existing = self._files.get(path)
+                if existing is not None and existing[0] == sig:
+                    self._files.pop(path, None)
+        return value, fstat_sig
+
+    def lookup_response(self, directory, file_sigs, wire, level, binaspect_ver):
+        with self._lock:
+            entry = self._response
+            if entry is None:
+                return False, None, None
+            (
+                c_dir,
+                c_sigs,
+                c_wire,
+                c_level,
+                c_bver,
+                c_result,
+                c_body,
+            ) = entry
+            if (
+                (c_dir is directory or c_dir == directory)
+                and c_sigs == file_sigs
+                and (c_wire is wire or c_wire == wire)
+                and (c_level is level or c_level == level)
+                and c_bver == binaspect_ver
+            ):
+                return True, c_result, c_body
+            return False, None, None
+
+    def store_response(
+        self, directory, file_sigs, wire, level, binaspect_ver, result, body
     ):
-        route = wire
+        with self._lock:
+            if self._directory is directory or self._directory == directory:
+                self._response = (
+                    directory,
+                    file_sigs,
+                    wire,
+                    level,
+                    binaspect_ver,
+                    result,
+                    body,
+                )
+
+
+def _assemble_signal_path(
+    route, wire, level, binaspect, backend, report, pcm, browser, mft_raw
+):
     ingress = _disk_input(route.get("unifiedInput"))
     if wire and not ingress:
         ingress = wire["unifiedInput"]
-    # Both ASIO and WASAPI can be stereo. A previous WASAPI status file can
-    # still be fresh during a backend switch. Prefer the active route, even
-    # when it explicitly reports no device, over the legacy file.
-    report = {}
-    backend = route.get("outputBackend")
-    if backend == "asio":
-        report = read("asio-output.json", 1.5) or {}
-    elif backend == "wasapi" or "outputBackend" not in route:
-        report = read("wasapi-output.json", 1.5) or {}
-    if not report.keys() & {
-        "state",
-        "stats",
-        "sourceSampleRate",
-        "receivedFrames",
-        "writtenFrames",
-    }:
+    if not report.keys() & _REPORT_REQUIRED_KEYS:
         report = {}
     if report and backend is None:
         backend = "wasapi"
@@ -973,12 +1156,11 @@ def signal_path(directory, reports=None):
     metrics = (
         _measurements(
             route.get("binauralMetrics"),
-            "mode direct overflow beds fading age_us ild_db ic",
+            _BINAURAL_METRICS_FIELDS,
         )
         if route.get("adapter") == "Binaural"
         else None
     )
-    pcm = read("pcm-capture.json")
     capture = pcm.get("capture") if pcm else None
     if not isinstance(capture, dict):
         capture = {}
@@ -992,29 +1174,15 @@ def signal_path(directory, reports=None):
         if isinstance(sources, list) and len(sources) <= 8
         else None
     )
-    browser = read("browser-identity.json")
-    # The launcher owns <home>/sessions/<nonce>/observed. A per-user MFT
-    # file from another installation must not make this session look live.
-    mft = None
-    if (
-        directory
-        and directory.name.lower() == "observed"
-        and directory.parent.parent.name.lower() == "sessions"
-    ):
-        mft = _measurements(
-            read("mft-status.json", 45, root=directory.parent.parent.parent),
-            "enabled state exitCode",
-            labels={
-                "state": (
-                    "disabled",
-                    "watch-ready",
-                    "invalid-config",
-                    "untrusted-controller",
-                    "unavailable",
-                    "error",
-                )
-            },
+    mft = (
+        _measurements(
+            mft_raw,
+            _MFT_FIELDS,
+            labels=_MFT_LABELS,
         )
+        if mft_raw is not None
+        else None
+    )
     profile = route.get("unifiedSlotProfile")
 
     def layout(value):
@@ -1046,8 +1214,8 @@ def signal_path(directory, reports=None):
         unifiedPrimaryPolicy=choice("unifiedPrimaryPolicy"),
         receiverRoutes=_measurements(
             route.get("receiverRoutes"),
-            "capacityDrops recycledRoutes staleSourceDrops backpressureDrops discontinuities resyncCount registeredSlots slotLimit",
-            arrays="leases",
+            _RECEIVER_ROUTES_FIELDS,
+            arrays=_RECEIVER_ROUTES_ARRAYS,
         ),
         pcm=dict(
             state="unavailable" if pcm.get("state") == "unavailable" else None,
@@ -1069,19 +1237,8 @@ def signal_path(directory, reports=None):
         else None,
         browserIdentity=_measurements(
             browser,
-            "state bindCount",
-            labels={
-                "state": (
-                    "starting",
-                    "awaiting-browser-connection",
-                    "backend-error",
-                    "recovering-diagnostic-page",
-                    "awaiting-physical-stream",
-                    "bound",
-                    "unbound",
-                    "stopped",
-                )
-            },
+            _BROWSER_IDENTITY_FIELDS,
+            labels=_BROWSER_IDENTITY_LABELS,
         ),
         mediaFoundation=mft,
         postDsp=level,
@@ -1099,15 +1256,7 @@ def signal_path(directory, reports=None):
     if not any(
         value is not None
         for key, value in result.items()
-        if key
-        not in (
-            "output",
-            "pcm",
-            "mediaFoundation",
-            "browserIdentity",
-            "iamfIngress",
-            "hoaInput",
-        )
+        if key not in _EMPTY_SKIP_KEYS
     ) and not any(
         value is not None
         for key in ("output", "pcm", "mediaFoundation")
@@ -1115,6 +1264,125 @@ def signal_path(directory, reports=None):
     ):
         return None
     return result
+
+
+def _resolve_signal_path(directory, reports=None, cache=None, *, encode_body=False):
+    if directory is not None and not isinstance(directory, Path):
+        directory = Path(directory)
+    paths = (
+        cache.resolve_paths(directory)
+        if cache is not None
+        else _observed_paths(directory)
+    )
+    if paths is not None:
+        (
+            route_path,
+            asio_path,
+            wasapi_path,
+            pcm_path,
+            browser_path,
+            mft_path,
+        ) = paths
+    else:
+        route_path = asio_path = wasapi_path = pcm_path = browser_path = mft_path = None
+
+    def read(path, max_age=3):
+        if path is None:
+            return None, None
+        if cache is not None:
+            return cache.read_file(path, max_age)
+        value, sig, _ = _read_observed_json(path, max_age)
+        return value, sig
+
+    route_raw, route_sig = read(route_path)
+    route = route_raw or {}
+    # A full same-session host report contains additional counters. The
+    # authenticated projection works when the runtime ACL hides that report.
+    wire, level = reports.snapshot() if reports else (None, None)
+    if reports is None:
+        binaspect_ver = binaspect_raw = None
+        binaspect_needs_copy = False
+    elif hasattr(reports, "binaspect_snapshot"):
+        binaspect_ver, binaspect_raw = reports.binaspect_snapshot()
+        binaspect_needs_copy = binaspect_raw is not None
+    else:
+        binaspect_raw = reports.binaspect()
+        binaspect_ver = binaspect_raw
+        binaspect_needs_copy = False
+
+    if wire and not all(route.get(key) == wire[key] for key in _WIRE_COMPARE_KEYS):
+        route = wire
+    # Both ASIO and WASAPI can be stereo. A previous WASAPI status file can
+    # still be fresh during a backend switch. Prefer the active route, even
+    # when it explicitly reports no device, over the legacy file.
+    backend = route.get("outputBackend")
+    if backend == "asio":
+        output_name = "asio-output.json"
+        output_path = asio_path
+    elif backend == "wasapi" or "outputBackend" not in route:
+        output_name = "wasapi-output.json"
+        output_path = wasapi_path
+    else:
+        output_name = None
+        output_path = None
+    if output_path is not None:
+        report_raw, output_sig = read(output_path, 1.5)
+    else:
+        report_raw, output_sig = None, None
+    pcm, pcm_sig = read(pcm_path)
+    browser, browser_sig = read(browser_path)
+    # The launcher owns <home>/sessions/<nonce>/observed. A per-user MFT
+    # file from another installation must not make this session look live.
+    mft_raw, mft_sig = read(mft_path, 45)
+
+    file_sigs = (route_sig, output_name, output_sig, pcm_sig, browser_sig, mft_sig)
+    if cache is not None:
+        hit, cached_result, cached_body = cache.lookup_response(
+            directory, file_sigs, wire, level, binaspect_ver
+        )
+        if hit:
+            if not encode_body or cached_body is not None or cached_result is None:
+                return cached_result, cached_body
+            body = encode(cached_result)
+            cache.store_response(
+                directory,
+                file_sigs,
+                wire,
+                level,
+                binaspect_ver,
+                cached_result,
+                body,
+            )
+            return cached_result, body
+
+    binaspect = copy.deepcopy(binaspect_raw) if binaspect_needs_copy else binaspect_raw
+    result = _assemble_signal_path(
+        route,
+        wire,
+        level,
+        binaspect,
+        backend,
+        report_raw or {},
+        pcm,
+        browser,
+        mft_raw,
+    )
+    body = encode(result) if encode_body and result is not None else None
+    if cache is not None:
+        cache.store_response(
+            directory, file_sigs, wire, level, binaspect_ver, result, body
+        )
+    return result, body
+
+
+def signal_path(directory, reports=None, cache=None):
+    result, _ = _resolve_signal_path(directory, reports, cache, encode_body=False)
+    return result
+
+
+def signal_path_bytes(directory, reports=None, cache=None):
+    _, body = _resolve_signal_path(directory, reports, cache, encode_body=True)
+    return body
 
 
 def run(
@@ -1135,6 +1403,8 @@ def run(
     slot_state = threading.local()
     busy_closer = _BusyCloser()
     origins = set(allowed_origins)
+    observed_path = Path(observed_dir) if observed_dir else None
+    signal_path_cache = _SignalPathCache()
     encoded_key = encoded_body = compressed_body = None
 
     def snapshot_key(snapshot):
@@ -1272,13 +1542,13 @@ def run(
                 self.websocket()
                 return
             if path.path == "/v1/routes/native-route/signal-path":
-                value = signal_path(
-                    Path(observed_dir) if observed_dir else None, reports
+                raw_body = signal_path_bytes(
+                    observed_path, reports, cache=signal_path_cache
                 )
-                if value is None:
+                if raw_body is None:
                     self.reply({"error": "not-found-or-not-ready"}, 404)
                 else:
-                    self.reply(value)
+                    self.reply_bytes(raw_body)
                 return
             if path.path == "/v1/routes/native-route/binaspect":
                 value = reports.binaspect()
