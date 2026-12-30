@@ -87,7 +87,6 @@ class VocalModel {
  Ort::MemoryInfo memory=Ort::MemoryInfo::CreateCpu(OrtArenaAllocator,OrtMemTypeDefault);
  Ort::RunOptions runOptions;
  bool directml=false;
- std::string accelerationError;
  std::array<std::string,5> inputNames,outputNames;
  std::array<const char*,5> in{},out{};
  std::array<std::array<std::vector<float>,4>,2> states;
@@ -108,8 +107,7 @@ public:
   try {
    configureDirectML(options);
    session=Ort::Session(env,path,options);directml=true;
-  } catch(const std::exception& error) {
-   accelerationError=error.what();
+  } catch(const std::exception&) {
    // A device/provider/session failure selects a pure CPU session. This is
    // startup selection; audio-time worker fallback remains scheduler-owned.
    options=Ort::SessionOptions{};
@@ -140,7 +138,6 @@ public:
  }
  static size_t elements(const std::vector<int64_t>& shape){size_t n=1;for(auto d:shape){if(d<1||d>1000000||n>1000000/(size_t)d)throw std::runtime_error("Vocal dimension bound");n*=d;}return n;}
  const char* actualBackend() const {return directml?"DirectML":"CPU-ORT";}
- const char* accelerationFailure() const {return accelerationError.c_str();}
  void reset(){for(auto& b:states)for(auto& v:b)std::fill(v.begin(),v.end(),0.f);bank=0;}
  const float* process(const float* planar128){std::copy_n(planar128,256,audio.begin());session.Run(runOptions,in.data(),inputs[bank].data(),5,out.data(),outputs[bank].data(),5);bank=1-bank;if(!std::all_of(separated.begin(),separated.end(),[](float x){return std::isfinite(x);}))throw std::runtime_error("Nonfinite vocal output");return separated.data();}
 };
