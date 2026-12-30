@@ -731,6 +731,7 @@ const LiveReloadResult = struct {
     dsp_err: ?[]const u8 = null,
     applied_live: bool = false,
     pending_live: bool = false,
+    rolled_back: bool = false,
     apply_state: []const u8 = "next-session",
     fn request(ctx: Context, next_playback: playback.Config, new_rev: []const u8, preserve_convolution: bool) !LiveReloadResult {
         const reloaded = try backend.requestWeb(ctx.backend_runtime_dir, ctx.fallback_web_dir, ctx.allow_runtime_fallback, "reload-dsp", .{
@@ -794,15 +795,17 @@ fn publishLive(ctx: Context, path: []const u8, prior: PriorConfig, bytes: []cons
     ctx.profiles.submitted(ticket);
     if (ticket != 0 and !result.pending_live) {
         if (!result.applied_live) {
-            defer result.deinit();
             if (result.pending_rev != null) {
+                defer result.deinit();
                 // An earlier request is still in flight. Keep monitoring its
                 // outcome instead of discarding its rollback snapshots.
                 try ctx.profiles.rejectLatest(ticket, path);
                 return error.DspReloadBusy;
             }
+            errdefer result.deinit();
             try ctx.profiles.settle(ticket, path, session, result.active_rev orelse baseline.active_revision, true);
-            return error.BinauralProfileReloadFailed;
+            result.rolled_back = true;
+            return result;
         }
         ctx.profiles.forget(ticket);
     }
@@ -1056,10 +1059,16 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
     const new_rev = revision(encoded);
     if (active_matches_live) {
         var reload = publishLive(ctx, path, prior, encoded, live_playback, backend_status) catch |err| switch (err) {
-            error.BinauralProfileReloadFailed, error.DspReloadFailed, error.DspReloadBusy => return send(stream, 409, .{ .@"error" = @errorName(err) }),
+            error.DspReloadFailed, error.DspReloadBusy => return send(stream, 409, .{ .@"error" = @errorName(err) }),
             else => return err,
         };
         defer reload.deinit();
+        if (reload.rolled_back) {
+            return send(stream, 409, .{
+                .@"error" = "BinauralProfileReloadFailed",
+                .dspReloadError = reload.dsp_err,
+            });
+        }
         return send(stream, 200, buildDspApplyResponse(path, &new_rev, parsed.value.config.root, suggestions, reload, any_solo));
     }
     try u.write(path, encoded);
@@ -1485,13 +1494,19 @@ fn activatePreset(ctx: Context, raw_name: []const u8, bytes: []const u8, stream:
         const live_compatible = if (backend_status.active_playback) |active_parsed| try backend.onlyLiveDspChanged(active_parsed.value, next_playback.value) else false;
         if (live_compatible) {
             var reload = publishLive(ctx, path, prior, preset_bytes, next_playback.value, backend_status) catch |err| {
-                if (err == error.BinauralProfileReloadFailed or err == error.DspReloadBusy)
+                if (err == error.DspReloadBusy)
                     return send(stream, 409, .{ .@"error" = @errorName(err) });
                 if (err != error.DspReloadFailed) return err;
                 const failed_reload = LiveReloadResult{ .apply_state = "live-failed", .active_rev = backend_status.active_revision, .dsp_err = "DspReloadFailed" };
                 return send(stream, 200, buildPresetActivationResponse(name, path, &new_rev, preset_json.value.root, suggestions, failed_reload, false, true));
             };
             defer reload.deinit();
+            if (reload.rolled_back) {
+                return send(stream, 409, .{
+                    .@"error" = "BinauralProfileReloadFailed",
+                    .dspReloadError = reload.dsp_err,
+                });
+            }
             return send(stream, 200, buildPresetActivationResponse(name, path, &new_rev, preset_json.value.root, suggestions, reload, false, true));
         }
         try u.write(path, preset_bytes);

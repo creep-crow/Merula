@@ -1250,10 +1250,10 @@
     },
     {
       "path": "modules/binaural-renderer/src/assets.rs",
-      "sha256": "b430305ef05d0b95e87d77ae0a5138674ebab060fad0c5729d4a20e64c30ed0c",
+      "sha256": "e78f8f745f5af9f2f0a4ad7071e90cefba008046f8dab9fc430fe905fe767faa",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 10698
+      "bytes": 10420
     },
     {
       "path": "modules/binaural-renderer/src/bin/merula_binaural_inspect.rs",
@@ -2558,8 +2558,8 @@
       "path": "modules/croksor/src/packet.rs",
       "sourcePath": "modules/croksor/src/packet.rs",
       "sourceSha256": "4468f76c19224b6039b60787adb28e98a81d5e6ffd6b65879f8bb71c4d9ec59a",
-      "sha256": "5dd67759de0e2af53a1ef55369c416b1805c42e93e25b855e0848f7b2700020b",
-      "bytes": 273563
+      "sha256": "31b54b4edd17d0eb4c0a004d5d2950cb0f78302c5b2ed319be986a3d5a05f881",
+      "bytes": 267010
     },
     {
       "path": "modules/croksor/src/render/backend.rs",
@@ -2580,8 +2580,8 @@
       "path": "modules/croksor/src/render/binaural.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "ee76aee9ffb21e98efdbc7e56d34071ef4136bfc10707c2cb47f83d79f5bead1",
-      "bytes": 93861
+      "sha256": "c1a530a624b763f8e3b3139fd9791b25ef4c63612d54bcc875028047af58e1d7",
+      "bytes": 100812
     },
     {
       "path": "modules/croksor/src/render/layouts.rs",
@@ -6908,8 +6908,8 @@
       "path": "modules/visualization-frontend/configuration.js",
       "sourcePath": "modules/visualization-frontend/configuration.js",
       "sourceSha256": "90a6948b7e941d4d10972d22d6b4ede5aa7ddd71da4dfdbf415fbc45c1a412f5",
-      "sha256": "373c7c36b0916e6931306e3351eb726f52598bb83cb9fd1833ee166492697636",
-      "bytes": 300317
+      "sha256": "46904c9af6ca0a67e15d5fa611d8a822debf7b348d5001b6fd575172103230fc",
+      "bytes": 295378
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -6971,8 +6971,8 @@
       "path": "modules/visualization-frontend/i18n-messages.js",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "cb0774d99a27dc2f397f0d4b12289117cb43a520eaab5f6f2d3154ed02d0b1f8",
-      "bytes": 186797
+      "sha256": "a4cab2a48d2f64ae54d9a9c7f2914b8c2ef973ce86ad9017cfb90dbb007870ee",
+      "bytes": 186799
     },
     {
       "path": "modules/visualization-frontend/i18n.js",
@@ -7240,8 +7240,8 @@
       "path": "modules/visualization-frontend/test-configuration-page.js",
       "sourcePath": "modules/visualization-frontend/test-configuration-page.js",
       "sourceSha256": "37b60370ecf58bfc3f9dfc5c7398ec3fdcfc925ec4ec272e1514cb19be83fdd6",
-      "sha256": "a5fd9ec892498b0fab850badffc67bed26200e3ccba4d3f67f1008add6879653",
-      "bytes": 450228
+      "sha256": "e4f7c59967f22a4ef55d31ee0ff36aed12c311b1a3a0ab3364dc30be59fe857a",
+      "bytes": 444898
     },
     {
       "path": "modules/visualization-frontend/test-configuration.js",
@@ -7552,8 +7552,8 @@
       "path": "modules/zig-scheduler/Test-WebHost.py",
       "sourcePath": "modules/zig-scheduler/Test-WebHost.py",
       "sourceSha256": "2af6aabba4ccd5f87bdf88f4d6da7adda11c8518ae42d781be52ee496a3c96ff",
-      "sha256": "67f7faa7bd2bbb645b1a72b1d24bf46ab6e46968c4ba4c4d0face3e075794ece",
-      "bytes": 157517
+      "sha256": "61e82ab83a75726c8adcce37b7189056a1c7024e8e02e2036b4e39456bb761c1",
+      "bytes": 154363
     },
     {
       "path": "modules/zig-scheduler/_scheduler_test_support.py",
@@ -7741,8 +7741,8 @@
       "path": "modules/zig-scheduler/native.zig",
       "sourcePath": "modules/zig-scheduler/native.zig",
       "sourceSha256": "f42bc29d5ee6e4faf188ed910c894614d2d6930f97696f1d6be3e7d9c2f499fa",
-      "sha256": "24528a3513965a72c14c3daef4b6e18c09e70849c165827ae6d7107219bc37e6",
-      "bytes": 86270
+      "sha256": "e965d73278e14811dcfde8dd34466b4dd9a25794df9906465070162cc98dc34f",
+      "bytes": 87857
     },
     {
       "path": "modules/zig-scheduler/native_library.zig",
@@ -8057,8 +8057,8 @@
       "path": "modules/zig-scheduler/web_host.zig",
       "sourcePath": "modules/zig-scheduler/web_host.zig",
       "sourceSha256": "a4881cb0ab9d5105bddf2605edca9073bc1615b0107f60fc3a0a3b8ca29b2dfb",
-      "sha256": "edbbf2396c6123a7ecdae611157f8a2cd61abd3daab47694384ddd5134de040c",
-      "bytes": 119072
+      "sha256": "b5ac469c1d63ebc91bce04974a2aa95addad1df932983b515e33824809c35642",
+      "bytes": 119520
     },
     {
       "path": "ruff.toml",
