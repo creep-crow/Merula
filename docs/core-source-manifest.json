@@ -6457,8 +6457,8 @@
       "path": "modules/semantic-separator/joint_live.cpp",
       "sourcePath": "modules/semantic-separator/joint_live.cpp",
       "sourceSha256": "7699a5c9cf0859e524a5259cae6d15716a79160e85c22a89b1c181b608f0b04e",
-      "sha256": "1b488bb5a56de042e6940a636b557081ea4f77ba4706d40e3aec5ce2c23b45c8",
-      "bytes": 8076
+      "sha256": "f48ebf52a882a0b8aa950065709c7e1a6bf130845e5a717a1dfc7262943ae8ce",
+      "bytes": 7085
     },
     {
       "path": "modules/semantic-separator/joint_pipeline.h",
@@ -6499,8 +6499,8 @@
       "path": "modules/semantic-separator/vocal_model.h",
       "sourcePath": "modules/semantic-separator/vocal_model.h",
       "sourceSha256": "7988f647030f93c0a9fe556c8878dade428484535ab37802010a71b201d17ba2",
-      "sha256": "8e4d2971f3b1179e9de88b4a641bf6d96280777d4aa93698b8fa7932fad2a57f",
-      "bytes": 8696
+      "sha256": "1a32794c62ab0185890a6cd3ee994584075807cbdd2e31e74a5c58fcfa9a2ed0",
+      "bytes": 8399
     },
     {
       "path": "modules/semantic-separator/vocal_model_openvino.h",
