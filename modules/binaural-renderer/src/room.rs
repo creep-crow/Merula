@@ -72,7 +72,107 @@ struct Bank {
     dims: [f32; 3],
 }
 
+/// Control-side room coefficients.  Geometry and decay interpolation are
+/// evaluated once, then handed to the render side as fixed-size data.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RoomPlan {
+    dims: [f32; 3],
+    rt60: f32,
+    shape: early::Shape,
+    finishes: [early::Finish; 6],
+    late: late::ReadoutPlan,
+}
+
+pub const ROOM_PLAN_WORDS: usize = 12;
+
+impl RoomPlan {
+    pub fn words(self) -> [u64; ROOM_PLAN_WORDS] {
+        let mut bits = [0_u32; ROOM_PLAN_WORDS * 2];
+        let mut index = 0;
+        for value in self.dims.into_iter().chain([self.rt60]) {
+            bits[index] = value.to_bits();
+            index += 1;
+        }
+        for finish in self.finishes {
+            bits[index] = finish.pressure.to_bits();
+            bits[index + 1] = finish.pole.to_bits();
+            index += 2;
+        }
+        for value in [
+            self.late.onset as u32,
+            self.late.wall as u32,
+            self.late.scatter.to_bits(),
+            self.late.duration as u32,
+            self.late.lane as u32,
+            self.late.gains[0].to_bits(),
+            self.late.gains[1].to_bits(),
+        ] {
+            bits[index] = value;
+            index += 1;
+        }
+        std::array::from_fn(|i| u64::from(bits[2 * i]) | (u64::from(bits[2 * i + 1]) << 32))
+    }
+
+    pub fn from_words(words: [u64; ROOM_PLAN_WORDS]) -> Self {
+        let bits: [u32; ROOM_PLAN_WORDS * 2] = std::array::from_fn(|i| {
+            if i & 1 == 0 {
+                words[i / 2] as u32
+            } else {
+                (words[i / 2] >> 32) as u32
+            }
+        });
+        let mut index = 0;
+        let dims = std::array::from_fn(|_| {
+            let value = f32::from_bits(bits[index]);
+            index += 1;
+            value
+        });
+        let rt60 = f32::from_bits(bits[index]);
+        index += 1;
+        let finishes = std::array::from_fn(|_| {
+            let pressure = f32::from_bits(bits[index]);
+            let pole = f32::from_bits(bits[index + 1]);
+            index += 2;
+            early::Finish { pressure, pole }
+        });
+        let late = late::ReadoutPlan {
+            onset: bits[index] as usize,
+            wall: bits[index + 1] as usize,
+            scatter: f32::from_bits(bits[index + 2]),
+            duration: bits[index + 3] as usize,
+            lane: bits[index + 4] as usize,
+            gains: [
+                f32::from_bits(bits[index + 5]),
+                f32::from_bits(bits[index + 6]),
+            ],
+        };
+        Self {
+            dims,
+            rt60,
+            shape: early::Shape::from_dims(dims),
+            finishes,
+            late,
+        }
+    }
+}
+
+pub fn prepare_room(c: &HybridSpatialConfig) -> RoomPlan {
+    let materials = early::Materials::new();
+    let shape = early::Shape::new(c);
+    let finishes = std::array::from_fn(|wall| materials.select(shape.size(), c.rt60_mid_s, wall));
+    let wall_last = last_wall_frame(c);
+    let late = late::Readout::new(c.rt60_mid_s, wall_last).plan();
+    RoomPlan {
+        dims: c.room_dims_m,
+        rt60: c.rt60_mid_s,
+        shape,
+        finishes,
+        late,
+    }
+}
+
 impl Bank {
+    #[allow(dead_code)]
     fn new(c: &HybridSpatialConfig, materials: &early::Materials) -> Self {
         let shape = early::Shape::new(c);
         Self {
@@ -85,10 +185,22 @@ impl Bank {
         }
     }
 
+    fn from_plan(plan: RoomPlan, materials: &early::Materials) -> Self {
+        Self {
+            shape: plan.shape,
+            walls: early::Walls::new(plan.shape, plan.rt60, materials),
+            late: late::Readout::from_plan(plan.late),
+            correction: None,
+            rt60: plan.rt60,
+            dims: plan.dims,
+        }
+    }
+
     fn matches(&self, c: &HybridSpatialConfig, correction: Option<Correction>) -> bool {
         self.rt60 == c.rt60_mid_s && self.dims == c.room_dims_m && self.correction == correction
     }
 
+    #[allow(dead_code)]
     fn configure(
         &mut self,
         c: &HybridSpatialConfig,
@@ -105,6 +217,19 @@ impl Bank {
         self.correction = correction;
         self.rt60 = c.rt60_mid_s;
         self.dims = c.room_dims_m;
+    }
+
+    fn configure_precomputed(&mut self, plan: RoomPlan, correction: Option<Correction>) {
+        self.shape = plan.shape;
+        self.walls.configure_precomputed(plan.shape, plan.finishes);
+        self.late = late::Readout::from_plan(plan.late);
+        if let Some(fit) = correction {
+            self.walls.apply(fit.walls);
+            self.late.set_mixing_frame(fit.mixing_frame);
+        }
+        self.correction = correction;
+        self.rt60 = plan.rt60;
+        self.dims = plan.dims;
     }
 
     #[inline]
@@ -125,6 +250,7 @@ fn last_wall_frame(c: &HybridSpatialConfig) -> usize {
 }
 
 pub(crate) struct Room {
+    #[allow(dead_code)]
     materials: early::Materials,
     correction: Option<Correction>,
     banks: [Bank; 3],
@@ -165,11 +291,31 @@ impl Room {
 }
 
 impl Room {
+    #[allow(dead_code)]
     pub fn new(c: &HybridSpatialConfig) -> Self {
         let materials = early::Materials::new();
         let gain = clean(c.externalization);
         Self {
             banks: std::array::from_fn(|_| Bank::new(c, &materials)),
+            correction: None,
+            materials,
+            fade: 0,
+            queued: false,
+            gain,
+            target: gain,
+            gain_left: 0,
+            active: false,
+            slice_pose: None,
+            early: early::Early::new(c.head_radius_m),
+            late: late::Late::new(),
+        }
+    }
+
+    pub fn new_precomputed(c: &HybridSpatialConfig, plan: RoomPlan) -> Self {
+        let materials = early::Materials::new();
+        let gain = clean(c.externalization);
+        Self {
+            banks: std::array::from_fn(|_| Bank::from_plan(plan, &materials)),
             correction: None,
             materials,
             fade: 0,
@@ -197,7 +343,12 @@ impl Room {
         self.correction == other.correction
     }
 
+    #[allow(dead_code)]
     pub fn configure(&mut self, c: &HybridSpatialConfig) {
+        self.configure_precomputed(c, prepare_room(c));
+    }
+
+    pub fn configure_precomputed(&mut self, c: &HybridSpatialConfig, plan: RoomPlan) {
         let target = clean(c.externalization);
         self.set_radius(c.head_radius_m);
         if self.target != target {
@@ -206,20 +357,20 @@ impl Room {
         }
         if !self.active {
             if !self.banks[0].matches(c, self.correction) {
-                self.banks[0].configure(c, &self.materials, self.correction);
+                self.banks[0].configure_precomputed(plan, self.correction);
             }
             return;
         }
         if self.fade == 0 {
             if !self.banks[0].matches(c, self.correction) {
-                self.banks[1].configure(c, &self.materials, self.correction);
+                self.banks[1].configure_precomputed(plan, self.correction);
                 self.fade = FADE;
             }
         } else {
             let was_queued = self.queued;
             self.queued = !self.banks[1].matches(c, self.correction);
             if self.queued && (!was_queued || !self.banks[2].matches(c, self.correction)) {
-                self.banks[2].configure(c, &self.materials, self.correction);
+                self.banks[2].configure_precomputed(plan, self.correction);
             }
         }
     }

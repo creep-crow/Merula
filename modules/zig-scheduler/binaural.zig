@@ -287,6 +287,8 @@ pub const Settings = struct {
     rt60MidS: f32 = 0.28,
     roomDimsM: [3]f32 = .{ 4.2, 5, 2.8 },
     drrFrontProtectDb: f32 = 3,
+    drrFrComp: f32 = 0,
+    preferenceTiltDbPerOct: f32 = 0,
     lfeGainDb: f32 = 0,
     crossfeed: struct { angleDeg: f32 = 30, feedDb: f32 = -4.5, lowpassHz: f32 = 700, itdUs: f32 = 220 } = .{},
     headTracking: HeadTracking = .{},
@@ -330,7 +332,7 @@ pub const Settings = struct {
         if (value.object.get("decayTrimS")) |v| {
             _ = decodeDecayTrim(v) catch return .{ .field = "binaural.decayTrimS", .expected = "Finite nonnegative seconds or null" };
         }
-        inline for (.{ "hoaOrder", "headRadiusMm", "maxDirectObjects", "externalization", "rt60MidS", "drrFrontProtectDb", "lfeGainDb" }) |key| {
+        inline for (.{ "hoaOrder", "headRadiusMm", "maxDirectObjects", "externalization", "rt60MidS", "drrFrontProtectDb", "drrFrComp", "preferenceTiltDbPerOct", "lfeGainDb" }) |key| {
             if (value.object.get(key)) |v| if (v != .integer and v != .float)
                 return .{ .field = "binaural." ++ key, .expected = "number" };
         }
@@ -345,6 +347,8 @@ pub const Settings = struct {
         if (!range(self.externalization, 0, 1)) return .{ .field = "binaural.externalization", .expected = "0..1" };
         if (!range(self.rt60MidS, 0.1, 0.8)) return .{ .field = "binaural.rt60MidS", .expected = "0.1..0.8" };
         if (!range(self.drrFrontProtectDb, 0, 24)) return .{ .field = "binaural.drrFrontProtectDb", .expected = "0..24" };
+        if (!range(self.drrFrComp, 0, 1)) return .{ .field = "binaural.drrFrComp", .expected = "0..1" };
+        if (!range(self.preferenceTiltDbPerOct, -1.2, 0.6)) return .{ .field = "binaural.preferenceTiltDbPerOct", .expected = "-1.2..0.6" };
         if (!range(self.lfeGainDb, -24, 10)) return .{ .field = "binaural.lfeGainDb", .expected = "-24..10" };
         if (!range(self.crossfeed.angleDeg, 15, 45)) return .{ .field = "binaural.crossfeed.angleDeg", .expected = "15..45" };
         if (!range(self.crossfeed.feedDb, -12, 0)) return .{ .field = "binaural.crossfeed.feedDb", .expected = "-12..0" };
@@ -465,11 +469,13 @@ pub const TlvTags = struct {
     pub const binaspect_enabled: u32 = 0x00000002;
     pub const hptf_compensation_policy: u32 = 0x80000003;
     pub const low_latency_mode: u32 = 0x80000004;
+    pub const drr_fr_comp: u32 = 0x80000005;
+    pub const preference_tilt: u32 = 0x80000006;
 };
 
 /// Build optional extension entries without changing the frozen Native ABI.
 pub fn buildExtensionEntries(settings: Settings, calibration: ?HeadphoneCalibration, values: []u32, entries: []TlvEntry) !usize {
-    return buildStartupExtensionEntries(settings, calibration, 0xfff, values, entries);
+    return buildStartupExtensionEntries(settings, calibration, 0x1fff, values, entries);
 }
 
 pub fn buildStartupExtensionEntries(settings: Settings, calibration: ?HeadphoneCalibration, capabilities: u32, values: []u32, entries: []TlvEntry) !usize {
@@ -491,6 +497,16 @@ pub fn buildStartupExtensionEntries(settings: Settings, calibration: ?HeadphoneC
         if (values.len <= count or entries.len <= count) return error.BufferTooSmall;
         values[count] = 1;
         entries[count] = .{ .tag = TlvTags.binaspect_enabled, .len = @sizeOf(u32), .payload = std.mem.asBytes(&values[count]) };
+        count += 1;
+    }
+    if ((capabilities & (1 << 12)) != 0) {
+        if (values.len <= count or entries.len <= count) return error.BufferTooSmall;
+        values[count] = @bitCast(settings.drrFrComp);
+        entries[count] = .{ .tag = TlvTags.drr_fr_comp, .len = @sizeOf(u32), .payload = std.mem.asBytes(&values[count]) };
+        count += 1;
+        if (values.len <= count or entries.len <= count) return error.BufferTooSmall;
+        values[count] = @bitCast(settings.preferenceTiltDbPerOct);
+        entries[count] = .{ .tag = TlvTags.preference_tilt, .len = @sizeOf(u32), .payload = std.mem.asBytes(&values[count]) };
         count += 1;
     }
     return count;
@@ -531,6 +547,56 @@ test "phase 3 calibration and SOFA library contracts preserve legacy defaults" {
         .sofaLibrary = valid_entries[0..],
     };
     try valid.validate();
+}
+
+test "drrFrComp defaults, validates boundaries, and rejects non-numeric JSON" {
+    const testing = std.testing;
+    try testing.expectEqual(@as(f32, 0), (Settings{}).drrFrComp);
+
+    const legacy = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{}", .{});
+    defer legacy.deinit();
+    try testing.expect(Settings.jsonIssue(legacy.value) == null);
+    try (Settings{}).validate();
+
+    for ([_]f32{ 0, 0.5, 1 }) |value| {
+        try testing.expect((Settings{ .drrFrComp = value }).validationIssue(true) == null);
+    }
+    for ([_]f32{ -0.01, 1.01, std.math.nan(f32) }) |value| {
+        const issue = (Settings{ .drrFrComp = value }).validationIssue(true) orelse unreachable;
+        try testing.expectEqualStrings("binaural.drrFrComp", issue.field);
+    }
+
+    const string_value = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"drrFrComp\":\"0.5\"}", .{});
+    defer string_value.deinit();
+    try testing.expectEqualStrings("binaural.drrFrComp", Settings.jsonIssue(string_value.value).?.field);
+    const bool_value = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"drrFrComp\":true}", .{});
+    defer bool_value.deinit();
+    try testing.expectEqualStrings("binaural.drrFrComp", Settings.jsonIssue(bool_value.value).?.field);
+}
+
+test "preference tilt defaults, validates boundaries, and preserves legacy JSON" {
+    const testing = std.testing;
+    try testing.expectEqual(@as(f32, 0), (Settings{}).preferenceTiltDbPerOct);
+
+    const legacy = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{}", .{});
+    defer legacy.deinit();
+    try testing.expect(Settings.jsonIssue(legacy.value) == null);
+    try (Settings{}).validate();
+
+    for ([_]f32{ -1.2, 0, 0.6 }) |value| {
+        try testing.expect((Settings{ .preferenceTiltDbPerOct = value }).validationIssue(true) == null);
+    }
+    for ([_]f32{ -1.21, 0.61, std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }) |value| {
+        const issue = (Settings{ .preferenceTiltDbPerOct = value }).validationIssue(true) orelse unreachable;
+        try testing.expectEqualStrings("binaural.preferenceTiltDbPerOct", issue.field);
+    }
+
+    const string_value = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"preferenceTiltDbPerOct\":\"0.2\"}", .{});
+    defer string_value.deinit();
+    try testing.expectEqualStrings("binaural.preferenceTiltDbPerOct", Settings.jsonIssue(string_value.value).?.field);
+    const bool_value = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"preferenceTiltDbPerOct\":true}", .{});
+    defer bool_value.deinit();
+    try testing.expectEqualStrings("binaural.preferenceTiltDbPerOct", Settings.jsonIssue(bool_value.value).?.field);
 }
 
 test "jit low latency requires head tracking" {
