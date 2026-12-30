@@ -253,7 +253,14 @@ impl BinauralConfig {
             && matches!(h.hoa_order, 3 | 4)
             && (0.070..=0.110).contains(&h.head_radius_m)
             && (0.0..=1.).contains(&h.externalization)
-            && (h.reference || mode2_domain_valid(h))
+            && if h.reference {
+                (MODE2_MIN_RT60_S..=MODE2_MAX_RT60_S).contains(&h.rt60_mid_s)
+                    && h.room_dims_m
+                        .iter()
+                        .all(|x| (1.0..=MODE2_MAX_DIM_M).contains(x))
+            } else {
+                mode2_domain_valid(h)
+            }
             && (0.0..=24.).contains(&h.drr_front_protect_db)
             && (-24.0..=10.).contains(&h.lfe_gain_db)
             && (-24.0..=10.).contains(&self.brir.lfe_gain_db)

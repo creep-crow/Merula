@@ -1322,8 +1322,8 @@
       "path": "modules/binaural-renderer/src/direct_path.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "eaf5b658f25c72a83982fe2b99255856e8a28e2e83948ab8b408216c4783e172",
-      "bytes": 53698
+      "sha256": "b5232824b2703c26d1bb31043f9a5f19b8192e3e136aea14b9d477ed00e114c4",
+      "bytes": 53764
     },
     {
       "path": "modules/binaural-renderer/src/dtf.rs",
@@ -1404,10 +1404,10 @@
     },
     {
       "path": "modules/binaural-renderer/src/hoa_fir.rs",
-      "sha256": "a39549b1aaa2d7113146ca7afac599d7a008a7953c7a3b1e173a94a8a623a291",
+      "sha256": "179f40f6919cabec49a95b569c01f6ee947173d52c39708f189449b721e97e60",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 39378
+      "bytes": 39657
     },
     {
       "path": "modules/binaural-renderer/src/hoa_input.rs",
@@ -1434,8 +1434,8 @@
       "path": "modules/binaural-renderer/src/lib.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "42bb1e666481cc4217999fba71c6eabc40f1f1fb0bc7ce59ac5bb32e5c29d9c0",
-      "bytes": 43027
+      "sha256": "47be3720a9c0cd3eba2b7fe7642cd4a74935469ea7c6fa6cec0037d7c27ccc35",
+      "bytes": 43295
     },
     {
       "path": "modules/binaural-renderer/src/mesh.rs",
@@ -1896,8 +1896,8 @@
       "path": "modules/binaural-renderer/tests/phase2_reference.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "3bca8b530287b62d3b2e2576cc46f280cab556d2002d47d5147c8974da158511",
-      "bytes": 13418
+      "sha256": "04cd7b170770ca8fb5f7e83e68e1af8281bd0814829fde47b9617d30382388f2",
+      "bytes": 13424
     },
     {
       "path": "modules/binaural-renderer/tests/realtime_floor.rs",
@@ -8157,10 +8157,10 @@
     },
     {
       "path": "tools/ci/Check-BinauralStack.py",
-      "sha256": "6c5b92be0b79948e05e927cf824d0a05a4938287201d8a6c771cd54a62885499",
+      "sha256": "75b095d659acbfebc326c338d6b89c155efa15a1286161c96738245397bb5390",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 56660
+      "bytes": 57295
     },
     {
       "path": "tools/ci/Check-Phase2Motion.py",
@@ -8330,10 +8330,10 @@
     },
     {
       "path": "tools/ci/test_binaural_stack.py",
-      "sha256": "b346cd801d32c743bca620353cd297d54a0f8d41d15770ea05b0af79d07ddbbf",
+      "sha256": "8592bf21de7cd482751113fdc4f5ca024db9cda35a3c8b66b8d7f38c42c3cf6c",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 62578
+      "bytes": 63797
     },
     {
       "path": "tools/ci/test_binaural_timing.py",

@@ -652,6 +652,33 @@ class BinauralStackTests(unittest.TestCase):
         self.assertEqual(self.run_gate(*fixture(stage_size=size - 16)), 16368)
         with self.assertRaisesRegex(ValueError, "combined"):
             self.run_gate(*fixture(stage_size=size))
+
+    def test_fma_convolve_static8_accepts_voice_and_same_closure_adapter(self):
+        closure = "nsp_binaural::direct_path::convolve_static<8>::{closure#0}"
+        fma = stack.VECTOR_PREFIXES[1] + closure + ">"
+        avx2 = stack.VECTOR_PREFIXES[0] + closure + ">"
+        direct_owner = stack.DIRECT_KERNEL
+        names = {
+            0: stack.VOICE,
+            1: fma,
+            2: direct_owner,
+            3: stack.VECTOR + direct_owner + "::{closure#0}>",
+            4: stack.GLIDE + "add",
+            5: stack.VECTOR + stack.GLIDE + "add::{closure#0}>",
+            6: stack.BILATERAL_MIX,
+            7: stack.VECTOR + stack.BILATERAL_MIX + "::{closure#0}>",
+        }
+        graph = {0: {1}, 2: {3}, 4: {5}, 6: {7}}
+        for width in (15, 25, 32):
+            owner = f"<nsp_binaural::hoa_bus::Motion<{width}>>::mix"
+            caller = 10 + width
+            target = caller + 1
+            names[caller] = owner
+            names[target] = stack.VECTOR + owner + "::{closure#0}>"
+            graph[caller] = {target}
+        stack.check_vector_paths(graph, names)
+        self.assertTrue(stack.same_vector_closure(fma, closure))
+        self.assertTrue(stack.same_vector_closure(fma, avx2))
         with self.assertRaisesRegex(ValueError, "frame is"):
             self.run_gate(*fixture(stage_size=16384))
 

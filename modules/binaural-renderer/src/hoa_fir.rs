@@ -56,7 +56,10 @@ impl Spectrum {
 
     #[inline(always)]
     fn add_product_dispatch(&mut self, x: &Self, h: &Self, dispatch: nsp_vector::Dispatch) {
-        dispatch.run(|| self.add_product_scalar(x, h));
+        dispatch.run(
+            #[inline(always)]
+            || self.add_product_scalar(x, h),
+        );
     }
 
     #[inline(always)]
@@ -482,23 +485,26 @@ fn add_bilateral(
     kernels: &[Block],
     i: usize,
 ) {
-    dispatch.run(|| {
-        for chunk in out.as_chunks_mut::<HOP>().0 {
-            // Sum this emission before adding it to already scheduled arrivals.
-            // A strong tail otherwise rounds away small channel contributions
-            // once per row, on every sample of the hop.
-            let mut sum = [0.; HOP];
-            for (x, h) in src.iter().zip(kernels) {
-                let v = x[i];
+    dispatch.run(
+        #[inline(always)]
+        || {
+            for chunk in out.as_chunks_mut::<HOP>().0 {
+                // Sum this emission before adding it to already scheduled arrivals.
+                // A strong tail otherwise rounds away small channel contributions
+                // once per row, on every sample of the hop.
+                let mut sum = [0.; HOP];
+                for (x, h) in src.iter().zip(kernels) {
+                    let v = x[i];
+                    for k in 0..HOP {
+                        sum[k] += v * h[k];
+                    }
+                }
                 for k in 0..HOP {
-                    sum[k] += v * h[k];
+                    chunk[k] += sum[k];
                 }
             }
-            for k in 0..HOP {
-                chunk[k] += sum[k];
-            }
-        }
-    });
+        },
+    );
 }
 
 // Each output lane is independent. Hold its pending window in registers
@@ -515,27 +521,30 @@ fn add_shared(
     singles: &[Block],
     i: usize,
 ) {
-    dispatch.run(|| {
-        let (stereo, mono) = head.split_at(pairs.len() * 2);
-        for target in out.as_chunks_mut::<HOP>().0 {
-            let mut sum = *target;
-            for (src, h) in pairs.iter().zip(stereo.as_chunks::<2>().0) {
-                let v = src[i];
-                for k in 0..HOP {
-                    sum[k] += v * h[lane][k];
-                }
-            }
-            for ((src, h), &id) in singles.iter().zip(mono).zip(lanes) {
-                if id == lane {
+    dispatch.run(
+        #[inline(always)]
+        || {
+            let (stereo, mono) = head.split_at(pairs.len() * 2);
+            for target in out.as_chunks_mut::<HOP>().0 {
+                let mut sum = *target;
+                for (src, h) in pairs.iter().zip(stereo.as_chunks::<2>().0) {
                     let v = src[i];
                     for k in 0..HOP {
-                        sum[k] += v * h[k];
+                        sum[k] += v * h[lane][k];
                     }
                 }
+                for ((src, h), &id) in singles.iter().zip(mono).zip(lanes) {
+                    if id == lane {
+                        let v = src[i];
+                        for k in 0..HOP {
+                            sum[k] += v * h[k];
+                        }
+                    }
+                }
+                *target = sum;
             }
-            *target = sum;
-        }
-    });
+        },
+    );
 }
 
 #[cfg(test)]

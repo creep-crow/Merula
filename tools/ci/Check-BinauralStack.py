@@ -255,12 +255,24 @@ VECTOR_PREFIXES = (
 # Keep the portable test fixture's historical spelling while accepting both
 # target-feature adapters in production images.
 VECTOR = VECTOR_PREFIXES[0]
-OPTIONAL_VECTOR_OWNERS = {
-    "nsp_binaural::direct_path::convolve_static",
-    "nsp_binaural::hoa_fir::Spectrum::add_product_dispatch",
-    "nsp_binaural::hoa_fir::StereoFir::process_add",
-    "nsp_binaural::hoa_fir::add_bilateral",
-    "nsp_binaural::hoa_fir::add_shared",
+OPTIONAL_VECTOR_CALLERS = {
+    "nsp_binaural::direct_path::convolve_static": {
+        "nsp_binaural::direct_path::convolve_static",
+        VOICE,
+    },
+    "nsp_binaural::direct_path::convolve_static<8>": {
+        "nsp_binaural::direct_path::convolve_static<8>",
+        VOICE,
+    },
+    "<nsp_binaural::hoa_fir::Spectrum>::add_product_dispatch": {
+        "<nsp_binaural::hoa_fir::Spectrum>::add_product_dispatch",
+        FIR,
+        BILATERAL_FIR,
+        SHARED_FIR,
+    },
+    FIR: {FIR},
+    BILATERAL_FIR: {BILATERAL_FIR, FIR},
+    SHARED_FIR: {SHARED_FIR, FIR},
 }
 
 
@@ -315,9 +327,7 @@ def check_vector_paths(graph, names, tiers=None):
             # be the planar path, and the actual target frame is measured.
             if owner == SLICE_VECTOR:
                 owner = PLANAR_VECTOR
-            allowed = paths.get(owner)
-            if allowed is None and owner in OPTIONAL_VECTOR_OWNERS:
-                allowed = {owner}
+            allowed = paths.get(owner) or OPTIONAL_VECTOR_CALLERS.get(owner)
             require(
                 names[caller] in (allowed or ()),
                 f"unexpected vector caller {names[caller]} for {owner}",
@@ -674,6 +684,19 @@ def logical_name(name):
     return re.sub(r" \(\.llvm\.\d+\)$", "", name)
 
 
+def same_vector_closure(caller, target_name):
+    caller_prefix = vector_prefix(caller)
+    if caller_prefix is None:
+        return False
+    closure_name = caller[len(caller_prefix) : -1]
+    target_prefix = vector_prefix(target_name)
+    target_logical = logical_name(target_name)
+    return target_logical == closure_name or (
+        target_prefix is not None
+        and target_logical[len(target_prefix) : -1] == closure_name
+    )
+
+
 def check_endpoint_sites(caller, branches, symbols):
     """Count separate static sites before the call graph merges equal edges."""
     if caller not in (
@@ -793,8 +816,7 @@ def check(symbols, records, rdata=None, *, require_phase2=False):
                 len(branches) == 1
                 and branches[0].op == "jmp"
                 and target in symbols
-                and logical_name(symbols[target].name)
-                == caller[len(caller_vector_prefix) : -1]
+                and same_vector_closure(caller, symbols[target].name)
                 and first_party(symbols[target].name),
                 f"unverified vector closure jump in {fn.name}",
             )

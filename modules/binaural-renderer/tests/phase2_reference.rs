@@ -309,7 +309,7 @@ fn p21a_h7_dry_motion_survives_bypassed_room_edits_and_independent_lfe() {
             }];
             let bass: [f32; N] =
                 std::array::from_fn(|t| 0.125 * ((i * N + t) as f64 * PI / 400.).sin() as f32);
-            cfg.hybrid.room_dims_m[0] = 2.5 + i as f32;
+            cfg.hybrid.room_dims_m[0] = 2.5 + 0.5 * i as f32;
             cfg.hybrid.drr_front_protect_db = i as f32;
             assert!(edited.update(&cfg));
             let a = render(&mut dry, &objects, &beds, None);

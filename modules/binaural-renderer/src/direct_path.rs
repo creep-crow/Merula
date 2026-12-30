@@ -334,7 +334,12 @@ pub(super) fn convolve_static<const WIDTH: usize>(
     // monomorphization. Reusing the stationary kernel here keeps that slice
     // non-empty without allocating, and the `MOVING = false` branch ignores
     // it completely.
-    dispatch.run(|| out = convolve::<false, WIDTH>(samples, kernel, kernel, 0.));
+    dispatch.run(
+        #[inline(always)]
+        || {
+            out = convolve::<false, WIDTH>(samples, kernel, kernel, 0.);
+        },
+    );
     out
 }
 
