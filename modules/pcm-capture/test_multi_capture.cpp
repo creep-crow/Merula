@@ -1131,25 +1131,30 @@ int main() {
                 std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(pcm_qpc_ns()) + L".bin";
             DeleteFileW(shmIdentityPath.c_str());
             const std::wstring shmName = browser_identity_shm_name(shmIdentityPath.c_str());
-            HANDLE shmMap = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
-                                               static_cast<DWORD>(sizeof(BrowserIdentityShm)), shmName.c_str());
-            assert(shmMap != nullptr);
-            auto* shm = static_cast<BrowserIdentityShm*>(
-                MapViewOfFile(shmMap, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(BrowserIdentityShm)));
-            assert(shm != nullptr);
-            for (auto& rec : shm->records) rec = {};
-            shm->header.magic = BROWSER_IDENTITY_SHM_MAGIC;
-            shm->header.version = BROWSER_IDENTITY_SHM_VERSION;
-            shm->header.maxRecords = BROWSER_IDENTITY_MAX_RECORDS;
-            shm->header.recordSize = sizeof(BrowserIdentityRecord);
-            shm->header.seqlock.store(0, std::memory_order_relaxed);
-            shm->header.bindingSequence.store(0, std::memory_order_relaxed);
-            shm->header.publishedQpcNs.store(0, std::memory_order_relaxed);
-            shm->header.count.store(0, std::memory_order_relaxed);
-            shm->header.writerPid = GetCurrentProcessId();
-            shm->header.reserved[0] = 0;
-            shm->header.reserved[1] = 0;
-            std::atomic_thread_fence(std::memory_order_release);
+            auto initShm = [&](HANDLE& outMap, BrowserIdentityShm*& outView) {
+                outMap = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                            static_cast<DWORD>(sizeof(BrowserIdentityShm)), shmName.c_str());
+                assert(outMap != nullptr);
+                outView = static_cast<BrowserIdentityShm*>(
+                    MapViewOfFile(outMap, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(BrowserIdentityShm)));
+                assert(outView != nullptr);
+                for (auto& rec : outView->records) rec = {};
+                outView->header.magic = BROWSER_IDENTITY_SHM_MAGIC;
+                outView->header.version = BROWSER_IDENTITY_SHM_VERSION;
+                outView->header.maxRecords = BROWSER_IDENTITY_MAX_RECORDS;
+                outView->header.recordSize = sizeof(BrowserIdentityRecord);
+                outView->header.seqlock.store(0, std::memory_order_relaxed);
+                outView->header.bindingSequence.store(0, std::memory_order_relaxed);
+                outView->header.publishedQpcNs.store(0, std::memory_order_relaxed);
+                outView->header.count.store(0, std::memory_order_relaxed);
+                outView->header.writerPid = GetCurrentProcessId();
+                outView->header.reserved[0] = 0;
+                outView->header.reserved[1] = 0;
+                std::atomic_thread_fence(std::memory_order_release);
+            };
+            HANDLE shmMap = nullptr;
+            BrowserIdentityShm* shm = nullptr;
+            initShm(shmMap, shm);
 
             auto shmPublish = [&](const BrowserIdentityRecord* recs, uint32_t count, uint64_t now) {
                 uint64_t seq = shm->header.seqlock.load(std::memory_order_relaxed);
@@ -1161,6 +1166,37 @@ int main() {
                 shm->header.publishedQpcNs.store(count ? now : 0ULL, std::memory_order_release);
                 shm->header.bindingSequence.fetch_add(1, std::memory_order_acq_rel);
                 shm->header.seqlock.store(seq + 2, std::memory_order_release);
+            };
+
+            auto writeShmFallbackFile = [&](const BrowserIdentityRecord* records, uint32_t count, uint64_t publishedQpcNs) {
+                std::vector<BYTE> buf(sizeof(BrowserIdentityHeader) + count * sizeof(BrowserIdentityRecord), 0);
+                BrowserIdentityHeader hdr{};
+                hdr.magic = BROWSER_IDENTITY_MAGIC;
+                hdr.version = BROWSER_IDENTITY_VERSION;
+                hdr.count = count;
+                hdr.recordSize = sizeof(BrowserIdentityRecord);
+                hdr.publishedQpcNs = publishedQpcNs;
+                memcpy(buf.data(), &hdr, sizeof(hdr));
+                if (count > 0 && records)
+                    memcpy(buf.data() + sizeof(hdr), records, count * sizeof(BrowserIdentityRecord));
+                const std::wstring tmpPath = shmIdentityPath + L".tmp-" + std::to_wstring(++writeSeq);
+                HANDLE f = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                       CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                assert(f != INVALID_HANDLE_VALUE);
+                DWORD written = 0;
+                assert(WriteFile(f, buf.data(), static_cast<DWORD>(buf.size()), &written, nullptr) &&
+                       written == buf.size());
+                CloseHandle(f);
+                bool moved = false;
+                for (int attempt = 0; attempt < 20; ++attempt) {
+                    if (MoveFileExW(tmpPath.c_str(), shmIdentityPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                        moved = true;
+                        break;
+                    }
+                    Sleep(1);
+                }
+                if (!moved) DeleteFileW(tmpPath.c_str());
+                assert(moved);
             };
 
             {
@@ -1195,16 +1231,56 @@ int main() {
                 const auto tag2 = shmReader.lookup(rec2.hostPid, rec2.sourcePid, rec2.queue, rec2.mapping, rec2.control);
                 assert(tag2.tabId == 88u && tag2.generation == 2u);
 
-                // Stopping heartbeats (simulating backend crash) must expire lookup() within leaseMs (500 ms).
+                // Stopping heartbeats (simulating backend crash) must expire lookup() within leaseMs (500 ms)
+                // and close the stale shared-memory mapping.
                 assert(waitUntil([&] {
                     const auto t = shmReader.lookup(rec2.hostPid, rec2.sourcePid, rec2.queue, rec2.mapping, rec2.control);
                     return t.tabId == 0;
                 }, 700));
                 assert(waitUntil([&] { return shmReader.snapshot_generation() == 3; }));
+
+                // Backend disappears (closes its section handle): because the reader closed its stale
+                // mapping, the named section must disappear and identities.bin fallback must take over.
+                UnmapViewOfFile(shm);
+                shm = nullptr;
+                CloseHandle(shmMap);
+                shmMap = nullptr;
+                assert(waitUntil([&] {
+                    HANDLE probe = OpenFileMappingW(FILE_MAP_READ, FALSE, shmName.c_str());
+                    if (probe) {
+                        CloseHandle(probe);
+                        return false;
+                    }
+                    return true;
+                }));
+
+                const uint64_t tFallback = pcm_qpc_ns();
+                BrowserIdentityRecord recFallback = makeLiveRecord(3, tFallback);
+                recFallback.tag.tabId = 99u;
+                writeShmFallbackFile(&recFallback, 1, tFallback);
+                assert(waitUntil([&] { return shmReader.snapshot_generation() == 4; }));
+                const auto fallbackTag = shmReader.lookup(recFallback.hostPid, recFallback.sourcePid,
+                                                          recFallback.queue, recFallback.mapping, recFallback.control);
+                assert(fallbackTag.tabId == 99u && fallbackTag.generation == 3u);
+
+                // Backend restarts with a fresh shared-memory section: reader recovers back to shared memory
+                // after bounded reopen backoff.
+                initShm(shmMap, shm);
+                const uint64_t tRecover = pcm_qpc_ns();
+                BrowserIdentityRecord recRecover = makeLiveRecord(4, tRecover);
+                recRecover.tag.tabId = 101u;
+                shmPublish(&recRecover, 1, tRecover);
+                assert(waitUntil([&] {
+                    shm->header.publishedQpcNs.store(pcm_qpc_ns(), std::memory_order_release);
+                    const auto t = shmReader.lookup(recRecover.hostPid, recRecover.sourcePid,
+                                                    recRecover.queue, recRecover.mapping, recRecover.control);
+                    return t.tabId == 101u && t.generation == 4u;
+                }));
+                assert(shmReader.snapshot_generation() >= 5);
             }
 
-            UnmapViewOfFile(shm);
-            CloseHandle(shmMap);
+            if (shm) UnmapViewOfFile(shm);
+            if (shmMap) CloseHandle(shmMap);
             DeleteFileW(shmIdentityPath.c_str());
         }
     }

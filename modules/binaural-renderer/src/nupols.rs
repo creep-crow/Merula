@@ -237,30 +237,51 @@ impl Nupols {
         }
     }
 
+    fn valid_inputs<T: AsRef<[f32]>>(&self, inputs: &[T], frames: usize) -> bool {
+        inputs.len() == self.channels()
+            && !inputs.iter().any(|x| {
+                let x = x.as_ref();
+                x.len() < frames
+                    || !x[..frames]
+                        .iter()
+                        .fold(true, |ok, v| ok & (v.abs().to_bits() <= self.input_limit))
+            })
+    }
+
     /// Consume exactly output.len() samples of each plane and overwrite the
     /// stereo output. Invalid inputs leave the output and history untouched.
     pub fn process(&mut self, inputs: &[&[f32]], output: &mut [[f32; 2]]) -> bool {
+        if !self.valid_inputs(inputs, output.len()) {
+            return false;
+        }
         self.render(inputs, output)
     }
 
     /// Same as process, for a host with reusable, possibly larger planes.
     pub fn process_planar(&mut self, inputs: &[Vec<f32>], output: &mut [[f32; 2]]) -> bool {
+        if !self.valid_inputs(inputs, output.len()) {
+            return false;
+        }
+        self.render(inputs, output)
+    }
+
+    /// Same as [`Self::process_planar`], fusing the per-sample `input_limit`
+    /// check into the scaling pass. Any violation resets filter state and
+    /// zeroes `output`.
+    pub(crate) fn process_planar_fused(
+        &mut self,
+        inputs: &[Vec<f32>],
+        output: &mut [[f32; 2]],
+    ) -> bool {
+        if inputs.len() != self.channels() || inputs.iter().any(|x| x.len() < output.len()) {
+            self.reset();
+            output.fill([0.; 2]);
+            return false;
+        }
         self.render(inputs, output)
     }
 
     fn render<T: AsRef<[f32]>>(&mut self, inputs: &[T], output: &mut [[f32; 2]]) -> bool {
-        if inputs.len() != self.channels()
-            || inputs.iter().any(|x| {
-                let x = x.as_ref();
-                x.len() < output.len()
-                    || !x[..output.len()]
-                        .iter()
-                        .fold(true, |ok, v| ok & (v.abs().to_bits() <= self.input_limit))
-            })
-        {
-            return false;
-        }
-
         let mut start = 0;
         while start < output.len() {
             let n = (self.head_len - self.direct_pos).min(output.len() - start);
@@ -269,15 +290,23 @@ impl Nupols {
             // active frames for exact drains and the active FFT planes.
             let mut active = 0_u64;
             let mut live = 0_u64;
+            let mut within_limit = true;
             for (c, (plane, x)) in self.planes.iter_mut().zip(inputs).enumerate() {
                 let mut mask = 0_u64;
                 for (i, &v) in x.as_ref()[start..start + n].iter().enumerate() {
-                    let normal = v.abs().to_bits() >= f32::MIN_POSITIVE.to_bits();
+                    let bits = v.abs().to_bits();
+                    within_limit &= bits <= self.input_limit;
+                    let normal = bits >= f32::MIN_POSITIVE.to_bits();
                     plane[i] = if normal { v * SCALE } else { 0. };
                     mask |= u64::from(normal) << i;
                 }
                 active |= mask;
                 live |= u64::from(mask != 0) << c;
+            }
+            if !within_limit {
+                self.reset();
+                output.fill([0.; 2]);
+                return false;
             }
             self.dispatch.run(|| {
                 // Sum in sample order, then speaker order. A different split
@@ -844,5 +873,60 @@ mod schedule_tests {
             assert!((power[lag][0] - expected).abs() < 2e-4);
             assert!((smooth[lag][0] - power[lag][0]).abs() < 2e-4);
         }
+    }
+
+    #[test]
+    fn process_planar_fused_matches_process_planar_and_resets_on_limit_violation() {
+        let mut h = vec![0.0_f32; 512];
+        h[0] = 0.5;
+        h[150] = 0.25;
+        let ir = [[h.clone(), h]];
+        let mut reference = Nupols::new_for_block(&ir, 120).unwrap();
+        let mut fused = Nupols::new_for_block(&ir, 120).unwrap();
+
+        let valid = vec![
+            (0..120)
+                .map(|i| ((i as f32) * 0.1).sin() * 0.25)
+                .collect::<Vec<_>>(),
+        ];
+        let mut ref_out = vec![[0.0_f32; 2]; 120];
+        let mut fused_out = vec![[0.0_f32; 2]; 120];
+        assert!(reference.process_planar(&valid, &mut ref_out));
+        assert!(fused.process_planar_fused(&valid, &mut fused_out));
+        assert_eq!(fused_out, ref_out);
+
+        // Violation in the second 60-sample sub-block must reset filter state
+        // and zero the entire output buffer (including the first sub-block).
+        for bad in [f32::MAX, f32::INFINITY, f32::NAN] {
+            let mut primed = Nupols::new_for_block(&ir, 120).unwrap();
+            let mut out = vec![[0.0_f32; 2]; 120];
+            assert!(primed.process_planar_fused(&valid, &mut out));
+            assert!(out[0][0] != 0.0 || out[1][0] != 0.0);
+
+            let mut faulty = valid.clone();
+            faulty[0][75] = bad;
+            out.fill([9.0; 2]);
+            assert!(!primed.process_planar_fused(&faulty, &mut out));
+            assert!(
+                out.iter().all(|&sample| sample == [0.0; 2]),
+                "fused violation ({bad}) must zero the entire output slice"
+            );
+
+            // Pending tail from the first valid block must be cleared by reset().
+            let silence = vec![vec![0.0_f32; 120]];
+            assert!(primed.process_planar_fused(&silence, &mut out));
+            assert!(
+                out.iter().all(|&sample| sample == [0.0; 2]),
+                "fused violation ({bad}) must reset filter history"
+            );
+        }
+
+        // Wrong channel count or short plane also resets and zeroes output.
+        let mut out = vec![[7.0_f32; 2]; 120];
+        assert!(!fused.process_planar_fused(&[], &mut out));
+        assert!(out.iter().all(|&sample| sample == [0.0; 2]));
+        out.fill([7.0; 2]);
+        assert!(!fused.process_planar_fused(&[vec![0.0; 60]], &mut out));
+        assert!(out.iter().all(|&sample| sample == [0.0; 2]));
     }
 }

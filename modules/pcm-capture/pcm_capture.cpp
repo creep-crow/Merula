@@ -311,7 +311,6 @@ struct PcmCapture : QueueProbe {
                 admissionsBefore = pool.admissions;
             }
             auto allowed = enumerator ? eligible(enumerator) : std::set<DWORD>{};
-            eligibleCount = allowed.size();
             std::vector<QueueInfo> found;
             uint64_t scanned = 0;
             const auto players = sourceTabId ? FirstPartyPlayerIdentity::ActivePlayers{} :
@@ -336,12 +335,10 @@ struct PcmCapture : QueueProbe {
                         const uintptr_t address = reinterpret_cast<uintptr_t>(region.BaseAddress) + offset;
                         if (!read(address, bytes.data(), n)) continue;
                         scanned += n;
-                        scanBytes += n;
                         for (size_t p = 0; p + 8 <= n; p += 8) {
                             uintptr_t v;
                             memcpy(&v, bytes.data() + p, 8);
                             if (v == inputVtable && address + p >= 0x1e0) {
-                                vtableHits++;
                                 QueueInfo q;
                                 if (inspect(address + p - 0x1e0, q, allowed, appx) &&
                                     std::none_of(found.begin(), found.end(), [&](auto& old) { return old.base == q.base; }))
@@ -782,5 +779,4 @@ extern "C" __declspec(dllexport) int nsp_pcm_capture_activate_source(void*ctx,ui
  p->activatedMask.fetch_or(1u<<lane,std::memory_order_release);return 0;
 }
 extern "C" __declspec(dllexport) void nsp_pcm_capture_stats(void*ctx,char*out,uint32_t n){if(ctx&&out)static_cast<PcmCapture*>(ctx)->stats(out,n);}
-extern "C" __declspec(dllexport) void nsp_pcm_capture_diagnostics(void*ctx,char*out,uint32_t n){if(!ctx||!out)return;auto*p=(PcmCapture*)ctx;snprintf(out,n,"{\"eligibleProcesses\":%llu,\"vtableHits\":%llu,\"ownerMatches\":%llu,\"formatRejected\":%llu,\"scanBytes\":%llu,\"expectedPid\":%lu,\"lastCandidatePid\":%u,\"lastOwnerPid\":%u,\"pidMatches\":%u}",p->eligibleCount.load(),p->vtableHits.load(),p->ownerMatches.load(),p->formatRejected.load(),p->scanBytes.load(),p->source,p->lastCandidatePid.load(),p->lastOwnerPid.load(),p->pidMatches.load());}
 extern "C" __declspec(dllexport) void nsp_pcm_capture_close(void*ctx){delete (PcmCapture*)ctx;}

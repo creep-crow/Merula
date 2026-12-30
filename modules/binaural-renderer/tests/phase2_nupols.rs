@@ -337,6 +337,11 @@ fn reset_mid_job_and_invalid_input_cannot_replay_stale_audio() {
     }
     assert!(!n.process(&[&[0.]], &mut sentinel));
     assert!(!n.process(&[], &mut sentinel));
+    for v in [f32::INFINITY, f32::NAN, f32::MAX] {
+        assert!(!n.process_planar(&[vec![0.5, v]], &mut sentinel));
+    }
+    assert!(!n.process_planar(&[vec![0.]], &mut sentinel));
+    assert!(!n.process_planar(&[], &mut sentinel));
     assert_eq!(sentinel, [[9.; 2]; 2]);
     assert!(n.process(&[&pcm[0][cut..]], &mut got[cut..]));
     assert_eq!(got, baseline);

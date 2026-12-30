@@ -15,6 +15,8 @@ struct BrowserIdentityReader {
  static constexpr uint32_t kWriterBit=0x80000000u;
  static constexpr uint32_t kReaderMask=0x7fffffffu;
  static constexpr int kMaxClaimAttempts=8;
+ static constexpr uint64_t kShmReopenMinBackoffNs=100000000ULL;
+ static constexpr uint64_t kShmReopenMaxBackoffNs=500000000ULL;
  static_assert((1u<<kSlotBits)==kSnapshotSlots,"kSnapshotSlots must match kSlotBits");
  struct Snapshot {
   std::array<BrowserIdentityRecord,kMaxRecords> records{};
@@ -123,6 +125,7 @@ struct BrowserIdentityReader {
   std::array<BrowserIdentityRecord,kMaxRecords> lastPublished{};
   std::array<BrowserIdentityRecord,kMaxRecords> next{};
   uint32_t cachedCount=0,lastPublishedCount=0;
+  bool lastPublishedLiveLease=false;
   uint64_t cachedPublishedQpcNs=0;
   bool hasFileMeta=false;
   BY_HANDLE_FILE_INFORMATION lastFileInfo{};
@@ -133,6 +136,8 @@ struct BrowserIdentityReader {
   uint64_t lastShmBindingSeq=0;
   bool hasShmBindingSeq=false;
   bool shmPublishedActive=false;
+  uint64_t shmReopenBackoffNs=0;
+  uint64_t nextShmOpenNs=0;
   auto closeShm=[&](){
    if(shmView){UnmapViewOfFile(shmView);shmView=nullptr;}
    if(shmHandle){CloseHandle(shmHandle);shmHandle=nullptr;}
@@ -140,13 +145,24 @@ struct BrowserIdentityReader {
    lastShmBindingSeq=0;
    shmPublishedActive=false;
   };
+  auto scheduleShmBackoff=[&](uint64_t now){
+   shmReopenBackoffNs=shmReopenBackoffNs
+    ?(shmReopenBackoffNs*2<kShmReopenMaxBackoffNs?shmReopenBackoffNs*2:kShmReopenMaxBackoffNs)
+    :kShmReopenMinBackoffNs;
+   nextShmOpenNs=now+shmReopenBackoffNs;
+  };
   while(WaitForSingleObject(stop,0)!=WAIT_OBJECT_0){
-   if(!shmView&&!shmName.empty()){
+   const uint64_t loopNow=pcm_qpc_ns();
+   if(!shmView&&!shmName.empty()&&loopNow>=nextShmOpenNs){
     shmHandle=OpenFileMappingW(FILE_MAP_READ,FALSE,shmName.c_str());
     if(shmHandle){
      shmView=static_cast<const BrowserIdentityShm*>(MapViewOfFile(shmHandle,FILE_MAP_READ,0,0,sizeof(BrowserIdentityShm)));
-     if(!shmView){CloseHandle(shmHandle);shmHandle=nullptr;}
-     else{hasFileMeta=false;cachedCount=0;cachedPublishedQpcNs=0;}
+     if(!shmView){
+      CloseHandle(shmHandle);shmHandle=nullptr;
+      scheduleShmBackoff(loopNow);
+     }
+    }else{
+     scheduleShmBackoff(loopNow);
     }
    }
    if(shmView){
@@ -157,92 +173,105 @@ struct BrowserIdentityReader {
     if(!headerOk){
      rejected++;
      closeShm();
+     scheduleShmBackoff(loopNow);
      liveLeaseQpcNs.store(0,std::memory_order_release);
-     if(lastPublishedCount!=0&&publish_snapshot(nullptr,0,false,0))lastPublishedCount=0;
-     WaitForSingleObject(stop,50);
-     continue;
-    }
-    const uint64_t now=pcm_qpc_ns();
-    const uint64_t pubQpc=shmView->header.publishedQpcNs.load(std::memory_order_acquire);
-    const uint64_t bindSeq=shmView->header.bindingSequence.load(std::memory_order_acquire);
-    const bool leaseFresh=pubQpc>0&&pubQpc<=now&&now-pubQpc<=leaseNs;
-    if(hasShmBindingSeq&&bindSeq==lastShmBindingSeq&&leaseFresh&&shmPublishedActive){
-     bool procsAlive=true;
-     for(uint32_t i=0;i<lastPublishedCount;++i){
-      auto it=processes.find(lastPublished[i].sourcePid);
-      if(it==processes.end()||WaitForSingleObject(it->second.first,0)==WAIT_OBJECT_0||it->second.second!=lastPublished[i].sourceStarted){
-       procsAlive=false;break;
-      }
-     }
-     if(procsAlive){
-      liveLeaseQpcNs.store(pubQpc,std::memory_order_release);
-      WaitForSingleObject(stop,50);
-      continue;
-     }
-    }
-    if(!leaseFresh){
-     if(pubQpc>now)rejected++;
-     liveLeaseQpcNs.store(0,std::memory_order_release);
-     if(lastPublishedCount!=0){
-      if(publish_snapshot(nullptr,0,false,0)){
-       lastPublishedCount=0;shmPublishedActive=false;hasShmBindingSeq=(pubQpc<=now);lastShmBindingSeq=bindSeq;
-      }
-     }else{
-      shmPublishedActive=false;hasShmBindingSeq=(pubQpc<=now);lastShmBindingSeq=bindSeq;
-     }
-     WaitForSingleObject(stop,50);
-     continue;
-    }
-    uint32_t readCount=0;
-    uint64_t readBindSeq=0,readPubQpc=0;
-    bool consistent=false;
-    for(int attempt=0;attempt<8;++attempt){
-     const uint64_t seq1=shmView->header.seqlock.load(std::memory_order_acquire);
-     if(seq1&1ULL)continue;
-     const uint32_t cnt=shmView->header.count.load(std::memory_order_acquire);
-     if(cnt>kMaxRecords)break;
-     readBindSeq=shmView->header.bindingSequence.load(std::memory_order_acquire);
-     readPubQpc=shmView->header.publishedQpcNs.load(std::memory_order_acquire);
-     if(cnt>0)memcpy(cachedRecords.data(),shmView->records,cnt*sizeof(BrowserIdentityRecord));
-     std::atomic_thread_fence(std::memory_order_acquire);
-     const uint64_t seq2=shmView->header.seqlock.load(std::memory_order_acquire);
-     if(seq1==seq2){readCount=cnt;consistent=true;break;}
-    }
-    if(consistent){
-     const uint64_t checkNow=pcm_qpc_ns();
-     uint32_t nextCount=0;
-     if(readPubQpc>0&&readPubQpc<=checkNow&&checkNow-readPubQpc<=leaseNs){
-      for(uint32_t i=0;i<readCount;++i){
-       const auto& v=cachedRecords[i];
-       if(!v.sourcePid||!v.tag.tabId||!v.tag.generation||!v.tag.browserPid||(!v.tag.sourceKeyHi&&!v.tag.sourceKeyLo)||
-          v.validatedQpcNs>checkNow)continue;
-       auto it=processes.find(v.sourcePid);
-       if(it==processes.end()||WaitForSingleObject(it->second.first,0)==WAIT_OBJECT_0){
-        if(it!=processes.end()){CloseHandle(it->second.first);processes.erase(it);}
-        HANDLE p=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,v.sourcePid);
-        if(p)it=processes.emplace(v.sourcePid,std::make_pair(p,birth(p))).first;
-        else continue;
+    }else{
+     const uint64_t now=pcm_qpc_ns();
+     const uint64_t pubQpc=shmView->header.publishedQpcNs.load(std::memory_order_acquire);
+     const uint64_t bindSeq=shmView->header.bindingSequence.load(std::memory_order_acquire);
+     const bool leaseFresh=pubQpc>0&&pubQpc<=now&&now-pubQpc<=leaseNs;
+     if(hasShmBindingSeq&&bindSeq==lastShmBindingSeq&&leaseFresh&&shmPublishedActive){
+      bool procsAlive=true;
+      for(uint32_t i=0;i<lastPublishedCount;++i){
+       auto it=processes.find(lastPublished[i].sourcePid);
+       if(it==processes.end()||WaitForSingleObject(it->second.first,0)==WAIT_OBJECT_0||it->second.second!=lastPublished[i].sourceStarted){
+        procsAlive=false;break;
        }
-       if(it->second.second==v.sourceStarted&&nextCount<kMaxRecords)next[nextCount++]=v;
+      }
+      if(procsAlive){
+       shmReopenBackoffNs=0;nextShmOpenNs=0;
+       liveLeaseQpcNs.store(pubQpc,std::memory_order_release);
+       WaitForSingleObject(stop,50);
+       continue;
       }
      }
-     if(nextCount>0||lastPublishedCount!=0){
-      if(publish_snapshot(next.data(),nextCount,nextCount>0,readPubQpc)){
-       if(nextCount>0)memcpy(lastPublished.data(),next.data(),nextCount*sizeof(BrowserIdentityRecord));
-       lastPublishedCount=nextCount;
-       hasShmBindingSeq=true;
-       lastShmBindingSeq=readBindSeq;
-       shmPublishedActive=(nextCount>0);
-       updates++;
-      }
+     if(!leaseFresh){
+      if(pubQpc>now)rejected++;
+      closeShm();
+      scheduleShmBackoff(now);
+      liveLeaseQpcNs.store(0,std::memory_order_release);
      }else{
-      hasShmBindingSeq=true;
-      lastShmBindingSeq=readBindSeq;
-      shmPublishedActive=false;
+      uint32_t readCount=0;
+      uint64_t readBindSeq=0,readPubQpc=0;
+      bool consistent=false;
+      bool badShmCount=false;
+      for(int attempt=0;attempt<8;++attempt){
+       const uint64_t seq1=shmView->header.seqlock.load(std::memory_order_acquire);
+       if(seq1&1ULL)continue;
+       const uint32_t cnt=shmView->header.count.load(std::memory_order_acquire);
+       if(cnt>kMaxRecords){badShmCount=true;break;}
+       readBindSeq=shmView->header.bindingSequence.load(std::memory_order_acquire);
+       readPubQpc=shmView->header.publishedQpcNs.load(std::memory_order_acquire);
+       if(cnt>0)memcpy(cachedRecords.data(),shmView->records,cnt*sizeof(BrowserIdentityRecord));
+       std::atomic_thread_fence(std::memory_order_acquire);
+       const uint64_t seq2=shmView->header.seqlock.load(std::memory_order_acquire);
+       if(seq1==seq2){readCount=cnt;consistent=true;break;}
+      }
+      if(consistent){
+       const uint64_t checkNow=pcm_qpc_ns();
+       if(!(readPubQpc>0&&readPubQpc<=checkNow&&checkNow-readPubQpc<=leaseNs)){
+        if(readPubQpc>checkNow)rejected++;
+        closeShm();
+        scheduleShmBackoff(checkNow);
+        hasFileMeta=false;cachedCount=0;cachedPublishedQpcNs=0;
+        liveLeaseQpcNs.store(0,std::memory_order_release);
+       }else{
+        shmReopenBackoffNs=0;nextShmOpenNs=0;
+        hasFileMeta=false;cachedCount=0;cachedPublishedQpcNs=0;
+        uint32_t nextCount=0;
+        for(uint32_t i=0;i<readCount;++i){
+         const auto& v=cachedRecords[i];
+         if(!v.sourcePid||!v.tag.tabId||!v.tag.generation||!v.tag.browserPid||(!v.tag.sourceKeyHi&&!v.tag.sourceKeyLo)||
+            v.validatedQpcNs>checkNow)continue;
+         auto it=processes.find(v.sourcePid);
+         if(it==processes.end()||WaitForSingleObject(it->second.first,0)==WAIT_OBJECT_0){
+          if(it!=processes.end()){CloseHandle(it->second.first);processes.erase(it);}
+          HANDLE p=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,v.sourcePid);
+          if(p)it=processes.emplace(v.sourcePid,std::make_pair(p,birth(p))).first;
+          else continue;
+         }
+         if(it->second.second==v.sourceStarted&&nextCount<kMaxRecords)next[nextCount++]=v;
+        }
+        if(nextCount>0||lastPublishedCount!=0||lastPublishedLiveLease){
+         if(publish_snapshot(next.data(),nextCount,nextCount>0,readPubQpc)){
+          if(nextCount>0)memcpy(lastPublished.data(),next.data(),nextCount*sizeof(BrowserIdentityRecord));
+          lastPublishedCount=nextCount;
+          lastPublishedLiveLease=(nextCount>0);
+          hasShmBindingSeq=true;
+          lastShmBindingSeq=readBindSeq;
+          shmPublishedActive=(nextCount>0);
+          updates++;
+         }
+        }else{
+         hasShmBindingSeq=true;
+         lastShmBindingSeq=readBindSeq;
+         shmPublishedActive=false;
+        }
+        WaitForSingleObject(stop,50);
+        continue;
+       }
+      }else if(badShmCount){
+       rejected++;
+       closeShm();
+       scheduleShmBackoff(now);
+       hasFileMeta=false;cachedCount=0;cachedPublishedQpcNs=0;
+       liveLeaseQpcNs.store(0,std::memory_order_release);
+      }else{
+       WaitForSingleObject(stop,50);
+       continue;
+      }
      }
     }
-    WaitForSingleObject(stop,50);
-    continue;
    }
    HANDLE file=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
    if(file==INVALID_HANDLE_VALUE){
@@ -316,11 +345,12 @@ struct BrowserIdentityReader {
      cachedCount=0;cachedPublishedQpcNs=0;
     }
    }
-   const bool changed=nextCount!=lastPublishedCount||
+   const bool changed=lastPublishedLiveLease||nextCount!=lastPublishedCount||
     (nextCount>0&&memcmp(next.data(),lastPublished.data(),nextCount*sizeof(BrowserIdentityRecord))!=0);
    if(changed&&publish_snapshot(next.data(),nextCount)){
     if(nextCount>0)memcpy(lastPublished.data(),next.data(),nextCount*sizeof(BrowserIdentityRecord));
     lastPublishedCount=nextCount;
+    lastPublishedLiveLease=false;
    }
    WaitForSingleObject(stop,50);
   }
