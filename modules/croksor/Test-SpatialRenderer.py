@@ -18,6 +18,7 @@ from _test_harness import (
     add_llvm_dll_directory,
     build_croksor,
     build_zig_env,
+    finish_pipeline_report,
     load_croksor_library,
     resolve_llvm_bin,
     resolve_zig,
@@ -315,11 +316,7 @@ for name, packets in cases.items():
                 )
                 == 0
             )
-        size = bridge.nsp_pipeline_finish(pipe, None, 0)
-        assert size > 0
-        summary = C.create_string_buffer(size)
-        bridge.nsp_pipeline_finish(pipe, summary, size)
-        report = json.loads(summary.value)
+        report = finish_pipeline_report(bridge, pipe)
         assert report["passed"], report
         assert report["renderer"] == "lira"
         assert report["mapping"] is None and report["decodeMs"] is None

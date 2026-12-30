@@ -921,7 +921,8 @@ function applyValidationError(detail,options={}){
  const fullText=eqText??(guide?baseText:baseText+expectedText);
  message(fullText,true,options);
  const disabledGain=['pcmCapture.stereoGainDb','pcmCapture.allowPaddedStereo'].includes(targetPath)&&findInput(targetPath)?.disabled;
- const jsonOnly=disabledGain||code==='BinauralRequiresStereoDsp'||(!findInput(targetPath)&&/^(?:binaural(?:\.|$)|lsac\.|notebookFilterFile|notebookVirtualBass|outputProcessing\.loudness|outputLayout$)/.test(targetPath));
+ const roomDimsTarget=targetPath==='binaural.roomDimsM'?findInput('binaural.roomDimsM.0'):null;
+ const jsonOnly=disabledGain||code==='BinauralRequiresStereoDsp'||(!findInput(targetPath)&&!roomDimsTarget&&/^(?:binaural(?:\.|$)|lsac\.|notebookFilterFile|notebookVirtualBass|outputProcessing\.loudness|outputLayout$)/.test(targetPath));
  if(code==='InvalidJson'||code==='DuplicateField'||code==='SyntaxError'||code==='UnknownField'||(code==='LossyNumber'&&!targetPath)||jsonOnly){
   const fullJson=$('fullJsonDetails');
   if(fullJson)fullJson.open=true;
@@ -941,8 +942,16 @@ function applyValidationError(detail,options={}){
    if(extraTarget.parentElement?.dataset)extraTarget.parentElement.dataset.invalid='true';
   }
  }
+ if(roomDimsTarget){
+  for(const axisPath of ['binaural.roomDimsM.1','binaural.roomDimsM.2']){
+   const axisTarget=findInput(axisPath);
+   if(!axisTarget)continue;
+   axisTarget.setAttribute('aria-invalid','true');
+   if(axisTarget.parentElement?.dataset)axisTarget.parentElement.dataset.invalid='true';
+  }
+ }
  eqController?.syncScopeErrorIndicators?.(allInvalidPaths);
- const target=findInput(targetPath);
+ const target=findInput(targetPath)||roomDimsTarget;
  if(!target)return;
  target.setAttribute('aria-invalid','true');
  const errId=fieldErrorId(targetPath);
@@ -1660,7 +1669,8 @@ function updateActionButtons(){
  if($('reload'))$('reload').disabled=Boolean(loaded&&!hostConnected)||loading||presetBusy||writeBusy;
  let structural=false;
  if(id==='playback'&&loaded?.config&&working){
-  try{structural=hasStructuralChanges(activePlaybackBaseline??loaded.config,collect());}catch{structural=false;}
+  const draft=collect({draft:true});
+  structural=hasStructuralChanges(activePlaybackBaseline??loaded.config,draft);
  }
  const useLive=id==='playback'&&sessionRunning&&!structural;
  const saveBtn=$('save');
@@ -5892,8 +5902,12 @@ function collectForWrite(){
  const config=collect();
  return id==='playback'?preserveStereoGainEdit(loaded?.config,config):config;
 }
+function draftRawMarker(raw){
+ return {__draftRaw:String(raw??'')};
+}
 function collect(options){
  if(!working)throw Error(t('config.error.notLoaded'));
+ const draft=Boolean(options?.draft);
  const value=structuredClone(working);
  const room=working.binaural?.mode==='brir'?findInput('binaural.brirFile'):null;
  const clearedRoom=room?.value===''&&(room._roomEdited||working.binaural.brirFile);
@@ -5901,7 +5915,8 @@ function collect(options){
  for(const input of $('fields').querySelectorAll('[data-path]')){
   if(input.dataset.path==='pcmCapture.allowPaddedStereo'){
    if(input.indeterminate){
-    errors.push(Object.assign(Error(t('config.err.InvalidPaddedStereo')),{code:'InvalidPaddedStereo',field:input.dataset.path}));
+    if(draft)setPath(value,input.dataset.path,draftRawMarker('indeterminate'));
+    else errors.push(Object.assign(Error(t('config.err.InvalidPaddedStereo')),{code:'InvalidPaddedStereo',field:input.dataset.path}));
    }else if(!input.checked||value.pcmCapture?.allowPaddedStereo!==undefined){
     setPath(value,input.dataset.path,input.checked);
    }
@@ -5914,6 +5929,10 @@ function collect(options){
     const gain=validateStereoGainDb(numeric(input.value,false));
     if(gain!==0||value.pcmCapture?.stereoGainDb!==undefined)setPath(value,input.dataset.path,gain);
    }catch(error){
+    if(draft){
+     setPath(value,input.dataset.path,draftRawMarker(input.value));
+     continue;
+    }
     error.code??='InvalidStereoGainDb';
     error.field=input.dataset.path;
     errors.push(error);
@@ -5938,6 +5957,10 @@ function collect(options){
      setPath(value,input.dataset.path,parsed);
     }
    }catch(error){
+    if(draft){
+     setPath(value,input.dataset.path,draftRawMarker(input.value));
+     continue;
+    }
     error.field=input.dataset.path;
     errors.push(error);
    }
@@ -6000,6 +6023,10 @@ function collect(options){
    // Skip a partial numeric edit only as its source is being left. The
    // preceding valid draft in working remains available on the next visit.
    if(options?.changingTracker&&(path==='binaural.headTracking.port'||path==='binaural.headTracking.serialPort'))continue;
+   if(draft){
+    setPath(value,path,draftRawMarker(input.value));
+    continue;
+   }
    if(error&&typeof error==='object'&&!error.field)error.field=path;
    errors.push(error);
    continue;
@@ -6017,6 +6044,14 @@ function collect(options){
   try{
    parsed=validateEqNumber(prop,input.value);
   }catch(error){
+   if(draft){
+    if(path==='outputProcessing.eq.preampDb'&&!value.outputProcessing?.eq){
+     value.outputProcessing??={};
+     value.outputProcessing.eq=defaultEqConfig();
+    }
+    setPath(value,path,draftRawMarker(input.value));
+    continue;
+   }
    error.field=path;
    errors.push(error);
    continue;
@@ -6037,6 +6072,12 @@ function collect(options){
     parsed=numeric(input.value,false);
     if(parsed<-24||parsed>24)throw Error(t('config.conv.errorGainRange'));
    }catch(error){
+    if(draft){
+     value.outputProcessing??={};
+     value.outputProcessing.convolution??={enabled:false,gainDb:0,globalFile:null,channelFiles:{}};
+     value.outputProcessing.convolution.gainDb=draftRawMarker(input.value);
+     continue;
+    }
     error.field=path;
     errors.push(error);
     continue;
@@ -6048,7 +6089,7 @@ function collect(options){
    }
   }else{
    const v=input.value.trim();
-   if(v&&!isAbsoluteFilePath(v)){
+   if(!draft&&v&&!isAbsoluteFilePath(v)){
     const error=Error(t('config.conv.errorRelativePath'));
     error.field=path;
     errors.push(error);
@@ -6073,21 +6114,23 @@ function collect(options){
    }
   }
  }
- if(id==='playback'&&!options?.preserveInactive){
-  errors.push(...binauralErrors(value));
-  if(value.renderer==='binaural'&&value.binaural?.mode==='hybrid'&&rendererDrafts.profile==='user-sofa'&&!value.binaural?.sofaFile){
-   errors.push(Object.assign(Error(t('config.err.BinauralSofaRequired')),{code:'BinauralSofaRequired',field:'binaural.sofaFile'}));
+ if(!draft){
+  if(id==='playback'&&!options?.preserveInactive){
+   errors.push(...binauralErrors(value));
+   if(value.renderer==='binaural'&&value.binaural?.mode==='hybrid'&&rendererDrafts.profile==='user-sofa'&&!value.binaural?.sofaFile){
+    errors.push(Object.assign(Error(t('config.err.BinauralSofaRequired')),{code:'BinauralSofaRequired',field:'binaural.sofaFile'}));
+   }
   }
- }
- if(value.outputProcessing?.eq&&typeof value.outputProcessing.eq==='object'){
-  for(const eqErr of validateEqConfig(value.outputProcessing.eq,deviceChannels(value))){
-   if(!errors.some(existing=>existing?.field===eqErr.field))errors.push(eqErr);
+  if(value.outputProcessing?.eq&&typeof value.outputProcessing.eq==='object'){
+   for(const eqErr of validateEqConfig(value.outputProcessing.eq,deviceChannels(value))){
+    if(!errors.some(existing=>existing?.field===eqErr.field))errors.push(eqErr);
+   }
   }
- }
- if(errors.length>0){
-  const first=errors[0];
-  first.invalidFields=errors.map(e=>e?.field).filter(Boolean);
-  throw first;
+  if(errors.length>0){
+   const first=errors[0];
+   first.invalidFields=errors.map(e=>e?.field).filter(Boolean);
+   throw first;
+  }
  }
  return id==='playback'?finish(value,options):value;
 }

@@ -351,8 +351,10 @@ pub const Settings = struct {
         if (!range(self.crossfeed.lowpassHz, 400, 1500)) return .{ .field = "binaural.crossfeed.lowpassHz", .expected = "400..1500" };
         if (!range(self.crossfeed.itdUs, 0, 400)) return .{ .field = "binaural.crossfeed.itdUs", .expected = "0..400" };
         inline for (self.roomDimsM, 0..) |dim, index| {
-            if (!range(dim, 1, 30)) return .{ .field = std.fmt.comptimePrint("binaural.roomDimsM.{d}", .{index}), .expected = "1..30" };
+            if (!range(dim, 2.5, 12)) return .{ .field = std.fmt.comptimePrint("binaural.roomDimsM.{d}", .{index}), .expected = "2.5..12" };
         }
+        const room_volume = self.roomDimsM[0] * self.roomDimsM[1] * self.roomDimsM[2];
+        if (!range(room_volume, 30, 250)) return .{ .field = "binaural.roomDimsM", .expected = "volume 30..250 m3" };
         if (self.mode == .brir and self.brirFile == null) return .{ .err = error.BinauralBrirRequired, .field = "binaural.brirFile", .expected = "Local absolute .wav or .sofa BRIR file" };
         if (self.decayTrimS) |seconds| {
             if (!std.math.isFinite(seconds) or seconds < 0) return .{ .field = "binaural.decayTrimS", .expected = "Finite nonnegative seconds or null" };
@@ -536,4 +538,20 @@ test "jit low latency requires head tracking" {
     try std.testing.expectEqualStrings("binaural.lowLatencyMode", invalid.validationIssue(true).?.field);
     const valid = Settings{ .lowLatencyMode = .jit, .headTracking = .{ .enabled = true, .source = .opentrack } };
     try std.testing.expect(valid.validationIssue(true) == null);
+}
+
+test "room dimensions enforce native per-axis and volume domain" {
+    const testing = std.testing;
+    const axis_too_small = Settings{ .roomDimsM = .{ 1, 5, 2.8 } };
+    try testing.expectEqualStrings("binaural.roomDimsM.0", axis_too_small.validationIssue(true).?.field);
+    const axis_too_large = Settings{ .roomDimsM = .{ 4.2, 12.01, 2.8 } };
+    try testing.expectEqualStrings("binaural.roomDimsM.1", axis_too_large.validationIssue(true).?.field);
+    const volume_too_small = Settings{ .roomDimsM = .{ 3, 3, 3 } };
+    try testing.expectEqualStrings("binaural.roomDimsM", volume_too_small.validationIssue(true).?.field);
+    const volume_too_large = Settings{ .roomDimsM = .{ 10, 10, 3 } };
+    try testing.expectEqualStrings("binaural.roomDimsM", volume_too_large.validationIssue(true).?.field);
+    const min_boundary = Settings{ .roomDimsM = .{ 2.5, 4, 3 } };
+    try testing.expect(min_boundary.validationIssue(true) == null);
+    const max_boundary = Settings{ .roomDimsM = .{ 10, 5, 5 } };
+    try testing.expect(max_boundary.validationIssue(true) == null);
 }

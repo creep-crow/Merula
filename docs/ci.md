@@ -187,7 +187,11 @@ status check for branch protection:
     playback migration contracts (`Test-WebHostUser.ps1`, running
     `Test-WebHost.py` and `Test-PlaybackMigration.py` and writing
     `build/ci-logs/playback-migration.json`), Python `unittest` suites across
-    `modules/pipeline-init` and `modules/telemetry`, live recording isolation
+    `modules/pipeline-init` and `modules/telemetry`, primary native ring and
+    raw-tap DLL integration suites (`python tools/endpoint-probe/Test-NativeSend.py`,
+    `python tools/endpoint-probe/Test-NativeReceiver.py --receiver-dll build/nsp-product/receiver/release/nsp_native_receiver.dll`,
+    and `python tools/endpoint-probe/Test-Telemetry.py --dll build/nsp-product/runtime/release/nsp_croksor.dll`),
+    live recording isolation
     (`modules/croksor/Test-RecordingIsolation.py`, writing
     `build/ci-logs/recording-isolation.json`), standalone spatial renderer DLL
     loading (`tools/spatial-renderer/Test-Load.py`), synthetic profile

@@ -161,10 +161,6 @@ public:
 
     static constexpr size_t profile_count() { return std::size(profiles); }
 
-    static const Profile* profile_at(size_t index) {
-        return index < std::size(profiles) ? &profiles[index] : nullptr;
-    }
-
     static const Profile* profile_for_graph_key(const char* graphKey) {
         if (!graphKey) return nullptr;
         for (const auto& candidate : profiles) {

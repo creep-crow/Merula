@@ -32,11 +32,11 @@ assert.throws(() => parseNumber('24.1', drrSpec));
 for (const [index, reset] of [[0, 4.2], [1, 5], [2, 2.8]]) {
   const dimSpec = fieldNumber(`binaural.roomDimsM.${index}`, false, true);
   assert.deepEqual({min: dimSpec.min, max: dimSpec.max, step: dimSpec.step, reset: dimSpec.reset, unit: dimSpec.unit},
-    {min: 1, max: 30, step: 0.1, reset, unit: 'm'});
-  assert.equal(parseNumber('1', dimSpec), 1);
-  assert.equal(parseNumber('30', dimSpec), 30);
-  assert.throws(() => parseNumber('0.99', dimSpec));
-  assert.throws(() => parseNumber('30.01', dimSpec));
+    {min: 2.5, max: 12, step: 0.1, reset, unit: 'm'});
+  assert.equal(parseNumber('2.5', dimSpec), 2.5);
+  assert.equal(parseNumber('12', dimSpec), 12);
+  assert.throws(() => parseNumber('2.49', dimSpec));
+  assert.throws(() => parseNumber('12.01', dimSpec));
 }
 
 for (const unit of Object.keys(DELAY_UNITS)) {
