@@ -6770,3 +6770,241 @@ console.log('PASS context-aware save bar, inline structural guidance, Chinese re
  }
 }
 console.log('PASS plain-language validation errors, localized dropdowns, runtime summary, and locale-neutral frame unit key (en & zh)');
+
+// Dedicated contract test for decoupled draft collection vs strict write validation during active playback.
+{
+ const previousLanguage=getLanguage();
+ setLanguage('en');
+ const jsonHeaders={get:k=>k.toLowerCase()==='content-type'?'application/json':null};
+
+ const runScenario=async(initialCfg,callback)=>{
+  const map=new Map();
+  const el=id=>{if(!map.has(id))map.set(id,new Element());return map.get(id);};
+  el('configForm').append(el('fields'));
+  el('savePresetInline').hidden=true;
+  el('savePresetAs').setAttribute('aria-expanded','false');
+  let curCfg=structuredClone(initialCfg);
+  const rev='draft-diff-rev-1';
+  let putCalls=0,dspCalls=0;
+  let lastFocused=null;
+  const origFocus=Element.prototype.focus;
+  Element.prototype.focus=function(...args){lastFocused=this;return origFocus.apply(this,args);};
+  globalThis.document={getElementById:el,createElement:tag=>new Element(tag),hidden:false};
+  globalThis.window={addEventListener(){}};
+  globalThis.setTimeout=()=>0;
+  globalThis.clearTimeout=()=>{};
+  globalThis.setInterval=()=>0;
+  globalThis.clearInterval=()=>{};
+  globalThis.fetch=async(url,options={})=>{
+   const method=(options.method??'GET').toUpperCase();
+   if(url.endsWith('/bootstrap'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({token:'tok-draft'})};
+   if(url.endsWith('/drivers'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({drivers:[{name:'Fixture ASIO',driver:'asio:{fixture}'}]})};
+   if(url.endsWith('/endpoints'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({endpoints:[{id:'ep-1',name:'Speakers'}]})};
+   if(url.endsWith('/status'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({
+    fsa:{known:true,stale:false,message:'ok',endpoint:'ep-1'},
+    backend:{sessionState:'running',config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false},session:{endpoint:'ep-1',playback:structuredClone(curCfg)}},
+    activeConfigurationRevision:rev,pendingConfigurationRevision:null,dspReloadError:null
+   })};
+   if(url.endsWith('/presets')&&method==='GET')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({presets:[]})};
+   if(url.endsWith('/config/playback')&&method==='GET')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({
+    id:'playback',exists:true,path:'D:/playback.json',revision:rev,config:structuredClone(curCfg),raw:JSON.stringify(curCfg),
+    validationError:null,validationErrorDetail:null,formDefaults
+   })};
+   if(url.endsWith('/dsp/apply')&&method==='POST'){
+    dspCalls++;
+    const body=JSON.parse(options.body);
+    curCfg=body.config;
+    return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/playback.json',revision:rev,config:structuredClone(curCfg),appliedLive:true,pendingLive:false,activeConfigurationRevision:rev})};
+   }
+   if(url.endsWith('/config/playback')&&method==='PUT'){
+    putCalls++;
+    const body=JSON.parse(options.body);
+    curCfg=body.config;
+    return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/playback.json',revision:rev,config:structuredClone(curCfg)})};
+   }
+   throw Error(`Unexpected draft-diff API ${method} ${url}`);
+  };
+  try{
+   await import(new URL('./configuration.js',import.meta.url).href+`?draft-diff=${Date.now()}-${Math.random()}`);
+   const byPath=p=>el('fields').querySelectorAll('[data-path]').find(n=>n.dataset.path===p);
+   const byEqField=p=>el('fields').querySelectorAll('[data-eq-field]').find(n=>n.dataset.eqField===p);
+   await callback({
+    el,byPath,byEqField,
+    counts:()=>({putCalls,dspCalls}),
+    getFocused:()=>lastFocused,
+    clearFocused:()=>{lastFocused=null;},
+   });
+  }finally{
+   Element.prototype.focus=origFocus;
+   for(const [key,value]of Object.entries(prior))globalThis[key]=value;
+  }
+ };
+
+ try{
+  // 1. Binaural head tracking: switching to USB-MIDI (empty midiDevice) or USB-CDC (empty serialPort)
+  // keeps Save for Next Restart, restart warning banner, and saveConfig handler that focuses the invalid field.
+  await runScenario({
+   renderer:'binaural',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
+   bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
+   sampleRate:48000,bufferFrames:256,clockSync:false,prebufferFrames:512,drainTimeoutMs:200,master:1,
+   binaural:{enabled:true,mode:'hybrid',headTracking:{enabled:true,source:'osc',port:4242,oscPath:'/SceneRotator/quaternions'}},
+   outputProcessing:{bypass:false,trim:[1,1],delayFrames:[0,0],limiter:{enabled:true,ceiling:0.89,releaseMs:50,lookaheadFrames:48}}
+  },async({el,byPath,counts,getFocused,clearFocused})=>{
+   assert.equal(el('save').dataset.mode,'live');
+   assert.equal(el('save').textContent,'Apply Live');
+
+   // Switch to Supperware USB-MIDI with empty midiDevice.
+   const sourceSel=byPath('binaural.headTracking.source');
+   sourceSel.value='midi';
+   sourceSel.listeners.change();
+   assert.equal(el('save').dataset.mode,'restart','USB-MIDI with empty midiDevice keeps mode=restart');
+   assert.equal(el('save').textContent,'Save for Next Restart','USB-MIDI with empty midiDevice keeps Save for Next Restart label');
+   assert.equal(el('dirtyState').dataset.tone,'warn','USB-MIDI with empty midiDevice keeps warn tone');
+   assert.equal(el('dirtyState').textContent,'Structural changes apply on next session restart');
+   assert.equal(el('save').disabled,false);
+
+   // Clicking Save for Next Restart must block persistence and focus binaural.headTracking.midiDevice.
+   clearFocused();
+   await el('save').onclick();
+   assert.deepEqual(counts(),{putCalls:0,dspCalls:0},'Empty midiDevice blocks both PUT and POST dsp/apply');
+   assert.equal(getFocused(),byPath('binaural.headTracking.midiDevice'),'Validation error focuses midiDevice input');
+
+   // Switch to USB-CDC (usb-imu) with empty serialPort.
+   const sourceSel2=byPath('binaural.headTracking.source');
+   sourceSel2.value='usb-imu';
+   sourceSel2.listeners.change();
+   assert.equal(el('save').dataset.mode,'restart','USB-CDC with empty serialPort keeps mode=restart');
+   assert.equal(el('save').textContent,'Save for Next Restart','USB-CDC with empty serialPort keeps Save for Next Restart label');
+   assert.equal(el('dirtyState').dataset.tone,'warn');
+   assert.equal(el('dirtyState').textContent,'Structural changes apply on next session restart');
+
+   clearFocused();
+   await el('save').onclick();
+   assert.deepEqual(counts(),{putCalls:0,dspCalls:0},'Empty serialPort blocks both PUT and POST dsp/apply');
+   assert.equal(getFocused(),byPath('binaural.headTracking.serialPort'),'Validation error focuses serialPort input');
+  });
+
+  // 2. ASIO numeric structural fields + EQ live-DSP isolation + combined structural + invalid live-DSP.
+  await runScenario({
+   renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
+   bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
+   sampleRate:48000,bufferFrames:256,clockSync:false,prebufferFrames:512,drainTimeoutMs:200,master:1,
+   pcmCapture:{enabled:true,sourcePid:1234,stereoGainDb:0,allowPaddedStereo:true,routeToOutput:false,inputEndpointId:formDefaults.pcmCapture.inputEndpointId},
+   mediaFoundation:{enabled:false},positionMapping:{mode:'scaled',reference:1},
+   recording:{rawStreamStats:false,pcm:false,telemetrySnapshots:false},
+   outputProcessing:{
+    bypass:false,trim:Array(12).fill(1),delayFrames:Array(12).fill(0),
+    limiter:{enabled:false,ceiling:1,releaseMs:50,lookaheadFrames:0},
+    eq:{enabled:true,preampDb:0,globalBands:[{enabled:true,type:'PK',frequencyHz:100,gainDb:3,q:1.4}],channelBands:{}}
+   }
+  },async({el,byPath,byEqField,counts,getFocused,clearFocused})=>{
+   assert.equal(el('save').dataset.mode,'live','Clean ASIO playback starts in mode=live');
+   const checkNumericStructural=async(path)=>{
+    const input=byPath(path);
+    assert.ok(input,`Expected structural input ${path}`);
+    const baseline=input.value;
+    input.value='';
+    input.listeners.input();
+    assert.equal(el('save').dataset.mode,'restart',`Clearing ${path} keeps mode=restart`);
+    assert.equal(el('save').textContent,'Save for Next Restart',`Clearing ${path} keeps Save for Next Restart label`);
+    assert.equal(el('dirtyState').dataset.tone,'warn',`Clearing ${path} keeps warn tone`);
+    assert.equal(el('dirtyState').textContent,'Structural changes apply on next session restart',`Clearing ${path} keeps restart banner`);
+
+    clearFocused();
+    await el('save').onclick();
+    assert.deepEqual(counts(),{putCalls:0,dspCalls:0},`Empty ${path} blocks persistence`);
+    assert.equal(getFocused(),input,`Empty ${path} focuses invalid field on save`);
+
+    input.value=baseline;
+    input.listeners.input();
+    assert.equal(el('save').dataset.mode,'live',`Restoring ${path} returns to mode=live`);
+    assert.equal(el('save').textContent,'Apply Live',`Restoring ${path} returns to Apply Live`);
+   };
+
+   for(const path of ['bufferFrames','routing.physicalChannels.0','prebufferFrames','drainTimeoutMs','sourceStream','pcmCapture.sourcePid']){
+    await checkNumericStructural(path);
+   }
+
+   // 3. Clearing an EQ input with no structural edits keeps Apply Live and still blocks on strict validation.
+   const eqGain=byEqField('outputProcessing.eq.globalBands.0.gainDb');
+   assert.ok(eqGain,'Expected EQ band gainDb input');
+   const eqBaseline=eqGain.value;
+   eqGain.value='';
+   eqGain.listeners.input();
+   assert.equal(el('save').dataset.mode,'live','Clearing EQ gainDb alone keeps mode=live');
+   assert.equal(el('save').textContent,'Apply Live','Clearing EQ gainDb alone keeps Apply Live label');
+   clearFocused();
+   await el('save').onclick();
+   assert.deepEqual(counts(),{putCalls:0,dspCalls:0},'Invalid EQ gainDb blocks Apply Live');
+   assert.equal(getFocused(),eqGain,'Invalid EQ gainDb focuses the EQ input');
+
+   // 4. Combining a structural change with an invalid live-DSP input keeps Save for Next Restart.
+   const bufInput=byPath('bufferFrames');
+   const bufBaseline=bufInput.value;
+   bufInput.value='512';
+   bufInput.listeners.input();
+   assert.equal(el('save').dataset.mode,'restart','Structural edit + invalid EQ input keeps mode=restart');
+   assert.equal(el('save').textContent,'Save for Next Restart','Structural edit + invalid EQ input keeps Save for Next Restart');
+   assert.equal(el('dirtyState').textContent,'Structural changes apply on next session restart');
+
+   // Reverting structural edit while EQ input remains invalid returns to Apply Live.
+   bufInput.value=bufBaseline;
+   bufInput.listeners.input();
+   assert.equal(el('save').dataset.mode,'live','Reverting structural edit with invalid EQ returns to mode=live');
+   assert.equal(el('save').textContent,'Apply Live');
+   eqGain.value=eqBaseline;
+   eqGain.listeners.input();
+  });
+
+  // 5. WASAPI periodFrames numeric structural field (enabled in exclusive mode).
+  await runScenario({
+   renderer:'roar',mode:'olr',outputBackend:'wasapi',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
+   bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',
+   sampleRate:48000,bufferFrames:256,clockSync:false,prebufferFrames:512,drainTimeoutMs:200,master:1,
+   wasapi:{endpointId:'ep-1',mode:'exclusive',periodFrames:480},
+   lsac:{enabled:true,filterFile:'C:/f.nbf',trim:[1,1],delayFrames:[0,0]},
+   outputProcessing:{bypass:false,trim:[1,1],delayFrames:[0,0]}
+  },async({el,byPath})=>{
+   assert.equal(el('save').dataset.mode,'live','Clean WASAPI exclusive playback starts in mode=live');
+   const period=byPath('wasapi.periodFrames');
+   assert.ok(period&&!period.disabled,'Expected enabled wasapi.periodFrames input');
+   const baseline=period.value;
+   period.value='';
+   period.listeners.input();
+   assert.equal(el('save').dataset.mode,'restart','Clearing wasapi.periodFrames keeps mode=restart');
+   assert.equal(el('save').textContent,'Save for Next Restart');
+   assert.equal(el('dirtyState').textContent,'Structural changes apply on next session restart');
+   period.value=baseline;
+   period.listeners.input();
+   assert.equal(el('save').dataset.mode,'live','Restoring wasapi.periodFrames returns to mode=live');
+   assert.equal(el('save').textContent,'Apply Live');
+  });
+
+  // 6. AoIP timing numeric structural fields (txLatencyUs, framesPerPacket, prebufferFrames).
+  await runScenario({
+   renderer:'roar',mode:'olr',outputBackend:'aoip',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
+   bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',
+   sampleRate:48000,bufferFrames:256,clockSync:false,prebufferFrames:512,drainTimeoutMs:200,master:1,
+   aoip:{interfaceIp:'10.0.0.1',masterIp:'10.0.0.2',mac:'00:11:22:33:44:55',name:'Merula AoIP',txLatencyUs:4000,framesPerPacket:32,prebufferFrames:960},
+   outputProcessing:{bypass:false,trim:Array(12).fill(1),delayFrames:Array(12).fill(0)}
+  },async({el,byPath})=>{
+   for(const path of ['aoip.txLatencyUs','aoip.framesPerPacket','aoip.prebufferFrames']){
+    const input=byPath(path);
+    assert.ok(input,`Expected ${path} input`);
+    const baseline=input.value;
+    input.value='';
+    input.listeners.input();
+    assert.equal(el('save').dataset.mode,'restart',`Clearing ${path} keeps mode=restart`);
+    assert.equal(el('save').textContent,'Save for Next Restart');
+    assert.equal(el('dirtyState').textContent,'Structural changes apply on next session restart');
+    input.value=baseline;
+    input.listeners.input();
+    assert.equal(el('save').dataset.mode,'live',`Restoring ${path} returns to mode=live`);
+    assert.equal(el('save').textContent,'Apply Live');
+   }
+  });
+ }finally{
+  setLanguage(previousLanguage);
+ }
+}
+console.log('PASS decoupled draft collection preserves Save for Next Restart on incomplete structural edits and Apply Live on invalid live-DSP edits');

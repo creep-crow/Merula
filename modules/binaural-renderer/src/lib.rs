@@ -1001,7 +1001,7 @@ impl BinauralEngine {
                     true
                 }
                 MeasuredRoomState::Scene(room) => {
-                    room.process_scene(scene, &self.pose, &mut self.brir)
+                    room.process_validated_scene(scene, &self.pose, &mut self.brir)
                 }
             };
             // A custom room can violate the linear impulse response measured

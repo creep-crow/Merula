@@ -6,6 +6,7 @@ use super::{DECAYS, FS, Field, LANES, Lane, SAMPLE_RATE_HZ};
 const HZ: usize = 1500;
 const CELL: usize = SAMPLE_RATE_HZ as usize / HZ;
 const COUNT: usize = 24;
+const LINES: usize = 8;
 const HISTORY: usize = 1024;
 const TRANSIT: usize = 5;
 
@@ -51,27 +52,24 @@ fn handoff(cell: f32) -> (f32, f32) {
     (c.max(0.), s * s)
 }
 
-struct Tap {
+struct LineTap {
     delays: [usize; 2],
-    line: usize,
     early: Lane,
     late: Lane,
 }
 
-#[derive(Clone, Copy)]
-struct Arrival {
-    early: [f32; 8],
-    late: Field,
-}
-
 pub(super) struct Velvet {
-    history: Vec<Arrival>,
-    taps: Vec<Tap>,
+    early_history: Vec<f32>,
+    late_history: Vec<Lane>,
+    taps: Vec<LineTap>,
+    line_ranges: [usize; LINES + 1],
+    max_delay: usize,
 }
 
 impl Velvet {
     pub(super) fn new() -> Self {
-        let mut taps = Vec::new();
+        let mut per_line: [Vec<LineTap>; LINES] = std::array::from_fn(|_| Vec::new());
+        let mut max_delay = 0;
         for (i, (left, right, sign, width, line)) in PULSES.into_iter().enumerate() {
             let k = i as f32;
             let early = handoff(k - TRANSIT as f32 + 0.5).0;
@@ -80,45 +78,80 @@ impl Velvet {
             let amplitude = f32::from(sign) / (width as f32).sqrt();
             let envelope = DECAYS.map(|t| amplitude * 10f32.powf(-3. * left as f32 / (FS * t)));
             assert!(left.max(right) + width <= HISTORY && (left - 12) / CELL == i);
+            max_delay = max_delay.max(left.max(right) + width - 1);
             for j in 0..width {
-                taps.push(Tap {
+                per_line[line].push(LineTap {
                     delays: [left + j, right + j],
-                    line,
                     early: envelope.map(|x| x * early),
                     late: envelope.map(|x| x * late),
                 });
             }
         }
+        let mut taps = Vec::new();
+        let mut line_ranges = [0; LINES + 1];
+        for (line, mut group) in per_line.into_iter().enumerate() {
+            taps.append(&mut group);
+            line_ranges[line + 1] = taps.len();
+        }
         Self {
-            history: vec![
-                Arrival {
-                    early: [0.; 8],
-                    late: [[0.; LANES]; 8]
-                };
-                HISTORY
-            ],
+            early_history: vec![0.; LINES * HISTORY],
+            late_history: vec![[0.; LANES]; LINES * HISTORY],
             taps,
+            line_ranges,
+            max_delay,
         }
     }
 
     #[cfg(test)]
     pub(super) fn working_set_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
-            + self.history.capacity() * std::mem::size_of::<Arrival>()
-            + self.taps.capacity() * std::mem::size_of::<Tap>()
+            + self.early_history.capacity() * std::mem::size_of::<f32>()
+            + self.late_history.capacity() * std::mem::size_of::<Lane>()
+            + self.taps.capacity() * std::mem::size_of::<LineTap>()
     }
 
     #[inline]
     pub(super) fn pickup(&mut self, time: usize, early: [f32; 8], late: Field) -> [Lane; 2] {
-        self.history[time & (HISTORY - 1)] = Arrival { early, late };
+        let write_idx = time & (HISTORY - 1);
+        for line in 0..LINES {
+            let slot = line * HISTORY + write_idx;
+            self.early_history[slot] = early[line];
+            self.late_history[slot] = late[line];
+        }
         let mut ears = [[0.; LANES]; 2];
-        for tap in &self.taps {
-            for (out, delay) in ears.iter_mut().zip(tap.delays) {
-                if time >= delay {
-                    let x = &self.history[(time - delay) & (HISTORY - 1)];
-                    let line = x.late[tap.line];
+        if time >= self.max_delay {
+            for line in 0..LINES {
+                let base = line * HISTORY;
+                let early_ring = &self.early_history[base..base + HISTORY];
+                let late_ring = &self.late_history[base..base + HISTORY];
+                for tap in &self.taps[self.line_ranges[line]..self.line_ranges[line + 1]] {
+                    let idx_l = (time - tap.delays[0]) & (HISTORY - 1);
+                    let idx_r = (time - tap.delays[1]) & (HISTORY - 1);
+                    let el = early_ring[idx_l];
+                    let ll = late_ring[idx_l];
+                    let er = early_ring[idx_r];
+                    let lr = late_ring[idx_r];
                     for j in 0..LANES {
-                        out[j] += x.early[tap.line] * tap.early[j] + line[j] * tap.late[j];
+                        ears[0][j] += el * tap.early[j] + ll[j] * tap.late[j];
+                        ears[1][j] += er * tap.early[j] + lr[j] * tap.late[j];
+                    }
+                }
+            }
+        } else {
+            for line in 0..LINES {
+                let base = line * HISTORY;
+                let early_ring = &self.early_history[base..base + HISTORY];
+                let late_ring = &self.late_history[base..base + HISTORY];
+                for tap in &self.taps[self.line_ranges[line]..self.line_ranges[line + 1]] {
+                    for (out, delay) in ears.iter_mut().zip(tap.delays) {
+                        if time >= delay {
+                            let idx = (time - delay) & (HISTORY - 1);
+                            let e = early_ring[idx];
+                            let l = late_ring[idx];
+                            for j in 0..LANES {
+                                out[j] += e * tap.early[j] + l[j] * tap.late[j];
+                            }
+                        }
                     }
                 }
             }

@@ -69,6 +69,9 @@ impl Ramp {
     pub fn advance(&mut self, frames: usize) {
         self.progress = FADE.min(self.progress + frames);
     }
+    pub fn is_ramping(&self) -> bool {
+        self.progress < FADE
+    }
 }
 
 /// Control thread only. Probe both inputs separately so cross terms cannot
@@ -283,12 +286,13 @@ impl Mixer {
     }
 
     /// A selected room fit changes the static reference, not the
-    /// instantaneous level of a programme or its tail.
+    /// instantaneous level of a programme or its tail. Snap `trim[1]` only
+    /// when both the wet room and the ramp are idle.
     pub(super) fn set_room_power(&mut self, c: &BinauralConfig, power: f32, active: bool) {
         self.room_power_base = power;
         self.room_power = room_power_for(c, power);
         let hybrid = gains(c, self.measured_gain, self.spatial, self.room_power)[1];
-        if active {
+        if active || self.trim[1].is_ramping() {
             self.trim[1].set(hybrid);
         } else {
             self.trim[1] = Ramp::new(hybrid);
@@ -453,5 +457,37 @@ mod tests {
         mixer.update(&next);
         assert!(mixer.room_power > old_power);
         assert!(mixer.trim[1].value(0).is_finite());
+    }
+
+    #[test]
+    fn set_room_power_preserves_active_trim_ramp_and_snaps_when_idle() {
+        let mut dry = BinauralConfig::reference();
+        dry.hybrid.externalization = 0.0;
+        let mut mixer = Mixer::new(&dry, 1.0, 0, [1.0, 1.0]);
+        let dry_gain = mixer.trim[1].value(0);
+        assert!(!mixer.trim[1].is_ramping());
+
+        // Cold/idle engine snaps immediately when both room and ramp are idle.
+        let mut cold_wet = dry.clone();
+        cold_wet.hybrid.externalization = 1.0;
+        let mut cold_mixer = Mixer::new(&cold_wet, 1.0, 0, [1.0, 1.0]);
+        let alt_power = crate::room::reference_power() * 2.5;
+        cold_mixer.set_room_power(&cold_wet, alt_power, false);
+        assert!(!cold_mixer.trim[1].is_ramping());
+        let expected_wet_gain = gains(
+            &cold_wet,
+            1.0,
+            [1.0, 1.0],
+            room_power_for(&cold_wet, alt_power),
+        )[1];
+        assert_eq!(cold_mixer.trim[1].value(0), expected_wet_gain);
+
+        // Starting a ramp via update() keeps trim[1] ramping across set_room_power(..., false).
+        mixer.update(&cold_wet);
+        assert!(mixer.trim[1].is_ramping());
+        mixer.set_room_power(&cold_wet, alt_power, false);
+        assert!(mixer.trim[1].is_ramping());
+        assert_eq!(mixer.trim[1].value(0), dry_gain);
+        assert_eq!(mixer.trim[1].value(FADE), expected_wet_gain);
     }
 }
