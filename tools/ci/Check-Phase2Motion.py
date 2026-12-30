@@ -26,6 +26,8 @@ FIELDS = (
 )
 BACKENDS = ("wasapi-exclusive", "asio")
 LIMIT_MS = 15
+MIN_CAPTURE_HZ = 1000
+MIN_TARGET_TRIALS = 20
 
 
 def integer(row, key, *, minimum=1):
@@ -60,7 +62,7 @@ def analyze(raw):
     seen = set()
     trials = []
     groups = {}
-    covered = set()
+    target_counts = {backend: 0 for backend in BACKENDS}
     missing = 0
     exceeded = 0
     for row in reader:
@@ -74,7 +76,7 @@ def analyze(raw):
         imu = integer(row, "imu_hz")
         rate = integer(row, "device_hz")
         period = integer(row, "buffer_frames")
-        capture = integer(row, "capture_hz")
+        capture = integer(row, "capture_hz", minimum=MIN_CAPTURE_HZ)
         setup = (backend, imu, rate, period, capture)
         values = groups.setdefault(setup, [])
         # Retain other clock/buffer setups as diagnostics, separate from the
@@ -99,18 +101,30 @@ def analyze(raw):
         values.append(elapsed)
         result["latency_ms"] = float(elapsed)
         if target:
-            covered.add(backend)
+            target_counts[backend] += 1
             exceeded += int(elapsed >= LIMIT_MS)
-    absent = sorted(set(BACKENDS) - covered)
+    absent = sorted(backend for backend, count in target_counts.items() if count == 0)
+    insufficient = sorted(
+        backend
+        for backend, count in target_counts.items()
+        if 0 < count < MIN_TARGET_TRIALS
+    )
     verdict = (
-        "BLOCKED" if exceeded else "NOT READY" if missing or absent else "WITHIN BUDGET"
+        "BLOCKED"
+        if exceeded
+        else "NOT READY"
+        if missing or absent or insufficient
+        else "WITHIN BUDGET"
     )
     return {
         "scope": "marked intervals only; physical setup and event selection require independent verification",
         "csv_sha256": hashlib.sha256(raw).hexdigest(),
         "limit_ms_exclusive": LIMIT_MS,
+        "min_capture_hz": MIN_CAPTURE_HZ,
+        "min_target_trials": MIN_TARGET_TRIALS,
         "timing": verdict,
         "missing_target_backends": absent,
+        "insufficient_target_backends": insufficient,
         "incomplete_target_trials": missing,
         "late_target_trials": exceeded,
         "groups": [

@@ -8285,8 +8285,8 @@
       "path": "tools/ci/Check-Phase2Motion.py",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "5a757f7e67405e8ce4e7845f7c2891c883bc5dff4a2e0d1555e6f8ad0bf61bf2",
-      "bytes": 5753
+      "sha256": "61a82136ed933e81a26e9b6a822a3a7dea260a0b4d94e4d2f4d68bc84529465a",
+      "bytes": 6083
     },
     {
       "path": "tools/ci/Invoke-InstallLayoutStage.ps1",
@@ -8521,8 +8521,8 @@
       "path": "tools/ci/test_phase2_motion.py",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "426d01be70fb3843e8b6a51e85f68b3f2b783f8985609c2edc6702987effab19",
-      "bytes": 2861
+      "sha256": "f8d0d4d140b3c635e6122029d0aa112f3176989b02b2d6c71ebd8d9fc09abdca",
+      "bytes": 6317
     },
     {
       "path": "tools/ci/test_toolchain_paths.py",
