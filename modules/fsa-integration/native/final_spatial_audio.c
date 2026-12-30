@@ -683,6 +683,16 @@ static HRESULT switch_mode(SpatialPolicy *p,int mode) {
     }
     return hr;
 }
+static DWORD fsa_edid_wait_handles(HANDLE stop_handle,HANDLE wake_handle,HANDLE proc_handle,HANDLE out[3]){
+    out[0]=stop_handle;out[1]=wake_handle;
+    if(proc_handle){out[2]=proc_handle;return 3;}
+    return 2;
+}
+static DWORD fsa_edid_wait_step(HANDLE stop_handle,HANDLE wake_handle,HANDLE proc_handle,DWORD timeout_ms){
+    HANDLE wait_handles[3];
+    DWORD count=fsa_edid_wait_handles(stop_handle,wake_handle,proc_handle,wait_handles);
+    return WaitForMultipleObjects(count,wait_handles,FALSE,timeout_ms);
+}
 static unsigned __stdcall worker(void *unused) {
     (void)unused; HRESULT hr=CoInitializeEx(NULL,COINIT_MULTITHREADED);
     if(FAILED(hr)) { InterlockedExchange(&nsp_starting,0);publish(-1,UI(TXT_COM_FAILED)); return exit_only_worker(); }
@@ -718,7 +728,7 @@ static unsigned __stdcall worker(void *unused) {
         web_publish();
         if(edid_process){
             DWORD result=1;
-            if(WaitForSingleObject(edid_process,0)==WAIT_TIMEOUT){WaitForMultipleObjects(2,events,FALSE,250);continue;}
+            if(WaitForSingleObject(edid_process,0)==WAIT_TIMEOUT){fsa_edid_wait_step(stop,wake,edid_process,250);continue;}
             GetExitCodeProcess(edid_process,&result);CloseHandle(edid_process);edid_process=NULL;
             if(p)p->v->release(p);p=NULL;
             CoCreateInstance(&spatial_policy_class,NULL,CLSCTX_ALL,&spatial_policy_iid,(void**)&p);

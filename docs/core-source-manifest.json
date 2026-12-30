@@ -3038,8 +3038,8 @@
       "path": "modules/fsa-integration/native/final_spatial_audio.c",
       "sourcePath": "modules/fsa-integration/native/final_spatial_audio.c",
       "sourceSha256": "afff628bbcbe9acde307122fe25e3da4d4a39a8ee2af65ed3b55f4c836d0d86f",
-      "sha256": "80b7ff9467cbb2a1cfc03710ddb7d0bc7f9329d2e0f255be0930748cce3f6b97",
-      "bytes": 91463
+      "sha256": "730216f04b8c2d63e849c9aa93df4d151cb48dd06bb04ddb4f87a8f39a1a0eda",
+      "bytes": 90877
     },
     {
       "path": "modules/fsa-integration/native/final_spatial_audio.manifest",
@@ -3210,8 +3210,8 @@
       "path": "modules/fsa-integration/native/pcm_format_test.c",
       "sourcePath": "modules/fsa-integration/native/pcm_format_test.c",
       "sourceSha256": "153ab3ea3d540076c6ee4dcf22e00de679ca6521e5800b7d8146c6f31815daca",
-      "sha256": "5ebac6bbe51f13d893cfa91d852856e69749744a1b81642cbbeaeaf0390e220b",
-      "bytes": 7950
+      "sha256": "b0046356f994ce83ae49b4b200c447007775a9189526d30d33ba6aeb08ba49be",
+      "bytes": 8550
     },
     {
       "path": "modules/fsa-integration/native/pipeline_init.h",
@@ -6325,8 +6325,8 @@
       "path": "modules/pipeline-init/Spatial-Format.ps1",
       "sourcePath": "modules/pipeline-init/Spatial-Format.ps1",
       "sourceSha256": "54eaaf1aed4b6d57a2e7d837b1e3e2e7c11fbfaac03f8e11a060e8c02c121668",
-      "sha256": "f2fe77d7d11b1e0213a110e3dfa8a6cde147f9c26d37a25084b6fd3dd8d670d2",
-      "bytes": 3779
+      "sha256": "9c794183e330023f599593c667f2e3ebd1575a92d718573205104ece2d178948",
+      "bytes": 5439
     },
     {
       "path": "modules/pipeline-init/Validate-EndpointChange.ps1",
@@ -6360,8 +6360,8 @@
       "path": "modules/pipeline-init/edid_menu.py",
       "sourcePath": "modules/pipeline-init/edid_menu.py",
       "sourceSha256": "9cbd999cfc26ae9aca070c79cab2cd4c501dbb347eb56fc06a7923f216ee8487",
-      "sha256": "6e46fb52059052ed1485b779b2b61106615bf118b88f86000e13bafd8223e121",
-      "bytes": 6889
+      "sha256": "f898f0a62aff0f0b3f5e111e5779f0144759a86a6189815a4f9c262954f0bd0e",
+      "bytes": 8092
     },
     {
       "path": "modules/pipeline-init/edid_probe.py",
@@ -6422,8 +6422,8 @@
       "path": "modules/pipeline-init/test_edid_menu.py",
       "sourcePath": "modules/pipeline-init/test_edid_menu.py",
       "sourceSha256": "7e366318abda9a7a6c30aac64beeabe70f12f02bcb9e198cfba162521b502664",
-      "sha256": "72448208b89f2348bc6abb0aa8ce166ec95cb4d255f3e9723bcdc7fa31dc2678",
-      "bytes": 14459
+      "sha256": "6f4c7a7bba71783d1fbb557d8db4f50c1e13ed70146c7556fc86be0a670b450b",
+      "bytes": 25283
     },
     {
       "path": "modules/pipeline-init/test_edid_reload.py",

@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import types
 import unittest
 from unittest.mock import call, patch, Mock
 import uuid
@@ -31,9 +32,8 @@ class MenuTests(unittest.TestCase):
     def execute(self, **changes):
         values = dict(
             check_default=Mock(),
-            support=Mock(
-                side_effect=[dict(atmos=False, dtsx=False), dict(atmos=True, dtsx=True)]
-            ),
+            support=Mock(return_value=dict(atmos=False, dtsx=False)),
+            wait_supported=Mock(return_value=(True, dict(atmos=True, dtsx=True), None)),
             endpoint_binding=Mock(return_value=self.binding),
             ps=Mock(return_value="reloaded"),
         )
@@ -73,7 +73,11 @@ class MenuTests(unittest.TestCase):
             binding=self.binding,
         )
         self.assertEqual(values["check_default"].call_count, 2)
-        self.assertEqual(values["endpoint_binding"].call_count, 2)
+        self.assertEqual(
+            values["endpoint_binding"].call_args_list,
+            [call(self.endpoint), call(self.endpoint, previous=self.binding)],
+        )
+        values["wait_supported"].assert_called_once_with(self.endpoint)
         self.assertEqual(
             values["ps"].call_args.args[1:], ("-InstanceId", self.binding["adapter"])
         )
@@ -148,12 +152,37 @@ class MenuTests(unittest.TestCase):
         self.assertFalse(m.eligible(1, "HDAUDIO", r"{1}.HDAUDIO\device"))
 
     def test_verification_timeout_is_failure_even_after_write(self):
-        with patch.object(m.time, "monotonic", side_effect=[0, 46]):
-            result, values, plan, mutate = self.execute(
-                support=Mock(return_value=dict(atmos=False, dtsx=False))
+        result, values, plan, mutate = self.execute(
+            wait_supported=Mock(
+                return_value=(
+                    False,
+                    dict(atmos=False, dtsx=False),
+                    "transient WinRT error",
+                )
             )
+        )
         self.assertFalse(result["verified"])
         self.assertTrue(result["overrideApplied"] and result["reloaded"])
+        self.assertEqual(result["afterSupport"], dict(atmos=False, dtsx=False))
+        self.assertEqual(result["lastQueryError"], "transient WinRT error")
+        self.assertIn("did not become available", result["error"])
+
+    def test_delayed_convergence_propagates_after_support_and_last_query_error(self):
+        result, values, plan, mutate = self.execute(
+            wait_supported=Mock(
+                return_value=(
+                    True,
+                    dict(atmos=True, dtsx=False),
+                    "device restarting",
+                )
+            )
+        )
+        self.assertTrue(
+            result["verified"] and result["overrideApplied"] and result["reloaded"]
+        )
+        self.assertEqual(result["afterSupport"], dict(atmos=True, dtsx=False))
+        self.assertEqual(result["lastQueryError"], "device restarting")
+        self.assertNotIn("error", result)
 
     def test_container_binding_requires_unique_active_monitor(self):
         sys.path.insert(0, str(m.ROOT / "modules/pipeline-init"))
@@ -272,7 +301,128 @@ class MenuTests(unittest.TestCase):
             with self.assertRaises(KeyError):
                 m.support(self.endpoint)
 
-    def test_enable_spawns_only_five_powershell_calls_for_single_poll(self):
+    def test_wait_supported_uses_single_wait_supported_call(self):
+        payload = json.dumps(
+            {
+                "endpoint": self.endpoint,
+                "matched": True,
+                "supported": {
+                    "DolbyAtmosForHomeTheater": True,
+                    "DTSXForHomeTheater": False,
+                },
+                "active": "",
+                "selected": "",
+                "attempts": 6,
+                "elapsedMs": 5020,
+                "lastQueryError": "transient",
+            }
+        )
+        with patch.object(m, "ps", return_value=payload) as ps_mock:
+            matched, supported, last_error = m.wait_supported(self.endpoint)
+        self.assertTrue(matched)
+        self.assertEqual(
+            supported,
+            {"DolbyAtmosForHomeTheater": True, "DTSXForHomeTheater": False},
+        )
+        self.assertEqual(last_error, "transient")
+        ps_mock.assert_called_once()
+        self.assertEqual(Path(ps_mock.call_args.args[0]).name, "Spatial-Format.ps1")
+        self.assertEqual(
+            ps_mock.call_args.args[1:],
+            (
+                "-Action",
+                "wait-supported",
+                "-Endpoint",
+                self.endpoint,
+                "-Formats",
+                ",".join(m.HT),
+                "-TimeoutSeconds",
+                "45",
+                "-PollIntervalMs",
+                "1000",
+            ),
+        )
+        self.assertEqual(ps_mock.call_args.kwargs, {"timeout": 60})
+
+        timeout_payload = json.dumps(
+            {
+                "endpoint": self.endpoint,
+                "matched": False,
+                "supported": None,
+                "active": "",
+                "selected": "",
+                "attempts": 46,
+                "elapsedMs": 45000,
+                "lastQueryError": "WinRT unavailable",
+            }
+        )
+        with patch.object(m, "ps", return_value=timeout_payload):
+            matched, supported, last_error = m.wait_supported(self.endpoint)
+        self.assertFalse(matched)
+        self.assertIsNone(supported)
+        self.assertEqual(last_error, "WinRT unavailable")
+
+    def test_endpoint_binding_dedupes_adapter_resolution_until_monitor_changes(self):
+        sys.path.insert(0, str(m.ROOT / "modules/pipeline-init"))
+        import edid_probe
+
+        container = uuid.UUID("09390aef-9b55-5bf2-bff3-a83a03104203")
+        props = {
+            m.FORM: (9, getattr(m.w, "REG_DWORD", 4)),
+            m.ENUMERATOR: ("HDAUDIO", m.w.REG_SZ),
+            m.INSTANCE: (r"{1}.HDAUDIO\device", m.w.REG_SZ),
+            m.CONTAINER: (
+                bytes.fromhex("4800000001000000") + container.bytes_le,
+                m.w.REG_BINARY,
+            ),
+        }
+        monitor_containers = {
+            "TEST\\one": str(container),
+            "TEST\\two": str(container),
+        }
+
+        @contextlib.contextmanager
+        def key(root, path):
+            if path.endswith("Properties"):
+                yield props
+            else:
+                mon = path.split("DISPLAY\\")[-1]
+                yield {"ContainerID": (monitor_containers[mon], m.w.REG_SZ)}
+
+        monitors = [dict(active_in_desktop=True, registry_identity="TEST\\one")]
+        resolve_responses = iter(
+            [
+                json.dumps(dict(monitor="TEST\\one", adapter="PCI\\GPU\\1")),
+                json.dumps(dict(monitor="TEST\\two", adapter="PCI\\GPU\\2")),
+            ]
+        )
+        with (
+            patch.object(m.w, "OpenKey", side_effect=key),
+            patch.object(m.w, "QueryValueEx", side_effect=lambda k, n: k[n]),
+            patch.object(edid_probe, "display_snapshot", return_value=monitors),
+            patch.object(
+                m, "ps", side_effect=lambda *a, **kw: next(resolve_responses)
+            ) as ps_mock,
+        ):
+            first = m.endpoint_binding(self.endpoint)
+            second = m.endpoint_binding(self.endpoint, previous=first)
+            self.assertEqual(first, second)
+            self.assertEqual(ps_mock.call_count, 1)
+
+            monitors[:] = [dict(active_in_desktop=True, registry_identity="TEST\\two")]
+            third = m.endpoint_binding(self.endpoint, previous=first)
+            self.assertEqual(third["monitor"], "TEST\\two")
+            self.assertEqual(third["adapter"], "PCI\\GPU\\2")
+            self.assertEqual(ps_mock.call_count, 2)
+
+    def _run_end_to_end_enable(
+        self,
+        *,
+        before_supported=None,
+        wait_response=None,
+        mutate_container_during_plan=False,
+        output_subdir="run",
+    ):
         sys.path.insert(0, str(m.ROOT / "modules/pipeline-init"))
         import edid_probe
         from test_edid_transactions import Registry, fixture
@@ -285,9 +435,12 @@ class MenuTests(unittest.TestCase):
             + r"\Device Parameters"
         )
         container = uuid.UUID("09390aef-9b55-5bf2-bff3-a83a03104203")
+        alt_container = uuid.UUID("11111111-2222-3333-4444-555555555555")
         guid = self.endpoint.split(".")[-1]
         reg = Registry(subkey, fixture(), {})
-        reg.values[m.PROPS + "\\" + guid + "\\Properties"] = {
+        props_path = m.PROPS + "\\" + guid + "\\Properties"
+        display_path = r"SYSTEM\CurrentControlSet\Enum\DISPLAY" + "\\" + monitor
+        reg.values[props_path] = {
             m.FORM: (9, getattr(m.w, "REG_DWORD", 4)),
             m.ENUMERATOR: ("HDAUDIO", reg.REG_SZ),
             m.INSTANCE: (r"{1}.HDAUDIO\device", reg.REG_SZ),
@@ -296,37 +449,67 @@ class MenuTests(unittest.TestCase):
                 reg.REG_BINARY,
             ),
         }
-        reg.values[r"SYSTEM\CurrentControlSet\Enum\DISPLAY" + "\\" + monitor] = {
-            "ContainerID": (str(container), reg.REG_SZ)
-        }
+        reg.values[display_path] = {"ContainerID": (str(container), reg.REG_SZ)}
 
         ps_calls = []
-        spatial_responses = iter(
-            [
-                {name: False for name in m.HT},
-                {name: True for name in m.HT},
-            ]
+        before_map = (
+            before_supported
+            if before_supported is not None
+            else {name: False for name in m.HT}
+        )
+        wait_payload = (
+            wait_response
+            if wait_response is not None
+            else {
+                "endpoint": self.endpoint,
+                "matched": True,
+                "supported": {name: True for name in m.HT},
+                "active": "",
+                "selected": "",
+                "attempts": 1,
+                "elapsedMs": 12,
+            }
         )
 
         def fake_ps(script, *args, timeout=15):
             name = Path(script).name
-            ps_calls.append((name, args))
+            ps_calls.append((name, args, timeout))
             if name == "Spatial-Format.ps1":
-                return json.dumps(
-                    {
-                        "endpoint": self.endpoint,
-                        "supported": next(spatial_responses),
-                        "active": "",
-                        "selected": "",
-                    }
-                )
+                if "query-batch" in args:
+                    return json.dumps(
+                        {
+                            "endpoint": self.endpoint,
+                            "supported": before_map,
+                            "active": "",
+                            "selected": "",
+                        }
+                    )
+                if "wait-supported" in args:
+                    return json.dumps(wait_payload)
             if name == "Resolve-EdidAdapter.ps1":
                 return json.dumps(dict(monitor=monitor, adapter="PCI\\TEST\\GPU"))
             if name == "Reload-Display.ps1":
                 return "reloaded"
             raise AssertionError(f"Unexpected PowerShell script: {name} {args}")
 
+        real_plan = m.edid.plan
+
+        def spy_plan(*args, **kwargs):
+            planned = real_plan(*args, **kwargs)
+            if mutate_container_during_plan:
+                reg.values[props_path][m.CONTAINER] = (
+                    bytes.fromhex("4800000001000000") + alt_container.bytes_le,
+                    reg.REG_BINARY,
+                )
+                reg.values[display_path]["ContainerID"] = (
+                    str(alt_container),
+                    reg.REG_SZ,
+                )
+            return planned
+
+        out_dir = self.output / output_subdir
         with (
+            patch.object(m, "os", types.SimpleNamespace(name="nt")),
             patch.object(m.ctypes.windll.shell32, "IsUserAnAdmin", return_value=1),
             patch.object(
                 m, "default_endpoint_com", return_value=self.endpoint
@@ -338,34 +521,139 @@ class MenuTests(unittest.TestCase):
                 "display_snapshot",
                 return_value=[dict(active_in_desktop=True, registry_identity=monitor)],
             ),
+            patch.object(m.edid, "plan", side_effect=spy_plan),
             patch.object(m, "ps", side_effect=fake_ps),
         ):
-            result = m.enable(self.endpoint, self.output)
+            result = m.enable(self.endpoint, out_dir)
+        self.assertEqual(
+            json.loads((out_dir / "result.json").read_text(encoding="utf8")), result
+        )
+        return result, ps_calls, default_com
 
+    def test_enable_spawns_at_most_four_powershell_calls_across_45s_convergence(self):
+        # Already supported: 1 PowerShell call
+        res_already, calls_already, _ = self._run_end_to_end_enable(
+            before_supported={
+                "DolbyAtmosForHomeTheater": True,
+                "DTSXForHomeTheater": False,
+            },
+            output_subdir="already",
+        )
+        self.assertTrue(res_already["verified"] and res_already["alreadySupported"])
+        self.assertEqual(len(calls_already), 1)
+        self.assertEqual(calls_already[0][0], "Spatial-Format.ps1")
+
+        # Immediate success: 4 PowerShell calls
+        res_imm, calls_imm, default_com = self._run_end_to_end_enable(
+            output_subdir="immediate"
+        )
         self.assertTrue(
-            result["verified"] and result["overrideApplied"] and result["reloaded"]
+            res_imm["verified"] and res_imm["overrideApplied"] and res_imm["reloaded"]
         )
         self.assertEqual(default_com.call_args_list, [call(0), call(0)])
         self.assertEqual(
-            [name for name, _ in ps_calls],
+            [name for name, _, _ in calls_imm],
             [
                 "Spatial-Format.ps1",
-                "Resolve-EdidAdapter.ps1",
                 "Resolve-EdidAdapter.ps1",
                 "Reload-Display.ps1",
                 "Spatial-Format.ps1",
             ],
         )
-        expected_query_args = (
-            "-Action",
-            "query-batch",
-            "-Endpoint",
-            self.endpoint,
-            "-Formats",
-            ",".join(m.HT),
+        self.assertLessEqual(len(calls_imm), 4)
+        self.assertEqual(
+            calls_imm[0][1],
+            (
+                "-Action",
+                "query-batch",
+                "-Endpoint",
+                self.endpoint,
+                "-Formats",
+                ",".join(m.HT),
+            ),
         )
-        self.assertEqual(ps_calls[0][1], expected_query_args)
-        self.assertEqual(ps_calls[4][1], expected_query_args)
+        self.assertEqual(
+            calls_imm[3][1],
+            (
+                "-Action",
+                "wait-supported",
+                "-Endpoint",
+                self.endpoint,
+                "-Formats",
+                ",".join(m.HT),
+                "-TimeoutSeconds",
+                "45",
+                "-PollIntervalMs",
+                "1000",
+            ),
+        )
+        self.assertEqual(calls_imm[3][2], 60)
+
+        # Simulated 45-second delayed convergence: still <= 4 PowerShell calls
+        res_delayed, calls_delayed, _ = self._run_end_to_end_enable(
+            wait_response={
+                "endpoint": self.endpoint,
+                "matched": True,
+                "supported": {
+                    "DolbyAtmosForHomeTheater": True,
+                    "DTSXForHomeTheater": False,
+                },
+                "active": "",
+                "selected": "",
+                "attempts": 45,
+                "elapsedMs": 44200,
+                "lastQueryError": "device busy during reload",
+            },
+            output_subdir="delayed-45s",
+        )
+        self.assertTrue(res_delayed["verified"])
+        self.assertEqual(
+            res_delayed["afterSupport"],
+            {"DolbyAtmosForHomeTheater": True, "DTSXForHomeTheater": False},
+        )
+        self.assertEqual(res_delayed["lastQueryError"], "device busy during reload")
+        self.assertEqual(len(calls_delayed), 4)
+
+        # 45-second timeout: still <= 4 PowerShell calls, diagnostics preserved
+        res_timeout, calls_timeout, _ = self._run_end_to_end_enable(
+            wait_response={
+                "endpoint": self.endpoint,
+                "matched": False,
+                "supported": {
+                    "DolbyAtmosForHomeTheater": False,
+                    "DTSXForHomeTheater": False,
+                },
+                "active": "",
+                "selected": "",
+                "attempts": 46,
+                "elapsedMs": 45012,
+                "lastQueryError": "WinRT query failed",
+            },
+            output_subdir="timeout-45s",
+        )
+        self.assertFalse(res_timeout["verified"])
+        self.assertTrue(res_timeout["overrideApplied"] and res_timeout["reloaded"])
+        self.assertEqual(
+            res_timeout["afterSupport"],
+            {"DolbyAtmosForHomeTheater": False, "DTSXForHomeTheater": False},
+        )
+        self.assertEqual(res_timeout["lastQueryError"], "WinRT query failed")
+        self.assertIn("did not become available", res_timeout["error"])
+        self.assertEqual(len(calls_timeout), 4)
+
+        # ContainerID changed before apply (same monitor name): detected without re-spawning Resolve-EdidAdapter.ps1
+        res_changed, calls_changed, _ = self._run_end_to_end_enable(
+            mutate_container_during_plan=True,
+            output_subdir="binding-changed",
+        )
+        self.assertFalse(res_changed["verified"])
+        self.assertFalse(res_changed["overrideApplied"])
+        self.assertFalse(res_changed["reloaded"])
+        self.assertIn("binding changed", res_changed["error"])
+        self.assertEqual(
+            [name for name, _, _ in calls_changed],
+            ["Spatial-Format.ps1", "Resolve-EdidAdapter.ps1"],
+        )
 
 
 if __name__ == "__main__":

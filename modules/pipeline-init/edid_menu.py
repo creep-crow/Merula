@@ -9,7 +9,6 @@ import ctypes
 import json
 import os
 import re
-import time
 import uuid
 import winreg as w
 from pathlib import Path
@@ -33,7 +32,7 @@ def eligible(form, enumerator, instance):
     )
 
 
-def endpoint_binding(endpoint):
+def endpoint_binding(endpoint, previous=None):
     if not re.fullmatch(r"\{0\.0\.0\.00000000\}\.\{[0-9a-fA-F-]{36}\}", endpoint):
         raise ValueError("Invalid render endpoint identity")
     guid = endpoint.split(".")[-1]
@@ -78,23 +77,33 @@ def endpoint_binding(endpoint):
             "Endpoint does not identify exactly one active monitor; no EDID written"
         )
     monitor = matches[0]
-    resolved = json.loads(
-        ps(
-            Path(__file__).with_name("Resolve-EdidAdapter.ps1"),
-            "-MonitorInstance",
-            monitor,
-            timeout=30,
+    if (
+        isinstance(previous, dict)
+        and isinstance(previous.get("monitor"), str)
+        and previous["monitor"].lower() == monitor.lower()
+        and isinstance(previous.get("adapter"), str)
+        and previous["adapter"].upper().startswith("PCI\\")
+    ):
+        adapter = previous["adapter"]
+    else:
+        resolved = json.loads(
+            ps(
+                Path(__file__).with_name("Resolve-EdidAdapter.ps1"),
+                "-MonitorInstance",
+                monitor,
+                timeout=30,
+            )
         )
-    )
-    if resolved["monitor"].lower() != monitor.lower() or not resolved[
-        "adapter"
-    ].upper().startswith("PCI\\"):
-        raise ValueError("Invalid monitor/GPU binding")
+        if resolved["monitor"].lower() != monitor.lower() or not resolved[
+            "adapter"
+        ].upper().startswith("PCI\\"):
+            raise ValueError("Invalid monitor/GPU binding")
+        adapter = resolved["adapter"]
     return dict(
         endpoint=endpoint,
         container=str(container),
         monitor=monitor,
-        adapter=resolved["adapter"],
+        adapter=adapter,
     )
 
 
@@ -112,6 +121,36 @@ def support(endpoint):
     )
     supported = batch.get("supported") or {}
     return {name: bool(supported[name]) for name in HT}
+
+
+def wait_supported(endpoint, timeout_seconds=45, poll_interval_ms=1000):
+    payload = json.loads(
+        ps(
+            Path(__file__).with_name("Spatial-Format.ps1"),
+            "-Action",
+            "wait-supported",
+            "-Endpoint",
+            endpoint,
+            "-Formats",
+            ",".join(HT),
+            "-TimeoutSeconds",
+            str(timeout_seconds),
+            "-PollIntervalMs",
+            str(poll_interval_ms),
+            timeout=timeout_seconds + 15,
+        )
+    )
+    raw_supported = payload.get("supported")
+    supported = (
+        {name: bool(raw_supported[name]) for name in HT}
+        if isinstance(raw_supported, dict)
+        else None
+    )
+    last_error = payload.get("lastQueryError")
+    matched = bool(payload.get("matched")) or (
+        supported is not None and any(supported.values())
+    )
+    return matched, supported, last_error
 
 
 def check_default(endpoint):
@@ -156,7 +195,7 @@ def enable(endpoint, output):
                 "EDID already declares the requested formats; no useful override can be added"
             )
         check_default(endpoint)
-        current_binding = endpoint_binding(endpoint)
+        current_binding = endpoint_binding(endpoint, previous=binding)
         if current_binding != binding:
             raise ValueError("Device binding changed before apply")
         edid.mutate(result["plan"], binding=current_binding)
@@ -170,21 +209,22 @@ def enable(endpoint, output):
         )
         result["reloaded"] = True
         atomic(output / "result.json", result)
-        deadline = time.monotonic() + 45
-        while True:
-            try:
-                after = support(endpoint)
-                result["afterSupport"] = after
-                if any(after.values()):
-                    result["verified"] = True
-                    break
-            except Exception as exc:
-                result["lastQueryError"] = str(exc)
-            if time.monotonic() >= deadline:
-                raise RuntimeError(
-                    "EDID was written but HT capability did not become available; see retained transaction"
-                )
-            time.sleep(1)
+        try:
+            matched, after, last_error = wait_supported(endpoint)
+        except Exception as exc:
+            result["lastQueryError"] = str(exc)
+            raise RuntimeError(
+                "EDID was written but HT capability did not become available; see retained transaction"
+            ) from exc
+        if after is not None:
+            result["afterSupport"] = after
+        if last_error:
+            result["lastQueryError"] = str(last_error)
+        if not matched:
+            raise RuntimeError(
+                "EDID was written but HT capability did not become available; see retained transaction"
+            )
+        result["verified"] = True
         return result
     except Exception as exc:
         result["error"] = str(exc)
