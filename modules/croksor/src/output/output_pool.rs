@@ -88,10 +88,10 @@ fn defer_drop_rt(block: Box<Block>) {
         }
     }
     RETIRED_DEFERRED.fetch_add(1, Ordering::Relaxed);
-    if head.is_null() {
-        if let Some(Some(reclaimer)) = RECLAIMER_THREAD.get() {
-            reclaimer.unpark();
-        }
+    if head.is_null()
+        && let Some(Some(reclaimer)) = RECLAIMER_THREAD.get()
+    {
+        reclaimer.unpark();
     }
 }
 
