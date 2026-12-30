@@ -175,8 +175,14 @@ class Phase2PipelineTests(unittest.TestCase):
     def test_backend_buffering_summary_reads_runtime_backend_stats(self):
         wasapi_report = {
             "mode": "exclusive",
+            "deviceSampleRate": 48_000,
+            "requestedDeviceSampleRate": 48_000,
             "deviceBufferFrames": 128,
             "stats": {
+                "mode": "exclusive",
+                "endpointSampleRate": 48_000,
+                "deviceSampleRate": 48_000,
+                "requestedDeviceSampleRate": 48_000,
                 "renderRingTargetFrames": 128,
                 "resamplerLookaheadSourceFrames": 0,
                 "deviceBufferFrames": 128,
@@ -198,13 +204,16 @@ class Phase2PipelineTests(unittest.TestCase):
 
         # Runtime WASAPI stats showing a 1024-frame ring floor must fail the 15 ms gate.
         fallback_report = {
+            "mode": "exclusive",
             "stats": {
+                "mode": "exclusive",
+                "endpointSampleRate": 48_000,
                 "renderRingTargetFrames": 1024,
                 "resamplerLookaheadSourceFrames": 0,
                 "deviceBufferFrames": 128,
-            }
+            },
         }
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(RuntimeError, "exceeds 15.00 ms budget"):
             pipeline.backend_buffering_summary(
                 120,
                 48,
@@ -212,6 +221,146 @@ class Phase2PipelineTests(unittest.TestCase):
                 configured_backend="wasapi_exclusive_128f",
                 enforce_budget=True,
                 backend_stats=fallback_report,
+            )
+
+        # Shared mode, missing/mismatched mode, missing/null/non-48 kHz sample rates
+        # must be rejected before accepting runtime_stats.
+        invalid_reports = [
+            (
+                "shared mode in stats",
+                {
+                    "mode": "shared",
+                    "stats": {
+                        "mode": "shared",
+                        "endpointSampleRate": 48_000,
+                        "renderRingTargetFrames": 128,
+                        "resamplerLookaheadSourceFrames": 0,
+                        "deviceBufferFrames": 128,
+                    },
+                },
+                "mode='exclusive'",
+            ),
+            (
+                "missing mode",
+                {
+                    "stats": {
+                        "endpointSampleRate": 48_000,
+                        "renderRingTargetFrames": 128,
+                        "resamplerLookaheadSourceFrames": 0,
+                        "deviceBufferFrames": 128,
+                    }
+                },
+                "mode='exclusive'",
+            ),
+            (
+                "mismatched top-level and nested mode",
+                {
+                    "mode": "exclusive",
+                    "stats": {
+                        "mode": "shared",
+                        "endpointSampleRate": 48_000,
+                        "renderRingTargetFrames": 128,
+                        "resamplerLookaheadSourceFrames": 0,
+                        "deviceBufferFrames": 128,
+                    },
+                },
+                "mode mismatch",
+            ),
+            (
+                "non-48 kHz endpointSampleRate",
+                {
+                    "mode": "exclusive",
+                    "stats": {
+                        "mode": "exclusive",
+                        "endpointSampleRate": 96_000,
+                        "renderRingTargetFrames": 128,
+                        "resamplerLookaheadSourceFrames": 0,
+                        "deviceBufferFrames": 128,
+                    },
+                },
+                "must be 48000 Hz",
+            ),
+            (
+                "non-48 kHz deviceSampleRate",
+                {
+                    "mode": "exclusive",
+                    "deviceSampleRate": 44_100,
+                    "stats": {
+                        "mode": "exclusive",
+                        "endpointSampleRate": 48_000,
+                        "renderRingTargetFrames": 128,
+                        "resamplerLookaheadSourceFrames": 0,
+                        "deviceBufferFrames": 128,
+                    },
+                },
+                "must be 48000 Hz",
+            ),
+            (
+                "non-48 kHz requestedDeviceSampleRate",
+                {
+                    "mode": "exclusive",
+                    "requestedDeviceSampleRate": 96_000,
+                    "stats": {
+                        "mode": "exclusive",
+                        "endpointSampleRate": 48_000,
+                        "renderRingTargetFrames": 128,
+                        "resamplerLookaheadSourceFrames": 0,
+                        "deviceBufferFrames": 128,
+                    },
+                },
+                "must be 48000 Hz",
+            ),
+            (
+                "missing endpoint/device sample rate",
+                {
+                    "mode": "exclusive",
+                    "stats": {
+                        "mode": "exclusive",
+                        "renderRingTargetFrames": 128,
+                        "resamplerLookaheadSourceFrames": 0,
+                        "deviceBufferFrames": 128,
+                    },
+                },
+                "missing endpointSampleRate/deviceSampleRate",
+            ),
+            (
+                "null endpointSampleRate during recovery",
+                {
+                    "mode": "exclusive",
+                    "stats": {
+                        "mode": "exclusive",
+                        "endpointSampleRate": None,
+                        "renderRingTargetFrames": 128,
+                        "resamplerLookaheadSourceFrames": 0,
+                        "deviceBufferFrames": 128,
+                    },
+                },
+                "must be 48000 Hz",
+            ),
+        ]
+        for label, bad_report, pattern in invalid_reports:
+            with (
+                self.subTest(label=label),
+                self.assertRaisesRegex(RuntimeError, pattern),
+            ):
+                pipeline.backend_buffering_summary(
+                    120,
+                    48,
+                    low_latency_tracked=True,
+                    configured_backend="wasapi_exclusive_128f",
+                    enforce_budget=False,
+                    backend_stats=bad_report,
+                )
+
+        with self.assertRaisesRegex(RuntimeError, "require 48000 Hz"):
+            pipeline.backend_buffering_summary(
+                120,
+                48,
+                low_latency_tracked=True,
+                configured_backend="wasapi_exclusive_128f",
+                sample_rate_hz=96_000,
+                enforce_budget=False,
+                backend_stats=wasapi_report,
             )
 
         # ASIO reports/ABI do not expose configured ring reserve or driver

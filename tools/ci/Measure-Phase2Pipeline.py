@@ -177,10 +177,64 @@ def backend_buffering_summary(
             "ring reserve or driver outputLatencyFrames (omit --backend-stats "
             "for ASIO nominal estimates)",
         )
+        require(
+            sample_rate_hz == SAMPLE_RATE_HZ,
+            f"runtime WASAPI stats for wasapi_exclusive_128f require {SAMPLE_RATE_HZ} Hz "
+            f"(got {sample_rate_hz} Hz)",
+        )
         raw_stats = (
             backend_stats["stats"]
             if isinstance(backend_stats.get("stats"), dict)
             else backend_stats
+        )
+        top_mode = backend_stats.get("mode")
+        nested_mode = raw_stats.get("mode")
+        if top_mode is not None and nested_mode is not None:
+            require(
+                top_mode == nested_mode,
+                f"runtime WASAPI stats mode mismatch: top-level {top_mode!r} "
+                f"vs stats {nested_mode!r}",
+            )
+        mode = nested_mode if nested_mode is not None else top_mode
+        require(
+            mode == "exclusive",
+            f"runtime WASAPI stats must report mode='exclusive' (got {mode!r})",
+        )
+        observed_rates = []
+        containers = (
+            (("stats", raw_stats), ("report", backend_stats))
+            if raw_stats is not backend_stats
+            else (("stats", raw_stats),)
+        )
+        for container_name, container in containers:
+            for key in ("endpointSampleRate", "deviceSampleRate"):
+                if key in container:
+                    rate_val = container[key]
+                    require(
+                        isinstance(rate_val, (int, float))
+                        and not isinstance(rate_val, bool)
+                        and float(rate_val) == float(sample_rate_hz),
+                        f"runtime WASAPI {container_name}.{key} must be "
+                        f"{sample_rate_hz} Hz (got {rate_val!r})",
+                    )
+                    observed_rates.append(float(rate_val))
+            for key in (
+                "requestedDeviceSampleRate",
+                "configuredDeviceSampleRate",
+                "sourceSampleRate",
+            ):
+                if key in container and container[key] is not None:
+                    rate_val = container[key]
+                    require(
+                        isinstance(rate_val, (int, float))
+                        and not isinstance(rate_val, bool)
+                        and float(rate_val) == float(sample_rate_hz),
+                        f"runtime WASAPI {container_name}.{key} must be "
+                        f"{sample_rate_hz} Hz (got {rate_val!r})",
+                    )
+        require(
+            bool(observed_rates),
+            "runtime WASAPI stats missing endpointSampleRate/deviceSampleRate",
         )
         measurement_kind = "runtime_stats"
         measurement_note = (
