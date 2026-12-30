@@ -15,6 +15,12 @@ use std::{
 };
 #[path = "support/allocations.rs"]
 mod allocations;
+#[path = "support/scene_harness.rs"]
+mod scene_harness;
+use scene_harness::{
+    BED_ANGLES_22, MINUS_110_DB, compare, engine, frame, object_polar as obj, render,
+    yaw_rad as yaw,
+};
 
 const FS: f64 = 48_000.;
 const N: usize = 480;
@@ -24,7 +30,6 @@ const MODES: [BinauralMode; 3] = [
     BinauralMode::MeasuredControlRoomBrir,
 ];
 const SOFA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/phase0.sofa");
-const MINUS_110_DB: f64 = 3.162_277_660_168_379e-6;
 
 fn dry(n: usize, budget: usize) -> BinauralConfig {
     let mut cfg = BinauralConfig {
@@ -41,48 +46,6 @@ fn profiled(n: usize, budget: usize) -> BinauralConfig {
     let mut cfg = dry(n, budget);
     cfg.hybrid.sofa_path = Some(SOFA.to_owned());
     cfg
-}
-
-fn engine(cfg: BinauralConfig) -> BinauralEngine {
-    BinauralEngine::new(cfg, Arc::default()).unwrap()
-}
-
-fn obj(pcm: &[f32], az: f64, el: f64) -> ObjectSlice<'_> {
-    ObjectSlice {
-        slot_id: 0,
-        generation: 1,
-        raw_xyz_m: cartesian(az.to_radians(), el.to_radians(), 1.),
-        gain: 1.,
-        pcm,
-    }
-}
-
-fn frame<'a>(n: usize, objects: &'a [ObjectSlice<'a>], beds: &'a [BedSlice<'a>]) -> SceneFrame<'a> {
-    SceneFrame {
-        seq: 0,
-        frames: n,
-        discontinuity: false,
-        objects,
-        beds,
-        lfe: None,
-    }
-}
-
-fn yaw(angle_rad: f64) -> HeadPose {
-    let (s, c) = (0.5 * angle_rad).sin_cos();
-    HeadPose {
-        quat_xyzw: [0., 0., s as f32, c as f32],
-        flags: 1,
-        ..Default::default()
-    }
-}
-
-fn render(engine: &mut BinauralEngine, scene: &SceneFrame<'_>) -> Vec<[f32; 2]> {
-    let mut l = vec![f32::NAN; scene.frames];
-    let mut r = l.clone();
-    engine.process_block(scene, &mut l, &mut r).unwrap();
-    assert!(l.iter().chain(&r).all(|x| x.is_finite()));
-    l.into_iter().zip(r).map(|(x, y)| [x, y]).collect()
 }
 
 fn impulse(engine: &mut BinauralEngine, xyz: [f64; 3]) -> Vec<[f32; 2]> {
@@ -302,25 +265,6 @@ fn t2_signed_160_object_and_17_bed_superposition_including_absent_voice_tails() 
             }
         })
         .collect();
-    let bed_angles: [(f64, f64); 17] = [
-        (30., 0.),
-        (-30., 0.),
-        (0., 0.),
-        (0., 0.),
-        (90., 0.),
-        (-90., 0.),
-        (135., 0.),
-        (-135., 0.),
-        (45., 45.),
-        (-45., 45.),
-        (135., 45.),
-        (-135., 45.),
-        (45., -30.),
-        (-45., -30.),
-        (135., -30.),
-        (-135., -30.),
-        (180., 0.),
-    ];
     for (i, x) in signals.iter().enumerate() {
         let t = x.iter().position(|x| *x != 0.).unwrap();
         if i == 163 {
@@ -332,7 +276,7 @@ fn t2_signed_160_object_and_17_bed_superposition_including_absent_voice_tails() 
         let (xyz, gain) = if i < 160 {
             (objects[i].raw_xyz_m, objects[i].gain)
         } else {
-            let (az, el) = bed_angles[i - 160];
+            let (az, el) = BED_ANGLES_22[i - 160];
             (cartesian(az.to_radians(), el.to_radians(), 1.), 1.)
         };
         let response = complete_impulse(if i < 16 { &mut direct } else { &mut overflow }, xyz);
@@ -364,19 +308,7 @@ fn t2_signed_160_object_and_17_bed_superposition_including_absent_voice_tails() 
             .all(|x| f64::from(x.abs()) < MINUS_110_DB)
     );
     assert!(reference[N..].iter().flatten().any(|x| x.abs() > 0.01));
-    for (i, (a, b)) in actual
-        .iter()
-        .flatten()
-        .zip(reference.iter().flatten())
-        .enumerate()
-    {
-        assert!(
-            (f64::from(*a) - b).abs() < MINUS_110_DB,
-            "sample {}, ear {}: {a} vs {b}",
-            i / 2,
-            i % 2
-        );
-    }
+    compare(&actual, &reference);
     assert!(
         render(&mut combined, &frame(N, &[], &[]))
             .iter()

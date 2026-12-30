@@ -2,7 +2,7 @@
 //! these checks do not measure physical sensor or device latency.
 use nsp_binaural::{
     ActiveTransfer, AtomicHeadPoseSlot, BedChannel, BedSlice, BinauralConfig, BinauralEngine,
-    BinauralError, BinauralMode, DecoderMode, HeadPose, ObjectSlice, POSE_STEP_FRAMES, SceneFrame,
+    BinauralError, BinauralMode, DecoderMode, ObjectSlice, POSE_STEP_FRAMES, SceneFrame,
     brir::BrirRoom,
     brir_profile::{BrirEmitter, PreparedBrir},
 };
@@ -10,6 +10,8 @@ use std::sync::Arc;
 
 #[path = "support/allocations.rs"]
 mod allocations;
+#[path = "support/scene_harness.rs"]
+mod scene_harness;
 
 const N: usize = POSE_STEP_FRAMES;
 
@@ -21,16 +23,6 @@ fn dry(frames: usize) -> BinauralConfig {
     };
     cfg.hybrid.externalization = 0.;
     cfg
-}
-
-fn pose(timestamp_ns: u64, degrees: f32) -> HeadPose {
-    let (s, c) = (0.5 * degrees.to_radians()).sin_cos();
-    HeadPose {
-        quat_xyzw: [0., 0., s, c],
-        timestamp_ns,
-        flags: 1,
-        ..Default::default()
-    }
 }
 
 #[test]
@@ -53,7 +45,7 @@ fn each_subdegree_turn_changes_the_rendered_interaural_delay() {
     // conflating the pose with a moving voice's deliberate delay glide.
     for (step, angle) in [-0.375_f32, -0.125, 0.125, 0.375].into_iter().enumerate() {
         let now = 1_000_000_000 + step as u64 * 2_500_000;
-        assert!(slot.publish(pose(now, angle)));
+        assert!(slot.publish(scene_harness::yaw_deg_at(f64::from(angle), now)));
         let sources = [ObjectSlice {
             slot_id: step as u32,
             generation: 1,
@@ -115,7 +107,7 @@ fn timed_slices_use_only_accepted_reports_and_preserve_history_on_rejection() {
         let timestamp = 1_000_000_000 + step * 2_500_000;
         let now = timestamp + 500_000;
         let before = engine.pose_status();
-        assert!(slot.publish(pose(timestamp, step as f32 * 0.75)));
+        assert!(slot.publish(scene_harness::yaw_deg_at(step as f64 * 0.75, timestamp)));
         assert_eq!(engine.pose_status(), before);
         if step == 2 {
             // An invalid request, even with a discontinuity and a newer
@@ -180,7 +172,7 @@ fn untimed_and_zero_clock_paths_share_the_same_odd_block_contract() {
     let (mut left, mut right) = ([0.; FRAMES], [0.; FRAMES]);
     let (mut ref_l, mut ref_r) = ([0.; FRAMES], [0.; FRAMES]);
     for seq in 1..=6 {
-        assert!(slot.publish(pose(seq * 1_000_000, seq as f32)));
+        assert!(slot.publish(scene_harness::yaw_deg_at(seq as f64, seq * 1_000_000)));
         let frame = SceneFrame {
             seq,
             frames: FRAMES,
@@ -637,7 +629,7 @@ fn dormant_resource_edits_preserve_each_active_path_without_allocating() {
         };
         let (mut left, mut right) = ([0.; N], [0.; N]);
         let (mut ref_l, mut ref_r) = ([0.; N], [0.; N]);
-        assert!(slot.publish(pose(1_000_000_000, 0.)));
+        assert!(slot.publish(scene_harness::yaw_deg_at(0., 1_000_000_000)));
         engine
             .process_block_timed(&frame, &mut left, &mut right, 1_000_000_000, 2_500_000)
             .unwrap();
@@ -664,7 +656,7 @@ fn dormant_resource_edits_preserve_each_active_path_without_allocating() {
         let mut peak = 0_f32;
         for i in 1..=50 {
             let t = 1_000_000_000 + i * 2_500_000;
-            assert!(slot.publish(pose(t, i as f32 * 0.5)));
+            assert!(slot.publish(scene_harness::yaw_deg_at(i as f64 * 0.5, t)));
             live.process_block_timed(&frame, &mut left, &mut right, t, 2_500_000)
                 .unwrap();
             reference

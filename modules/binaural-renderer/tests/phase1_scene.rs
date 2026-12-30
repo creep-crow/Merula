@@ -7,9 +7,11 @@ use std::{f64::consts::TAU, sync::Arc};
 
 #[path = "support/phase1_moving.rs"]
 mod phase1_moving;
+#[path = "support/scene_harness.rs"]
+mod scene_harness;
+use scene_harness::{BED_ANGLES_22, MINUS_110_DB as ERROR, compare, engine, object, render};
 
 const N: usize = 480;
-const ERROR: f64 = 3.162_277_660_168_379e-6; // -110 dBFS
 const H7: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/data/sadie-h7.sofa");
 const CUSTOM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/phase0.sofa");
 const DECODERS: [DecoderMode; 2] = [DecoderMode::MagLsPc, DecoderMode::BiMagLs];
@@ -27,53 +29,7 @@ fn dry(decoder: DecoderMode, order: u8, k: usize) -> BinauralConfig {
 }
 
 fn frame<'a>(objects: &'a [ObjectSlice<'a>], beds: &'a [BedSlice<'a>]) -> SceneFrame<'a> {
-    SceneFrame {
-        seq: 0,
-        frames: N,
-        discontinuity: false,
-        objects,
-        beds,
-        lfe: None,
-    }
-}
-
-fn object(pcm: &[f32], raw_xyz_m: [f64; 3]) -> ObjectSlice<'_> {
-    ObjectSlice {
-        slot_id: 0,
-        generation: 1,
-        raw_xyz_m,
-        gain: 1.,
-        pcm,
-    }
-}
-
-fn engine(cfg: BinauralConfig) -> BinauralEngine {
-    BinauralEngine::new(cfg, Arc::default()).unwrap()
-}
-
-fn render(e: &mut BinauralEngine, scene: &SceneFrame<'_>) -> Vec<[f32; 2]> {
-    let (mut l, mut r) = ([f32::NAN; N], [f32::NAN; N]);
-    e.process_block(scene, &mut l, &mut r).unwrap();
-    assert!(l.iter().chain(&r).all(|x| x.is_finite()));
-    l.into_iter().zip(r).map(|(l, r)| [l, r]).collect()
-}
-
-fn compare(actual: &[[f32; 2]], expected: &[[f64; 2]]) -> f64 {
-    assert_eq!(actual.len(), expected.len());
-    let mut peak = 0_f64;
-    for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
-        for ear in 0..2 {
-            let residual = (f64::from(a[ear]) - b[ear]).abs();
-            assert!(
-                residual < ERROR,
-                "frame {i} ear {ear}: {} vs {}, residual={residual:e}",
-                a[ear],
-                b[ear]
-            );
-            peak = peak.max(residual);
-        }
-    }
-    peak
+    scene_harness::frame(N, objects, beds)
 }
 
 // Collect the complete response, including the release block. A second
@@ -490,31 +446,6 @@ fn sparse_id(i: usize) -> u32 {
     }
 }
 
-const BED_ANGLES: [(f64, f64); 22] = [
-    (30., 0.),
-    (-30., 0.),
-    (0., 0.),
-    (0., 0.),
-    (90., 0.),
-    (-90., 0.),
-    (135., 0.),
-    (-135., 0.),
-    (45., 45.),
-    (-45., 45.),
-    (135., 45.),
-    (-135., 45.),
-    (45., -30.),
-    (-45., -30.),
-    (135., -30.),
-    (-135., -30.),
-    (180., 0.),
-    (15., 0.),
-    (-15., 0.),
-    (0., 90.),
-    (0., 45.),
-    (180., 45.),
-];
-
 fn full_scene(decoder: DecoderMode, order: u8, count: usize) {
     let mut cfg = dry(decoder, order, 16);
     let mut e = engine(cfg.clone());
@@ -597,7 +528,7 @@ fn full_scene(decoder: DecoderMode, order: u8, count: usize) {
             let (p, gain) = if i < 160 {
                 (objects[i].raw_xyz_m, objects[i].gain)
             } else {
-                let (az, el) = BED_ANGLES[i - 160];
+                let (az, el) = BED_ANGLES_22[i - 160];
                 (xyz(az, el), 1.)
             };
             let h = isolated(&mut e, p, None);
