@@ -518,9 +518,10 @@ struct PcmCapture : QueueProbe {
             if (active.tagCached && active.lease == binding.lease && active.tagSnapshotGen == currentGen) {
                 if (active.tag.tabId != 0) {
                     const uint64_t now = get_now();
-                    if (active.tagValidatedQpcNs <= now && now - active.tagValidatedQpcNs <= browserIdentity.leaseNs) {
+                    const uint64_t effectiveValidated = browserIdentity.effective_validated_qpc_ns(currentGen, active.tagValidatedQpcNs);
+                    if (effectiveValidated > 0 && effectiveValidated <= now && now - effectiveValidated <= browserIdentity.leaseNs) {
                         tag = active.tag;
-                        tagValidatedQpcNs = active.tagValidatedQpcNs;
+                        tagValidatedQpcNs = effectiveValidated;
                     }
                 }
                 tagSnapGen = currentGen;

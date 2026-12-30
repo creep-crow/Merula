@@ -2051,8 +2051,8 @@
       "path": "modules/browser-identity/agent.mjs",
       "sourcePath": "modules/browser-identity/agent.mjs",
       "sourceSha256": "c8f245bdc267cbf8eab9dfc582f2acb6d67f456c2ceb1203b2208bc8f37017ea",
-      "sha256": "75576a94c516b208d7ae32cd7ead72b5f876d5e806169c3f7925315427da2054",
-      "bytes": 22833
+      "sha256": "01e257fbf4143941903e3bb0aef215b0fee59209a565f2cb822146f6eedc7da5",
+      "bytes": 24443
     },
     {
       "path": "modules/browser-identity/atomic-file.mjs",
@@ -2070,13 +2070,13 @@
     },
     {
       "path": "modules/browser-identity/backend.cpp",
-      "bytes": 6150,
-      "sha256": "344a7adfb7a0247fb7d4331de2aeb641e2538fd557bcc01c485b1051eab8b1f9"
+      "bytes": 9997,
+      "sha256": "69ca0bfca41d4bf0032f2d30a5ccfd34476d30c8f82b184b9f9bc2249e46a9b5"
     },
     {
       "path": "modules/browser-identity/binding_core.h",
-      "bytes": 10331,
-      "sha256": "d42b584484541c851d150e2eb1c274de7180c186e4d2b47bba2240facaa9ddd3"
+      "bytes": 10293,
+      "sha256": "167b5dd7e50ddeb3d99b7b390db1653c605a4fd45826b6d44ba5b959019e1eee"
     },
     {
       "path": "modules/browser-identity/extension-id.txt",
@@ -2124,15 +2124,15 @@
       "path": "modules/browser-identity/registry.h",
       "sourcePath": "modules/browser-identity/registry.h",
       "sourceSha256": "c335544687f4445773c878643d935ab5f9f7b73c81e99210a23b62ff8ad736b6",
-      "sha256": "c335544687f4445773c878643d935ab5f9f7b73c81e99210a23b62ff8ad736b6",
-      "bytes": 739
+      "sha256": "aad02d17d815b4fc0efa70ff16bcf0640ee8e834123923f11a2605d6183f93c8",
+      "bytes": 3215
     },
     {
       "path": "modules/browser-identity/worker-agent.test.mjs",
-      "sha256": "61ca71bd9e9e1dadf20ce1223578ebce6c40e3d712fac489e15a344022aebc70",
+      "sha256": "10340171ad88cccd023c3a5a24d1f82150e97119960453afb6e1eb1080d4aa55",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 93079
+      "bytes": 94261
     },
     {
       "path": "modules/croksor/Build.ps1",
@@ -6119,8 +6119,8 @@
       "path": "modules/pcm-capture/browser_identity_reader.h",
       "sourcePath": "modules/pcm-capture/browser_identity_reader.h",
       "sourceSha256": "add1061c35a84fd4e77ba3bee938e64c6a013a41f4e6bd10bcda594c817726ef",
-      "sha256": "e3b2834a1844abee726a5ad07bea9373656a9d92a736eef4f5a8e8910e6b6922",
-      "bytes": 10922
+      "sha256": "d23a1e2918029229ab56843746868c72dabce120e8943ac85b48a2f1cca6d878",
+      "bytes": 16716
     },
     {
       "path": "modules/pcm-capture/first_party_player_identity.h",
@@ -6143,8 +6143,8 @@
     },
     {
       "path": "modules/pcm-capture/pcm_capture.cpp",
-      "bytes": 41597,
-      "sha256": "4752fb368e28ca6398fbca28a2669980d7b16e2e5896b235c348670dd2f74f4a"
+      "bytes": 40958,
+      "sha256": "21375ba1c7f55569ab5fa078b1ced0af80c30b124d858cf4615db0241da3006d"
     },
     {
       "path": "modules/pcm-capture/pcm_ingress.cpp",
@@ -6213,8 +6213,8 @@
       "path": "modules/pcm-capture/test_multi_capture.cpp",
       "sourcePath": "modules/pcm-capture/test_multi_capture.cpp",
       "sourceSha256": "99c9e734c3b7a2a66349e291c6b245c608d7dd1598d31f142ea3df2be8048773",
-      "sha256": "3f8738322562bf44bab0eef280c22196dcd7fec8d107013713581f36689a61ea",
-      "bytes": 59383
+      "sha256": "907a640277354b2ada47a4f8cdb610c9d156a3b41341d7bdb156ef29075f1358",
+      "bytes": 64114
     },
     {
       "path": "modules/pcm-capture/test_pcm_ingress_recovery.cpp",
