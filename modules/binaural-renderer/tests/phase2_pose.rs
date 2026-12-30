@@ -1,18 +1,12 @@
 //! Deterministic render-clock replay. No device, sleep or wall clock is used.
 use nsp_binaural::{AtomicHeadPoseSlot, HeadPose, POSE_STEP_FRAMES, PoseStatus, PoseTimeline};
 
+#[path = "support/scene_harness.rs"]
+mod scene_harness;
+use scene_harness::yaw_deg_at as yaw;
+
 const START: u64 = 10_000_000_000;
 const STEP: u64 = 2_500_000;
-
-fn yaw(degrees: f64, timestamp_ns: u64) -> HeadPose {
-    let (s, c) = (degrees.to_radians() * 0.5).sin_cos();
-    HeadPose {
-        quat_xyzw: [0., 0., s as f32, c as f32],
-        timestamp_ns,
-        flags: 1,
-        ..Default::default()
-    }
-}
 
 fn bearing(pose: HeadPose) -> f64 {
     let [x, _, z] = pose.relative_direction([0., 0., -1.]);

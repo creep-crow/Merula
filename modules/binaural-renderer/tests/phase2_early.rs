@@ -1,8 +1,8 @@
 //! Public-output checks of the first reflection from every wall. All
 //! expected values are derived from fixture geometry in metres and seconds.
 use nsp_binaural::{
-    ActiveTransfer, AtomicHeadPoseSlot, BinauralConfig, BinauralEngine, HeadPose, ObjectSlice,
-    SceneFrame,
+    ActiveTransfer, AtomicHeadPoseSlot, BedChannel, BedSlice, BinauralConfig, BinauralEngine,
+    HeadPose, ObjectSlice, SceneFrame,
     brir_profile::{BrirEmitter, PreparedBrir},
     room::{AlignmentReport, MixingDecision, RoomAlignment, RoomReference, WallAbsorption},
 };
@@ -890,5 +890,225 @@ fn measured_wdr_rde_reports_a_bounded_fit_for_the_reference_geometry() {
             .unwrap()
             .abs_diff(adaptive.selected_mixing_frame)
             <= 2 * 48
+    );
+}
+
+#[test]
+fn cached_early_geometry_matches_across_static_turning_generation_and_sparse_slots() {
+    const N: usize = 120;
+    let mut cfg = BinauralConfig::reference();
+    cfg.block_frames = N;
+    cfg.hybrid.room_dims_m = DIMS;
+    cfg.hybrid.externalization = 0.85;
+    cfg.hybrid.drr_front_protect_db = 0.;
+    cfg.equal_loudness_match = false;
+
+    let pcm_a: [f32; N] = std::array::from_fn(|i| 0.25 * (i as f32 * 0.13).sin());
+    let pcm_b: [f32; N] = std::array::from_fn(|i| 0.20 * (i as f32 * 0.21 + 0.4).cos());
+    let pos_a = SOURCE;
+    let pos_b = [-1.1, 0.45, -0.85];
+
+    let render_sequence = |slot_first: u32, slot_second: u32, gen_second: u64| -> Vec<[f32; 2]> {
+        let pose_slot = Arc::new(AtomicHeadPoseSlot::default());
+        let mut engine = BinauralEngine::new(cfg.clone(), pose_slot.clone()).unwrap();
+        let mut out = Vec::with_capacity(14 * N);
+        let mut l = [0.; N];
+        let mut r = [0.; N];
+        allocations::start();
+        for block in 0..14 {
+            // Blocks 0..4: static head, blocks 4..10: turning head,
+            // block 7: switch from first source to second (reused slot + gen bump or fresh slot),
+            // blocks 10..14: static head tail.
+            let yaw = if (4..10).contains(&block) {
+                (block - 3) as f64 * 0.14
+            } else if block >= 10 {
+                6. * 0.14
+            } else {
+                0.
+            };
+            let (s, c) = (0.5 * yaw).sin_cos();
+            let pose = HeadPose {
+                quat_xyzw: [0., 0., s as f32, c as f32],
+                pos_xyz_m: [0.08 * s as f32, 0.04 * c as f32, 0.],
+                flags: 3,
+                timestamp_ns: 1_000_000_000 + block as u64 * 2_500_000,
+            };
+            assert!(pose_slot.publish(pose));
+            let obj = if block < 7 {
+                Some(ObjectSlice {
+                    slot_id: slot_first,
+                    generation: 1,
+                    raw_xyz_m: pos_a,
+                    gain: 0.9,
+                    pcm: &pcm_a,
+                })
+            } else if block < 11 {
+                Some(ObjectSlice {
+                    slot_id: slot_second,
+                    generation: gen_second,
+                    raw_xyz_m: pos_b,
+                    gain: 0.85,
+                    pcm: &pcm_b,
+                })
+            } else {
+                None
+            };
+            let scene = SceneFrame {
+                seq: block as u64,
+                frames: N,
+                discontinuity: false,
+                beds: &[],
+                lfe: None,
+                objects: obj.as_slice(),
+            };
+            engine
+                .process_block_timed(
+                    &scene,
+                    &mut l,
+                    &mut r,
+                    pose.timestamp_ns + 50_000,
+                    2_500_000,
+                )
+                .unwrap();
+            for i in 0..N {
+                assert!(l[i].is_finite() && r[i].is_finite());
+                out.push([l[i], r[i]]);
+            }
+        }
+        allocations::assert_none();
+        out
+    };
+
+    // Native slot reused with bumped generation must match a brand-new slot
+    // (never blending from the retired generation) and match sparse slot IDs >= 4096.
+    let native_reused = render_sequence(3, 3, 2);
+    let native_fresh = render_sequence(3, 4, 1);
+    let sparse_reused = render_sequence(5000, 5000, 2);
+    let sparse_fresh = render_sequence(5000, 9001, 1);
+
+    assert!(native_reused.iter().flatten().any(|x| x.abs() > 1e-4));
+    for (label, other) in [
+        ("native_fresh", &native_fresh),
+        ("sparse_reused", &sparse_reused),
+        ("sparse_fresh", &sparse_fresh),
+    ] {
+        for (i, (a, b)) in native_reused.iter().zip(other).enumerate() {
+            for ear in 0..2 {
+                assert_eq!(
+                    a[ear].to_bits(),
+                    b[ear].to_bits(),
+                    "{label} diverged at frame {i} ear {ear}: {} vs {}",
+                    a[ear],
+                    b[ear]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn full_cardinality_sparse_direct_objects_and_beds_are_allocation_free() {
+    const N: usize = 120;
+    const DIRECT_OBJECTS: usize = 64;
+    let mut cfg = BinauralConfig::reference();
+    cfg.block_frames = N;
+    cfg.hybrid.max_direct_objects = DIRECT_OBJECTS;
+    cfg.hybrid.room_dims_m = DIMS;
+    cfg.hybrid.externalization = 0.85;
+    cfg.hybrid.drr_front_protect_db = 0.;
+    cfg.equal_loudness_match = false;
+
+    let pose_slot = Arc::new(AtomicHeadPoseSlot::default());
+    let mut engine = BinauralEngine::new(cfg, pose_slot.clone()).unwrap();
+
+    let obj_pcm: Vec<[f32; N]> = (0..DIRECT_OBJECTS)
+        .map(|k| {
+            let phase = (k as f32 + 1.) * 0.07;
+            std::array::from_fn(|i| 0.02 * (i as f32 * 0.11 + phase).sin())
+        })
+        .collect();
+    let bed_pcm: Vec<[f32; N]> = (0..BedChannel::ALL.len())
+        .map(|k| {
+            let phase = (k as f32 + 1.) * 0.13;
+            std::array::from_fn(|i| 0.015 * (i as f32 * 0.09 + phase).cos())
+        })
+        .collect();
+    let beds: Vec<BedSlice<'_>> = BedChannel::ALL
+        .iter()
+        .enumerate()
+        .map(|(k, &channel)| BedSlice {
+            channel,
+            pcm: &bed_pcm[k],
+        })
+        .collect();
+    let make_objects = |base_slot: u32, generation: u64| -> Vec<ObjectSlice<'_>> {
+        (0..DIRECT_OBJECTS)
+            .map(|k| {
+                let angle = k as f64 * (std::f64::consts::TAU / DIRECT_OBJECTS as f64);
+                ObjectSlice {
+                    slot_id: base_slot + k as u32,
+                    generation,
+                    raw_xyz_m: [
+                        1.4 * angle.cos(),
+                        0.25 * (angle * 2.).sin(),
+                        -1.4 * angle.sin(),
+                    ],
+                    gain: 0.75,
+                    pcm: &obj_pcm[k],
+                }
+            })
+            .collect()
+    };
+    let batch_a = make_objects(5_000, 1);
+    let batch_b = make_objects(12_000, 2);
+
+    let mut l = [0.; N];
+    let mut r = [0.; N];
+    let mut energy = 0.0_f64;
+
+    allocations::start();
+    for block in 0..16 {
+        let yaw = if (4..12).contains(&block) {
+            (block - 3) as f64 * 0.09
+        } else {
+            0.
+        };
+        let (s, c) = (0.5 * yaw).sin_cos();
+        let pose = HeadPose {
+            quat_xyzw: [0., 0., s as f32, c as f32],
+            pos_xyz_m: [0.05 * s as f32, 0.03 * c as f32, 0.],
+            flags: 3,
+            timestamp_ns: 2_000_000_000 + block as u64 * 2_500_000,
+        };
+        assert!(pose_slot.publish(pose));
+        // Switch completely between two disjoint sets of 64 sparse IDs mid-stream
+        // while all 22 bed channels remain active, stressing sparse insert + retire.
+        let objects = if block < 8 { &batch_a } else { &batch_b };
+        let scene = SceneFrame {
+            seq: block as u64,
+            frames: N,
+            discontinuity: false,
+            beds: &beds,
+            lfe: None,
+            objects,
+        };
+        engine
+            .process_block_timed(
+                &scene,
+                &mut l,
+                &mut r,
+                pose.timestamp_ns + 50_000,
+                2_500_000,
+            )
+            .unwrap();
+        for i in 0..N {
+            assert!(l[i].is_finite() && r[i].is_finite());
+            energy += f64::from(l[i]).powi(2) + f64::from(r[i]).powi(2);
+        }
+    }
+    allocations::assert_none();
+    assert!(
+        energy > 1e-4,
+        "expected audible wet output, got energy {energy}"
     );
 }
