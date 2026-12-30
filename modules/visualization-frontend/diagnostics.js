@@ -154,7 +154,8 @@ export async function requestHeadRecenter({sessionId=null,send=null,fetchFn=glob
   const fetchJson=async(url,options={})=>{
     let response;
     try{
-      response=await fetchFn(url,{cache:'no-store',...options});
+      const init={cache:'no-store',...options};
+      response=await (fetchFn===globalThis.fetch?globalThis.fetch(url,init):fetchFn(url,init));
     }catch(cause){
       const error=Error('BackendUnavailable');
       error.code='BackendUnavailable';

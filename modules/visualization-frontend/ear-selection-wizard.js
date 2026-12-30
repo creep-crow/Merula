@@ -53,6 +53,7 @@ export class EarSelectionWizard {
   }
   mount() {
     if (this.mounted) return this;
+    this.eventWindow = this.container?.ownerDocument?.defaultView ?? globalThis.window;
     this.keyHandler = event => {
       if (event.key === 'Escape') { event.preventDefault?.(); void this.cancel(); return; }
       if (this.view !== 'round') return;
@@ -60,14 +61,15 @@ export class EarSelectionWizard {
       else if (event.key === '2' || event.key.toLowerCase?.() === 'b') { event.preventDefault?.(); void this.handlePlay(1); }
       else if (event.key === ' ') { event.preventDefault?.(); void this.handlePlay(this.lastSlot ?? 0); }
     };
-    globalThis.window?.addEventListener?.('keydown', this.keyHandler);
+    this.eventWindow?.addEventListener?.('keydown', this.keyHandler);
     this.mounted = true;
     this.render();
     return this;
   }
   unmount() {
-    if (this.keyHandler) globalThis.window?.removeEventListener?.('keydown', this.keyHandler);
+    if (this.keyHandler) this.eventWindow?.removeEventListener?.('keydown', this.keyHandler);
     this.keyHandler = null;
+    this.eventWindow = null;
     this.mounted = false;
     this.previewGeneration += 1;
     this.audioSource?.stop?.();

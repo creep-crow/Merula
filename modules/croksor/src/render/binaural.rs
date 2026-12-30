@@ -1090,57 +1090,24 @@ impl Stage {
         // Decode first. A malformed packet must neither consume a pending
         // asset nor advance the requested direct-object limit.
         let old_bank = last[BANK_ID];
-        let snapshot = live.bundle.read().map(unpack_bundle);
-        let (poll_drr_bits, poll_tilt_bits, poll_drr_plan, poll_room_plan) = snapshot
-            .map(|(_, drr, tilt, drr_plan, room_plan)| (drr, tilt, drr_plan, room_plan))
-            .unwrap_or_else(|| {
-                (
-                    *last_drr_fr_comp_bits,
-                    *last_preference_tilt_bits,
-                    engine.drr_plan(),
-                    engine.room_plan(),
-                )
-            });
         transition.poll(
-            &live.profiles,
+            live,
             engine,
-            poll_drr_bits,
-            poll_tilt_bits,
-            poll_drr_plan,
-            poll_room_plan,
+            *last_drr_fr_comp_bits,
+            *last_preference_tilt_bits,
             last,
             discontinuity,
         );
-        let bank_changed = old_bank != last[BANK_ID];
-        // Apply settings and precomputed filter plans from one coherent
-        // control-thread generation only when the bundle matches the active
-        // bank. Deferring a mismatched bank prevents pairing one room's
-        // geometry with another generation's precomputed plans.
-        if let Some((w, drr_bits, preference_tilt_bits, drr_plan, room_plan)) = snapshot
-            && w[BANK_ID] == last[BANK_ID]
-            && (w != *last
-                || drr_bits != *last_drr_fr_comp_bits
-                || preference_tilt_bits != *last_preference_tilt_bits
-                || bank_changed)
-        {
-            let drr_changed = drr_bits != *last_drr_fr_comp_bits
-                || preference_tilt_bits != *last_preference_tilt_bits;
-            let mut cfg = config(w);
-            cfg.block_frames = frames;
-            cfg.hybrid.drr_fr_comp = f32::from_bits(drr_bits);
-            cfg.hybrid.preference_tilt_db_per_oct = f32::from_bits(preference_tilt_bits);
-            if engine.update_precomputed(&cfg, drr_plan, room_plan) {
-                if w[0] != last[0] {
-                    transition.retarget_cold(&live.profiles, engine);
-                }
-                if drr_changed {
-                    transition.update_fading_drr(&cfg.hybrid, drr_plan);
-                }
-                *last = w;
-                *last_drr_fr_comp_bits = drr_bits;
-                *last_preference_tilt_bits = preference_tilt_bits;
-            }
-        }
+        Self::apply_live_bundle(
+            live,
+            frames,
+            old_bank != last[BANK_ID],
+            last,
+            last_drr_fr_comp_bits,
+            last_preference_tilt_bits,
+            engine,
+            transition,
+        );
         let (left, right) = planar.split_at_mut(480);
         let deadline = live.tracking.map(|ns| qpc_ns().saturating_add(ns));
         for start in (0..480).step_by(frames) {
@@ -1210,6 +1177,56 @@ impl Stage {
             phase2_profiles::observe_slice(live, start, frames, engine);
         }
         Ok(())
+    }
+    // Keep the bundle unpack and BinauralConfig construction out of
+    // SceneIngest::decode_sources's stack frame so they pop before
+    // Transition::render enters the deep HOA/room render path.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn apply_live_bundle(
+        live: &BinauralLiveControl,
+        frames: usize,
+        bank_changed: bool,
+        last: &mut BinauralSettings,
+        last_drr_fr_comp_bits: &mut u32,
+        last_preference_tilt_bits: &mut u32,
+        engine: &mut Box<b::BinauralEngine>,
+        transition: &mut Transition,
+    ) {
+        let Some((w, drr_bits, preference_tilt_bits, drr_plan, room_plan)) =
+            live.bundle.read().map(unpack_bundle)
+        else {
+            return;
+        };
+        // Apply settings and precomputed filter plans from one coherent
+        // control-thread generation only when the bundle matches the active
+        // bank. Deferring a mismatched bank prevents pairing one room's
+        // geometry with another generation's precomputed plans.
+        if w[BANK_ID] != last[BANK_ID]
+            || (w == *last
+                && drr_bits == *last_drr_fr_comp_bits
+                && preference_tilt_bits == *last_preference_tilt_bits
+                && !bank_changed)
+        {
+            return;
+        }
+        let drr_changed = drr_bits != *last_drr_fr_comp_bits
+            || preference_tilt_bits != *last_preference_tilt_bits;
+        let mut cfg = config(w);
+        cfg.block_frames = frames;
+        cfg.hybrid.drr_fr_comp = f32::from_bits(drr_bits);
+        cfg.hybrid.preference_tilt_db_per_oct = f32::from_bits(preference_tilt_bits);
+        if engine.update_precomputed(&cfg, drr_plan, room_plan) {
+            if w[0] != last[0] {
+                transition.retarget_cold(&live.profiles, engine);
+            }
+            if drr_changed {
+                transition.update_fading_drr(&cfg.hybrid, drr_plan);
+            }
+            *last = w;
+            *last_drr_fr_comp_bits = drr_bits;
+            *last_preference_tilt_bits = preference_tilt_bits;
+        }
     }
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]

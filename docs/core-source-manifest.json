@@ -741,7 +741,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/bin/merula_binaural_inspect.rs",
-      "sha256": "8e91036caba1364b19662df10d0efe0c18424af84de117721528b0f9684afdc6"
+      "sha256": "51e84225a096e1a07fa1efe6d7fc9cc851e6f60c431059be6722a26b170bdd75"
     },
     {
       "path": "modules/binaural-renderer/src/brir.rs",
@@ -957,7 +957,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/sofa_library.rs",
-      "sha256": "bdd7e970269ed621e7b13afa02431dbec075dc81eb104a8ba9a6a5c8894f6780"
+      "sha256": "7306f6053c8f85065d5870c9ed460dab0c264d4867fecfeb542d5775bbeb9dca"
     },
     {
       "path": "modules/binaural-renderer/src/solver.rs",
@@ -969,7 +969,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/transfer.rs",
-      "sha256": "85159f1ca1698c18d3bd7057263e95a8732220f1a5a6d21c7051077d3cf22d80"
+      "sha256": "170cfa4126b18b0c5d2df88048f863ff34c2ce0eaaabec715bcbf5cdc648b562"
     },
     {
       "path": "modules/binaural-renderer/src/upsample.rs",
@@ -1521,7 +1521,7 @@
     },
     {
       "path": "modules/croksor/src/render/binaural.rs",
-      "sha256": "4ae60b12aacb44bbf0fae573174732785b48a496cc79cc8083b12444ae960081"
+      "sha256": "af478f8fd155238a979c291908d587b598b53133bfa18f11f7587bcf20a1de13"
     },
     {
       "path": "modules/croksor/src/render/layouts.rs",
@@ -1541,7 +1541,7 @@
     },
     {
       "path": "modules/croksor/src/render/profile_exchange.rs",
-      "sha256": "8076dd068b50a48b6d7ca22bc81001cd8d653b4535d0366cb5f19254ae7315f4"
+      "sha256": "57f8003ba96c67d71282fe07b63d35a1618e6b4270889a2c1586bac74132e55f"
     },
     {
       "path": "modules/croksor/src/render/spatial_input.rs",
@@ -4005,7 +4005,7 @@
     },
     {
       "path": "modules/visualization-frontend/configuration.js",
-      "sha256": "0fee1868cce3d6136c11e44bf10cfd8e3a95b79f9e0eb774ff3fd814338fa236"
+      "sha256": "97e1082d01a5c668f7ef8cb5bbbc94cf57d1c9c4eda9c082d068702063e0e56c"
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -4013,11 +4013,11 @@
     },
     {
       "path": "modules/visualization-frontend/diagnostics.js",
-      "sha256": "3360789c58a1b7c52f1f2bf1bb67411149c45b96570fa177f0262320d653af7a"
+      "sha256": "722e5ac5f0e22f9d71f0ca8ed010da546427e42f496d95559fe166ddcaa01336"
     },
     {
       "path": "modules/visualization-frontend/ear-selection-wizard.js",
-      "sha256": "d3e1b22b0d5049d82fe6162983f00eea7d3e7153c7a019b10a20d9b66b090999"
+      "sha256": "0f46f94f0ce48678fbbba5f2291b0c19fc558cc9fb6206024b324049449e916c"
     },
     {
       "path": "modules/visualization-frontend/ear-selection.js",
@@ -4045,7 +4045,7 @@
     },
     {
       "path": "modules/visualization-frontend/i18n-messages.js",
-      "sha256": "e69306bc12d34a987eab0c08158862c75fb3fb0d8d62cc23649297fd44b55dec"
+      "sha256": "62118c34d2a38db5b82da93b7f535738b703e080eceabaeff8431bc6a86ab9b2"
     },
     {
       "path": "modules/visualization-frontend/i18n.js",
@@ -4149,15 +4149,15 @@
     },
     {
       "path": "modules/visualization-frontend/sofa-library-panel.js",
-      "sha256": "8835ef48247e99c0b18e7bdc938d75d15b27877e83cf6818976d666f8c8a92ec"
+      "sha256": "000603367feb74b54c57c50a9e3fe9f1e7946bf6fb9e4bd0148c18c07e3c5cad"
     },
     {
       "path": "modules/visualization-frontend/sofa-library.js",
-      "sha256": "bac520618d81f704c73bd847aa618308ce633099fc602c5af986e98c20112b0c"
+      "sha256": "a463f603c631830bc1bcc42fe13ca74889344132eb009249b29c6f18842d8626"
     },
     {
       "path": "modules/visualization-frontend/sofa-wizard.css",
-      "sha256": "0e24c2ebc4bf7d6cfbc8a508bbb51dc0d8cba699dd58321d92819464be1fa46b"
+      "sha256": "f46cf5753376795dadfe5adb24913b7aa7721a4378a2571896dd274932a2fe4f"
     },
     {
       "path": "modules/visualization-frontend/spatial-pattern.js",
@@ -4281,7 +4281,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-sofa-library.js",
-      "sha256": "ae9015d1d45a8b2c827924065e2a2f2229f195bb23d7a788777364f3142f34c8"
+      "sha256": "0999274fba42e7f2ad8109caed670ca4f1730617ded760bd41dcfcf61b16560f"
     },
     {
       "path": "modules/visualization-frontend/test-spatial-pattern.js",
@@ -4362,6 +4362,10 @@
     {
       "path": "modules/zig-scheduler/Build.ps1",
       "sha256": "6218fdc3ef2df08b2aa42117fdfa838c8477fa34ec060b26870243f9e4cbcb20"
+    },
+    {
+      "path": "modules/zig-scheduler/Download-SofaCatalog.ps1",
+      "sha256": "bc1d4abd9ad68d039925717a6bb7b67bd65fe2ca78b5579ae47c5368bbd343cb"
     },
     {
       "path": "modules/zig-scheduler/README.md",
@@ -4637,7 +4641,7 @@
     },
     {
       "path": "modules/zig-scheduler/sofa_library_web.zig",
-      "sha256": "67ef050f8b4d8be7972a176c41c9413b6ca3246907e003d64d065ee907185c62"
+      "sha256": "8aa5e6c57eb6f8670b8f21f485bf5a5d61c9e3ed2b25b60f15f5f6f9926f3a64"
     },
     {
       "path": "modules/zig-scheduler/stop_proof.zig",
@@ -4681,7 +4685,7 @@
     },
     {
       "path": "tools/Build-Product.ps1",
-      "sha256": "8445efb1858a6a8c09c0a0760e0eee52dddefd928de9100042eabc0d7b4a6694"
+      "sha256": "ea84831ad03b492a1a43444b0def342a007f4c948c37446d12510fc2ffa01986"
     },
     {
       "path": "tools/Build-UiFonts.py",
@@ -4801,7 +4805,7 @@
     },
     {
       "path": "tools/ci/Check-BinauralStack.py",
-      "sha256": "3eef045e59fd2e47683eb0d7e12d6ba94657e0c5852eabf0346c2271f55edba5"
+      "sha256": "114a74029b5dc9621db88113e618723ac43a2de801f295070a0d79282a8340b3"
     },
     {
       "path": "tools/ci/Check-Phase2Motion.py",
@@ -4833,7 +4837,7 @@
     },
     {
       "path": "tools/ci/Package-Release.py",
-      "sha256": "70f215ba4ce2de6b7e4d4c07fde408ba3d2fa4f63ceb2055820eb86b937b9336"
+      "sha256": "55d63845c0efbac282247398c3e97245ad10453ed67e18e77564297f023207a9"
     },
     {
       "path": "tools/ci/Prepare-Windows.ps1",
@@ -4913,7 +4917,7 @@
     },
     {
       "path": "tools/ci/test_binaural_stack.py",
-      "sha256": "7f5b7dadc61c6dd503505ef5c588a451d59819d6766c52ec62e80e252ef6e804"
+      "sha256": "95b28020d2dbab5d26fd52a33e5e368797a915e0bc6f93d4942991e67714e8a6"
     },
     {
       "path": "tools/ci/test_binaural_timing.py",
