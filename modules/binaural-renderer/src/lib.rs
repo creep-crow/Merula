@@ -30,6 +30,7 @@ mod routing;
 pub mod scene;
 mod shared_correction;
 pub mod sofa;
+pub mod sofa_library;
 mod solver;
 mod transfer;
 pub mod upsample;

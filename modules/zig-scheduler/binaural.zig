@@ -36,6 +36,138 @@ pub const Mode = enum(u32) { crossfeed, hybrid, brir };
 pub const Decoder = enum(u32) { @"magls-pc" = 0, bimagls = 1 };
 pub const Tracker = enum { none, osc, opentrack, @"usb-imu", midi };
 
+/// The source of the two-channel headphone correction. The model source is
+/// an estimate derived from a 5128 headphone response and is kept separate
+/// from the listener SOFA profile. `bypass` deliberately permits draft files
+/// to remain in the document so cancelling an edit never destroys a working
+/// configuration.
+pub const CalibrationSource = enum { bypass, @"model-5128", personal };
+pub const HptfCompensationPolicy = enum(u32) { auto = 0, @"bypass-on-brir" = 1, @"force-apply" = 2 };
+pub const LowLatencyMode = enum(u32) { auto = 0, standard = 1, jit = 2 };
+
+const HeadphoneCalibrationValue = struct {
+    source: CalibrationSource = .bypass,
+    firFile: ?[]const u8 = null,
+    digest: ?[]const u8 = null,
+    reference: ?[]const u8 = null,
+    compensationPolicy: HptfCompensationPolicy = .auto,
+};
+pub const HeadphoneCalibration = struct {
+    source: CalibrationSource = .bypass,
+    firFile: ?[]const u8 = null,
+    digest: ?[]const u8 = null,
+    reference: ?[]const u8 = null,
+    compensationPolicy: HptfCompensationPolicy = .auto,
+
+    /// Normalize JSON null to the bypass value so optional persisted fields remain compatible.
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, value: std.json.Value, options: std.json.ParseOptions) std.json.ParseFromValueError!HeadphoneCalibration {
+        if (value == .null) return .{};
+        const parsed = try std.json.innerParseFromValue(HeadphoneCalibrationValue, allocator, value, options);
+        return .{ .source = parsed.source, .firFile = parsed.firFile, .digest = parsed.digest, .reference = parsed.reference, .compensationPolicy = parsed.compensationPolicy };
+    }
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !HeadphoneCalibration {
+        if (try source.peekNextTokenType() == .null) {
+            _ = try source.next();
+            return .{};
+        }
+        const parsed = try std.json.innerParse(HeadphoneCalibrationValue, allocator, source, options);
+        return .{ .source = parsed.source, .firFile = parsed.firFile, .digest = parsed.digest, .reference = parsed.reference, .compensationPolicy = parsed.compensationPolicy };
+    }
+
+    fn isHex(ch: u8) bool {
+        return std.ascii.isHex(ch);
+    }
+
+    fn validDigest(value: []const u8) bool {
+        // SHA-256 is the persisted digest today. Keep the parser strict so a
+        // typo cannot make a different FIR look like the selected revision.
+        if (value.len != 64) return false;
+        for (value) |ch| if (!isHex(ch)) return false;
+        return true;
+    }
+
+    fn validLabel(value: []const u8) bool {
+        if (value.len == 0 or value.len > 128) return false;
+        for (value) |ch| if (ch < 0x20 or ch == 0x7f) return false;
+        return true;
+    }
+
+    pub fn jsonIssue(value: std.json.Value) ?ValidationIssue {
+        if (value == .null) return null;
+        if (value != .object) return .{ .field = "outputProcessing.headphoneCalibration", .expected = "object or null" };
+        if (value.object.get("source")) |v| {
+            if (v != .string or std.meta.stringToEnum(CalibrationSource, v.string) == null)
+                return .{ .field = "outputProcessing.headphoneCalibration.source", .expected = "bypass | model-5128 | personal" };
+        }
+        inline for (.{ "firFile", "digest", "reference" }) |key| {
+            if (value.object.get(key)) |v| if (v != .null and v != .string)
+                return .{ .field = "outputProcessing.headphoneCalibration." ++ key, .expected = "string or null" };
+        }
+        if (value.object.get("compensationPolicy")) |v| {
+            if (v != .string or std.meta.stringToEnum(HptfCompensationPolicy, v.string) == null)
+                return .{ .field = "outputProcessing.headphoneCalibration.compensationPolicy", .expected = "auto | bypass-on-brir | force-apply" };
+        }
+        return null;
+    }
+
+    pub fn validationIssue(self: HeadphoneCalibration) ?ValidationIssue {
+        if (self.firFile) |path| if (!validProfilePath(path, ".wav"))
+            return .{ .err = error.InvalidDesktopPlaybackPath, .field = "outputProcessing.headphoneCalibration.firFile", .expected = "Local absolute .wav FIR file" };
+        if (self.digest) |digest| if (!validDigest(digest))
+            return .{ .field = "outputProcessing.headphoneCalibration.digest", .expected = "64 hexadecimal characters" };
+        if (self.reference) |reference| if (!validLabel(reference))
+            return .{ .field = "outputProcessing.headphoneCalibration.reference", .expected = "1..128 printable characters" };
+        if (self.source != .bypass and self.firFile == null)
+            return .{ .field = "outputProcessing.headphoneCalibration.firFile", .expected = "Required for model-5128 or personal calibration" };
+        return null;
+    }
+};
+
+pub const SofaLibraryRole = enum { listener, @"reference-5128", @"reference-711", room, simulation, unknown };
+
+pub const SofaLibraryEntry = struct {
+    path: []const u8,
+    role: SofaLibraryRole,
+    subjectId: ?[]const u8 = null,
+    dataset: ?[]const u8 = null,
+    license: ?[]const u8 = null,
+
+    fn validLabel(value: []const u8) bool {
+        if (value.len == 0 or value.len > 128) return false;
+        for (value) |ch| if (ch < 0x20 or ch == 0x7f) return false;
+        return true;
+    }
+
+    fn jsonIssue(value: std.json.Value, index: usize) ?ValidationIssue {
+        _ = index;
+        if (value != .object) return .{ .field = "binaural.sofaLibrary", .expected = "object" };
+        if (value.object.get("path")) |v| {
+            if (v != .string) return .{ .field = "binaural.sofaLibrary.path", .expected = "Local absolute .sofa path" };
+        } else return .{ .field = "binaural.sofaLibrary.path", .expected = "Required local absolute .sofa path" };
+        if (value.object.get("role")) |v| {
+            if (v != .string or std.meta.stringToEnum(SofaLibraryRole, v.string) == null)
+                return .{ .field = "binaural.sofaLibrary.role", .expected = "listener | reference-5128 | reference-711 | room | simulation | unknown" };
+        } else return .{ .field = "binaural.sofaLibrary.role", .expected = "Required library role" };
+        if (value.object.get("subjectId")) |v| if (v != .null and v != .string)
+            return .{ .field = "binaural.sofaLibrary.subjectId", .expected = "string or null" };
+        if (value.object.get("dataset")) |v| if (v != .null and v != .string)
+            return .{ .field = "binaural.sofaLibrary.dataset", .expected = "string or null" };
+        if (value.object.get("license")) |v| if (v != .null and v != .string)
+            return .{ .field = "binaural.sofaLibrary.license", .expected = "string or null" };
+        return null;
+    }
+
+    fn validationIssue(self: SofaLibraryEntry, index: usize) ?ValidationIssue {
+        _ = index;
+        if (!validProfilePath(self.path, ".sofa")) return .{ .err = error.InvalidDesktopPlaybackPath, .field = "binaural.sofaLibrary.path", .expected = "Local absolute .sofa path" };
+        if (self.subjectId) |value| if (!validLabel(value)) return .{ .field = "binaural.sofaLibrary.subjectId", .expected = "1..128 printable characters" };
+        if (self.dataset) |value| if (!validLabel(value)) return .{ .field = "binaural.sofaLibrary.dataset", .expected = "1..128 printable characters" };
+        if (self.license) |value| if (!validLabel(value)) return .{ .field = "binaural.sofaLibrary.license", .expected = "1..128 printable characters" };
+        return null;
+    }
+};
+
 /// Parse before narrowing to f32 so that a negative JSON value cannot
 /// underflow to zero. Zero explicitly requests the shortest available tail.
 pub fn decodeDecayTrim(value: std.json.Value) error{InvalidBinauralConfig}!?f32 {
@@ -135,6 +267,10 @@ pub const HeadTracking = struct {
         return null;
     }
 };
+/// P3.3 runtime handoff uses 48 kHz mono/stereo float32, int24, or int32 WAV
+/// FIRs with 2..=65,536 taps. A supplied SHA-256 digest is verified before
+/// `nsp_hptf_snapshot_create/prepare/commit`. Bypass clears to an empty FIR,
+/// and all failures roll back atomically to the previous committed snapshot.
 pub const Settings = struct {
     enabled: bool = true,
     mode: Mode = .hybrid,
@@ -154,6 +290,8 @@ pub const Settings = struct {
     lfeGainDb: f32 = 0,
     crossfeed: struct { angleDeg: f32 = 30, feedDb: f32 = -4.5, lowpassHz: f32 = 700, itdUs: f32 = 220 } = .{},
     headTracking: HeadTracking = .{},
+    lowLatencyMode: LowLatencyMode = .auto,
+    sofaLibrary: []const SofaLibraryEntry = &.{},
 
     fn range(x: f32, min: f32, max: f32) bool {
         return x >= min and x <= max;
@@ -173,7 +311,18 @@ pub const Settings = struct {
             if (v != .string or std.meta.stringToEnum(Mode, v.string) == null)
                 return .{ .field = "binaural.mode", .expected = "crossfeed | hybrid | brir" };
         }
+        if (value.object.get("lowLatencyMode")) |v| {
+            if (v != .string or std.meta.stringToEnum(LowLatencyMode, v.string) == null)
+                return .{ .field = "binaural.lowLatencyMode", .expected = "auto | standard | jit" };
+        }
         if (value.object.get("headTracking")) |tracking| if (HeadTracking.jsonIssue(tracking)) |issue| return issue;
+        if (value.object.get("sofaLibrary")) |library| {
+            if (library != .array) return .{ .field = "binaural.sofaLibrary", .expected = "array" };
+            if (library.array.items.len > 256) return .{ .field = "binaural.sofaLibrary", .expected = "at most 256 entries" };
+            for (library.array.items, 0..) |entry, index| {
+                if (SofaLibraryEntry.jsonIssue(entry, index)) |issue| return issue;
+            }
+        }
         inline for (.{ "sofaFile", "brirFile" }) |key| {
             if (value.object.get(key)) |v| if (v != .null and v != .string)
                 return .{ .field = "binaural." ++ key, .expected = "local path or null" };
@@ -210,6 +359,10 @@ pub const Settings = struct {
             if (self.brirFile == null) return .{ .field = "binaural.decayTrimS", .expected = "A multichannel BRIR WAV or room SOFA file" };
         }
         if (self.headTracking.validationIssue()) |issue| return issue;
+        if (self.sofaLibrary.len > 256) return .{ .field = "binaural.sofaLibrary", .expected = "at most 256 entries" };
+        for (self.sofaLibrary, 0..) |entry, index| {
+            if (entry.validationIssue(index)) |issue| return issue;
+        }
         if (self.sofaFile) |file| if (!validProfilePath(file, ".sofa")) return .{ .err = error.InvalidDesktopPlaybackPath, .field = "binaural.sofaFile", .expected = "Local absolute path to a .sofa file" };
         if (self.brirFile) |file| if (!validProfilePath(file, ".wav") and !validProfilePath(file, ".sofa")) return .{ .err = error.InvalidDesktopPlaybackPath, .field = "binaural.brirFile", .expected = "Local absolute .wav or .sofa BRIR file" };
         return null;
@@ -307,8 +460,52 @@ pub const TlvTags = struct {
     pub const base_config_v4: u32 = 0x80000001;
     pub const binaspect_enabled: u32 = 0x00000002;
     pub const hptf_compensation_policy: u32 = 0x80000003;
+    pub const low_latency_mode: u32 = 0x80000004;
 };
+
+/// Build optional extension entries without changing the frozen Native ABI.
+pub fn buildExtensionEntries(settings: Settings, calibration: ?HeadphoneCalibration, values: []u32, entries: []TlvEntry) !usize {
+    if (values.len < 2 or entries.len < 2) return error.BufferTooSmall;
+    values[0] = @intFromEnum(settings.lowLatencyMode);
+    values[1] = @intFromEnum(if (calibration) |value| value.compensationPolicy else HptfCompensationPolicy.auto);
+    entries[0] = .{ .tag = TlvTags.low_latency_mode, .len = @sizeOf(u32), .payload = std.mem.asBytes(&values[0]).ptr };
+    entries[1] = .{ .tag = TlvTags.hptf_compensation_policy, .len = @sizeOf(u32), .payload = std.mem.asBytes(&values[1]).ptr };
+    return 2;
+}
 /// timestamp_ns uses QueryPerformanceCounter ticks converted to nanoseconds,
 /// in the same monotonic clock domain as Croksor's qpc_ns().
 pub const HeadPose = extern struct { quat_xyzw: [4]f32, pos_xyz_m: [3]f32, timestamp_ns: u64, flags: u32 };
 pub const Metrics = extern struct { direct: u32, overflow: u32, beds: u32, fading: u32, age_us: u64, ild_db: f32, ic: f32, mode: u32 };
+
+test "phase 3 calibration and SOFA library contracts preserve legacy defaults" {
+    const testing = std.testing;
+    const legacy = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{}", .{});
+    defer legacy.deinit();
+    try testing.expect(Settings.jsonIssue(legacy.value) == null);
+    try (Settings{}).validate();
+
+    const model_without_fir = HeadphoneCalibration{ .source = .@"model-5128" };
+    try testing.expectEqualStrings("outputProcessing.headphoneCalibration.firFile", model_without_fir.validationIssue().?.field);
+
+    const bad_digest = HeadphoneCalibration{
+        .source = .personal,
+        .firFile = "C:/Merula/calibration.wav",
+        .digest = "not-a-sha256",
+    };
+    try testing.expectEqualStrings("outputProcessing.headphoneCalibration.digest", bad_digest.validationIssue().?.field);
+
+    const invalid_role = std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"path\":\"C:/Merula/ears.sofa\",\"role\":\"invalid\"}", .{}) catch unreachable;
+    defer invalid_role.deinit();
+    try testing.expectEqualStrings("binaural.sofaLibrary.role", SofaLibraryEntry.jsonIssue(invalid_role.value, 0).?.field);
+
+    var entries: [257]SofaLibraryEntry = undefined;
+    for (&entries) |*entry| entry.* = .{ .path = "C:/Merula/ears.sofa", .role = .listener };
+    const oversized = Settings{ .sofaLibrary = entries[0..] };
+    try testing.expectEqualStrings("binaural.sofaLibrary", oversized.validationIssue(true).?.field);
+
+    var valid_entries = [_]SofaLibraryEntry{.{ .path = "C:/Merula/ears.sofa", .role = .listener, .dataset = "custom" }};
+    const valid = Settings{
+        .sofaLibrary = valid_entries[0..],
+    };
+    try valid.validate();
+}

@@ -2,8 +2,33 @@
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 const std = @import("std");
 const Config = @import("desktop_playback.zig").Config;
+comptime {
+    std.testing.refAllDecls(@import("binaural.zig"));
+}
 fn valid() Config {
     return .{ .bridgeDll = "C:\\fixture\\bridge.dll", .asioDll = "C:\\fixture\\asio.dll", .driver = "asio:test" };
+}
+
+test "phase3 output calibration and low latency parity" {
+    var value = valid();
+    value.renderer = "binaural";
+    value.outputProcessing = .{ .headphoneCalibration = .{} };
+    try value.validate();
+    value.outputProcessing.?.headphoneCalibration = .{ .source = .personal, .firFile = "C:/fixture/model.wav" };
+    try value.validate();
+    value.outputProcessing.?.headphoneCalibration = .{ .source = .personal };
+    try std.testing.expectError(error.InvalidBinauralConfig, value.validate());
+    value.outputProcessing.?.headphoneCalibration = .{ .source = .personal, .firFile = "relative.wav" };
+    try std.testing.expectError(error.InvalidDesktopPlaybackPath, value.validate());
+    try std.testing.expect(@import("desktop_playback.zig").sameHeadphoneCalibration(.{}, .{}));
+    var a: @import("binaural.zig").Settings = .{ .lowLatencyMode = .jit };
+    var values: [2]u32 = undefined;
+    var entries: [2]@import("binaural.zig").TlvEntry = undefined;
+    try std.testing.expectEqual(@as(usize, 2), try @import("binaural.zig").buildExtensionEntries(a, .{ .compensationPolicy = .@"force-apply" }, &values, &entries));
+    try std.testing.expectEqual(@as(u32, 2), values[0]);
+    try std.testing.expectEqual(@as(u32, 2), values[1]);
+    a.lowLatencyMode = .standard;
+    try std.testing.expectEqual(@as(u32, 1), @intFromEnum(a.lowLatencyMode));
 }
 
 test "Unified slot profile and primary policy require the expected source and format" {
@@ -1934,7 +1959,7 @@ test "device rate selection is independent of the 48 kHz stereo DSP and shared m
         var cfg = initial;
         cfg.lsac = null;
         cfg.renderer = "binaural";
-        for ([_]f64{ 44100, 48000, 96000 }) |hz| {
+        for ([_]f64{ 44100, 48000, 88200, 96000, 176400, 192000 }) |hz| {
             cfg.sampleRate = hz;
             try cfg.validate();
             var device = Device{};
@@ -1954,7 +1979,7 @@ test "device rate selection is independent of the 48 kHz stereo DSP and shared m
                 sink.mode = "shared";
             }
         }
-        for ([_]f64{ 0, 44100.5, 47999, 88200, 192000, std.math.inf(f64), std.math.nan(f64) }) |bad| {
+        for ([_]f64{ 0, 44100.5, 47999, 8000, 384000, std.math.inf(f64), std.math.nan(f64) }) |bad| {
             cfg.sampleRate = bad;
             try std.testing.expectError(error.InvalidBinauralSampleRate, cfg.validate());
         }

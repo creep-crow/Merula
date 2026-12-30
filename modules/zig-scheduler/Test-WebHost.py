@@ -161,7 +161,7 @@ def check_headphone_errors(request, headers, revision, saved_path):
         "notebookVirtualBass",
         expect_expected=False,
     )
-    for rate in (88200, 47999.9, "96000", None):
+    for rate in (32000, 47999.9, "96000", None):
         reject({"sampleRate": rate}, "InvalidBinauralSampleRate", "sampleRate")
     for db in (0.125, -60.1, "-6", True, None):
         reject(

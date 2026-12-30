@@ -20,6 +20,48 @@
         "invert": { "minItems": 2, "maxItems": 2 }
       }
     },
+    "headphoneCalibration": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "source": {
+          "enum": ["bypass", "model-5128", "personal"],
+          "default": "bypass"
+        },
+        "firFile": {
+          "$ref": "#/$defs/localProfilePath",
+          "type": ["string", "null"],
+          "pattern": "[^\\\\/. ][^\\\\/]*\\.[wW][aA][vV]$",
+          "default": null
+        },
+        "digest": {
+          "type": ["string", "null"],
+          "pattern": "^[0-9A-Fa-f]{64}$",
+          "default": null
+        },
+        "reference": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "maxLength": 128,
+          "not": { "type": "string", "pattern": "[\\x00-\\x1f\\x7f]" },
+          "default": null
+        },
+        "compensationPolicy": {
+          "enum": ["auto", "bypass-on-brir", "force-apply"],
+          "default": "auto"
+        }
+      },
+      "if": {
+        "type": "object",
+        "required": ["source"],
+        "properties": { "source": { "enum": ["model-5128", "personal"] } }
+      },
+      "then": {
+        "required": ["firFile"],
+        "properties": { "firFile": { "type": "string" } }
+      },
+      "description": "Optional two-channel headphone FIR calibration. A null value and omitted field both bypass calibration."
+    },
     "lsacCalibration": {
       "description": "Two active device channels or complete saved ASIO arrays matching the inactive layout. An omitted preserved layout defaults to 7.1.4.",
       "oneOf": [
@@ -176,6 +218,53 @@
           "type": ["string", "null"],
           "pattern": "[^\\\\/. ][^\\\\/]*\\.[sS][oO][fF][aA]$"
         },
+        "lowLatencyMode": {
+          "enum": ["auto", "standard", "jit"],
+          "default": "auto",
+          "description": "Headphone renderer scheduling policy. Renderer, BRIR, HpTF and recording remain on the 48 kHz source timeline."
+        },
+        "sofaLibrary": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "role"],
+            "properties": {
+              "path": {
+                "$ref": "#/$defs/localProfilePath",
+                "type": "string",
+                "pattern": "[^\\\\/. ][^\\\\/]*\\.[sS][oO][fF][aA]$"
+              },
+              "role": {
+                "enum": ["listener", "reference-5128", "reference-711", "room", "simulation", "unknown"]
+              },
+              "subjectId": {
+                "type": ["string", "null"],
+                "minLength": 1,
+                "maxLength": 128,
+                "not": { "type": "string", "pattern": "[\\x00-\\x1f\\x7f]" },
+                "default": null
+              },
+              "dataset": {
+                "type": ["string", "null"],
+                "minLength": 1,
+                "maxLength": 128,
+                "not": { "type": "string", "pattern": "[\\x00-\\x1f\\x7f]" },
+                "default": null
+              },
+              "license": {
+                "type": ["string", "null"],
+                "minLength": 1,
+                "maxLength": 128,
+                "not": { "type": "string", "pattern": "[\\x00-\\x1f\\x7f]" },
+                "default": null
+              }
+            }
+          },
+          "default": [],
+          "description": "Optional indexed SOFA library for listener, 5128/711 reference, room, or simulation profiles. The selected listener remains sofaFile."
+        },
         "brirFile": {
           "$ref": "#/$defs/localProfilePath",
           "type": ["string", "null"],
@@ -326,6 +415,7 @@
             }
           },
           "if": {
+            "type": "object",
             "required": ["enabled"],
             "properties": { "enabled": { "const": true } }
           },
@@ -435,7 +525,7 @@
       "minimum": 8000,
       "maximum": 384000,
       "default": 48000,
-      "description": "Device selection in Hz. Binaural supports 44100, 48000 and 96000. For shared WASAPI the legacy value 48000 follows the system mix, while 44100 and 96000 require a matching mix. Internal rendering, DSP and recording stay at 48000 Hz."
+      "description": "Device selection in Hz. Binaural supports 44100, 48000, 88200, 96000, 176400 and 192000. For shared WASAPI the legacy value 48000 follows the system mix, while 44100 and 96000 require a matching mix. Internal rendering, DSP and recording stay at 48000 Hz."
     },
     "bufferFrames": {
       "type": "integer",
@@ -456,6 +546,10 @@
       ],
       "additionalProperties": false,
       "properties": {
+        "headphoneCalibration": {
+          "$ref": "#/$defs/headphoneCalibration",
+          "default": null
+        },
         "loudness": {
           "type": [
             "object",
@@ -1449,7 +1543,7 @@
             ]
           },
           "sampleRate": {
-            "enum": [44100, 48000, 96000]
+            "enum": [44100, 48000, 88200, 96000, 176400, 192000]
           },
           "outputLayout": {
             "const": "7.1.4"
@@ -1496,6 +1590,16 @@
           "binaural": {
             "required": ["enabled"],
             "properties": { "enabled": { "const": false } }
+          },
+          "outputProcessing": {
+            "properties": {
+              "headphoneCalibration": {
+                "oneOf": [
+                  { "type": "null" },
+                  { "type": "object", "properties": { "source": { "const": "bypass" } } }
+                ]
+              }
+            }
           }
         },
         "if": {

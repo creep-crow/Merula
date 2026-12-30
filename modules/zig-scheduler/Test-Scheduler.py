@@ -275,6 +275,13 @@ class SchedulerTests(unittest.TestCase):
             "channelOrder": "custom",
             "routing": {"sourceChannelIndices": [1, 0], "physicalChannels": [3, 2]},
         }
+        headphone_calibration = {
+            "source": "model-5128",
+            "firFile": "C:/fixture/model.wav",
+            "digest": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "reference": "fixture",
+            "compensationPolicy": "auto",
+        }
         with tempfile.TemporaryDirectory(
             dir=ROOT / "build", prefix="headphone-playback-"
         ) as tmp:
@@ -298,6 +305,160 @@ class SchedulerTests(unittest.TestCase):
                     return None
                 self.assertEqual(result.returncode, 0, (config, result.stderr))
                 return json.loads(result.stdout)
+
+            positive_calibration = {
+                **asio,
+                "outputProcessing": {"headphoneCalibration": headphone_calibration},
+            }
+            check(positive_calibration)
+            check(
+                {
+                    **asio,
+                    "outputProcessing": {
+                        "headphoneCalibration": {
+                            "source": "model-5128",
+                            "firFile": None,
+                        }
+                    },
+                },
+                "InvalidBinauralConfig",
+            )
+            check(
+                {
+                    **asio,
+                    "outputProcessing": {
+                        "headphoneCalibration": {
+                            "source": "personal",
+                            "firFile": None,
+                        }
+                    },
+                },
+                "InvalidBinauralConfig",
+            )
+            check(
+                {
+                    **asio,
+                    "outputProcessing": {
+                        "headphoneCalibration": {
+                            "source": "personal",
+                            "firFile": "C:/fixture/model.wav",
+                        }
+                    },
+                }
+            )
+            check({**asio, "outputProcessing": {"headphoneCalibration": None}})
+            check({**asio, "outputProcessing": {"headphoneCalibration": {}}})
+            for policy in ("bypass-on-brir", "force-apply"):
+                check(
+                    {
+                        **asio,
+                        "outputProcessing": {
+                            "headphoneCalibration": {
+                                "source": "bypass",
+                                "compensationPolicy": policy,
+                            }
+                        },
+                    }
+                )
+            check(
+                {**asio, "outputProcessing": {"headphoneCalibration": {"source": 0}}},
+                "InvalidBinauralConfig",
+            )
+            check(
+                {**asio, "outputProcessing": {"headphoneCalibration": {"source": "0"}}},
+                "InvalidBinauralConfig",
+            )
+            for field, value in (
+                ("source", 0),
+                ("compensationPolicy", 1),
+                ("compensationPolicy", "1"),
+            ):
+                check(
+                    {
+                        **asio,
+                        "outputProcessing": {"headphoneCalibration": {field: value}},
+                    },
+                    "InvalidBinauralConfig",
+                )
+            check(
+                {
+                    **asio,
+                    "outputProcessing": {
+                        "headphoneCalibration": {
+                            "source": "bypass",
+                            "firFile": r"C:\fixture\.wav",
+                        }
+                    },
+                },
+                "InvalidDesktopPlaybackPath",
+            )
+            check(
+                {
+                    **asio,
+                    "binaural": {
+                        "enabled": True,
+                        "lowLatencyMode": "jit",
+                        "sofaLibrary": [
+                            {"path": "C:/fixture/ears.sofa", "role": "listener"}
+                        ],
+                    },
+                }
+            )
+            for sample_rate in (44100, 48000, 88200, 96000, 176400, 192000):
+                check({**asio, "sampleRate": sample_rate})
+            check(
+                {
+                    **asio,
+                    "binaural": {
+                        "enabled": True,
+                        "sofaLibrary": [{"path": None, "role": "listener"}],
+                    },
+                },
+                "InvalidBinauralConfig",
+            )
+            check(
+                {
+                    **asio,
+                    "binaural": {
+                        "enabled": True,
+                        "sofaLibrary": [
+                            {"path": "C:/fixture/ears.sofa", "role": "bad"}
+                        ],
+                    },
+                },
+                "InvalidBinauralConfig",
+            )
+            check(
+                {
+                    **asio,
+                    "binaural": {
+                        "enabled": True,
+                        "sofaLibrary": [
+                            {"path": "C:/fixture/ears.sofa", "role": "listener"}
+                        ]
+                        * 257,
+                    },
+                },
+                "InvalidBinauralConfig",
+            )
+            non_binaural = {
+                "renderer": "roar",
+                "outputBackend": "asio",
+                "driver": "asio:test",
+                "outputProcessing": {
+                    "headphoneCalibration": {
+                        "source": "model-5128",
+                        "firFile": "C:/fixture/model.wav",
+                    }
+                },
+            }
+            check(non_binaural, "InvalidBinauralConfig")
+            check(
+                {
+                    **non_binaural,
+                    "outputProcessing": {"headphoneCalibration": {"source": "bypass"}},
+                }
+            )
 
             pcm = {**asio, "sourcePolicy": "unified", "master": 0.375}
             legacy_pcm = check({**pcm, "pcmCapture": {"enabled": True}})
@@ -329,7 +490,7 @@ class SchedulerTests(unittest.TestCase):
                     )
             exclusive = {**wasapi, "wasapi": {**sink["wasapi"], "mode": "exclusive"}}
             for base in (asio, wasapi, exclusive):
-                for rate in (44100, 48000, 96000):
+                for rate in (44100, 48000, 88200, 96000, 176400, 192000):
                     for decoder in ("magls-pc", "bimagls"):
                         profile = {"decoder": decoder, "nearFieldDvf": rate != 44100}
                         result = check(
@@ -356,7 +517,7 @@ class SchedulerTests(unittest.TestCase):
                             "deviceBufferMs",
                         ):
                             self.assertIsNone(result[unknown])
-                for bad in (0, 32000, 44100.5, 88200, 192000, "48000", None):
+                for bad in (0, 32000, 44100.5, 8000, 384000, "48000", None):
                     check({**base, "sampleRate": bad}, "InvalidBinauralSampleRate")
             for base in (asio, wasapi):
                 check({**base, "binaural": {"sofaFile": None, "brirFile": None}})
