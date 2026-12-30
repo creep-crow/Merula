@@ -301,11 +301,255 @@ static void test_path_guard_lexical(void) {
     assert(wcscmp(out,L"C:\\Program Files\\Python312\\python.exe")==0);
 }
 
+typedef struct MockHttpEnv {
+    wchar_t path[NSP_HTTP_PATH_CAP];
+    int path_ok;
+    unsigned short disk_port;
+    char disk_token[NSP_HTTP_TOKEN_CAP];
+    int disk_ok;
+    unsigned short live_port;
+    char live_token[NSP_HTTP_TOKEN_CAP];
+    int fail_exchange;
+    int return_unverified;
+    size_t large_pad;
+    uint64_t now_sec;
+    size_t winsock_inits;
+    size_t winsock_cleanups;
+    size_t runtime_reads;
+    size_t exchanges;
+    int last_status;
+} MockHttpEnv;
+
+static int mock_resolve_path(void *ctx,wchar_t *out,size_t cap) {
+    MockHttpEnv *e=(MockHttpEnv *)ctx;
+    if(!e->path_ok)return 0;
+    size_t len=wcslen(e->path);
+    if(len==0 || len>=cap)return 0;
+    memcpy(out,e->path,(len+1)*sizeof(wchar_t));
+    return 1;
+}
+static int mock_read_runtime(void *ctx,const wchar_t *path,unsigned short *port,char *token,size_t token_cap) {
+    MockHttpEnv *e=(MockHttpEnv *)ctx;
+    assert(path && wcscmp(path,e->path)==0);
+    e->runtime_reads++;
+    if(!e->disk_ok)return 0;
+    size_t len=strlen(e->disk_token);
+    if(len==0 || len>=token_cap)return 0;
+    *port=e->disk_port;
+    memcpy(token,e->disk_token,len+1);
+    return 1;
+}
+static int mock_init_transport(void *ctx) {
+    MockHttpEnv *e=(MockHttpEnv *)ctx;
+    e->winsock_inits++;
+    return 1;
+}
+static void mock_cleanup_transport(void *ctx) {
+    MockHttpEnv *e=(MockHttpEnv *)ctx;
+    e->winsock_cleanups++;
+}
+static int mock_exchange(void *ctx,unsigned short port,const char *token,NSP_HttpCache *cache,size_t *total_out) {
+    MockHttpEnv *e=(MockHttpEnv *)ctx;
+    e->exchanges++;
+    *total_out=0;
+    if(e->fail_exchange || port!=e->live_port)return 0;
+    if(strcmp(token,e->live_token)!=0){
+        const char *forbidden="HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+        size_t len=strlen(forbidden);
+        if(!nsp_http_cache_grow_buf(cache,len+1u))return 0;
+        memcpy(cache->buf,forbidden,len+1u);
+        *total_out=len;
+        return 1;
+    }
+    char body_prefix[256];
+    int prefix_len=0;
+    if(e->return_unverified){
+        prefix_len=snprintf(body_prefix,sizeof(body_prefix),
+            "{\"checkedAt\":%llu,\"sessionState\":\"running\",\"hookVerified\":false,\"observedCode\":20}",
+            (unsigned long long)e->now_sec);
+    } else if(e->large_pad>0){
+        prefix_len=snprintf(body_prefix,sizeof(body_prefix),
+            "{\"checkedAt\":%llu,\"sessionState\":\"running\",\"hookVerified\":true,\"observedCode\":0,\"pad\":\"",
+            (unsigned long long)e->now_sec);
+    } else {
+        prefix_len=snprintf(body_prefix,sizeof(body_prefix),
+            "{\"checkedAt\":%llu,\"sessionState\":\"running\",\"hookVerified\":true,\"observedCode\":0}",
+            (unsigned long long)e->now_sec);
+    }
+    assert(prefix_len>0 && prefix_len<(int)sizeof(body_prefix));
+    const char *suffix=e->large_pad>0?"\"}":"";
+    size_t suffix_len=strlen(suffix);
+    size_t body_len=(size_t)prefix_len+e->large_pad+suffix_len;
+    char header[256];
+    int hdr_len=snprintf(header,sizeof(header),
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+        body_len);
+    assert(hdr_len>0 && hdr_len<(int)sizeof(header));
+    size_t total=(size_t)hdr_len+body_len;
+    if(!nsp_http_cache_grow_buf(cache,total+1u))return 0;
+    memcpy(cache->buf,header,(size_t)hdr_len);
+    memcpy(cache->buf+hdr_len,body_prefix,(size_t)prefix_len);
+    if(e->large_pad>0)memset(cache->buf+hdr_len+prefix_len,'x',e->large_pad);
+    if(suffix_len>0)memcpy(cache->buf+hdr_len+prefix_len+e->large_pad,suffix,suffix_len);
+    cache->buf[total]=0;
+    *total_out=total;
+    return 1;
+}
+static uint64_t mock_now_seconds(void *ctx) {
+    return ((MockHttpEnv *)ctx)->now_sec;
+}
+static void mock_on_status_result(void *ctx,int result,const char *body) {
+    (void)body;
+    ((MockHttpEnv *)ctx)->last_status=result;
+}
+static const NSP_HttpOps mock_http_ops={
+    mock_resolve_path,
+    mock_read_runtime,
+    mock_init_transport,
+    mock_cleanup_transport,
+    mock_exchange,
+    mock_now_seconds,
+    mock_on_status_result
+};
+
+static void test_http_cache_lifecycle(void) {
+    NSP_HttpCache cache;
+    memset(&cache,0,sizeof(cache));
+    MockHttpEnv env;
+    memset(&env,0,sizeof(env));
+    wcscpy(env.path,L"C:\\Users\\test\\AppData\\Local\\Merula\\runtime.json");
+    env.path_ok=1;
+    env.disk_port=8865;
+    strcpy(env.disk_token,"tok-v1");
+    env.disk_ok=1;
+    env.live_port=8865;
+    strcpy(env.live_token,"tok-v1");
+    env.now_sec=1000;
+
+    /* 1. 100 consecutive steady-state polls: 1 Winsock init, 1 runtime.json read, 1 heap allocation. */
+    char *first_buf=NULL;
+    for(int i=0;i<100;i++){
+        assert(nsp_http_cache_poll(&cache,&mock_http_ops,&env)==NSP_RUNNING);
+        if(i==0)first_buf=cache.buf;
+        assert(cache.buf==first_buf);
+    }
+    assert(env.winsock_inits==1);
+    assert(env.winsock_cleanups==0);
+    assert(env.runtime_reads==1);
+    assert(env.exchanges==100);
+    assert(cache.buf_allocs==1);
+    assert(cache.cap==NSP_HTTP_INITIAL_CAP);
+    assert(cache.runtime_cached==1);
+
+    /* 2. Large (>16 KiB) response grows reusable buffer once and reuses it on subsequent polls. */
+    env.large_pad=20000u;
+    assert(nsp_http_cache_poll(&cache,&mock_http_ops,&env)==NSP_RUNNING);
+    assert(cache.cap==32768u);
+    assert(cache.buf_allocs==2);
+    char *grown_buf=cache.buf;
+    assert(nsp_http_cache_poll(&cache,&mock_http_ops,&env)==NSP_RUNNING);
+    assert(cache.buf==grown_buf);
+    assert(cache.buf_allocs==2);
+    env.large_pad=0;
+
+    /* 3. Backend port rotation: cached connect fails -> reloads runtime.json once and retries. */
+    size_t reads_before=env.runtime_reads;
+    size_t exch_before=env.exchanges;
+    env.live_port=8866;
+    env.disk_port=8866;
+    strcpy(env.live_token,"tok-v2");
+    strcpy(env.disk_token,"tok-v2");
+    assert(nsp_http_cache_poll(&cache,&mock_http_ops,&env)==NSP_RUNNING);
+    assert(env.runtime_reads==reads_before+1);
+    assert(env.exchanges==exch_before+2);
+    assert(cache.port==8866 && strcmp(cache.token,"tok-v2")==0);
+    /* Subsequent poll uses newly cached port/token without disk read. */
+    assert(nsp_http_cache_poll(&cache,&mock_http_ops,&env)==NSP_RUNNING);
+    assert(env.runtime_reads==reads_before+1);
+
+    /* 4. Backend token rotation on same port (HTTP 403): invalidates cache, reloads runtime.json, retries once. */
+    reads_before=env.runtime_reads;
+    exch_before=env.exchanges;
+    strcpy(env.live_token,"tok-v3");
+    strcpy(env.disk_token,"tok-v3");
+    assert(nsp_http_cache_poll(&cache,&mock_http_ops,&env)==NSP_RUNNING);
+    assert(env.runtime_reads==reads_before+1);
+    assert(env.exchanges==exch_before+2);
+    assert(strcmp(cache.token,"tok-v3")==0);
+
+    /* 5. Valid HTTP 200 with unverified status returns NSP_UNKNOWN without invalidating cache or retrying. */
+    reads_before=env.runtime_reads;
+    exch_before=env.exchanges;
+    env.return_unverified=1;
+    assert(nsp_http_cache_poll(&cache,&mock_http_ops,&env)==NSP_UNKNOWN);
+    assert(env.runtime_reads==reads_before);
+    assert(env.exchanges==exch_before+1);
+    assert(cache.runtime_cached==1);
+    env.return_unverified=0;
+
+    /* 6. Persistent I/O timeout / backend down: retries once from disk, then clears cache and returns NSP_UNKNOWN. */
+    reads_before=env.runtime_reads;
+    exch_before=env.exchanges;
+    env.fail_exchange=1;
+    assert(nsp_http_cache_poll(&cache,&mock_http_ops,&env)==NSP_UNKNOWN);
+    assert(env.runtime_reads==reads_before+1);
+    assert(env.exchanges==exch_before+2);
+    assert(cache.runtime_cached==0);
+    env.fail_exchange=0;
+    assert(nsp_http_cache_poll(&cache,&mock_http_ops,&env)==NSP_RUNNING);
+    assert(cache.runtime_cached==1);
+
+    /* 7. Changing runtime_path invalidates cached credentials and reloads from the new path. */
+    reads_before=env.runtime_reads;
+    wcscpy(env.path,L"C:\\ProgramData\\Merula\\Runtime\\runtime.json");
+    assert(nsp_http_cache_poll(&cache,&mock_http_ops,&env)==NSP_RUNNING);
+    assert(env.runtime_reads==reads_before+1);
+    assert(wcscmp(cache.runtime_path,env.path)==0);
+
+    /* 8. Overlong/failed runtime_path clears cached credentials and fails closed. */
+    reads_before=env.runtime_reads;
+    exch_before=env.exchanges;
+    env.path_ok=0;
+    assert(nsp_http_cache_poll(&cache,&mock_http_ops,&env)==NSP_UNKNOWN);
+    assert(cache.runtime_cached==0);
+    assert(env.runtime_reads==reads_before);
+    assert(env.exchanges==exch_before);
+    env.path_ok=1;
+    assert(nsp_http_cache_poll(&cache,&mock_http_ops,&env)==NSP_RUNNING);
+
+    /* 9. Explicit runtime cache clear (idle/control) forces reload while keeping Winsock and buffer. */
+    reads_before=env.runtime_reads;
+    size_t allocs_before=cache.buf_allocs;
+    nsp_http_cache_clear_runtime(&cache);
+    assert(cache.runtime_cached==0);
+    assert(nsp_http_cache_poll(&cache,&mock_http_ops,&env)==NSP_RUNNING);
+    assert(env.runtime_reads==reads_before+1);
+    assert(env.winsock_inits==1);
+    assert(cache.buf_allocs==allocs_before);
+
+    /* 10. Cleanup releases buffer and transport handles idempotently, and subsequent poll re-initializes cleanly. */
+    nsp_http_cache_cleanup(&cache,&mock_http_ops,&env);
+    assert(cache.buf==NULL && cache.cap==0);
+    assert(cache.transport_ready==0 && cache.runtime_cached==0);
+    assert(env.winsock_cleanups==1);
+    nsp_http_cache_cleanup(&cache,&mock_http_ops,&env);
+    assert(env.winsock_cleanups==1);
+    assert(nsp_http_cache_poll(&cache,&mock_http_ops,&env)==NSP_RUNNING);
+    assert(env.winsock_inits==2);
+    assert(cache.buf!=NULL && cache.cap==NSP_HTTP_INITIAL_CAP);
+    nsp_http_cache_cleanup(&cache,&mock_http_ops,&env);
+    assert(env.winsock_cleanups==2);
+    assert(cache.buf==NULL && cache.cap==0);
+
+    printf("PASS nsp_http_cache 100-poll benchmark: winsock_inits=1 (was 100), runtime_reads=1 (was 100), heap_allocs=1 (was 100)\n");
+}
+
 #ifdef _WIN32
 int wmain(void) {
     test_parse_and_mapping();
     test_dispatch_boundary();
     test_path_guard_lexical();
+    test_http_cache_lifecycle();
     wchar_t temp_root[MAX_PATH],temp_dir[MAX_PATH],merula_dir[MAX_PATH],runtime_dir[MAX_PATH],session_path[MAX_PATH],missing_exe[MAX_PATH];
     assert(GetTempPathW(MAX_PATH,temp_root)>0);
     swprintf(temp_dir,MAX_PATH,L"%lsmerula-nsp-ctl-%lu",temp_root,GetCurrentProcessId());
@@ -330,11 +574,24 @@ int wmain(void) {
     assert(!capture_profile_launch(NULL));
     assert(!web_start());
 
-    /* Idle short-circuit: unlocked + no session.json => NSP_STOPPED without spawning. */
+    /* Idle short-circuit: unlocked + no session.json => NSP_STOPPED without spawning, and clears cached runtime. */
+    nsp_http_client.cache.runtime_cached=1;
     assert(!nsp_session_marker_exists());
     assert(nsp_idle_without_session(0));
     assert(!nsp_idle_without_session(1));
     assert(nsp_poll_status(0)==NSP_STOPPED);
+    assert(nsp_http_client.cache.runtime_cached==0);
+
+    /* Lifecycle control actions (start/stop/shutdown) clear cached runtime credentials. */
+    nsp_http_client.cache.runtime_cached=1;
+    assert(nsp_control_process(L"start")==20);
+    assert(nsp_http_client.cache.runtime_cached==0);
+    nsp_http_client.cache.runtime_cached=1;
+    assert(nsp_control_process(L"stop")==20);
+    assert(nsp_http_client.cache.runtime_cached==0);
+    nsp_http_client.cache.runtime_cached=1;
+    assert(nsp_control_process(L"shutdown")==20);
+    assert(nsp_http_client.cache.runtime_cached==0);
 
     /* Locked + no session.json => MUST NOT take idle shortcut; falls through to verified observation path and fails closed. */
     assert(nsp_poll_status(1)==NSP_UNKNOWN);
@@ -352,7 +609,8 @@ int wmain(void) {
     assert(nsp_poll_status(0)==NSP_UNKNOWN);
     assert(nsp_poll_status(1)==NSP_UNKNOWN);
 
-    /* Overlong runtime root env paths must fail closed in both path builders. */
+    /* Overlong runtime root env paths must fail closed in both path builders and clear cached credentials. */
+    nsp_http_client.cache.runtime_cached=1;
     wchar_t too_long[MAX_PATH];
     for(size_t i=0;i<MAX_PATH-10;i++)too_long[i]=L'a';
     too_long[MAX_PATH-10]=0;
@@ -360,6 +618,7 @@ int wmain(void) {
     assert(SetEnvironmentVariableW(L"LOCALAPPDATA",too_long));
     assert(nsp_session_marker_exists()==1);
     assert(nsp_status_http()==NSP_UNKNOWN);
+    assert(nsp_http_client.cache.runtime_cached==0);
     assert(SetEnvironmentVariableW(L"PROGRAMDATA",temp_dir));
     assert(SetEnvironmentVariableW(L"LOCALAPPDATA",temp_dir));
 
@@ -407,12 +666,18 @@ int wmain(void) {
     }
     DeleteFileW(dummy_exe);
 
+    nsp_status_http_cleanup();
+    assert(nsp_http_client.ws2==NULL);
+    assert(nsp_http_client.wsa_started==0);
+    assert(nsp_http_client.cache.buf==NULL && nsp_http_client.cache.cap==0);
+    assert(nsp_http_client.cache.runtime_cached==0);
+
     DeleteFileW(session_path);
     DeleteFileW(ini);
     if(wcscmp(runtime_dir,merula_dir))RemoveDirectoryW(runtime_dir);
     RemoveDirectoryW(merula_dir);
     RemoveDirectoryW(temp_dir);
-    puts("PASS nsp_control idle short-circuit, locked/no-marker routing, backend/hook disagreement, HTTP/JSON completeness, and path-length checks");
+    puts("PASS nsp_control idle short-circuit, locked/no-marker routing, backend/hook disagreement, HTTP/JSON completeness, cache lifecycle, and path-length checks");
     return 0;
 }
 #else
@@ -420,7 +685,8 @@ int main(void) {
     test_parse_and_mapping();
     test_dispatch_boundary();
     test_path_guard_lexical();
-    puts("PASS nsp_control HTTP/JSON completeness, backend/hook disagreement, and locked/no-marker dispatch tests");
+    test_http_cache_lifecycle();
+    puts("PASS nsp_control HTTP/JSON completeness, backend/hook disagreement, cache lifecycle, and locked/no-marker dispatch tests");
     return 0;
 }
 #endif

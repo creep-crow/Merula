@@ -1019,6 +1019,7 @@ static unsigned __stdcall worker(void *unused) {
         if(capture_profile_process && delay>250)delay=250;
         if(WaitForMultipleObjects(2,events,FALSE,delay)==WAIT_OBJECT_0) break;
     }
+    nsp_status_http_cleanup();
     if(capture_profile_process){CloseHandle(capture_profile_process);capture_profile_process=NULL;}
     if(p)p->v->release(p); CoUninitialize(); return 0;
 }

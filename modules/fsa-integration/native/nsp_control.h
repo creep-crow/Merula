@@ -474,6 +474,119 @@ static int nsp_resolve_status(int locked,int has_pending,int marker_exists,int (
     if(code==NSP_STOPPED && !locked)return NSP_STOPPED;
     return process_fn?process_fn(L"status"):NSP_UNKNOWN;
 }
+enum {
+    NSP_HTTP_PATH_CAP=260,
+    NSP_HTTP_TOKEN_CAP=256,
+    NSP_HTTP_INITIAL_CAP=16384u,
+    NSP_HTTP_MAX_CAP=262144u
+};
+typedef struct NSP_HttpCache {
+    wchar_t runtime_path[NSP_HTTP_PATH_CAP];
+    unsigned short port;
+    char token[NSP_HTTP_TOKEN_CAP];
+    int runtime_cached;
+    int transport_ready;
+    char *buf;
+    size_t cap;
+    size_t buf_allocs;
+} NSP_HttpCache;
+typedef struct NSP_HttpOps {
+    int (*resolve_path)(void *ctx,wchar_t *out,size_t cap);
+    int (*read_runtime)(void *ctx,const wchar_t *path,unsigned short *port,char *token,size_t token_cap);
+    int (*init_transport)(void *ctx);
+    void (*cleanup_transport)(void *ctx);
+    int (*exchange)(void *ctx,unsigned short port,const char *token,NSP_HttpCache *cache,size_t *total_out);
+    uint64_t (*now_seconds)(void *ctx);
+    void (*on_status_result)(void *ctx,int result,const char *body);
+} NSP_HttpOps;
+static void nsp_http_cache_clear_runtime(NSP_HttpCache *cache) {
+    if(!cache)return;
+    cache->runtime_cached=0;
+    cache->port=0;
+    cache->runtime_path[0]=0;
+    memset(cache->token,0,sizeof(cache->token));
+}
+static int nsp_http_cache_grow_buf(NSP_HttpCache *cache,size_t min_cap) {
+    if(!cache || min_cap>NSP_HTTP_MAX_CAP)return 0;
+    if(cache->buf && cache->cap>=min_cap)return 1;
+    size_t next_cap=cache->cap?cache->cap:(size_t)NSP_HTTP_INITIAL_CAP;
+    while(next_cap<min_cap){
+        if(next_cap>=NSP_HTTP_MAX_CAP)return 0;
+        next_cap=next_cap>(size_t)NSP_HTTP_MAX_CAP/2u?(size_t)NSP_HTTP_MAX_CAP:next_cap*2u;
+    }
+    char *grown=(char *)realloc(cache->buf,next_cap);
+    if(!grown)return 0;
+    cache->buf=grown;
+    cache->cap=next_cap;
+    cache->buf_allocs++;
+    return 1;
+}
+static void nsp_http_cache_cleanup(NSP_HttpCache *cache,const NSP_HttpOps *ops,void *ctx) {
+    if(!cache)return;
+    nsp_http_cache_clear_runtime(cache);
+    free(cache->buf);
+    cache->buf=NULL;
+    cache->cap=0;
+    if(cache->transport_ready){
+        if(ops && ops->cleanup_transport)ops->cleanup_transport(ctx);
+        cache->transport_ready=0;
+    }
+}
+static int nsp_http_cache_load_runtime(NSP_HttpCache *cache,const NSP_HttpOps *ops,void *ctx,const wchar_t *runtime_path) {
+    nsp_http_cache_clear_runtime(cache);
+    if(!runtime_path || !runtime_path[0])return 0;
+    size_t path_len=wcslen(runtime_path);
+    if(path_len>=NSP_HTTP_PATH_CAP)return 0;
+    unsigned short port=0;
+    char token[NSP_HTTP_TOKEN_CAP];
+    if(!ops->read_runtime(ctx,runtime_path,&port,token,sizeof(token)))return 0;
+    size_t tok_len=strlen(token);
+    if(tok_len==0 || tok_len>=NSP_HTTP_TOKEN_CAP)return 0;
+    memcpy(cache->runtime_path,runtime_path,(path_len+1)*sizeof(wchar_t));
+    cache->port=port;
+    memcpy(cache->token,token,tok_len+1);
+    cache->runtime_cached=1;
+    return 1;
+}
+static int nsp_http_cache_poll(NSP_HttpCache *cache,const NSP_HttpOps *ops,void *ctx) {
+    if(!cache || !ops || !ops->resolve_path || !ops->read_runtime || !ops->exchange || !ops->now_seconds)return NSP_UNKNOWN;
+    wchar_t runtime_path[NSP_HTTP_PATH_CAP];
+    if(!ops->resolve_path(ctx,runtime_path,NSP_HTTP_PATH_CAP)){
+        nsp_http_cache_clear_runtime(cache);
+        return NSP_UNKNOWN;
+    }
+    int used_cache=0;
+    if(cache->runtime_cached && wcscmp(cache->runtime_path,runtime_path)==0){
+        used_cache=1;
+    } else {
+        if(!nsp_http_cache_load_runtime(cache,ops,ctx,runtime_path))return NSP_UNKNOWN;
+    }
+    if(!cache->transport_ready){
+        if(ops->init_transport && !ops->init_transport(ctx))return NSP_UNKNOWN;
+        cache->transport_ready=1;
+    }
+    if(!nsp_http_cache_grow_buf(cache,NSP_HTTP_INITIAL_CAP))return NSP_UNKNOWN;
+    for(int attempt=0;attempt<2;attempt++){
+        size_t total=0;
+        int ok=ops->exchange(ctx,cache->port,cache->token,cache,&total);
+        const char *body=NULL;
+        size_t body_len=0;
+        if(ok && total>0 && nsp_http_status_ok_body(cache->buf,total,&body,&body_len)){
+            uint64_t seconds=ops->now_seconds(ctx);
+            int result=nsp_map_status_response(body,body_len,seconds);
+            if(ops->on_status_result)ops->on_status_result(ctx,result,body);
+            return result;
+        }
+        if(used_cache){
+            used_cache=0;
+            if(!nsp_http_cache_load_runtime(cache,ops,ctx,runtime_path))return NSP_UNKNOWN;
+            continue;
+        }
+        nsp_http_cache_clear_runtime(cache);
+        return NSP_UNKNOWN;
+    }
+    return NSP_UNKNOWN;
+}
 #ifdef _WIN32
 #include "nsp_playback.h"
 static LONG nsp_requested;
@@ -665,88 +778,126 @@ typedef struct NSP_TimeVal {
     long tv_sec;
     long tv_usec;
 } NSP_TimeVal;
+typedef int (WINAPI *NSP_FnWSAStartup)(WORD,void *);
+typedef int (WINAPI *NSP_FnWSACleanup)(void);
+typedef int (WINAPI *NSP_FnWSAGetLastError)(void);
+typedef UINT_PTR (WINAPI *NSP_FnSocket)(int,int,int);
+typedef int (WINAPI *NSP_FnIoctlSocket)(UINT_PTR,long,unsigned long *);
+typedef int (WINAPI *NSP_FnConnect)(UINT_PTR,const void *,int);
+typedef int (WINAPI *NSP_FnSelect)(int,NSP_FdSet *,NSP_FdSet *,NSP_FdSet *,const NSP_TimeVal *);
+typedef int (WINAPI *NSP_FnGetSockOpt)(UINT_PTR,int,int,char *,int *);
+typedef int (WINAPI *NSP_FnSend)(UINT_PTR,const char *,int,int);
+typedef int (WINAPI *NSP_FnRecv)(UINT_PTR,char *,int,int);
+typedef int (WINAPI *NSP_FnCloseSocket)(UINT_PTR);
+typedef struct NSP_HttpClient {
+    NSP_HttpCache cache;
+    HMODULE ws2;
+    int wsa_started;
+    NSP_FnWSAStartup pWSAStartup;
+    NSP_FnWSACleanup pWSACleanup;
+    NSP_FnWSAGetLastError pWSAGetLastError;
+    NSP_FnSocket pSocket;
+    NSP_FnIoctlSocket pIoctlSocket;
+    NSP_FnConnect pConnect;
+    NSP_FnSelect pSelect;
+    NSP_FnGetSockOpt pGetSockOpt;
+    NSP_FnSend pSend;
+    NSP_FnRecv pRecv;
+    NSP_FnCloseSocket pCloseSocket;
+} NSP_HttpClient;
 /* Worker only. The command-line fallback has no live endpoint observation. */
 static int nsp_spatial_output=NSP_SPATIAL_MISSING;
-static int nsp_status_http(void) {
-    wchar_t runtime_path[MAX_PATH];
-    if(!nsp_runtime_merula_path(L"runtime.json",runtime_path,MAX_PATH))return NSP_UNKNOWN;
+static NSP_HttpClient nsp_http_client;
+static int nsp_http_win32_resolve_path(void *ctx,wchar_t *out,size_t cap) {
+    (void)ctx;
+    return nsp_runtime_merula_path(L"runtime.json",out,cap);
+}
+static int nsp_http_win32_read_runtime(void *ctx,const wchar_t *path,unsigned short *port,char *token,size_t token_cap) {
+    (void)ctx;
     char runtime_buf[4096];
     DWORD bytes_read=0;
-    if(!nsp_read_file_no_reparse(runtime_path,runtime_buf,sizeof(runtime_buf),&bytes_read))return NSP_UNKNOWN;
-    unsigned short port=0;
-    char token[256];
-    if(!nsp_parse_runtime_json(runtime_buf,&port,token,sizeof(token)))return NSP_UNKNOWN;
-
+    if(!nsp_read_file_no_reparse(path,runtime_buf,sizeof(runtime_buf),&bytes_read))return 0;
+    return nsp_parse_runtime_json(runtime_buf,port,token,token_cap);
+}
+static void nsp_http_win32_cleanup_transport(void *ctx) {
+    NSP_HttpClient *client=(NSP_HttpClient *)ctx;
+    if(client->wsa_started && client->pWSACleanup)client->pWSACleanup();
+    client->wsa_started=0;
+    if(client->ws2){
+        FreeLibrary(client->ws2);
+        client->ws2=NULL;
+    }
+    client->pWSAStartup=NULL;
+    client->pWSACleanup=NULL;
+    client->pWSAGetLastError=NULL;
+    client->pSocket=NULL;
+    client->pIoctlSocket=NULL;
+    client->pConnect=NULL;
+    client->pSelect=NULL;
+    client->pGetSockOpt=NULL;
+    client->pSend=NULL;
+    client->pRecv=NULL;
+    client->pCloseSocket=NULL;
+}
+static int nsp_http_win32_init_transport(void *ctx) {
+    NSP_HttpClient *client=(NSP_HttpClient *)ctx;
+    if(client->wsa_started)return 1;
     HMODULE ws2=LoadLibraryW(L"ws2_32.dll");
-    if(!ws2)return NSP_UNKNOWN;
-    typedef int (WINAPI *FnWSAStartup)(WORD,void *);
-    typedef int (WINAPI *FnWSACleanup)(void);
-    typedef int (WINAPI *FnWSAGetLastError)(void);
-    typedef UINT_PTR (WINAPI *FnSocket)(int,int,int);
-    typedef int (WINAPI *FnIoctlSocket)(UINT_PTR,long,unsigned long *);
-    typedef int (WINAPI *FnConnect)(UINT_PTR,const void *,int);
-    typedef int (WINAPI *FnSelect)(int,NSP_FdSet *,NSP_FdSet *,NSP_FdSet *,const NSP_TimeVal *);
-    typedef int (WINAPI *FnGetSockOpt)(UINT_PTR,int,int,char *,int *);
-    typedef int (WINAPI *FnSend)(UINT_PTR,const char *,int,int);
-    typedef int (WINAPI *FnRecv)(UINT_PTR,char *,int,int);
-    typedef int (WINAPI *FnCloseSocket)(UINT_PTR);
-    FnWSAStartup pWSAStartup=NULL;
-    FnWSACleanup pWSACleanup=NULL;
-    FnWSAGetLastError pWSAGetLastError=NULL;
-    FnSocket pSocket=NULL;
-    FnIoctlSocket pIoctlSocket=NULL;
-    FnConnect pConnect=NULL;
-    FnSelect pSelect=NULL;
-    FnGetSockOpt pGetSockOpt=NULL;
-    FnSend pSend=NULL;
-    FnRecv pRecv=NULL;
-    FnCloseSocket pCloseSocket=NULL;
+    if(!ws2)return 0;
     FARPROC proc;
-    proc=GetProcAddress(ws2,"WSAStartup");memcpy(&pWSAStartup,&proc,sizeof(proc));
-    proc=GetProcAddress(ws2,"WSACleanup");memcpy(&pWSACleanup,&proc,sizeof(proc));
-    proc=GetProcAddress(ws2,"WSAGetLastError");memcpy(&pWSAGetLastError,&proc,sizeof(proc));
-    proc=GetProcAddress(ws2,"socket");memcpy(&pSocket,&proc,sizeof(proc));
-    proc=GetProcAddress(ws2,"ioctlsocket");memcpy(&pIoctlSocket,&proc,sizeof(proc));
-    proc=GetProcAddress(ws2,"connect");memcpy(&pConnect,&proc,sizeof(proc));
-    proc=GetProcAddress(ws2,"select");memcpy(&pSelect,&proc,sizeof(proc));
-    proc=GetProcAddress(ws2,"getsockopt");memcpy(&pGetSockOpt,&proc,sizeof(proc));
-    proc=GetProcAddress(ws2,"send");memcpy(&pSend,&proc,sizeof(proc));
-    proc=GetProcAddress(ws2,"recv");memcpy(&pRecv,&proc,sizeof(proc));
-    proc=GetProcAddress(ws2,"closesocket");memcpy(&pCloseSocket,&proc,sizeof(proc));
-    if(!pWSAStartup || !pWSACleanup || !pWSAGetLastError || !pSocket || !pIoctlSocket ||
-       !pConnect || !pSelect || !pGetSockOpt || !pSend || !pRecv || !pCloseSocket){
-        FreeLibrary(ws2);
-        return NSP_UNKNOWN;
+    proc=GetProcAddress(ws2,"WSAStartup");memcpy(&client->pWSAStartup,&proc,sizeof(proc));
+    proc=GetProcAddress(ws2,"WSACleanup");memcpy(&client->pWSACleanup,&proc,sizeof(proc));
+    proc=GetProcAddress(ws2,"WSAGetLastError");memcpy(&client->pWSAGetLastError,&proc,sizeof(proc));
+    proc=GetProcAddress(ws2,"socket");memcpy(&client->pSocket,&proc,sizeof(proc));
+    proc=GetProcAddress(ws2,"ioctlsocket");memcpy(&client->pIoctlSocket,&proc,sizeof(proc));
+    proc=GetProcAddress(ws2,"connect");memcpy(&client->pConnect,&proc,sizeof(proc));
+    proc=GetProcAddress(ws2,"select");memcpy(&client->pSelect,&proc,sizeof(proc));
+    proc=GetProcAddress(ws2,"getsockopt");memcpy(&client->pGetSockOpt,&proc,sizeof(proc));
+    proc=GetProcAddress(ws2,"send");memcpy(&client->pSend,&proc,sizeof(proc));
+    proc=GetProcAddress(ws2,"recv");memcpy(&client->pRecv,&proc,sizeof(proc));
+    proc=GetProcAddress(ws2,"closesocket");memcpy(&client->pCloseSocket,&proc,sizeof(proc));
+    client->ws2=ws2;
+    if(!client->pWSAStartup || !client->pWSACleanup || !client->pWSAGetLastError || !client->pSocket || !client->pIoctlSocket ||
+       !client->pConnect || !client->pSelect || !client->pGetSockOpt || !client->pSend || !client->pRecv || !client->pCloseSocket){
+        nsp_http_win32_cleanup_transport(client);
+        return 0;
     }
     unsigned char wsa_data[512];
-    if(pWSAStartup(0x0202u,wsa_data)!=0){
-        FreeLibrary(ws2);
-        return NSP_UNKNOWN;
+    if(client->pWSAStartup(0x0202u,wsa_data)!=0){
+        nsp_http_win32_cleanup_transport(client);
+        return 0;
     }
-    int result=NSP_UNKNOWN;
-    UINT_PTR sock=pSocket(2,1,6);
+    client->wsa_started=1;
+    return 1;
+}
+static int nsp_http_win32_exchange(void *ctx,unsigned short port,const char *token,NSP_HttpCache *cache,size_t *total_out) {
+    NSP_HttpClient *client=(NSP_HttpClient *)ctx;
+    *total_out=0;
+    int eof_seen=0;
+    size_t total=0;
+    UINT_PTR sock=client->pSocket(2,1,6);
     if(sock!=(UINT_PTR)(~(UINT_PTR)0)){
         unsigned long nonblock=1;
         int connected=0;
-        if(pIoctlSocket(sock,(long)0x8004667Eu,&nonblock)==0){
+        if(client->pIoctlSocket(sock,(long)0x8004667Eu,&nonblock)==0){
             NSP_SockAddrIn addr;
             memset(&addr,0,sizeof(addr));
             addr.sin_family=2;
             addr.sin_port=(unsigned short)(((port&0xFFu)<<8)|((port>>8)&0xFFu));
             addr.sin_addr=0x0100007Fu;
-            int rc=pConnect(sock,&addr,(int)sizeof(addr));
+            int rc=client->pConnect(sock,&addr,(int)sizeof(addr));
             if(rc==0){
                 connected=1;
             } else {
-                int err=pWSAGetLastError();
+                int err=client->pWSAGetLastError();
                 if(err==10035 || err==10036){
                     NSP_FdSet wfds,efds;
                     wfds.fd_count=1;wfds.fd_array[0]=sock;
                     efds.fd_count=1;efds.fd_array[0]=sock;
                     NSP_TimeVal tv={2,0};
-                    if(pSelect(0,NULL,&wfds,&efds,&tv)>0 && wfds.fd_count>0){
+                    if(client->pSelect(0,NULL,&wfds,&efds,&tv)>0 && wfds.fd_count>0){
                         int so_err=-1,opt_len=(int)sizeof(so_err);
-                        if(pGetSockOpt(sock,0xFFFF,0x1007,(char*)&so_err,&opt_len)==0 && so_err==0)connected=1;
+                        if(client->pGetSockOpt(sock,0xFFFF,0x1007,(char*)&so_err,&opt_len)==0 && so_err==0)connected=1;
                     }
                 }
             }
@@ -767,66 +918,74 @@ static int nsp_status_http(void) {
             while(send_ok && sent<req_len){
                 NSP_FdSet wfds;wfds.fd_count=1;wfds.fd_array[0]=sock;
                 NSP_TimeVal tv={2,0};
-                if(pSelect(0,NULL,&wfds,NULL,&tv)<=0){send_ok=0;break;}
-                int n=pSend(sock,request+sent,req_len-sent,0);
+                if(client->pSelect(0,NULL,&wfds,NULL,&tv)<=0){send_ok=0;break;}
+                int n=client->pSend(sock,request+sent,req_len-sent,0);
                 if(n<=0){send_ok=0;break;}
                 sent+=n;
             }
-            if(send_ok){
-                size_t cap=16384u;
-                const size_t max_cap=262144u;
-                char *response=(char *)malloc(cap);
-                size_t total=0;
-                int eof_seen=0;
-                if(response){
-                    for(;;){
-                        if(total>=cap-1u){
-                            if(cap>=max_cap){eof_seen=0;break;}
-                            size_t next_cap=cap*2u;
-                            if(next_cap>max_cap)next_cap=max_cap;
-                            char *grown=(char *)realloc(response,next_cap);
-                            if(!grown){eof_seen=0;break;}
-                            response=grown;
-                            cap=next_cap;
-                        }
-                        NSP_FdSet rfds;rfds.fd_count=1;rfds.fd_array[0]=sock;
-                        NSP_TimeVal tv={2,0};
-                        int ready=pSelect(0,&rfds,NULL,NULL,&tv);
-                        if(ready<=0){eof_seen=0;break;}
-                        int n=pRecv(sock,response+total,(int)(cap-1u-total),0);
-                        if(n<0){eof_seen=0;break;}
-                        if(n==0){eof_seen=1;break;}
-                        total+=(size_t)n;
+            if(send_ok && cache->buf){
+                for(;;){
+                    if(total>=cache->cap-1u){
+                        if(cache->cap>=NSP_HTTP_MAX_CAP){eof_seen=0;break;}
+                        size_t next_cap=cache->cap*2u;
+                        if(next_cap>NSP_HTTP_MAX_CAP)next_cap=NSP_HTTP_MAX_CAP;
+                        if(!nsp_http_cache_grow_buf(cache,next_cap)){eof_seen=0;break;}
                     }
-                    if(eof_seen && total>0){
-                        response[total]=0;
-                        const char *body=NULL;
-                        size_t body_len=0;
-                        if(nsp_http_status_ok_body(response,total,&body,&body_len)){
-                            FILETIME ft;GetSystemTimeAsFileTime(&ft);
-                            ULARGE_INTEGER now;now.LowPart=ft.dwLowDateTime;now.HighPart=ft.dwHighDateTime;
-                            uint64_t seconds=now.QuadPart/10000000ULL-11644473600ULL;
-                            result=nsp_map_status_response(body,body_len,seconds);
-                            if(result==NSP_RUNNING)nsp_spatial_output=nsp_spatial_observation(body);
-                            if(result==NSP_UNKNOWN){
-                                char cat[64];
-                                if(nsp_extract_fault_category(body,cat,sizeof(cat)))nsp_record_fault_category_ascii(cat);
-                            } else if(result==NSP_RUNNING || result==NSP_STOPPED){
-                                nsp_clear_fault_category();
-                            }
-                        }
-                    }
-                    free(response);
+                    NSP_FdSet rfds;rfds.fd_count=1;rfds.fd_array[0]=sock;
+                    NSP_TimeVal tv={2,0};
+                    int ready=client->pSelect(0,&rfds,NULL,NULL,&tv);
+                    if(ready<=0){eof_seen=0;break;}
+                    int n=client->pRecv(sock,cache->buf+total,(int)(cache->cap-1u-total),0);
+                    if(n<0){eof_seen=0;break;}
+                    if(n==0){eof_seen=1;break;}
+                    total+=(size_t)n;
                 }
             }
         }
-        pCloseSocket(sock);
+        client->pCloseSocket(sock);
     }
-    pWSACleanup();
-    FreeLibrary(ws2);
-    return result;
+    if(eof_seen && total>0){
+        cache->buf[total]=0;
+        *total_out=total;
+        return 1;
+    }
+    return 0;
+}
+static uint64_t nsp_http_win32_now_seconds(void *ctx) {
+    (void)ctx;
+    FILETIME ft;GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER now;now.LowPart=ft.dwLowDateTime;now.HighPart=ft.dwHighDateTime;
+    return now.QuadPart/10000000ULL-11644473600ULL;
+}
+static void nsp_http_win32_on_status_result(void *ctx,int result,const char *body) {
+    (void)ctx;
+    if(result==NSP_RUNNING)nsp_spatial_output=nsp_spatial_observation(body);
+    if(result==NSP_UNKNOWN){
+        char cat[64];
+        if(nsp_extract_fault_category(body,cat,sizeof(cat)))nsp_record_fault_category_ascii(cat);
+    } else if(result==NSP_RUNNING || result==NSP_STOPPED){
+        nsp_clear_fault_category();
+    }
+}
+static const NSP_HttpOps nsp_http_win32_ops={
+    nsp_http_win32_resolve_path,
+    nsp_http_win32_read_runtime,
+    nsp_http_win32_init_transport,
+    nsp_http_win32_cleanup_transport,
+    nsp_http_win32_exchange,
+    nsp_http_win32_now_seconds,
+    nsp_http_win32_on_status_result
+};
+static void nsp_status_http_cleanup(void) {
+    nsp_http_cache_cleanup(&nsp_http_client.cache,&nsp_http_win32_ops,&nsp_http_client);
+}
+static int nsp_status_http(void) {
+    return nsp_http_cache_poll(&nsp_http_client.cache,&nsp_http_win32_ops,&nsp_http_client);
 }
 static int nsp_control_process(const wchar_t *action) {
+    if(!wcscmp(action,L"start") || !wcscmp(action,L"stop") || !wcscmp(action,L"shutdown") || !wcscmp(action,L"emergency-stop")){
+        nsp_http_cache_clear_runtime(&nsp_http_client.cache);
+    }
     /* A timed-out adapter may still be unwinding native teardown. Keep its
        handle and refuse duplicate children instead of accumulating processes. */
     if(nsp_pending_control){
@@ -896,7 +1055,10 @@ static int nsp_poll_status(int locked) {
     }
     wchar_t program[MAX_PATH];
     if(!nsp_program(program))return NSP_UNKNOWN;
-    if(nsp_idle_without_session(locked))return NSP_STOPPED;
+    if(nsp_idle_without_session(locked)){
+        nsp_http_cache_clear_runtime(&nsp_http_client.cache);
+        return NSP_STOPPED;
+    }
     return nsp_resolve_status(locked,has_pending,nsp_session_marker_exists(),nsp_status_http,nsp_control_process);
 }
 static int nsp_control_dispatch(const wchar_t *action) {
