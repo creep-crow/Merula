@@ -6873,8 +6873,8 @@
       "path": "modules/visualization-frontend/configuration-model.js",
       "sourcePath": "modules/visualization-frontend/configuration-model.js",
       "sourceSha256": "3000996c39c9d8f35cded181654ec78c5a5de47b1cde2506109e588919b1ecbd",
-      "sha256": "6ce39d9ea6f49edc56468f0e5e8f9c8731ea34783eba96a8a312db7eebae7ea2",
-      "bytes": 49273
+      "sha256": "71b4be27692b4c393322118f1c8eb6915c88e5690f3046a67f2b724f3021a25f",
+      "bytes": 48298
     },
     {
       "path": "modules/visualization-frontend/configuration-nav.css",
@@ -6908,8 +6908,8 @@
       "path": "modules/visualization-frontend/configuration.js",
       "sourcePath": "modules/visualization-frontend/configuration.js",
       "sourceSha256": "90a6948b7e941d4d10972d22d6b4ede5aa7ddd71da4dfdbf415fbc45c1a412f5",
-      "sha256": "373c7c36b0916e6931306e3351eb726f52598bb83cb9fd1833ee166492697636",
-      "bytes": 300317
+      "sha256": "b77f519250d27d583e9cad4ef531df52929cccdf6bc8f7b6e7536ec028bb5511",
+      "bytes": 294626
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -7240,15 +7240,15 @@
       "path": "modules/visualization-frontend/test-configuration-page.js",
       "sourcePath": "modules/visualization-frontend/test-configuration-page.js",
       "sourceSha256": "37b60370ecf58bfc3f9dfc5c7398ec3fdcfc925ec4ec272e1514cb19be83fdd6",
-      "sha256": "a5fd9ec892498b0fab850badffc67bed26200e3ccba4d3f67f1008add6879653",
-      "bytes": 450228
+      "sha256": "fc27346f3b0c34b511d09a80f24f4efe738c69bce74f2de1f79b4a5f2cd9f456",
+      "bytes": 457360
     },
     {
       "path": "modules/visualization-frontend/test-configuration.js",
       "sourcePath": "modules/visualization-frontend/test-configuration.js",
       "sourceSha256": "9a8e7c2f0f03d2b0177d93a5805616ff3459cffbec44d225e679f3773e6d7909",
-      "sha256": "5e901840b9203352e9cc4e70808cb257989c19a6ac2c79acc137d1c257a35334",
-      "bytes": 50793
+      "sha256": "bb5fb402d1a374bca41b549144a9aecbeb614e3bd43a459a6b74f28bad1b75c8",
+      "bytes": 55404
     },
     {
       "path": "modules/visualization-frontend/test-contrast.js",
