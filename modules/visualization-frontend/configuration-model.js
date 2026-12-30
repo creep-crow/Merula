@@ -386,6 +386,8 @@ export function binauralErrors(value){
   boundedNumber('externalization',0,1,'0..1');
   boundedNumber('rt60MidS',0.1,0.8,'0.1..0.8');
   boundedNumber('drrFrontProtectDb',0,24,'0..24');
+  boundedNumber('drrFrComp',0,1,'0..1');
+  boundedNumber('preferenceTiltDbPerOct',-1.2,0.6,'-1.2..0.6');
   boundedNumber('lfeGainDb',-24,10,'-24..10');
   if(settings.roomDimsM!==undefined){
    if(!Array.isArray(settings.roomDimsM)||settings.roomDimsM.length!==3){
@@ -681,7 +683,7 @@ export function updateSourceSelection(value,backendChanged=false){
 function headphoneSettings(settings={}){
  return {enabled:true,mode:'hybrid',equalLoudnessMatch:true,headRadiusMm:87.5,maxDirectObjects:16,hoaOrder:3,
   decoder:'bimagls',nearFieldDvf:true,
-  externalization:0.65,rt60MidS:0.28,roomDimsM:[4.2,5,2.8],drrFrontProtectDb:3,lfeGainDb:0,
+  externalization:0.65,rt60MidS:0.28,roomDimsM:[4.2,5,2.8],drrFrontProtectDb:3,drrFrComp:0,preferenceTiltDbPerOct:0,lfeGainDb:0,
   sofaFile:null,brirFile:null,decayTrimS:null,lowLatencyMode:'auto',...settings,
   crossfeed:{angleDeg:30,feedDb:-4.5,lowpassHz:700,itdUs:220,...settings?.crossfeed}};
 }

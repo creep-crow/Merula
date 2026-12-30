@@ -596,10 +596,13 @@ impl BinauralEngine {
         self.update_scalars_with_plans(c, plan, room_plan)
     }
 
-    fn can_update(&self, c: &BinauralConfig) -> bool {
+    fn can_update_paths(&self, c: &BinauralConfig) -> bool {
         (c.hybrid.sofa_path.is_none() || c.hybrid.sofa_path == self.config.hybrid.sofa_path)
             && (c.brir.brir_path.is_none() || c.brir.brir_path == self.config.brir.brir_path)
-            && (c.hybrid.reference || mode2_domain_valid(&c.hybrid))
+    }
+
+    fn can_update_scalars(&self, c: &BinauralConfig) -> bool {
+        (c.hybrid.reference || mode2_domain_valid(&c.hybrid))
             && c.valid()
             && self.room.accepts(&c.hybrid)
             && c.block_frames == self.config.block_frames
@@ -608,6 +611,38 @@ impl BinauralEngine {
             && (c.mode != BinauralMode::MeasuredControlRoomBrir || self.measured.is_some())
             && (c.brir.decay_trim_s.is_none()
                 || c.brir.decay_trim_s == self.config.brir.decay_trim_s)
+    }
+
+    fn can_update(&self, c: &BinauralConfig) -> bool {
+        self.can_update_paths(c) && self.can_update_scalars(c)
+    }
+
+    /// Update only the Mode 2 DRR/tilt voicing bank on a fading engine without
+    /// altering its mode, mixer ramps, warmup state, or room geometry.
+    pub fn update_drr_only(&mut self, h: &HybridSpatialConfig, drr_plan: DrrCompPlan) -> bool {
+        if !h.drr_fr_comp.is_finite()
+            || !(0.0..=1.).contains(&h.drr_fr_comp)
+            || !h.preference_tilt_db_per_oct.is_finite()
+            || !(-1.2..=0.6).contains(&h.preference_tilt_db_per_oct)
+            || self.config.hybrid.room_dims_m != h.room_dims_m
+            || self.config.hybrid.rt60_mid_s != h.rt60_mid_s
+            || self.config.hybrid.externalization != h.externalization
+            || self.config.hybrid.drr_front_protect_db != h.drr_front_protect_db
+        {
+            return false;
+        }
+        let changed = self.config.hybrid.drr_fr_comp != h.drr_fr_comp
+            || self.config.hybrid.preference_tilt_db_per_oct != h.preference_tilt_db_per_oct;
+        self.config.hybrid.drr_fr_comp = h.drr_fr_comp;
+        self.config.hybrid.preference_tilt_db_per_oct = h.preference_tilt_db_per_oct;
+        if changed {
+            let spatial_active = self.mixer.active()[1];
+            self.drr_comp
+                .configure_precomputed(drr_plan, spatial_active);
+            self.wet_di.configure_precomputed(drr_plan, spatial_active);
+        }
+        self.drr_plan = drr_plan;
+        true
     }
 
     // The owner checked either the supplied names or the prepared assets.
@@ -620,7 +655,7 @@ impl BinauralEngine {
         // Keep this explicit even though `valid` also checks the domain. It
         // prevents a future generalisation of the scalar validator from
         // silently clamping a room update into the supported range.
-        if !self.can_update(c) {
+        if !self.can_update_scalars(c) {
             return false;
         }
         let previously_active = self.mixer.active();

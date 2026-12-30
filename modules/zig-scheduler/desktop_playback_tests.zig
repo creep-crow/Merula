@@ -23,14 +23,27 @@ test "phase3 output calibration and low latency parity" {
     try std.testing.expectError(error.InvalidDesktopPlaybackPath, value.validate());
     try std.testing.expect(@import("desktop_playback.zig").sameHeadphoneCalibration(.{}, .{}));
     var a: @import("binaural.zig").Settings = .{ .lowLatencyMode = .jit };
-    var values: [3]u32 = undefined;
-    var entries: [3]@import("binaural.zig").TlvEntry = undefined;
-    try std.testing.expectEqual(@as(usize, 3), try @import("binaural.zig").buildExtensionEntries(a, .{ .compensationPolicy = .@"force-apply" }, &values, &entries));
+    var values: [5]u32 = undefined;
+    var entries: [5]@import("binaural.zig").TlvEntry = undefined;
+    a.drrFrComp = 0.5;
+    a.preferenceTiltDbPerOct = -0.4;
+    try std.testing.expectEqual(@as(usize, 5), try @import("binaural.zig").buildExtensionEntries(a, .{ .compensationPolicy = .@"force-apply" }, &values, &entries));
     try std.testing.expectEqual(@as(u32, 2), values[0]);
     try std.testing.expectEqual(@as(u32, 2), values[1]);
     try std.testing.expectEqual(@as(u32, 1), values[2]);
+    try std.testing.expectEqual(@as(u32, @bitCast(@as(f32, 0.5))), values[3]);
+    try std.testing.expectEqual(@as(u32, @import("binaural.zig").TlvTags.drr_fr_comp), entries[3].tag);
+    try std.testing.expectEqual(@as(u32, @bitCast(@as(f32, -0.4))), values[4]);
+    try std.testing.expectEqual(@as(u32, @import("binaural.zig").TlvTags.preference_tilt), entries[4].tag);
     try std.testing.expectEqual(@as(usize, 0), try @import("binaural.zig").buildStartupExtensionEntries(a, null, 0, &values, &entries));
     try std.testing.expectEqual(@as(usize, 1), try @import("binaural.zig").buildStartupExtensionEntries(a, null, (1 << 7) | (1 << 10), &values, &entries));
+    try std.testing.expectEqual(@as(usize, 3), try @import("binaural.zig").buildStartupExtensionEntries(a, null, 0xfff, &values, &entries));
+    try std.testing.expectEqual(@as(usize, 5), try @import("binaural.zig").buildStartupExtensionEntries(a, null, 0x1fff, &values, &entries));
+    try std.testing.expectEqual(@as(u32, @bitCast(@as(f32, 0.5))), values[3]);
+    try std.testing.expectEqual(@as(u32, @bitCast(@as(f32, -0.4))), values[4]);
+    var small_values: [4]u32 = undefined;
+    var small_entries: [4]@import("binaural.zig").TlvEntry = undefined;
+    try std.testing.expectError(error.BufferTooSmall, @import("binaural.zig").buildStartupExtensionEntries(a, null, 0x1fff, &small_values, &small_entries));
     a.lowLatencyMode = .standard;
     try std.testing.expectEqual(@as(u32, 1), @intFromEnum(a.lowLatencyMode));
 }
@@ -2315,5 +2328,110 @@ test "parseConfined isolates dormant backend drafts while keeping active paths c
     try std.testing.expectError(
         error.DuplicateField,
         dp.parseConfined(std.testing.allocator, "{\"outputBackend\":\"asio\",\"driver\":\"asio:test\",\"wasapi\":{\"mode\":\"shared\",\"m\\u006fde\":\"exclusive\"}}", root),
+    );
+}
+
+test "partial live binaural reload preserves omitted DRR/tilt scalars and gates legacy capability bit 12" {
+    const hp = @import("binaural.zig");
+    const TlvPipeline = struct {
+        pub const ConvolutionSnapshot = FakeLivePipeline.ConvolutionSnapshot;
+        pub const PreparedLiveReload = struct {
+            pub fn commit(self: *@This()) !void {
+                _ = self;
+            }
+            pub fn discard(self: *@This()) void {
+                _ = self;
+            }
+        };
+        const PreparedExt = struct {
+            drr_bits: ?u32 = null,
+            tilt_bits: ?u32 = null,
+        };
+
+        capabilities: u32 = 0x1fff,
+        committed_drr_bits: ?u32 = null,
+        committed_tilt_bits: ?u32 = null,
+
+        pub fn loadConvolutionSnapshot(self: *@This(), conv: live_dp.ConvolutionConfig, labels: []const []const u8) !ConvolutionSnapshot {
+            _ = self;
+            _ = labels;
+            return .{ .enabled = conv.enabled, .global_file = conv.globalFile };
+        }
+        pub fn validateLiveConvolution(self: *@This(), snapshot: *const ConvolutionSnapshot) !void {
+            _ = self;
+            _ = snapshot;
+        }
+        pub fn prepareLiveReload(
+            self: *@This(),
+            cfg: @import("output_processing.zig").Config,
+            conv_snapshot: ?*const ConvolutionSnapshot,
+            headphones: ?LiveHeadphones,
+        ) !PreparedLiveReload {
+            _ = self;
+            _ = cfg;
+            _ = conv_snapshot;
+            _ = headphones;
+            return .{};
+        }
+        pub fn prepareLiveReloadWithDecay(
+            self: *@This(),
+            cfg: @import("output_processing.zig").Config,
+            conv_snapshot: ?*const ConvolutionSnapshot,
+            headphones: ?LiveHeadphones,
+            trim: ?f32,
+        ) !PreparedLiveReload {
+            _ = trim;
+            return self.prepareLiveReload(cfg, conv_snapshot, headphones);
+        }
+        pub fn binauralCapabilities(self: *@This()) !u32 {
+            return self.capabilities;
+        }
+        pub fn prepareBinauralExtension(self: *@This(), entries: []const hp.TlvEntry) !*anyopaque {
+            _ = self;
+            const ext = try std.testing.allocator.create(PreparedExt);
+            ext.* = .{};
+            for (entries) |entry| {
+                if (entry.len == 4 and entry.payload != null) {
+                    const value = std.mem.readInt(u32, entry.payload.?[0..4], .little);
+                    if (entry.tag == hp.TlvTags.drr_fr_comp) ext.drr_bits = value;
+                    if (entry.tag == hp.TlvTags.preference_tilt) ext.tilt_bits = value;
+                }
+            }
+            return @ptrCast(ext);
+        }
+        pub fn commitBinauralExtension(self: *@This(), raw: *anyopaque) !void {
+            const ext: *PreparedExt = @ptrCast(@alignCast(raw));
+            defer std.testing.allocator.destroy(ext);
+            self.committed_drr_bits = ext.drr_bits;
+            self.committed_tilt_bits = ext.tilt_bits;
+        }
+        pub fn discardBinauralExtension(self: *@This(), raw: *anyopaque) void {
+            _ = self;
+            const ext: *PreparedExt = @ptrCast(@alignCast(raw));
+            std.testing.allocator.destroy(ext);
+        }
+    };
+
+    const labels = [_][]const u8{ "L", "R" };
+    const partial_req =
+        \\{"binaural":{"externalization":0.75},"processing":{
+        \\  "channels":2,"sampleRate":48000,"bypass":false,"master":1,"limiter":false,
+        \\  "ceiling":0.99,"releaseMs":50,"lookaheadFrames":0,"trim":[1,1],"delayFrames":[0,0]}}
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, partial_req, .{});
+    defer parsed.deinit();
+
+    const active = hp.Settings{ .drrFrComp = 0.65, .preferenceTiltDbPerOct = -0.4 };
+    var modern = TlvPipeline{ .capabilities = 0x1fff };
+    const modern_pipes = [_]?*TlvPipeline{&modern};
+    _ = try live_dp.applyLiveOutputReload(&modern_pipes, parsed.value, &labels, 2, false, active);
+    try std.testing.expectEqual(@as(?u32, @bitCast(@as(f32, 0.65))), modern.committed_drr_bits);
+    try std.testing.expectEqual(@as(?u32, @bitCast(@as(f32, -0.4))), modern.committed_tilt_bits);
+
+    var legacy = TlvPipeline{ .capabilities = 0xfff };
+    const legacy_pipes = [_]?*TlvPipeline{&legacy};
+    try std.testing.expectError(
+        error.BinauralReloadUnavailable,
+        live_dp.applyLiveOutputReload(&legacy_pipes, parsed.value, &labels, 2, false, active),
     );
 }

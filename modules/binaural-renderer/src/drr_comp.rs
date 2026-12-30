@@ -232,6 +232,7 @@ impl StereoBank {
 struct FilterTransition {
     current: StereoBank,
     target: StereoBank,
+    queued: Option<StereoBank>,
     fade: usize,
     active: bool,
     cold: bool,
@@ -242,6 +243,7 @@ impl FilterTransition {
         Self {
             current: bank,
             target: bank,
+            queued: None,
             fade: mixer::FADE,
             active,
             cold: true,
@@ -249,6 +251,9 @@ impl FilterTransition {
     }
 
     fn reset_state(&mut self) {
+        if let Some(queued) = self.queued.take() {
+            self.target = queued;
+        }
         self.current.clear_state();
         self.target.clear_state();
         self.current = self.target;
@@ -259,6 +264,7 @@ impl FilterTransition {
         if !active {
             self.current = next;
             self.target = next;
+            self.queued = None;
             self.fade = mixer::FADE;
             self.active = false;
             self.cold = true;
@@ -267,27 +273,38 @@ impl FilterTransition {
         if self.cold || !self.active {
             self.current = next;
             self.target = next;
+            self.queued = None;
             self.fade = mixer::FADE;
             self.active = true;
             self.cold = false;
             return;
         }
-        if self.target.coeff_equal(&next) && self.target.gain_equal(&next) {
+        if self.fade < mixer::FADE {
+            if self.target.coeff_equal(&next) && self.target.gain_equal(&next) {
+                self.queued = None;
+            } else {
+                self.queued = Some(next);
+            }
             self.active = true;
             return;
         }
-        // The current bank has the continuous state at the retarget point.
-        // Seed the new target with that state, then fade only the transfer
-        // function. This avoids a discontinuity when a live scalar changes
-        // during an earlier fade.
+        if self.target.coeff_equal(&next) && self.target.gain_equal(&next) {
+            self.queued = None;
+            self.active = true;
+            return;
+        }
         self.target = StereoBank::with_coeff(next.left.coeff, next.left.gain, Some(&self.current));
+        self.queued = None;
         self.fade = 0;
         self.active = true;
     }
 
     fn is_bypassed(&self) -> bool {
         !self.active
-            || (self.fade == mixer::FADE && self.current.is_identity() && self.target.is_identity())
+            || (self.fade == mixer::FADE
+                && self.queued.is_none()
+                && self.current.is_identity()
+                && self.target.is_identity())
     }
 
     #[inline(always)]
@@ -311,13 +328,27 @@ impl FilterTransition {
             self.fade += 1;
             if self.fade == mixer::FADE {
                 self.current = self.target;
+                if let Some(queued) = self.queued.take()
+                    && (!self.current.coeff_equal(&queued) || !self.current.gain_equal(&queued))
+                {
+                    self.target = StereoBank::with_coeff(
+                        queued.left.coeff,
+                        queued.left.gain,
+                        Some(&self.current),
+                    );
+                    self.fade = 0;
+                }
             }
         }
         self.cold = false;
     }
 
     fn tail_frames(&self) -> usize {
-        if self.active && (!self.current.is_identity() || !self.target.is_identity()) {
+        if self.active
+            && (!self.current.is_identity()
+                || !self.target.is_identity()
+                || self.queued.as_ref().is_some_and(|bank| !bank.is_identity()))
+        {
             IIR_TAIL_FRAMES
         } else {
             0
@@ -774,20 +805,32 @@ mod tests {
         let mut third = first.clone();
         third.hybrid.drr_fr_comp = 0.35;
         third.hybrid.preference_tilt_db_per_oct = 0.6;
+        let third_bank = post_room_design(&third.hybrid).bank;
 
         let mut transition = FilterTransition::new(post_room_design(&first.hybrid).bank, true);
         let mut warm = [[0.7_f32, -0.3_f32]; 8];
         transition.process(&mut warm);
         transition.configure(post_room_design(&second.hybrid).bank, true);
-        assert!(transition.fade < mixer::FADE);
+        let mut half = [[0.25_f32, -0.15_f32]; mixer::FADE / 2];
+        transition.process(&mut half);
+        assert_eq!(transition.fade, mixer::FADE / 2);
 
-        let input = [0.2_f32, -0.1_f32];
-        let mut expected_bank = transition.current;
-        let expected = expected_bank.process(input);
-        transition.configure(post_room_design(&third.hybrid).bank, true);
-        let mut actual = [input];
-        transition.process(&mut actual);
-        assert_eq!(actual[0], expected);
+        let before = half[half.len() - 1];
+        transition.configure(third_bank, true);
+        let mut next_sample = [[0.25_f32, -0.15_f32]];
+        transition.process(&mut next_sample);
+        assert!(
+            (next_sample[0][0] - before[0]).abs() < 0.02
+                && (next_sample[0][1] - before[1]).abs() < 0.02,
+            "mid-fade retarget jumped from {before:?} to {:?}",
+            next_sample[0]
+        );
+        let mut drain = [[0.25_f32, -0.15_f32]; mixer::FADE * 2];
+        transition.process(&mut drain);
+        assert_eq!(transition.fade, mixer::FADE);
+        assert!(transition.queued.is_none());
+        assert!(transition.current.coeff_equal(&third_bank));
+        assert!(transition.current.gain_equal(&third_bank));
     }
 
     #[test]
