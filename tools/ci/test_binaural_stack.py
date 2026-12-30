@@ -57,6 +57,7 @@ def fixture(
     inline_early_read=False,
     tier_hops=(64, 512, 4096),
     validated_brir=False,
+    precomputed_update=False,
 ):
     # A tiny Windows x64 call graph with two mutually exclusive dispatches.
     # No Windows binaries or build tools are needed by Linux CI.
@@ -77,7 +78,10 @@ def fixture(
             else stack.DECODE + f"<{stack.STAGE}::{{closure#0}}>",
             [7],
         ),
-        (stack.ENGINE + "update", [10] if brir_decoy else []),
+        (
+            stack.ENGINE + ("update_precomputed" if precomputed_update else "update"),
+            [10] if brir_decoy else [],
+        ),
         (stack.ENGINE + "process_block", [8, "*0x28(%r9)", 11, 12, 17, 22, 48]),
         (stack.ENGINE + "route", [23]),
         (stack.MATRIX + "process", [10]),
@@ -1523,3 +1527,15 @@ class BinauralStackTests(unittest.TestCase):
                 validated_brir=True,
             )
             self.assertLess(self.run_gate(symbols, records, rdata), stack.LIMIT)
+
+    def test_precomputed_update_hot_path_is_accepted_and_bounded(self):
+        symbols, records, rdata = fixture(phase2=True, precomputed_update=True)
+        self.assertLess(self.run_gate(symbols, records, rdata), stack.LIMIT)
+
+        symbols, records, rdata = fixture(
+            phase2=True,
+            precomputed_update=True,
+            frame_sizes={stack.ENGINE + "update_precomputed": stack.LIMIT - 16},
+        )
+        with self.assertRaisesRegex(ValueError, "combined"):
+            self.run_gate(symbols, records, rdata)
