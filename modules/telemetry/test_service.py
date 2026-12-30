@@ -368,10 +368,16 @@ class SignalReportTests(unittest.TestCase):
             _tracking(fresh=False, fault="stale"),
             _tracking(fresh=False, fault="private"),
             _tracking(faultDetail="udpPortInUse"),
+            _tracking(faultDetail=None),
             _tracking(
                 fresh=False, fault="stale", ageUs=100_000, faultDetail="udpPortInUse"
             ),
             _tracking(fresh=False, fault="socket", faultDetail="private"),
+            _tracking(fresh=False, fault="socket", faultDetail=None),
+            _tracking(fresh=False, fault="socket", faultDetail=[]),
+            _tracking(fresh=False, fault="socket", faultDetail={}),
+            _tracking(fresh=False, fault="socket", faultDetail=123),
+            _tracking(fresh=False, fault="socket", faultDetail=True),
             _tracking(ageUs=True),
             _tracking(ageUs=-1),
             _tracking(ageUs=None),

@@ -72,6 +72,18 @@ pub const Report = struct {
     published: u64,
     dropped: u64,
     ageUs: ?u64,
+
+    // Preserve the legacy 8-field wire shape whenever faultDetail is null.
+    pub fn jsonStringify(self: Report, stream: anytype) !void {
+        try stream.beginObject();
+        inline for (std.meta.fields(Report)) |field| {
+            if (!std.mem.eql(u8, field.name, "faultDetail") or self.faultDetail != null) {
+                try stream.objectField(field.name);
+                try stream.write(@field(self, field.name));
+            }
+        }
+        try stream.endObject();
+    }
 };
 
 const Fault = enum(u64) { none, socket, device, publish, noData, stale };
@@ -404,14 +416,12 @@ pub const Session = struct {
         self.status.write(counters.*);
         const before = counters.*;
         while (!self.stopping.isSet()) {
-            // MIDI waits on its callback message queue. CDC waits on the
-            // receive queue and yields for the same bounded interval when it
-            // is empty. No 1 ms waitable-timer spin is needed.
+            // Delegate blocking to the transport reader (20 ms idle timeout).
+            // Capture QPC time after wait returns, and still call read() on
+            // idle timeouts so MIDI checkIdentity runs every second.
             if (comptime @hasDecl(Reader, "wait")) {
-                if (!try reader.wait()) {
-                    self.stopping.timedWait(20 * std.time.ns_per_ms) catch {};
-                    continue;
-                }
+                _ = try reader.wait();
+                if (self.stopping.isSet()) break;
             }
             const pose = try reader.read(qpcNs());
             if (counters.received == before.received + reader.stats.received) continue;
@@ -755,4 +765,79 @@ test "typed faultDetail preserves MIDI, serial, and UDP bind causes in atomic sn
     const udp_rep = snapshot.read().?.report(.opentrack, 100);
     try std.testing.expectEqualStrings("socket", udp_rep.fault.?);
     try std.testing.expectEqualStrings("udpPortInUse", udp_rep.faultDetail.?);
+}
+
+test "Session.device delegates blocking wait, caps idle wakeups and stamps poses after wait returns" {
+    const State = struct {
+        session: *Session,
+        started_ns: u64 = 0,
+        post_wait_ns: u64 = 0,
+        idle_waits: usize = 0,
+        idle_reads: usize = 0,
+        post_stop_reads: usize = 0,
+        ready: bool = false,
+        published: bool = false,
+        stop_on_wait: bool = false,
+        closed: bool = false,
+    };
+    const BlockingFixture = struct {
+        stats: protocols.ProtocolStats = .{},
+        state: *State,
+
+        fn init(state: *State) !@This() {
+            state.started_ns = qpcNs();
+            return .{ .state = state };
+        }
+        fn deinit(self: *@This()) void {
+            self.state.closed = true;
+        }
+        fn wait(self: *@This()) !bool {
+            if (self.state.stop_on_wait) {
+                self.state.session.stopping.set();
+                return false;
+            }
+            if (self.state.published) return error.TestDisconnected;
+            c.Sleep(20);
+            if (qpcNs() -| self.state.started_ns < 200 * std.time.ns_per_ms) {
+                self.state.idle_waits += 1;
+                return false;
+            }
+            self.state.post_wait_ns = qpcNs();
+            self.state.ready = true;
+            return true;
+        }
+        fn read(self: *@This(), stamp: u64) !?Pose {
+            if (self.state.session.stopping.isSet()) {
+                self.state.post_stop_reads += 1;
+                return null;
+            }
+            if (!self.state.ready) {
+                self.state.idle_reads += 1;
+                return null;
+            }
+            self.state.ready = false;
+            self.state.published = true;
+            self.stats.received += 1;
+            return openTrack(&testPacket(.{ 0, 0, 0, 15, 0, 0 }), 0, stamp);
+        }
+    };
+
+    var recipient = TestTarget{};
+    var session = Session{ .count = 1, .config = .{ .enabled = true, .source = .midi } };
+    session.targets[0] = recipient.bind();
+    var totals = Counters{};
+    var state = State{ .session = &session };
+    try std.testing.expectError(error.TestDisconnected, session.device(&totals, BlockingFixture, &state));
+    try std.testing.expect(state.closed);
+    try std.testing.expect(state.idle_waits >= 1 and state.idle_waits <= 12);
+    try std.testing.expectEqual(state.idle_waits, state.idle_reads);
+    try std.testing.expect(state.post_wait_ns > 0);
+    try std.testing.expect(recipient.last.timestamp_ns >= state.post_wait_ns);
+    try std.testing.expectEqual(@as(usize, 1), recipient.calls);
+
+    // Stopping during wait exits cleanly without calling read() after stop.
+    var stop_state = State{ .session = &session, .stop_on_wait = true };
+    try session.device(&totals, BlockingFixture, &stop_state);
+    try std.testing.expect(stop_state.closed);
+    try std.testing.expectEqual(@as(usize, 0), stop_state.post_stop_reads);
 }

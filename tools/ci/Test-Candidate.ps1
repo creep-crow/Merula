@@ -411,7 +411,19 @@ try {
  }
 
  if (Test-ShouldRun 'Core') {
-  & $Python modules/croksor/Test-RecordingIsolation.py --bridge (Join-Path $root 'build/nsp-product/runtime/release/nsp_croksor.dll') --lira (Join-Path $root 'build/backend-relocation-20261022/lira/NSP.SpatialRenderer.dll') --report (Join-Path $root 'build/ci-logs/recording-isolation.json')
+  $nativeSendDll = Join-Path $root 'build/native-send/nsp_native_send.dll'
+  $nativeReceiverDll = Join-Path $root 'build/nsp-product/receiver/release/nsp_native_receiver.dll'
+  $croksorDll = Join-Path $root 'build/nsp-product/runtime/release/nsp_croksor.dll'
+  foreach ($dll in @($nativeSendDll, $nativeReceiverDll, $croksorDll)) {
+   if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) { throw "Missing Core DLL artifact: $dll" }
+  }
+  & $Python tools/endpoint-probe/Test-NativeSend.py
+  if($LASTEXITCODE){throw 'Native send ring contract failed'}
+  & $Python tools/endpoint-probe/Test-NativeReceiver.py --receiver-dll $nativeReceiverDll
+  if($LASTEXITCODE){throw 'Native receiver ring contract failed'}
+  & $Python tools/endpoint-probe/Test-Telemetry.py --dll $croksorDll
+  if($LASTEXITCODE){throw 'Croksor raw-tap telemetry contract failed'}
+  & $Python modules/croksor/Test-RecordingIsolation.py --bridge $croksorDll --lira (Join-Path $root 'build/backend-relocation-20261022/lira/NSP.SpatialRenderer.dll') --report (Join-Path $root 'build/ci-logs/recording-isolation.json')
   if($LASTEXITCODE){throw 'Live recording isolation contract failed'}
   & $Python tools/spatial-renderer/Test-Load.py (Join-Path $root 'build/backend-relocation-20261022/lira')
   if($LASTEXITCODE){throw 'Standalone spatial renderer load contract failed'}

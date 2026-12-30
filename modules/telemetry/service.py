@@ -500,13 +500,15 @@ def _head_tracking(route):
         or raw["received"] != raw["rejected"] + raw["published"] + raw["dropped"]
     ):
         return None
-    detail = raw.get("faultDetail")
-    if detail is not None and (
-        raw["fresh"]
-        or raw["fault"] not in ("socket", "device")
-        or detail not in _TRACKING_FAULT_DETAILS
-    ):
-        return None
+    if "faultDetail" in raw:
+        detail = raw["faultDetail"]
+        if (
+            not isinstance(detail, str)
+            or raw["fresh"]
+            or raw["fault"] not in ("socket", "device")
+            or detail not in _TRACKING_FAULT_DETAILS
+        ):
+            return None
     age = raw["ageUs"]
     # The producer compares nanoseconds before truncating to microseconds.
     # At exactly 100000 us both a fresh sample and a stale one are possible.
