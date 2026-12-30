@@ -267,11 +267,15 @@ fn is_profile_size_error(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::InvalidData && error.to_string().contains("128 MiB")
 }
 
+fn is_profile_size_reason(reason: &str) -> bool {
+    reason.contains("128 MiB") || reason.contains("size limit")
+}
+
 fn classify_engine_error(error: b::BinauralError) -> ReloadError {
     let message = format!("{error:?}");
     let code = match &error {
         b::BinauralError::SofaLoadFailed(reason) => {
-            if reason.contains("128 MiB") {
+            if is_profile_size_reason(reason) {
                 ERR_BINAURAL_SOFA_TOO_LARGE
             } else if reason.starts_with("SOFA read: ") {
                 ERR_BINAURAL_SOFA_READ_FAILED
@@ -279,7 +283,13 @@ fn classify_engine_error(error: b::BinauralError) -> ReloadError {
                 ERR_BINAURAL_SOFA_PARSE_FAILED
             }
         }
-        b::BinauralError::BrirLoadFailed(_) => ERR_BINAURAL_BRIR_PARSE_FAILED,
+        b::BinauralError::BrirLoadFailed(reason) => {
+            if is_profile_size_reason(reason) {
+                ERR_BINAURAL_BRIR_TOO_LARGE
+            } else {
+                ERR_BINAURAL_BRIR_PARSE_FAILED
+            }
+        }
         _ => ERR_INVALID_BINAURAL_CONFIG,
     };
     ReloadError::new(code, message)
@@ -608,11 +618,9 @@ unsafe fn prepare_engine(
         {
             let profile =
                 b::brir_profile::PreparedBrir::from_file_bytes(file, bytes, cfg.brir.decay_trim_s)
-                    .map_err(|e| {
-                        ReloadError::new(ERR_BINAURAL_BRIR_PARSE_FAILED, format!("{e:?}"))
-                    })?;
-            let brir = b::brir::BrirRoom::new(profile, cfg.block_frames)
-                .map_err(|e| ReloadError::new(ERR_BINAURAL_BRIR_PARSE_FAILED, format!("{e:?}")))?;
+                    .map_err(classify_engine_error)?;
+            let brir =
+                b::brir::BrirRoom::new(profile, cfg.block_frames).map_err(classify_engine_error)?;
             return b::BinauralEngine::with_brir(cfg, slot.clone(), brir)
                 .map(|engine| (Box::new(engine), identity))
                 .map_err(classify_engine_error);
@@ -623,8 +631,14 @@ unsafe fn prepare_engine(
                 "Decay trim requires a multichannel WAV or room SOFA",
             ));
         }
-        let wav = parse_wav_bytes(&bytes)
-            .map_err(|e| ReloadError::new(ERR_BINAURAL_BRIR_PARSE_FAILED, e.to_string()))?;
+        let wav = parse_wav_bytes(&bytes).map_err(|e| {
+            let code = if e.code == crate::convolution::ERR_CHANNEL_MISMATCH {
+                ERR_BINAURAL_BRIR_INVALID_CHANNELS
+            } else {
+                ERR_BINAURAL_BRIR_PARSE_FAILED
+            };
+            ReloadError::new(code, e.to_string())
+        })?;
         if wav.channels.len() != 4 {
             return Err(ReloadError::new(
                 ERR_BINAURAL_BRIR_INVALID_CHANNELS,
@@ -2639,6 +2653,10 @@ mod tests {
         std::fs::write(&four_ch_brir, make_wav(4, 16)).unwrap();
         let two_ch_brir = dir.join("stereo.wav");
         std::fs::write(&two_ch_brir, make_wav(2, 16)).unwrap();
+        let zero_ch_brir = dir.join("zero_ch.wav");
+        std::fs::write(&zero_ch_brir, make_wav(0, 16)).unwrap();
+        let too_many_ch_brir = dir.join("channels33.wav");
+        std::fs::write(&too_many_ch_brir, make_wav(33, 16)).unwrap();
         let corrupt_brir = dir.join("corrupt.wav");
         std::fs::write(&corrupt_brir, b"not a valid wav file").unwrap();
 
@@ -2746,12 +2764,62 @@ mod tests {
         );
         check(
             None,
+            Some(&zero_ch_brir),
+            None,
+            ERR_BINAURAL_BRIR_INVALID_CHANNELS,
+        );
+        check(
+            None,
+            Some(&too_many_ch_brir),
+            None,
+            ERR_BINAURAL_BRIR_INVALID_CHANNELS,
+        );
+        check(
+            None,
             Some(&corrupt_brir),
             None,
             ERR_BINAURAL_BRIR_PARSE_FAILED,
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classify_engine_error_maps_decoded_size_overflow_to_too_large() {
+        let sofa_decoded = classify_engine_error(b::BinauralError::SofaLoadFailed(
+            "Data.IR exceeds the decoded SOFA size limit".into(),
+        ));
+        assert_eq!(sofa_decoded.code, ERR_BINAURAL_SOFA_TOO_LARGE);
+
+        let sofa_resampled = classify_engine_error(b::BinauralError::SofaLoadFailed(
+            "Data.IR exceeds the resampled SOFA size limit".into(),
+        ));
+        assert_eq!(sofa_resampled.code, ERR_BINAURAL_SOFA_TOO_LARGE);
+
+        let brir_decoded = classify_engine_error(b::BinauralError::BrirLoadFailed(
+            "Decoded BRIR exceeds the decoded size limit".into(),
+        ));
+        assert_eq!(brir_decoded.code, ERR_BINAURAL_BRIR_TOO_LARGE);
+
+        let brir_resampled = classify_engine_error(b::BinauralError::BrirLoadFailed(
+            "Resampled BRIR exceeds the decoded size limit".into(),
+        ));
+        assert_eq!(brir_resampled.code, ERR_BINAURAL_BRIR_TOO_LARGE);
+
+        let brir_mib = classify_engine_error(b::BinauralError::BrirLoadFailed(
+            "Decoded BRIR exceeds 128 MiB".into(),
+        ));
+        assert_eq!(brir_mib.code, ERR_BINAURAL_BRIR_TOO_LARGE);
+
+        let sofa_parse = classify_engine_error(b::BinauralError::SofaLoadFailed(
+            "Unsupported SOFA convention".into(),
+        ));
+        assert_eq!(sofa_parse.code, ERR_BINAURAL_SOFA_PARSE_FAILED);
+
+        let brir_parse = classify_engine_error(b::BinauralError::BrirLoadFailed(
+            "Invalid BRIR header".into(),
+        ));
+        assert_eq!(brir_parse.code, ERR_BINAURAL_BRIR_PARSE_FAILED);
     }
 }
 

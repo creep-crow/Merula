@@ -239,6 +239,14 @@
           <span id="signalPathPreview"></span>
         </summary>
         <div id="signalPathSummary"></div>
+        <div id="signalPathTracking" class="signal-tracking-bar" hidden>
+          <div class="signal-tracking-header">
+            <strong id="signalPathTrackingTitle" data-i18n="config.tracking.liveTitle">实时头部追踪</strong>
+            <span id="signalPathTrackingSource" class="signal-tracking-source"></span>
+          </div>
+          <small id="signalPathTrackingFeedback" class="signal-tracking-feedback" role="status"></small>
+          <button id="signalPathRecenter" type="button" data-recenter="true" aria-keyshortcuts="Control+Alt+H" aria-describedby="signalPathTrackingFeedback" data-i18n="config.tracking.recenter">立即回中 · Ctrl+Alt+H</button>
+        </div>
         <details id="signalPathDiagnostics" class="signal-path-details">
           <summary><span data-i18n="app.aside.pipelineDiagnostics">管线诊断</span><span id="signalPathDiagMeta"></span></summary>
           <div id="signalPathRows"></div>

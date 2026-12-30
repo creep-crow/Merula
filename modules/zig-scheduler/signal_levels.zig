@@ -403,8 +403,16 @@ test "public signal route carries bounded source counters only" {
     defer updated.deinit();
     const status = u.field(updated.value, "headTracking");
     try std.testing.expectEqual(@as(usize, 8), status.object.count());
+    try std.testing.expect(!status.object.contains("faultDetail"));
     try std.testing.expectEqual(@as(u64, 120_000), try u.number(u.field(status, "ageUs")));
     try std.testing.expectEqualStrings("stale", try u.string(u.field(status, "fault")));
+    tracked.headTracking.?.fault = "socket";
+    tracked.headTracking.?.faultDetail = "udpPortInUse";
+    var detailed = try u.parse(tracked.encode(&packet).?[4..]);
+    defer detailed.deinit();
+    const detailed_status = u.field(detailed.value, "headTracking");
+    try std.testing.expectEqual(@as(usize, 9), detailed_status.object.count());
+    try std.testing.expectEqualStrings("udpPortInUse", try u.string(u.field(detailed_status, "faultDetail")));
 }
 
 test "binaspect wire framing validates pose and sequence watermark" {
