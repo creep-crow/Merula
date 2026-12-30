@@ -2,7 +2,6 @@
 """Separate service process: raw UDP ingress, metering, read-only HTTP/WebSocket."""
 
 import base64
-import copy
 from collections import deque
 import hashlib
 import hmac
@@ -595,6 +594,7 @@ class _SignalReports:
         self._level = self._route = None
         self._level_at = self._route_at = 0
         self._binaspect = None
+        self._binaspect_key = None
         self._binaspect_at = 0
 
     def accept(self, payload):
@@ -602,12 +602,17 @@ class _SignalReports:
             sample = _decode_binaspect(payload)
             if sample is None:
                 return
+            pose_state = (
+                sample.get("poseValid", False),
+                sample.get("poseStale", False),
+            )
+            bkey = (
+                (sample["sequence"], pose_state[0], pose_state[1])
+                if sample.get("version") == 2
+                else (sample["sequence"],)
+            )
             with self._lock:
                 previous = self._binaspect
-                pose_state = (
-                    sample.get("poseValid", False),
-                    sample.get("poseStale", False),
-                )
                 previous_state = (
                     (previous.get("poseValid", False), previous.get("poseStale", False))
                     if previous
@@ -623,6 +628,7 @@ class _SignalReports:
                     )
                 ):
                     self._binaspect = sample
+                    self._binaspect_key = bkey
                     self._binaspect_at = self.clock()
             return
         if payload[:4] == b"NSPR" and 4 < len(payload) <= 8192:
@@ -682,12 +688,105 @@ class _SignalReports:
                     self._level if 0 <= now - self._level_at < 1 else None,
                 )
 
+    def binaspect_snapshot(self):
+        with self._lock:
+            now = self.clock()
+            if self._binaspect is None or not 0 <= now - self._binaspect_at < 2.5:
+                return None, None
+            return self._binaspect_key, self._binaspect
+
     def binaspect(self):
         with self._lock:
             now = self.clock()
             if self._binaspect is None or not 0 <= now - self._binaspect_at < 2.5:
                 return None
-            return copy.deepcopy(self._binaspect)
+            return self._binaspect
+
+
+class _BinaspectCache:
+    """Share encoded and lazily deflated binaspect envelopes per version key."""
+
+    def __init__(self, route_id, *, debug=False):
+        self._route_id = route_id
+        self._debug = debug
+        self._cond = threading.Condition()
+        self._key = None
+        self._raw = None
+        self._deflated = None
+        self._encoding_key = None
+        self._deflating_key = None
+
+    def get(self, bkey, sample, *, compressed=False):
+        while True:
+            with self._cond:
+                if self._key == bkey and self._raw is not None:
+                    raw = self._raw
+                    if not compressed:
+                        return raw
+                    if self._deflated is not None:
+                        return self._deflated
+                    if self._deflating_key == bkey:
+                        self._cond.wait()
+                        continue
+                    self._deflating_key = bkey
+                    need_encode = False
+                elif self._encoding_key == bkey:
+                    self._cond.wait()
+                    continue
+                else:
+                    self._encoding_key = bkey
+                    need_encode = True
+                    raw = None
+
+            if need_encode:
+                try:
+                    envelope = {
+                        "schemaVersion": "0.3.0",
+                        "messageType": "binaspect",
+                        "dataOrigin": "measured",
+                        "routeId": self._route_id,
+                        **sample,
+                    }
+                    if self._debug:
+                        contract.validate(envelope)
+                    raw = encode(envelope)
+                except BaseException:
+                    with self._cond:
+                        if self._encoding_key == bkey:
+                            self._encoding_key = None
+                        self._cond.notify_all()
+                    raise
+                superseded = False
+                with self._cond:
+                    if self._encoding_key == bkey:
+                        self._encoding_key = None
+                        self._key = bkey
+                        self._raw = raw
+                        self._deflated = None
+                        self._deflating_key = bkey if compressed else None
+                    else:
+                        superseded = True
+                    self._cond.notify_all()
+                if not compressed:
+                    return raw
+                if superseded:
+                    return deflate_payload(raw)
+
+            try:
+                deflated = deflate_payload(raw)
+            except BaseException:
+                with self._cond:
+                    if self._deflating_key == bkey:
+                        self._deflating_key = None
+                    self._cond.notify_all()
+                raise
+            with self._cond:
+                if self._deflating_key == bkey:
+                    self._deflating_key = None
+                if self._key == bkey and self._deflated is None:
+                    self._deflated = deflated
+                self._cond.notify_all()
+            return deflated
 
 
 def _device_status(report, backend, *, binaural=False):
@@ -1164,6 +1263,7 @@ def run(
     busy_closer = _BusyCloser()
     origins = set(allowed_origins)
     encoded_key = encoded_body = compressed_body = None
+    binaspect_cache = _BinaspectCache(engine.route, debug=debug)
 
     def snapshot_key(snapshot):
         return (
@@ -1309,20 +1409,11 @@ def run(
                     self.reply(value)
                 return
             if path.path == "/v1/routes/native-route/binaspect":
-                value = reports.binaspect()
+                bkey, value = reports.binaspect_snapshot()
                 if value is None:
                     self.reply({"error": "not-found-or-not-ready"}, 404)
                 else:
-                    envelope = {
-                        "schemaVersion": "0.3.0",
-                        "messageType": "binaspect",
-                        "dataOrigin": "measured",
-                        "routeId": "native-route",
-                        **value,
-                    }
-                    if debug:
-                        contract.validate(envelope)
-                    self.reply(envelope)
+                    self.reply_bytes(binaspect_cache.get(bkey, value, compressed=False))
                 return
             try:
                 raw_body = None
@@ -1526,27 +1617,13 @@ def run(
                                 self.send_frame(1, body, compressed=use_deflate)
                                 last = ident
                             if request.get("binaspect"):
-                                sample = reports.binaspect()
-                                if sample is not None:
-                                    bkey = (
-                                        sample.get("sequence"),
-                                        sample.get("poseValid"),
-                                        sample.get("poseStale"),
+                                bkey, sample = reports.binaspect_snapshot()
+                                if sample is not None and bkey != last_binaspect:
+                                    body = binaspect_cache.get(
+                                        bkey, sample, compressed=use_deflate
                                     )
-                                    if sample.get("version") != 2:
-                                        bkey = (sample.get("sequence"),)
-                                    if bkey != last_binaspect:
-                                        envelope = dict(
-                                            schemaVersion="0.3.0",
-                                            messageType="binaspect",
-                                            dataOrigin="measured",
-                                            routeId=engine.route,
-                                            **sample,
-                                        )
-                                        if debug:
-                                            contract.validate(envelope)
-                                        self.send_frame(1, encode(envelope))
-                                        last_binaspect = bkey
+                                    self.send_frame(1, body, compressed=use_deflate)
+                                    last_binaspect = bkey
                             deadline = time.monotonic() + 1 / request["publishRateHz"]
                         if not ws_buffer:
                             if not select.select([self.connection], [], [], 0.02)[0]:
