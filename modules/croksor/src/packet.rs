@@ -2484,6 +2484,14 @@ struct NativeOutputReloadConfig {
 }
 const OUTPUT_RELOAD_VERSION: u32 = 4;
 const ERR_INVALID_BINAURAL_CONFIG: i32 = -109;
+const ERR_BINAURAL_SOFA_READ_FAILED: i32 = -112;
+const ERR_BINAURAL_SOFA_TOO_LARGE: i32 = -113;
+const ERR_BINAURAL_SOFA_PARSE_FAILED: i32 = -114;
+const ERR_BINAURAL_BRIR_READ_FAILED: i32 = -115;
+const ERR_BINAURAL_BRIR_TOO_LARGE: i32 = -116;
+const ERR_BINAURAL_BRIR_DECAY_TRIM_UNSUPPORTED: i32 = -117;
+const ERR_BINAURAL_BRIR_INVALID_CHANNELS: i32 = -118;
+const ERR_BINAURAL_BRIR_PARSE_FAILED: i32 = -119;
 
 struct PreparedOutputReload {
     output_updates: Arc<Mutex<()>>,
@@ -2588,8 +2596,9 @@ unsafe fn prepare_output_reload(
         let Some(live) = p.live_binaural.as_ref() else {
             return ERR_INVALID_BINAURAL_CONFIG;
         };
-        let Some(settings) = (unsafe { live.prepare_reload(request.binaural) }) else {
-            return ERR_INVALID_BINAURAL_CONFIG;
+        let settings = match unsafe { live.prepare_reload(request.binaural) } {
+            Ok(settings) => settings,
+            Err(e) => return e.code,
         };
         (request.dsp, Some((Arc::clone(live), settings)))
     } else {

@@ -1,10 +1,13 @@
 //! Public input/output checks. No access to the renderer's coefficients or state.
 use nsp_binaural::{
     BedChannel, BedSlice, BinauralConfig, BinauralEngine, BinauralMode, CrossfeedConfig,
-    SAMPLE_RATE_HZ, SceneFrame, hptf, metrics,
+    SAMPLE_RATE_HZ, hptf, metrics,
 };
 use rustfft::{FftPlanner, num_complex::Complex64};
 use std::f64::consts::TAU;
+
+#[path = "support/scene_harness.rs"]
+mod scene_harness;
 
 const FS: f64 = SAMPLE_RATE_HZ as f64;
 const FADE: usize = SAMPLE_RATE_HZ as usize / 50;
@@ -20,45 +23,32 @@ fn config(mode: BinauralMode, n: usize) -> BinauralConfig {
     }
 }
 
-fn engine(c: &BinauralConfig) -> BinauralEngine {
-    BinauralEngine::new(c.clone(), Default::default()).unwrap()
-}
-
 fn render(e: &mut BinauralEngine, input: &[f32]) -> Vec<[f32; 2]> {
     stereo(e, input, &vec![0.; input.len()])
 }
 
 fn stereo(e: &mut BinauralEngine, left: &[f32], right: &[f32]) -> Vec<[f32; 2]> {
-    let mut l = vec![0.; left.len()];
-    let mut r = vec![0.; right.len()];
-    let scene = SceneFrame {
-        seq: 0,
-        frames: left.len(),
-        discontinuity: false,
-        objects: &[],
-        beds: &[
-            BedSlice {
-                channel: BedChannel::FrontLeft,
-                pcm: left,
-            },
-            BedSlice {
-                channel: BedChannel::FrontRight,
-                pcm: right,
-            },
-        ],
-        lfe: None,
-    };
-    e.process_block(&scene, &mut l, &mut r).unwrap();
-    l.into_iter().zip(r).map(|(l, r)| [l, r]).collect()
+    let beds = [
+        BedSlice {
+            channel: BedChannel::FrontLeft,
+            pcm: left,
+        },
+        BedSlice {
+            channel: BedChannel::FrontRight,
+            pcm: right,
+        },
+    ];
+    let scene = scene_harness::frame(left.len(), &[], &beds);
+    scene_harness::render(e, &scene)
 }
 
 #[test]
 fn crossfeed_mono_is_bit_transparent_and_stereo_mirrors_during_updates() {
     const N: usize = 157;
     let mut c = config(BinauralMode::ReferenceCrossfeed, N);
-    let mut mono = engine(&c);
-    let mut original = engine(&c);
-    let mut mirror = engine(&c);
+    let mut mono = scene_harness::engine(c.clone());
+    let mut original = scene_harness::engine(c.clone());
+    let mut mirror = scene_harness::engine(c.clone());
     let mut seed = 511;
     let mut timeline = vec![[0.; 2]; REFERENCE_FRAMES];
     for block in 0..24 {
@@ -115,7 +105,7 @@ fn crossfeed_corner_settings_preserve_mid_no_side_boost_or_reversal() {
                         lowpass_hz,
                         itd_us,
                     };
-                    let ir = render(&mut engine(&c), &impulse);
+                    let ir = render(&mut scene_harness::engine(c.clone()), &impulse);
                     assert!(ir[..REFERENCE_FRAMES].iter().all(|y| *y == [0.; 2]));
                     // Remove only the common propagation delay. Leaving it in
                     // would rotate a valid side response through both half-planes.
@@ -159,7 +149,7 @@ fn crossfeed_controls_add_the_requested_low_frequency_delay_and_keep_feed_level(
     let mut baseline = 0.;
     for us in [0., 150., 220., 400.] {
         c.crossfeed.itd_us = us;
-        let ir = render(&mut engine(&c), &impulse);
+        let ir = render(&mut scene_harness::engine(c.clone()), &impulse);
         // First moment of a real impulse response gives its group delay at DC.
         let moments = [0, 1].map(|ear| {
             let mut dc = 0.;
@@ -187,7 +177,7 @@ fn crossfeed_controls_add_the_requested_low_frequency_delay_and_keep_feed_level(
 fn crossfeed_live_retarget_is_continuous_and_settles() {
     const N: usize = 137;
     let mut c = config(BinauralMode::ReferenceCrossfeed, N);
-    let mut e = engine(&c);
+    let mut e = scene_harness::engine(c.clone());
     let signal = [0.125; N];
     for _ in 0..12 {
         render(&mut e, &signal);
@@ -225,7 +215,7 @@ fn check_crossfeed_end(n: usize, pending_edit: bool) {
     let mut c = config(BinauralMode::ReferenceCrossfeed, n);
     c.crossfeed.lowpass_hz = 1500.;
     c.crossfeed.itd_us = 0.;
-    let mut e = engine(&c);
+    let mut e = scene_harness::engine(c.clone());
     assert_eq!(e.tail_frames(), 0);
     let mut impulse = vec![0.; n];
     impulse[n - 1] = 1.;
@@ -289,8 +279,8 @@ fn room_live_edits_follow_continuous_blends_and_settle_on_latest_settings() {
     latest.hybrid.rt60_mid_s = 0.2;
     let mut dry = latest.clone();
     dry.hybrid.externalization = 0.;
-    let mut e = engine(&start);
-    let mut refs = [&start, &next, &latest, &dry].map(engine);
+    let mut e = scene_harness::engine(start.clone());
+    let mut refs = [&start, &next, &latest, &dry].map(|c| scene_harness::engine(c.clone()));
     let mut seed = 18;
     for _ in 0..18 {
         let x = noise(&mut seed, N);
@@ -347,7 +337,7 @@ fn room_live_edits_follow_continuous_blends_and_settle_on_latest_settings() {
 fn room_reset_discards_wrapped_history_and_pending_edits() {
     const N: usize = 2048;
     let mut c = config(BinauralMode::DynamicHybridSpatial, N);
-    let mut e = engine(&c);
+    let mut e = scene_harness::engine(c.clone());
     for _ in 0..34 {
         render(&mut e, &[0.25; N]);
     }
@@ -357,7 +347,7 @@ fn room_reset_discards_wrapped_history_and_pending_edits() {
     c.hybrid.room_dims_m = [2.5, 3., 5.];
     assert!(e.update(&c));
     e.reset();
-    let mut fresh = engine(&c);
+    let mut fresh = scene_harness::engine(c.clone());
     assert_eq!(e.tail_frames(), fresh.tail_frames());
     for x in [[0.; N], [0.125; N], [0.; N]] {
         assert_eq!(render(&mut e, &x), render(&mut fresh, &x));
@@ -371,7 +361,7 @@ fn room_size_changes_move_the_first_image_by_fractional_samples_on_each_axis() {
     // The shared decoder FIR can overlap the first reflection in a small
     // room. Subtract the isolated dry path before taking its first moment.
     c.hybrid.externalization = 0.;
-    let mut dry = engine(&c);
+    let mut dry = scene_harness::engine(c.clone());
     c.hybrid.externalization = 1.;
     let mut impulse = [0.; N];
     impulse[0] = 1.;
@@ -384,7 +374,7 @@ fn room_size_changes_move_the_first_image_by_fractional_samples_on_each_axis() {
             for d in [width, width + 0.001] {
                 c.hybrid.room_dims_m = [4.2, 5., 2.8];
                 c.hybrid.room_dims_m[axis] = d;
-                let mut e = engine(&c);
+                let mut e = scene_harness::engine(c.clone());
                 let mut y = render(&mut e, &impulse);
                 y.extend(render(&mut e, &[0.; N]));
                 let origin = REFERENCE_FRAMES as f64 + f64::from(d) * FS / 343.;
@@ -431,7 +421,7 @@ fn largest_room_reports_the_last_nonzero_sample_across_wrap() {
     c.hybrid.externalization = 1.;
     c.hybrid.room_dims_m = [11.; 3];
     c.hybrid.rt60_mid_s = 0.8;
-    let mut e = engine(&c);
+    let mut e = scene_harness::engine(c.clone());
     for _ in 0..60 {
         render(&mut e, &[0.; N]);
     }
