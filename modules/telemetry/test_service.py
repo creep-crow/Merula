@@ -1067,6 +1067,7 @@ class SignalPathTests(unittest.TestCase):
                 os.utime(path, ns=(mtime_ns, mtime_ns))
 
             t0 = 1_700_000_000_000_000_000
+            step = 1_000_000  # 1 ms (> 100 ns NTFS FILETIME granularity)
             write_json(
                 route_file,
                 dict(adapter="Binaural", outputBackend="wasapi", rendererInstances=1),
@@ -1121,7 +1122,7 @@ class SignalPathTests(unittest.TestCase):
                         deviceSampleRate=96000,
                         writtenFrames=200,
                     ),
-                    mtime_ns=t0 + 1,
+                    mtime_ns=t0 + step,
                 )
                 updated = json.loads(
                     telemetry_service.signal_path_bytes(observed, reports, cache=cache)
@@ -1129,14 +1130,14 @@ class SignalPathTests(unittest.TestCase):
                 self.assertEqual(updated["deviceSampleRate"], 96000)
 
                 # Expire wasapi-output.json (>1.5s) while route/pcm/browser/mft stay fresh.
-                clock.return_value = t0 + 1_500_000_002
+                clock.return_value = t0 + step + 1_500_000_001
                 expired = json.loads(
                     telemetry_service.signal_path_bytes(observed, reports, cache=cache)
                 )
                 self.assertIsNone(expired["deviceSampleRate"])
 
                 # Future-dated file must also be rejected even if previously cached.
-                clock.return_value = t0 - 1
+                clock.return_value = t0 - step
                 self.assertIsNone(
                     telemetry_service.signal_path_bytes(observed, reports, cache=cache)
                 )
@@ -1146,7 +1147,7 @@ class SignalPathTests(unittest.TestCase):
                 write_json(
                     route_file,
                     dict(adapter="Binaural", outputBackend="asio", rendererInstances=1),
-                    mtime_ns=t0 + 2,
+                    mtime_ns=t0 + 2 * step,
                 )
                 write_json(
                     asio_file,
@@ -1156,7 +1157,7 @@ class SignalPathTests(unittest.TestCase):
                         sourceSampleRate=48000,
                         deviceSampleRate=44100,
                     ),
-                    mtime_ns=t0 + 2,
+                    mtime_ns=t0 + 2 * step,
                 )
                 asio = json.loads(
                     telemetry_service.signal_path_bytes(observed, reports, cache=cache)
@@ -1182,13 +1183,13 @@ class SignalPathTests(unittest.TestCase):
                 route_file.write_text(
                     '{"outputBackend":"asio","outputBackend":"wasapi"}'
                 )
-                os.utime(route_file, ns=(t0 + 3, t0 + 3))
+                os.utime(route_file, ns=(t0 + 3 * step, t0 + 3 * step))
                 self.assertIsNone(
                     telemetry_service.signal_path_bytes(observed, reports, cache=cache)
                 )
 
                 route_file.write_text("{" + " " * 32768 + "}")
-                os.utime(route_file, ns=(t0 + 4, t0 + 4))
+                os.utime(route_file, ns=(t0 + 4 * step, t0 + 4 * step))
                 self.assertIsNone(
                     telemetry_service.signal_path_bytes(observed, reports, cache=cache)
                 )
@@ -1199,7 +1200,7 @@ class SignalPathTests(unittest.TestCase):
                     dict(
                         adapter="Binaural", outputBackend="wasapi", rendererInstances=1
                     ),
-                    mtime_ns=t0 + 5,
+                    mtime_ns=t0 + 5 * step,
                 )
                 base_resp = json.loads(
                     telemetry_service.signal_path_bytes(observed, reports, cache=cache)
@@ -1941,6 +1942,17 @@ class ServiceTests(unittest.TestCase):
                     info = parent.recv()
                     self.assertNotIn("error", info)
                     url = info["url"] + "/v1/routes/native-route/signal-path"
+                    # Anchor initial mtimes 100 ms in the past so a same-size rewrite
+                    # within the same Windows ~15.6 ms timer tick still advances st_mtime_ns.
+                    initial_ns = time.time_ns() - 100_000_000
+                    for observed_file in (
+                        route_file,
+                        wasapi_file,
+                        pcm_file,
+                        browser_file,
+                        mft_file,
+                    ):
+                        os.utime(observed_file, ns=(initial_ns, initial_ns))
 
                     # First request parses all 5 files and encodes once.
                     with urlopen(
