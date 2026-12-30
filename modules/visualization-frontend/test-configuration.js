@@ -7,7 +7,7 @@ import {
  DSP_SAMPLE_RATE,MIN_LINEAR_GAIN,MAX_LINEAR_GAIN,MAX_GAIN_DB,MIN_DELAY_FRAMES,MAX_DELAY_FRAMES,MUTE_DB_TOKEN,PCM_STEREO_GAIN,validateStereoGainDb,preserveStereoGainEdit,
  linearToDb,dbToLinear,framesToMs,formatDbInput,formatMsInput,parseGainInput,parseDelayInput,
  parseEqFilterText,computeBiquadCoeffs,compileEqBiquads,evaluateCompiledEqMagnitudeDb,createEqEvaluator,evaluateCompiledEqSamples,evaluateEqMagnitudeDb,EQ_FILTER_TYPES,EQ_MAX_BANDS,isAbsoluteFilePath,isSafeBinauralProfilePath,binauralErrors,
- EQ_BOUNDS,parseEqFieldPath,validateEqNumber,validateEqConfig,getInvalidEqScopes
+ EQ_BOUNDS,parseEqFieldPath,validateEqNumber,validateEqConfig,getInvalidEqScopes,stripLiveDspFields
 } from './configuration-model.js';
 const original={renderer:'roar',bridgeDll:'C:/bridge.dll',asioDll:'C:/asio.dll',driver:'asio:{test}',startupTimeoutMs:120000};
 const prepared=prepare(original,'playback');
@@ -639,6 +639,12 @@ for(const invalid of [
 console.log('PASS binaural profile safety, stereo DSP field attribution and default headroom');
 
 {
+ const loudness={referenceSplDb:80,levels:[{splDb:40,lowDb:2,highDb:0.5},{splDb:80,lowDb:0,highDb:0}]};
+ assert.deepEqual(Object.keys(loudness).sort(),['levels','referenceSplDb'],'Loudness profile contract has no enabled member');
+ assert.equal(loudness.levels.length,2,'Loudness defaults provide two level rows');
+}
+
+{
  const base=prepare({renderer:'binaural',outputBackend:'asio'},'playback');
  const check=(field,value,expectedField=`binaural.${field}`)=>{
   const config=structuredClone(base);
@@ -719,6 +725,32 @@ console.log('PASS binaural profile safety, stereo DSP field attribution and defa
  }
 }
 console.log('PASS measured decay trim preserves null and zero and rejects invalid room settings');
+
+{
+ const base=prepare({renderer:'binaural',outputBackend:'asio'},'playback');
+ const liveCalibration={source:'model-5128',firFile:'C:/calibration/head.wav',digest:'a'.repeat(64),reference:'B&K 5128',compensationPolicy:'auto'};
+ const changed=structuredClone(base);
+ changed.outputProcessing.headphoneCalibration=liveCalibration;
+ assert.equal(hasStructuralChanges(base,changed),false,'HpTF calibration edits are live DSP changes');
+ assert.equal(Object.hasOwn(stripLiveDspFields(changed).outputProcessing ?? {},'headphoneCalibration'),false);
+ const invalidFir=structuredClone(changed);
+ invalidFir.outputProcessing.headphoneCalibration.firFile='//server/head.wav';
+ assert.equal(binauralErrors(invalidFir)[0]?.code,'InvalidWave');
+ invalidFir.outputProcessing.headphoneCalibration.firFile='C:/../head.wav';
+ assert.equal(binauralErrors(invalidFir)[0]?.code,'InvalidWave');
+ const missingFir=structuredClone(changed);
+ missingFir.outputProcessing.headphoneCalibration.firFile='';
+ assert.equal(binauralErrors(missingFir)[0]?.code,'HptfFirRequired');
+ const badDigest=structuredClone(changed);
+ badDigest.outputProcessing.headphoneCalibration.digest='not-a-digest';
+ assert.equal(binauralErrors(badDigest)[0]?.code,'DigestMismatch');
+ const safeLibrary=structuredClone(base);
+ safeLibrary.binaural.sofaLibrary=['C:/head.sofa',{path:'D:/room.sofa'}];
+ assert.deepEqual(binauralErrors(safeLibrary),[]);
+ safeLibrary.binaural.sofaLibrary=['//server/head.sofa'];
+ assert.equal(binauralErrors(safeLibrary)[0]?.field,'binaural.sofaLibrary');
+ console.log('PASS HpTF live classification and calibration/library validation');
+}
 
 {
  const defaults=prepare({renderer:'binaural'},'playback');
