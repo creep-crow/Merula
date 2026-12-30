@@ -786,6 +786,16 @@ console.log('PASS binaural rate drafts, decoder/DVF defaults and structural vali
  switchTrackerSource(draft,{port:8000,oscPath:'/q',midiDevice:'invalid'});
  assert.deepEqual(draft,{source:'none',enabled:false,port:8000,oscPath:'/q'});
  assert.deepEqual(binauralErrors(tracked(draft)),[]);
+ const fromNone={source:'midi',enabled:false};
+ switchTrackerSource(fromNone,{source:'none',enabled:false});
+ assert.equal(fromNone.enabled,true,'switching from none to a concrete tracker auto-enables tracking');
+ const fromOmitted={source:'opentrack',enabled:false};
+ switchTrackerSource(fromOmitted,undefined);
+ assert.equal(fromOmitted.enabled,true,'switching from omitted tracker defaults to a concrete tracker auto-enables tracking');
+ assert.equal(fromOmitted.port,4242);
+ const pausedSwitch={source:'osc',enabled:false,port:4242};
+ switchTrackerSource(pausedSwitch,{source:'opentrack',enabled:false,port:4242});
+ assert.equal(pausedSwitch.enabled,false,'switching between concrete sources preserves paused state');
  const active={source:'osc',enabled:true,oscPath:'/x//q',serialPort:7};
  switchTrackerSource(active,{oscPath:'/q'});
  assert.equal(active.serialPort,7);

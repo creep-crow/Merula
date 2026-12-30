@@ -35,14 +35,14 @@ If a source below you changes tone during a handoff and you have CPU headroom, c
 
 ### Head tracking and Windows spatial sound
 
-Tracking is off by default. In **Head tracking**, enable a source, save and restart playback. Face the screen, wait for a fresh sample and choose **Recenter now** or press `Ctrl+Alt+H` on the configuration page. The shortcut is local to that page. After 100 ms without a sample the renderer eases toward neutral. It smoothly reacquires the pose when reports resume.
+Tracking is off by default. In **Head tracking (restart required)**, pick a **Tracker source** first (this checks **Enable head tracking** automatically), configure its settings, save and restart playback. Face the screen, wait for a fresh sample and choose **Recenter now** or press `Ctrl+Alt+H` on the configuration page. The shortcut is local to that page. After 100 ms without a sample the renderer eases toward neutral. It smoothly reacquires the pose when reports resume.
 
 | Source | Setup |
 |---|---|
-| OpenTrack | Send six little-endian doubles to `127.0.0.1:4242` in centimetres and degrees. The reversal mask uses 1 for yaw, 2 for pitch and 4 for roll. Add the values to reverse multiple axes. |
-| CCTrack | Choose USB-IMU and enter the serial port number, such as 5 for COM5. Keep the factory conjugated quaternion output. Merula discards stale startup packets. |
-| Supperware MIDI | Choose **List inputs** and select a device or use `merula-scheduler.exe list-tracker-midi` to find its interface ID. Enable quaternion SysEx output on the tracker. Listing inputs leaves devices closed and unchanged. |
-| Bridgehead OSC | Match the local UDP port and OSC address to the [Bridgehead profile](https://supperware.net/headtracker/profile-txt/). Send four floats in `qw,qx,qy,qz` order in one message. Profiles that send four separate messages are incompatible. |
+| OpenTrack | Choose **OpenTrack · 127.0.0.1:4242** and send six little-endian doubles to `127.0.0.1:4242` in centimetres and degrees. Use the **Reverse rotation** dropdown to invert Yaw, Pitch, Roll, or a combination of axes if any direction is reversed. |
+| CCTrack | Choose **CCTrack · USB-CDC** and enter the COM port number, such as 5 for COM5. Keep the factory conjugated quaternion output. Merula discards stale startup packets. |
+| Supperware MIDI | Choose **Supperware · USB-MIDI**, click **List inputs**, and pick a device from **MIDI inputs** (or choose **Custom device ID…** to paste an ID from `merula-scheduler.exe list-tracker-midi`). Enable quaternion output on the tracker. Listing inputs leaves devices closed and unchanged. |
+| Bridgehead OSC | Choose **Supperware Bridgehead · OSC** and match the local UDP port and OSC address to the [Bridgehead profile](https://supperware.net/headtracker/profile-txt/). Send four floats in `qw,qx,qy,qz` order in one message. Profiles that send four separate messages are incompatible. |
 
 With WASAPI shared output, the configuration page and tray warn if Windows Sonic, Dolby Atmos or DTS is also processing the selected output. The warning names the active format. Turn off Windows spatial sound on that endpoint, or select exclusive mode in Merula, save and restart. Check the endpoint manually if the format is unknown or unavailable. Merula leaves Windows settings unchanged.
 
