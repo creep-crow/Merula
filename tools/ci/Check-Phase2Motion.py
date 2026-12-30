@@ -76,9 +76,7 @@ def analyze(raw):
         imu = integer(row, "imu_hz")
         rate = integer(row, "device_hz")
         period = integer(row, "buffer_frames")
-        capture = integer(row, "capture_hz", minimum=MIN_CAPTURE_HZ)
-        setup = (backend, imu, rate, period, capture)
-        values = groups.setdefault(setup, [])
+        capture = integer(row, "capture_hz")
         # Retain other clock/buffer setups as diagnostics, separate from the
         # two configurations specified for the Phase 2 latency gate.
         target = (
@@ -86,6 +84,10 @@ def analyze(raw):
             and rate in (44100, 48000, 96000)
             and (backend == "asio" or period == 128)
         )
+        if target and capture < MIN_CAPTURE_HZ:
+            raise ValueError(f"invalid capture_hz in trial {row['trial']!r}")
+        setup = (backend, imu, rate, period, capture)
+        values = groups.setdefault(setup, [])
         result = dict(row, target=target, latency_ms=None)
         trials.append(result)
         for key in ("motion_frame", "response_frame"):

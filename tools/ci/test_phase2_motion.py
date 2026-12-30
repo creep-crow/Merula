@@ -56,9 +56,15 @@ class Phase2MotionTests(unittest.TestCase):
 
     def test_capture_rate_minimum_and_boundary(self):
         for low_hz in (1, 67, 100, 999):
-            line = f"1,wasapi-exclusive,400,48000,128,{low_hz},0,1"
-            with self.subTest(capture_hz=low_hz), self.assertRaises(ValueError):
-                self.report(line)
+            for line in (
+                f"1,wasapi-exclusive,400,48000,128,{low_hz},0,1",
+                f"1,asio,400,48000,64,{low_hz},0,1",
+            ):
+                with (
+                    self.subTest(capture_hz=low_hz, line=line),
+                    self.assertRaises(ValueError),
+                ):
+                    self.report(line)
         report = self.report(
             *self.wasapi_trials(
                 motion.MIN_TARGET_TRIALS,
@@ -76,6 +82,27 @@ class Phase2MotionTests(unittest.TestCase):
         self.assertEqual(report["timing"], "WITHIN BUDGET")
         self.assertEqual(report["trials"][0]["latency_ms"], 14)
         self.assertEqual(report["trials"][motion.MIN_TARGET_TRIALS]["latency_ms"], 10)
+
+    def test_low_rate_non_target_diagnostic_rows_are_retained(self):
+        low_rate_wasapi_diag = "diag-1,wasapi-exclusive,400,48000,256,500,10,16"
+        low_rate_imu_diag = "diag-2,asio,200,48000,64,500,10,15"
+        report = self.report(
+            *self.wasapi_trials(motion.MIN_TARGET_TRIALS),
+            *self.asio_trials(motion.MIN_TARGET_TRIALS),
+            low_rate_wasapi_diag,
+            low_rate_imu_diag,
+        )
+        self.assertEqual(report["timing"], "WITHIN BUDGET")
+        diag_trials = [trial for trial in report["trials"] if not trial["target"]]
+        self.assertEqual(len(diag_trials), 2)
+        self.assertEqual(diag_trials[0]["latency_ms"], 12)
+        self.assertEqual(diag_trials[1]["latency_ms"], 10)
+        diag_groups = [
+            group for group in report["groups"] if group["capture_hz"] == 500
+        ]
+        self.assertEqual(len(diag_groups), 2)
+        with self.assertRaises(ValueError):
+            self.report("diag-zero,wasapi-exclusive,400,48000,256,0,10,16")
 
     def test_insufficient_target_trials_and_incomplete_rows(self):
         report = self.report(
