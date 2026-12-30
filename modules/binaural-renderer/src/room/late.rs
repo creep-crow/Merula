@@ -59,6 +59,16 @@ pub(super) struct Readout {
     gains: [f32; 2],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct ReadoutPlan {
+    pub(super) onset: usize,
+    pub(super) wall: usize,
+    pub(super) scatter: f32,
+    pub(super) duration: usize,
+    pub(super) lane: usize,
+    pub(super) gains: [f32; 2],
+}
+
 impl Readout {
     pub(super) fn new(rt60_s: f32, wall_last_frame: usize) -> Self {
         let mixing_frame = (wall_last_frame + bridge::WIDTH).max(MIXING);
@@ -74,13 +84,35 @@ impl Readout {
         let scale = (1. - (2. - 4. * std::f32::consts::SQRT_2 / 3.) * w * (1. - w))
             .sqrt()
             .recip();
-        Self {
+        Self::from_plan(ReadoutPlan {
             onset: mixing_frame,
             wall: wall_last_frame,
             scatter: 0.7 * scale * ((1. - w) * TRIM[lane] + w * TRIM[lane + 1]),
             duration: (rt60_s * FS).round() as usize,
             lane,
             gains: [(1. - w) * scale * TRIM[lane], w * scale * TRIM[lane + 1]],
+        })
+    }
+
+    pub(super) fn from_plan(plan: ReadoutPlan) -> Self {
+        Self {
+            onset: plan.onset,
+            wall: plan.wall,
+            scatter: plan.scatter,
+            duration: plan.duration,
+            lane: plan.lane,
+            gains: plan.gains,
+        }
+    }
+
+    pub(super) fn plan(&self) -> ReadoutPlan {
+        ReadoutPlan {
+            onset: self.onset,
+            wall: self.wall,
+            scatter: self.scatter,
+            duration: self.duration,
+            lane: self.lane,
+            gains: self.gains,
         }
     }
 

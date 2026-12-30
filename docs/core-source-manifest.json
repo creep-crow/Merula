@@ -1271,7 +1271,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/assets.rs",
-      "sha256": "e78f8f745f5af9f2f0a4ad7071e90cefba008046f8dab9fc430fe905fe767faa",
+      "sha256": "4ff4e390fd7188f2b039ba173164d881d04e46f91884a5ea2a13e4ee05e70528",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 10420
@@ -1308,7 +1308,7 @@
       "path": "modules/binaural-renderer/src/brir_profile.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "859bedffb72ad0aaf7d9a9c427ca28ca1d48d572fadd0a16fffdda03ad8ea559",
+      "sha256": "d6ef91805cd9679c13f5bfaba7b3388e5dd2fcc6a76a01138327e70963f52f02",
       "bytes": 19773
     },
     {
@@ -1327,7 +1327,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/calibration.rs",
-      "sha256": "7bab9cdbacd4025de2ce1aecf917a20ea5cf6b4503e11780f91c6d2fe099d449",
+      "sha256": "718a671283b797bb3dafe09a23d44cb8046fe84637aaf262d4d8aaf558ef1b25",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 4982
@@ -1355,7 +1355,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/dtf.rs",
-      "sha256": "f8e049f467435d4a88661cf7b1fcb6112677e13976c093a0a613272bc893393f",
+      "sha256": "8ffc1c6205efeff0daffb904a2aa543c6a39cef0afee296bdd7c416f52a8be0c",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 22391
@@ -1448,12 +1448,12 @@
       "path": "modules/binaural-renderer/src/hptf.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "76f096aa8077738b993fd3c9b923d724123c3ea4083e72e70270b690963c4de7",
+      "sha256": "2387910efa835df05a71885e0bbe163ff34cdb33c385de003bea88578ed6aecf",
       "bytes": 40840
     },
     {
       "path": "modules/binaural-renderer/src/hptf/fr_compile.rs",
-      "sha256": "6d22c8490b3d38772fe53ebaf905b28746350d29a541d20eca6918816a286cf0",
+      "sha256": "5502573adaaf950c6c88f19006acac3024cefb3b75161d4d5cb422a42fd7e9ac",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 80109
@@ -1476,7 +1476,7 @@
       "path": "modules/binaural-renderer/src/lib.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "c5545e447474f2226edfb0ccfd28515bbd20d9762c763e0674abf4f9e23f5f1d",
+      "sha256": "4a5e0ac55df59dfe4dafabef64ce9f28faf7f8589b7614c6aa45dce81db6e8af",
       "bytes": 43347
     },
     {
@@ -1490,7 +1490,7 @@
       "path": "modules/binaural-renderer/src/metrics.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "cdc63e48fa38cde58b15444b79a4c5b3ee752607b0e0085e58a1b25c2fbd392e",
+      "sha256": "8e1542e4eaf36c0d66679bd5aad79a1ee18e2eb0c0191229e909ef6410cd4833",
       "bytes": 5469
     },
     {
@@ -1532,28 +1532,28 @@
       "path": "modules/binaural-renderer/src/room.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "f8dce0fb4272b5c1002e3bc945f576e39c97be7a551054960f0e53424d4d51a6",
+      "sha256": "a18146037a018d086841ae23efb0dad1ebc16f4055d29054b3723d9344fe09fb",
       "bytes": 13604
     },
     {
       "path": "modules/binaural-renderer/src/room/alignment.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "1f13bca361a1a8f5be83a18d9a56ac4ca5025938a2036c468d7985f23af7c788",
+      "sha256": "d119efe7bfa61c9f953f30a70325c639fb33cdc3229493ae17376043111d0a2b",
       "bytes": 23837
     },
     {
       "path": "modules/binaural-renderer/src/room/early.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "94e869126c7fd3eedbb1bddf99b2b66117ede0dbffab235df711b2983d4a7c49",
+      "sha256": "71e642c3252867bc0f91d3b19dc432e251559d0fe0e64d70bdf91680cc8d060e",
       "bytes": 46060
     },
     {
       "path": "modules/binaural-renderer/src/room/late.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "5d3b1f5ea31a4a07f6f4531983203f1cc287c25d84e29ec5a81893911ddd2f76",
+      "sha256": "21f0b61e91ad6736f291eec1cbdeebb8b9372d64e6e94e15152897ba692d6dc2",
       "bytes": 17286
     },
     {
@@ -1616,7 +1616,7 @@
       "path": "modules/binaural-renderer/src/sofa.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "6a47bcf9134014e7e193f359b12e65120f57640ca81259b8d6989d7d8efb702e",
+      "sha256": "d6c77c909e7a4ef7081c078b13e0eddfb73e91b1861db5be4bf04bf9b201b67c",
       "bytes": 15376
     },
     {
@@ -1642,14 +1642,14 @@
     },
     {
       "path": "modules/binaural-renderer/src/sofa/tests.rs",
-      "sha256": "4c6626d3c80671d11be6c9add9fdea80c799f453ab739a3a4601d21a1d26d5ba",
+      "sha256": "35423879a1f0976d2d9b764d946c655679d8ee6ee192ae0a3d2e324c8209f07e",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 34231
     },
     {
       "path": "modules/binaural-renderer/src/sofa_library.rs",
-      "sha256": "d4ebf5961aaeccdb493b7f0fe17e9868cb10955b1a3f984dda16c09a84558ccd",
+      "sha256": "362ec807f41d6b2245c5270d2dcafe57251ccf2b4c5ef3a9ec152b2d803b9305",
       "bytes": 67882,
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
@@ -1672,7 +1672,7 @@
       "path": "modules/binaural-renderer/src/transfer.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "9f52381fc8e0e75d8ef441c4a7f2eb442ae9053fe275f85db568f11028a10cc6",
+      "sha256": "85159f1ca1698c18d3bd7057263e95a8732220f1a5a6d21c7051077d3cf22d80",
       "bytes": 8033
     },
     {
@@ -1831,7 +1831,7 @@
     },
     {
       "path": "modules/binaural-renderer/tests/fr_compile_tests.rs",
-      "sha256": "ef6aa1181ad02dc77d136a99316f17177e0feea4653d6073f817a2b79037f3ae",
+      "sha256": "95d8af79f980887fa36bbacbddc9444c8d0dce62a2d3c4c2fceaffbc2bc296ee",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 13906
@@ -1880,7 +1880,7 @@
     },
     {
       "path": "modules/binaural-renderer/tests/phase1_scene.rs",
-      "sha256": "d5995aa2e3f7fda5f037aabac33729512e46cf42dc03fb244ce39187c57555b3",
+      "sha256": "da0b29b24b2246736c64da57b5d1cddd8a1a7234071b8adfc45ef503743dfdb9",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 47733
@@ -2213,7 +2213,7 @@
     },
     {
       "path": "modules/croksor/README.md",
-      "sha256": "073f08ea0aa7cd57b7823f8e02e84fcb0c9fdf52be3c9caea55d224a525090a8",
+      "sha256": "18607eab93d800752d5d9e125958f53fddac99088e69776dc8bff52e8830550c",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 16055
@@ -2332,7 +2332,7 @@
     },
     {
       "path": "modules/croksor/abi-exports.json",
-      "sha256": "214a2d3ce044e00e0d57587e4d67a849ea240754af7d8764b383e65e8865c9d2",
+      "sha256": "9e6d02a47e9c55166158649a0e04d2c89fd864f931d7aa965d5a1a5981249c76",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 5222
@@ -2616,13 +2616,13 @@
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 35208,
-      "sha256": "2df6f29bbe2b7ef5b93c96c13f1c8a34df16033c0224c3b07f2619c50f8f0e37"
+      "sha256": "22deef7a7db51be0f5c590c01927f45f1aff0faf05bb9752a986c87d94a35365"
     },
     {
       "path": "modules/croksor/src/render/binaural.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "9784ca6c7580bb351e2bdd07e1558d59d0631906ac2e480f2beb8a8fe032953a",
+      "sha256": "0232a4c77787698b3991086009da4009dcf39a58fa2fe5b9d70212ce5caa6e56",
       "bytes": 115228
     },
     {
@@ -2657,7 +2657,7 @@
       "path": "modules/croksor/src/render/profile_exchange.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "3eb69c447a9e0705712204499997380d24b6a22dd50730b71220db12a9b7612e",
+      "sha256": "e804730cc867426dcf4d8ac636f6f58fa94f39c7f0ccf8c57a77a264bf38870e",
       "bytes": 19124
     },
     {
@@ -2676,7 +2676,7 @@
     },
     {
       "path": "modules/croksor/test_abi_exports.py",
-      "sha256": "f8d7bec8dcc97225e95a2faa29caac5d73102fcac0fa95e73956760d474b9a48",
+      "sha256": "a5d1563b4a2c72cb14617495d1945f140928bd855439f4d048b47c5f6c503d8c",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 15998
@@ -8741,6 +8741,27 @@
       "sourceSha256": "a328a03bd108046fef369176439ca4c2c4f0a793f8d716ad1697b537a2124560",
       "sha256": "9bbc0a87a7c53e20d46a73bdaf2c6c7e62da208569e5fecb134e813c71bdafba",
       "bytes": 4028
+    },
+    {
+      "path": "modules/binaural-renderer/src/drr_comp.rs",
+      "sha256": "5c31d6bf0c58ae22c996641b3ee8a73b39e7cd8783e23fcd5c70a711eb368914",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "bytes": 29428
+    },
+    {
+      "path": "modules/binaural-renderer/tests/p1_reference_ab.rs",
+      "sha256": "352eceacc5e9525b4d55d9929cc7d74e9557a2e61355ad3d30ca3fa7724da490",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "bytes": 3649
+    },
+    {
+      "path": "modules/binaural-renderer/tests/support/rigid_sphere.rs",
+      "sha256": "bdaa820fda774724d3b1cc76782397324b8508fbe89f36e1fa659ba455f79c69",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "bytes": 3150
     }
   ],
   "merulaChanges": "Modified by the Merula project on 2026-12-27. Original source and base revisions retained for provenance. See MODIFICATIONS.md."

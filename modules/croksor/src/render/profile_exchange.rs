@@ -153,6 +153,8 @@ impl Transition {
         &mut self,
         exchange: &ProfileExchange,
         engine: &mut Box<b::BinauralEngine>,
+        drr_plan: b::DrrCompPlan,
+        room_plan: b::RoomPlan,
         last: &mut BinauralSettings,
         discontinuity: bool,
     ) {
@@ -184,7 +186,7 @@ impl Transition {
             if last[0] == 2 && next.words[0] == 2 && self.room == next.room {
                 let mut cfg = super::config(next.words);
                 cfg.block_frames = self.scratch.len() / 2;
-                if engine.update(&cfg)
+                if engine.update_precomputed(&cfg, drr_plan, room_plan)
                     && matches!(
                         engine.retain_active(&mut next.engine, true),
                         b::ActiveTransfer::UseNew
@@ -454,8 +456,16 @@ fn phase2_profiles_full_retirement_slots_keep_ownership_until_control_reclaims()
     }
     exchange.reclaim();
     allocations::start();
-    s.transition
-        .poll(exchange, &mut s.engine, &mut s.last, false);
+    let drr_plan = s.engine.drr_plan();
+    let room_plan = s.engine.room_plan();
+    s.transition.poll(
+        exchange,
+        &mut s.engine,
+        drr_plan,
+        room_plan,
+        &mut s.last,
+        false,
+    );
     allocations::assert_none();
     assert!(s.transition.previous.is_none());
     assert!(!exchange.retired[0].load(Ordering::Acquire).is_null());

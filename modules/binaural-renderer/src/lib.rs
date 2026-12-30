@@ -10,6 +10,7 @@ pub mod crossfeed;
 #[path = "../tests/support/diffuse_power.rs"]
 mod diffuse_power;
 pub mod direct_path;
+mod drr_comp;
 mod dtf;
 mod dvf;
 mod glide;
@@ -35,9 +36,13 @@ mod solver;
 mod transfer;
 pub mod upsample;
 pub use brir_profile::{BrirCompensation, ReferencePlane};
+pub use drr_comp::{
+    DRR_COMP_PLAN_WORDS, DrrCompPlan, DrrCompPreview, prepare_drr_comp, preview_drr_fr_comp,
+};
 pub use dtf::CommonTransferFunction;
 pub use hrtf::Kernel;
 pub use pose::*;
+pub use room::{ROOM_PLAN_WORDS, RoomPlan, prepare_room};
 pub use scene::*;
 pub use sofa::Provenance;
 pub use transfer::ActiveTransfer;
@@ -81,6 +86,8 @@ pub struct HybridSpatialConfig {
     pub rt60_mid_s: f32,
     pub room_dims_m: [f32; 3],
     pub drr_front_protect_db: f32,
+    pub drr_fr_comp: f32,
+    pub preference_tilt_db_per_oct: f32,
     pub lfe_gain_db: f32,
     pub sofa_path: Option<String>,
 }
@@ -221,6 +228,8 @@ impl Default for BinauralConfig {
                 rt60_mid_s: 0.28,
                 room_dims_m: [4.2, 5., 2.8],
                 drr_front_protect_db: 3.,
+                drr_fr_comp: 0.,
+                preference_tilt_db_per_oct: 0.,
                 lfe_gain_db: 0.,
                 sofa_path: None,
             },
@@ -238,6 +247,8 @@ impl BinauralConfig {
         let mut cfg = Self::default();
         cfg.hybrid.reference = true;
         cfg.hybrid.near_field_dvf = false;
+        cfg.hybrid.drr_fr_comp = 0.;
+        cfg.hybrid.preference_tilt_db_per_oct = 0.;
         cfg
     }
 
@@ -263,6 +274,10 @@ impl BinauralConfig {
                 mode2_domain_valid(h)
             }
             && (0.0..=24.).contains(&h.drr_front_protect_db)
+            && h.drr_fr_comp.is_finite()
+            && (0.0..=1.).contains(&h.drr_fr_comp)
+            && h.preference_tilt_db_per_oct.is_finite()
+            && (-1.2..=0.6).contains(&h.preference_tilt_db_per_oct)
             && (-24.0..=10.).contains(&h.lfe_gain_db)
             && (-24.0..=10.).contains(&self.brir.lfe_gain_db)
             && self
@@ -359,6 +374,7 @@ pub struct BinauralEngine {
     measured: Option<MeasuredRoomState>,
     stereo: Vec<[f32; 2]>,
     spatial: Vec<[f32; 2]>,
+    room_scratch: Vec<[f32; 2]>,
     // First used to sanitize each source, then written once by Mixer with
     // the independent LFE contribution to the finished stereo block.
     mono_scratch: Vec<f32>,
@@ -367,6 +383,10 @@ pub struct BinauralEngine {
     send: Vec<[f32; 4]>,
     brir: Vec<[f32; 2]>,
     mixer: mixer::Mixer,
+    drr_plan: DrrCompPlan,
+    room_plan: RoomPlan,
+    drr_comp: drr_comp::DrrCompensator,
+    wet_di: drr_comp::WetDirectivityFilter,
     cross_alignment: mixer::Alignment,
     brir_alignment: mixer::Alignment,
     protect: mixer::Ramp,
@@ -451,6 +471,10 @@ impl BinauralEngine {
         let pad = direct_path::REFERENCE_DELAY.saturating_sub(measured_onset);
         let warmup = last_onset.max(measured_onset) + pad;
         let mixer = mixer::Mixer::new(&config, measured_gain, warmup, head.reference_gain);
+        let drr_plan = drr_comp::prepare_drr_comp(&config.hybrid);
+        let room_plan = room::prepare_room(&config.hybrid);
+        let drr_comp = drr_comp::DrrCompensator::new_precomputed(drr_plan, mixer.active()[1]);
+        let wet_di = drr_comp::WetDirectivityFilter::new_precomputed(drr_plan, mixer.active()[1]);
         let routes = routing::Routes::new(n, head.glider.as_deref());
         Ok(Self {
             head,
@@ -466,16 +490,21 @@ impl BinauralEngine {
             timeline: PoseTimeline::default(),
             pose: HeadPose::default(),
             routes,
-            room: room::Room::new(&config.hybrid),
+            room: room::Room::new_precomputed(&config.hybrid, room_plan),
             measured,
             config,
             cross: Default::default(),
             stereo: vec![[0.; 2]; n],
             spatial: vec![[0.; 2]; n],
+            room_scratch: vec![[0.; 2]; n],
             mono_scratch: vec![0.; n],
             send: vec![[0.; 4]; n],
             brir: vec![[0.; 2]; n],
             metrics: Default::default(),
+            drr_plan,
+            room_plan,
+            drr_comp,
+            wet_di,
         })
     }
     pub fn reset(&mut self) {
@@ -485,6 +514,8 @@ impl BinauralEngine {
             native.reset();
         }
         self.room.reset();
+        self.drr_comp.reset_state();
+        self.wet_di.reset_state();
         self.cross = Default::default();
         if let Some(r) = &mut self.measured {
             r.reset();
@@ -542,11 +573,37 @@ impl BinauralEngine {
         {
             return false;
         }
-        self.update_scalars(c)
+        self.update_scalars_with_plans(
+            c,
+            drr_comp::prepare_drr_comp(&c.hybrid),
+            room::prepare_room(&c.hybrid),
+        )
+    }
+
+    /// Apply a scalar update using a control-thread DRR plan.  This is the
+    /// render-safe entry point.  The plan is a fixed-size Copy value, so no
+    /// room model, trigonometric function, or pink-grid integration runs here.
+    pub fn update_precomputed(
+        &mut self,
+        c: &BinauralConfig,
+        plan: DrrCompPlan,
+        room_plan: RoomPlan,
+    ) -> bool {
+        if (c.hybrid.sofa_path.is_some() && c.hybrid.sofa_path != self.config.hybrid.sofa_path)
+            || (c.brir.brir_path.is_some() && c.brir.brir_path != self.config.brir.brir_path)
+        {
+            return false;
+        }
+        self.update_scalars_with_plans(c, plan, room_plan)
     }
 
     // The owner checked either the supplied names or the prepared assets.
-    fn update_scalars(&mut self, c: &BinauralConfig) -> bool {
+    pub(crate) fn update_scalars_with_plans(
+        &mut self,
+        c: &BinauralConfig,
+        drr_plan: DrrCompPlan,
+        room_plan: RoomPlan,
+    ) -> bool {
         // Keep this explicit even though `valid` also checks the domain. It
         // prevents a future generalisation of the scalar validator from
         // silently clamping a room update into the supported range.
@@ -563,6 +620,12 @@ impl BinauralEngine {
             return false;
         }
         let previously_active = self.mixer.active();
+        let drr_controls_changed = c.hybrid.drr_fr_comp != self.config.hybrid.drr_fr_comp
+            || c.hybrid.preference_tilt_db_per_oct != self.config.hybrid.preference_tilt_db_per_oct
+            || c.hybrid.room_dims_m != self.config.hybrid.room_dims_m
+            || c.hybrid.rt60_mid_s != self.config.hybrid.rt60_mid_s
+            || c.hybrid.externalization != self.config.hybrid.externalization
+            || c.hybrid.drr_front_protect_db != self.config.hybrid.drr_front_protect_db;
         self.mixer.update(c);
         // Cancelling a long room warmup can disable the convolver before
         // its first nonzero weight. Clear it even without a completed fade.
@@ -580,6 +643,8 @@ impl BinauralEngine {
         h.near_field_dvf = c.hybrid.near_field_dvf;
         h.lfe_gain_db = c.hybrid.lfe_gain_db;
         h.drr_front_protect_db = c.hybrid.drr_front_protect_db;
+        h.drr_fr_comp = c.hybrid.drr_fr_comp;
+        h.preference_tilt_db_per_oct = c.hybrid.preference_tilt_db_per_oct;
         if h.room_dims_m != c.hybrid.room_dims_m
             || h.rt60_mid_s != c.hybrid.rt60_mid_s
             || h.externalization != c.hybrid.externalization
@@ -587,8 +652,15 @@ impl BinauralEngine {
             h.externalization = c.hybrid.externalization;
             h.room_dims_m = c.hybrid.room_dims_m;
             h.rt60_mid_s = c.hybrid.rt60_mid_s;
-            self.room.configure(h);
+            self.room.configure_precomputed(h, room_plan);
         }
+        let active = self.mixer.active();
+        if drr_controls_changed || active[1] != previously_active[1] {
+            self.drr_comp.configure_precomputed(drr_plan, active[1]);
+            self.wet_di.configure_precomputed(drr_plan, active[1]);
+        }
+        self.drr_plan = drr_plan;
+        self.room_plan = room_plan;
         true
     }
 
@@ -608,6 +680,9 @@ impl BinauralEngine {
             if let Some(native) = &self.native_bus {
                 tail = tail.max(native.tail_frames());
             }
+            tail = tail
+                .max(self.drr_comp.tail_frames())
+                .max(self.wet_di.tail_frames());
         }
         if measured && let Some(r) = &self.measured {
             tail = tail.max(self.brir_alignment.tail(r.tail_frames()));
@@ -617,6 +692,16 @@ impl BinauralEngine {
 
     pub fn metrics(&self) -> BinauralMetrics {
         self.metrics
+    }
+
+    /// Return the last control-thread prepared DRR bank for lock-free handoff
+    /// when a concurrent Snapshot read has to retry.
+    pub fn drr_plan(&self) -> DrrCompPlan {
+        self.drr_plan
+    }
+
+    pub fn room_plan(&self) -> RoomPlan {
+        self.room_plan
     }
 
     /// Last mixed stereo block, including mode trim and crossfade, immediately
@@ -987,8 +1072,20 @@ impl BinauralEngine {
                     *x =
                         flush_pcm(*x, (PCM_FLOOR * SPATIAL_SCALE).to_bits()) * (1. / SPATIAL_SCALE);
                 }
-                self.room.add(&self.send, &mut self.spatial, &self.pose);
+                if self.wet_di.is_bypassed() {
+                    self.room.add(&self.send, &mut self.spatial, &self.pose);
+                } else {
+                    self.room_scratch.fill([0.; 2]);
+                    self.room
+                        .add(&self.send, &mut self.room_scratch, &self.pose);
+                    self.wet_di.process(&mut self.room_scratch);
+                    for (spatial, wet) in self.spatial.iter_mut().zip(&self.room_scratch) {
+                        spatial[0] += wet[0];
+                        spatial[1] += wet[1];
+                    }
+                }
             }
+            self.drr_comp.process(&mut self.spatial);
         }
         self.protect.advance(scene.frames);
         if active[2]
@@ -1065,6 +1162,8 @@ impl BinauralEngine {
         }
         if active[1] && !remaining[1] {
             self.room.reset();
+            self.drr_comp.reset_state();
+            self.wet_di.reset_state();
             self.routes.reset();
             self.bus.reset();
             if let Some(native) = &mut self.native_bus {

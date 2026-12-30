@@ -91,6 +91,36 @@ pub struct NativeBinaspectSnapshotV2 {
     pub zero_lag_ic_q15: i16,
 }
 
+/// Small, additive background metric readout. The existing v1/v2 Binaspect
+/// payloads remain byte-for-byte stable, while callers that need the true
+/// interaural lag can opt into this compact side channel instead of requiring
+/// a large v3 histogram ABI.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NativeBinaspectIaccSnapshotV1 {
+    pub size: u32,
+    pub version: u32,
+    pub sequence: u64,
+    pub iacc_q15: i16,
+    pub iacc_lag_us: i32,
+    pub valid_hops: u32,
+    pub reserved: u32,
+}
+
+impl Default for NativeBinaspectIaccSnapshotV1 {
+    fn default() -> Self {
+        Self {
+            size: std::mem::size_of::<Self>() as u32,
+            version: 1,
+            sequence: 0,
+            iacc_q15: 0,
+            iacc_lag_us: 0,
+            valid_hops: 0,
+            reserved: 0,
+        }
+    }
+}
+
 impl Default for NativeBinaspectSnapshotV2 {
     fn default() -> Self {
         Self {
@@ -123,6 +153,7 @@ const _: () = {
     assert!(std::mem::offset_of!(NativeBinaspectSnapshotV1, pose_age_us) == 2_480);
     assert!(std::mem::size_of::<NativeBinaspectSnapshotV2>() == 2_496);
     assert!(std::mem::offset_of!(NativeBinaspectSnapshotV2, band_ic_low_q15) == 2_488);
+    assert!(std::mem::size_of::<NativeBinaspectIaccSnapshotV1>() == 32);
 };
 
 #[derive(Clone, Copy)]
@@ -207,6 +238,7 @@ struct Shared {
     stop: AtomicBool,
     ring: Ring,
     snapshots: Mutex<NativeBinaspectSnapshotV2>,
+    iacc: Mutex<NativeBinaspectIaccSnapshotV1>,
     pose: nsp_binaural::Snapshot<8>,
     pose_timestamp_ns: AtomicU64,
     pose_valid: AtomicBool,
@@ -226,6 +258,7 @@ impl Control {
             stop: AtomicBool::new(false),
             ring: Ring::new(),
             snapshots: Mutex::new(NativeBinaspectSnapshotV2::default()),
+            iacc: Mutex::new(NativeBinaspectIaccSnapshotV1::default()),
             pose: nsp_binaural::Snapshot::new(identity_words()),
             pose_timestamp_ns: AtomicU64::new(0),
             pose_valid: AtomicBool::new(true),
@@ -360,6 +393,10 @@ impl Control {
         }
         snapshot
     }
+
+    pub(super) fn iacc_snapshot(&self) -> NativeBinaspectIaccSnapshotV1 {
+        *self.shared.iacc.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 fn identity_words() -> [u64; 8] {
@@ -396,6 +433,8 @@ fn run_worker(shared: Arc<Shared>) {
     let mut high_ic_sum = 0.0_f64;
     let mut entropy_sum = 0.0_f64;
     let mut zero_lag_sum = 0.0_f64;
+    let mut iacc_sum = 0.0_f64;
+    let mut iacc_lag_sum = 0.0_f64;
     let mut planner = FftPlanner::<f32>::new();
     let fft = planner.plan_fft_forward(ANALYSIS_SIZE);
     let scratch_len = fft.get_inplace_scratch_len();
@@ -454,6 +493,20 @@ fn run_worker(shared: Arc<Shared>) {
                 snapshot.zero_lag_ic_q15 = (zero_lag_sum / n * 32_767.0)
                     .round()
                     .clamp(-32767.0, 32767.0) as i16;
+                let mut iacc = NativeBinaspectIaccSnapshotV1::default();
+                iacc.size = std::mem::size_of::<NativeBinaspectIaccSnapshotV1>() as u32;
+                iacc.sequence = snapshot.sequence.saturating_add(1).max(1);
+                iacc.iacc_q15 = (iacc_sum / n * 32_767.0).round().clamp(-32767.0, 32767.0) as i16;
+                iacc.iacc_lag_us = (iacc_lag_sum / n * 1_000_000.0 / 48_000.0)
+                    .round()
+                    .clamp(i32::MIN as f64, i32::MAX as f64) as i32;
+                iacc.valid_hops = valid_hops.min(u32::MAX as u64) as u32;
+                *shared.iacc.lock().unwrap_or_else(|e| e.into_inner()) = iacc;
+            }
+            if valid_hops == 0 {
+                let mut iacc = NativeBinaspectIaccSnapshotV1::default();
+                iacc.sequence = snapshot.sequence.saturating_add(1).max(1);
+                *shared.iacc.lock().unwrap_or_else(|e| e.into_inner()) = iacc;
             }
             snapshot.sequence = snapshot.sequence.saturating_add(1).max(1);
             snapshot.valid_ratio_q16 =
@@ -469,6 +522,8 @@ fn run_worker(shared: Arc<Shared>) {
             high_ic_sum = 0.0;
             entropy_sum = 0.0;
             zero_lag_sum = 0.0;
+            iacc_sum = 0.0;
+            iacc_lag_sum = 0.0;
         }};
     }
 
@@ -588,6 +643,13 @@ fn run_worker(shared: Arc<Shared>) {
                     yy += r * r;
                 }
                 zero_lag_sum += (xy / (xx * yy + 1e-24).sqrt()).clamp(-1.0, 1.0);
+                let iacc = nsp_binaural::metrics::true_lag_iacc_channels(
+                    &left[..ANALYSIS_SIZE],
+                    &right[..ANALYSIS_SIZE],
+                    ANALYSIS_SIZE / 4,
+                );
+                iacc_sum += f64::from(iacc.value);
+                iacc_lag_sum += f64::from(iacc.lag_frames);
             }
             left.copy_within(HOP_SIZE..buffered, 0);
             right.copy_within(HOP_SIZE..buffered, 0);
@@ -637,6 +699,37 @@ pub unsafe extern "C" fn nsp_pipeline_binaspect_read_v2(
         unsafe {
             out.write(live.binaspect.snapshot_v2());
         }
+        0
+    })
+    .unwrap_or(-1000)
+}
+
+/// Read the compact true-lag IACC side channel. This is independent of the
+/// frozen histogram snapshots and is produced only by the Binaspect worker.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsp_pipeline_binaspect_iacc_read_v1(
+    p: *mut std::ffi::c_void,
+    out: *mut NativeBinaspectIaccSnapshotV1,
+) -> i32 {
+    std::panic::catch_unwind(|| {
+        if p.is_null()
+            || !p.cast::<super::Pipeline>().is_aligned()
+            || out.is_null()
+            || !out.is_aligned()
+        {
+            return -1;
+        }
+        let pipeline = unsafe { p.cast::<super::Pipeline>().as_ref() };
+        let Some(pipeline) = pipeline else {
+            return -1;
+        };
+        let Some(live) = pipeline.live_binaural.as_ref() else {
+            return -1;
+        };
+        if !live.binaspect_enabled.load(Ordering::Acquire) {
+            return 1;
+        }
+        unsafe { out.write(live.binaspect.iacc_snapshot()) };
         0
     })
     .unwrap_or(-1000)
@@ -892,6 +985,22 @@ mod tests {
     }
 
     #[test]
+    fn background_iacc_reports_true_lag_alongside_legacy_zero_lag_metric() {
+        let control = Control::new();
+        control.set_enabled(true);
+        feed_chunks(&control, 4_800, 480, 14);
+        let snapshot = wait_for_sequence(&control, 1);
+        let iacc = control.iacc_snapshot();
+        assert_eq!(iacc.sequence, snapshot.sequence);
+        assert!(iacc.iacc_q15 > 29_000);
+        assert!((iacc.iacc_lag_us - 292).abs() <= 22);
+        // The legacy value is deliberately zero-lag and therefore differs for
+        // this delayed pair. Consumers can migrate to the side channel without
+        // changing the frozen v2 histogram payload.
+        assert!(snapshot.zero_lag_ic_q15 < iacc.iacc_q15);
+    }
+
+    #[test]
     fn invalid_pose_is_neutral_and_stale() {
         let control = Control::new();
         control.set_pose(nsp_binaural::HeadPose {
@@ -923,5 +1032,23 @@ mod tests {
         assert_eq!(output.size, 2496);
         assert_eq!(output.version, 2);
         assert_ne!(output.flags & FLAG_EXT_METRICS, 0);
+    }
+
+    #[test]
+    fn iacc_side_channel_ffi_rejects_null_and_preserves_layout() {
+        let mut output = NativeBinaspectIaccSnapshotV1::default();
+        let null_result =
+            unsafe { nsp_pipeline_binaspect_iacc_read_v1(std::ptr::null_mut(), &mut output) };
+        assert_eq!(null_result, -1);
+        assert_eq!(output.size, 32);
+        assert_eq!(output.version, 1);
+        let misaligned_result = unsafe {
+            nsp_pipeline_binaspect_iacc_read_v1(
+                std::ptr::dangling_mut::<std::ffi::c_void>(),
+                &mut output,
+            )
+        };
+        assert_eq!(misaligned_result, -1);
+        assert_eq!(output, NativeBinaspectIaccSnapshotV1::default());
     }
 }
