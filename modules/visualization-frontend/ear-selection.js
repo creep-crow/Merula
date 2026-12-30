@@ -13,7 +13,25 @@ const clone = value => value == null ? value : structuredClone(value);
 const SAFE_CLUSTER_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const PATH_LIKE = /[\\/:]|\.sofa(?:$|[?#])/i;
 const SCHEDULES = Object.freeze({6: 3, 7: 4, 8: 5});
-const REGIONS = Object.freeze(['front-left', 'front-right', 'back-left', 'back-right', 'elevated-front']);
+
+// Keep the perceived-direction choices aligned with the hidden localization
+// targets. The previous five-item list omitted the cardinal and lower
+// directions, which made the answer control unable to describe common
+// front/back/side/up/down perceptions.
+export const EAR_DIRECTION_OPTIONS = Object.freeze([
+  Object.freeze({value: 'front-left', azimuthDeg: -35, elevationDeg: 0, distanceM: 1.8, key: 'front-left'}),
+  Object.freeze({value: 'front', azimuthDeg: 0, elevationDeg: 0, distanceM: 1.8, key: 'front'}),
+  Object.freeze({value: 'front-right', azimuthDeg: 35, elevationDeg: 0, distanceM: 1.8, key: 'front-right'}),
+  Object.freeze({value: 'left', azimuthDeg: -90, elevationDeg: 0, distanceM: 2.0, key: 'left'}),
+  Object.freeze({value: 'right', azimuthDeg: 90, elevationDeg: 0, distanceM: 2.0, key: 'right'}),
+  Object.freeze({value: 'back-left', azimuthDeg: -145, elevationDeg: 0, distanceM: 2.4, key: 'back-left'}),
+  Object.freeze({value: 'back', azimuthDeg: 180, elevationDeg: 0, distanceM: 2.4, key: 'back'}),
+  Object.freeze({value: 'back-right', azimuthDeg: 145, elevationDeg: 0, distanceM: 2.4, key: 'back-right'}),
+  Object.freeze({value: 'elevated-front', azimuthDeg: 0, elevationDeg: 35, distanceM: 1.8, key: 'elevated-front'}),
+  Object.freeze({value: 'elevated-back', azimuthDeg: 180, elevationDeg: 35, distanceM: 2.4, key: 'elevated-back'}),
+  Object.freeze({value: 'below', azimuthDeg: 0, elevationDeg: -35, distanceM: 1.8, key: 'below'}),
+]);
+const REGIONS = Object.freeze(EAR_DIRECTION_OPTIONS.map(option => option.value));
 
 function safeClusterId(value) {
   const text = String(value ?? '');
@@ -89,9 +107,9 @@ export class EarSelection {
   comparableCandidates() { return this.candidates.filter(candidate => candidate && candidate.available !== false).slice().sort((a, b) => candidateKey(a).localeCompare(candidateKey(b))); }
   #roundPhase(index) { const localizationRounds = SCHEDULES[this.roundLimit]; return index < localizationRounds ? 'localization' : index === localizationRounds ? 'timbre' : 'holdout'; }
   #direction(index) {
-    const azimuths = [-35, 35, -145, 145, 0];
     const region = REGIONS[(index + Math.floor(this.random() * REGIONS.length)) % REGIONS.length];
-    return {azimuthDeg: azimuths[REGIONS.indexOf(region)], elevationDeg: region === 'elevated-front' ? 35 : 0, distanceM: region.includes('back') ? 2.4 : 1.8, region};
+    const option = EAR_DIRECTION_OPTIONS.find(item => item.value === region);
+    return {azimuthDeg: option.azimuthDeg, elevationDeg: option.elevationDeg, distanceM: option.distanceM, region};
   }
   start(now = Date.now()) {
     this.startedAt = now;

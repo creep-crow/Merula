@@ -4005,7 +4005,7 @@
     },
     {
       "path": "modules/visualization-frontend/configuration.js",
-      "sha256": "97e1082d01a5c668f7ef8cb5bbbc94cf57d1c9c4eda9c082d068702063e0e56c"
+      "sha256": "2bf7fb8f2b3faadee0ca5cbe2fe6026b002a3c3c37537ab37a1dbeb575936539"
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -4017,11 +4017,11 @@
     },
     {
       "path": "modules/visualization-frontend/ear-selection-wizard.js",
-      "sha256": "0f46f94f0ce48678fbbba5f2291b0c19fc558cc9fb6206024b324049449e916c"
+      "sha256": "d523a5d26be8c1a3fef85e1105489ef9e6883609baf366feea15cbbeca239975"
     },
     {
       "path": "modules/visualization-frontend/ear-selection.js",
-      "sha256": "7f9f7ef786a6a25f7fbc49d2fcf8bc3e76fb2457f9be9c043d4f38b1e66d537b"
+      "sha256": "efe9e104cdc7619bae6ba106d853f183e36cae6d5f687c4c862d4fb9a4c33b69"
     },
     {
       "path": "modules/visualization-frontend/eq-probe.js",
@@ -4045,7 +4045,7 @@
     },
     {
       "path": "modules/visualization-frontend/i18n-messages.js",
-      "sha256": "62118c34d2a38db5b82da93b7f535738b703e080eceabaeff8431bc6a86ab9b2"
+      "sha256": "e713af5b11ab64780fca9668c9b7f0be51a23089bb6c25966d6a65531fbe75e1"
     },
     {
       "path": "modules/visualization-frontend/i18n.js",
@@ -4149,7 +4149,7 @@
     },
     {
       "path": "modules/visualization-frontend/sofa-library-panel.js",
-      "sha256": "000603367feb74b54c57c50a9e3fe9f1e7946bf6fb9e4bd0148c18c07e3c5cad"
+      "sha256": "d685cd8c2699522aa5dbe22709dc55b840f53d511e1cf6377d33e9debbbc1f36"
     },
     {
       "path": "modules/visualization-frontend/sofa-library.js",
@@ -4221,7 +4221,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-ear-selection.js",
-      "sha256": "7fda2ee35ec3be2f4cbb6a3bedcde833ee6de78e3f753d4f390535a8109f06b8"
+      "sha256": "fcd8f94382825197b80bc473c794d9e3b4a703e27a424c2935d208cf4a10ae39"
     },
     {
       "path": "modules/visualization-frontend/test-eq-probe.js",
@@ -4229,7 +4229,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-i18n.js",
-      "sha256": "51b55a5f8a3c9a403562342d1d10b5406cc0178d7132b2c5844fa87d781d9f98"
+      "sha256": "205521f44c5b4c4f166a6ea4567005c3f17638fe6f70b2aee1519e72dfd23a03"
     },
     {
       "path": "modules/visualization-frontend/test-live-default-ui.js",

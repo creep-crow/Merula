@@ -25,12 +25,13 @@ const CATALOG_PHASE_KEYS = {
 };
 
 export class SofaLibraryPanel {
-  constructor({container, client = new SofaLibraryClient(), getConfig = () => ({}), onChange = () => {}, onStartWizard = () => {}, loadLibraries = null} = {}) {
+  constructor({container, client = new SofaLibraryClient(), getConfig = () => ({}), onChange = () => {}, onStartWizard = () => {}, onLibrariesChanged = () => {}, loadLibraries = null} = {}) {
     this.container = container;
     this.client = client;
     this.getConfig = getConfig;
     this.onChange = onChange;
     this.onStartWizard = onStartWizard;
+    this.onLibrariesChanged = onLibrariesChanged;
     this.loadLibraries = typeof loadLibraries === 'function' ? loadLibraries : null;
     this.libraries = [];
     this.error = null;
@@ -70,6 +71,7 @@ export class SofaLibraryPanel {
       this.libraries = Array.isArray(result?.libraries) ? result.libraries : [];
       this.error = null;
     } catch (error) { this.error = error; }
+    this.onLibrariesChanged(this.libraries);
     await this.refreshCatalog();
     this.render();
     return this.libraries;
