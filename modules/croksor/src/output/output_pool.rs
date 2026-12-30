@@ -1,17 +1,18 @@
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Preallocated PCM blocks: native ownership transfer or device ABI leases.
 use std::{
-    cell::{Cell, UnsafeCell},
+    cell::Cell,
     ffi::c_void,
     fmt, ptr,
     sync::{
         Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
 pub static RELEASED: AtomicU64 = AtomicU64::new(0);
 pub static RECYCLE_FAILED: AtomicU64 = AtomicU64::new(0);
+pub static RETIRED_DEFERRED: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(feature = "aoip-output")]
 #[path = "output_pool/aoip.rs"]
@@ -35,39 +36,80 @@ pub mod network;
 #[path = "output_pool/output_route.rs"]
 pub mod output_route;
 
-const CLOSED_BIT: usize = 1usize << (usize::BITS - 1);
+// Non-null misaligned sentinel that can never alias a heap-allocated `Block`.
+const CLOSED_SENTINEL: *mut Block = ptr::without_provenance_mut(1);
+const _: () = assert!(std::mem::align_of::<Block>() >= 2);
+
+const MAX_PUSH_PASSES: usize = 4;
+const RETIRED_CAPACITY: usize = 128;
 
 #[repr(align(64))]
 struct CachePadded<T>(T);
 
-struct Slot {
-    seq: AtomicUsize,
-    data: UnsafeCell<*mut Block>,
+static RETIRED_BLOCKS: [AtomicPtr<Block>; RETIRED_CAPACITY] =
+    [const { AtomicPtr::new(ptr::null_mut()) }; RETIRED_CAPACITY];
+static RETIRED_CURSOR: CachePadded<AtomicUsize> = CachePadded(AtomicUsize::new(0));
+
+/// Defers deallocation of `block` off real-time (MMCSS) threads by stashing it
+/// in a lock-free fixed-capacity retirement table. Returns `true` if deferred,
+/// or `false` if the retirement table overflowed and fell back to inline drop.
+fn defer_drop_rt(block: Box<Block>) -> bool {
+    let raw = Box::into_raw(block);
+    let start = RETIRED_CURSOR.0.fetch_add(1, Ordering::Relaxed) % RETIRED_CAPACITY;
+    for offset in 0..RETIRED_CAPACITY {
+        let idx = (start + offset) % RETIRED_CAPACITY;
+        if RETIRED_BLOCKS[idx]
+            .compare_exchange(ptr::null_mut(), raw, Ordering::Release, Ordering::Relaxed)
+            .is_ok()
+        {
+            RETIRED_DEFERRED.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+    }
+    // Emergency overflow fallback to prevent leaks if non-RT drain is never called.
+    drop(unsafe { Box::from_raw(raw) });
+    false
+}
+
+/// Reclaims any blocks previously deferred off real-time threads.
+/// Intended to be called on non-RT lifecycle boundaries (pool creation,
+/// consumer teardown, EOF drain, and post-MMCSS-revert exit paths).
+pub fn drain_retired_blocks() -> usize {
+    let mut drained = 0;
+    for slot in &RETIRED_BLOCKS {
+        if !slot.load(Ordering::Relaxed).is_null() {
+            let ptr = slot.swap(ptr::null_mut(), Ordering::AcqRel);
+            if !ptr.is_null() {
+                drop(unsafe { Box::from_raw(ptr) });
+                drained += 1;
+            }
+        }
+    }
+    drained
 }
 
 /// Bounded lock-free MPSC free-list for preallocated output [`Block`]s.
 ///
-/// Uses per-slot atomic sequence counters (Vyukov bounded ring) with exact
-/// capacity enforcement and a `CLOSED_BIT` sentinel in `enqueue_pos` so
-/// [`FreePoolConsumer::drop`] drains all in-flight producers without locking
-/// or leaking.
+/// Backed by an exact-capacity array of `AtomicPtr<Block>` slots published in a
+/// single atomic `compare_exchange(null, raw)` step. Eliminates two-phase slot
+/// reservation so a descheduled producer never causes head-of-line stalls for
+/// the consumer or hangs [`FreePoolConsumer::drop`].
 pub struct FreePool {
-    enqueue_pos: CachePadded<AtomicUsize>,
-    dequeue_pos: CachePadded<AtomicUsize>,
-    slots: Box<[Slot]>,
-    capacity: usize,
-    mask: usize,
+    push_cursor: CachePadded<AtomicUsize>,
+    pop_count: CachePadded<AtomicUsize>,
+    closed: CachePadded<AtomicBool>,
+    slots: Box<[AtomicPtr<Block>]>,
 }
 
 // SAFETY: `FreePool` transfers owned `Box<Block>` pointers across threads
-// using Acquire/Release synchronization on per-slot `seq` counters.
+// using Acquire/Release synchronization on per-slot `AtomicPtr`s.
 unsafe impl Send for FreePool {}
 unsafe impl Sync for FreePool {}
 
 impl fmt::Debug for FreePool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FreePool")
-            .field("capacity", &self.capacity)
+            .field("capacity", &self.slots.len())
             .finish_non_exhaustive()
     }
 }
@@ -154,25 +196,15 @@ impl FreePool {
     /// Creates a bounded lock-free free-list with exact `capacity` (`>= 1`).
     pub fn new(capacity: usize) -> (Arc<Self>, FreePoolConsumer) {
         assert!(capacity > 0, "FreePool capacity must be > 0");
-        assert!(
-            capacity < (CLOSED_BIT >> 1),
-            "FreePool capacity exceeds sequence space"
-        );
-        // Vyukov's sequence protocol requires at least 2 slots so `pos + 1`
-        // and `pos + slot_count` never alias; power-of-two enables bitmasking.
-        let slot_count = capacity.max(2).next_power_of_two();
-        let slots: Vec<Slot> = (0..slot_count)
-            .map(|i| Slot {
-                seq: AtomicUsize::new(i),
-                data: UnsafeCell::new(ptr::null_mut()),
-            })
+        drain_retired_blocks();
+        let slots: Vec<AtomicPtr<Block>> = (0..capacity)
+            .map(|_| AtomicPtr::new(ptr::null_mut()))
             .collect();
         let pool = Arc::new(Self {
-            enqueue_pos: CachePadded(AtomicUsize::new(0)),
-            dequeue_pos: CachePadded(AtomicUsize::new(0)),
+            push_cursor: CachePadded(AtomicUsize::new(0)),
+            pop_count: CachePadded(AtomicUsize::new(0)),
+            closed: CachePadded(AtomicBool::new(false)),
             slots: slots.into_boxed_slice(),
-            capacity,
-            mask: slot_count - 1,
         });
         let consumer = FreePoolConsumer {
             pool: Arc::clone(&pool),
@@ -192,72 +224,96 @@ impl FreePool {
     /// without keeping a `&FreePool` reference live across or after the
     /// release store.
     unsafe fn try_push_raw(pool: *const Self, block: Box<Block>) -> Result<(), PushError> {
-        // SAFETY: While `block` is owned by this function, either `block.recycle`
-        // or the caller keeps `*pool` alive. No dereference of `pool` or its
-        // fields occurs after `seq.store(pos + 1, Ordering::Release)`.
-        let enqueue_pos = unsafe { &(*pool).enqueue_pos.0 };
-        let dequeue_pos = unsafe { &(*pool).dequeue_pos.0 };
-        let capacity = unsafe { (*pool).capacity } as isize;
-        let mask = unsafe { (*pool).mask };
-        let slots_ptr = unsafe { (*pool).slots.as_ptr() };
+        // SAFETY: Delegated to `try_push_raw_with_hook` with a no-op hook.
+        unsafe { Self::try_push_raw_with_hook(pool, block, |_| {}) }
+    }
 
-        loop {
-            let pos = enqueue_pos.load(Ordering::Acquire);
-            if pos & CLOSED_BIT != 0 {
-                return Err(PushError::Closed(block));
-            }
-            let head = dequeue_pos.load(Ordering::Acquire);
-            if (pos.wrapping_sub(head) as isize) >= capacity {
-                return Err(PushError::Full(block));
-            }
-            let slot = unsafe { slots_ptr.add(pos & mask) };
-            let seq = unsafe { (*slot).seq.load(Ordering::Acquire) };
-            let diff = (seq as isize).wrapping_sub(pos as isize);
-            if diff == 0 {
-                match enqueue_pos.compare_exchange_weak(
-                    pos,
-                    pos.wrapping_add(1),
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
+    /// Single-step atomic slot publication with strictly bounded passes and
+    /// zero unbounded spinning. `on_cursor_reserved` is a zero-cost hook used
+    /// by deterministic concurrency tests to pause right after cursor claim.
+    unsafe fn try_push_raw_with_hook<F>(
+        pool: *const Self,
+        block: Box<Block>,
+        on_cursor_reserved: F,
+    ) -> Result<(), PushError>
+    where
+        F: FnOnce(usize),
+    {
+        // SAFETY: While `block` is owned by this function (including as `raw`
+        // prior to a successful `compare_exchange`), either `block.recycle` or
+        // the caller keeps `*pool` alive. All field pointers are raw so no
+        // `&FreePool` or field references remain live across or after a
+        // successful `compare_exchange(..., Release, ...)`.
+        let closed = unsafe { &raw const (*pool).closed.0 };
+        if unsafe { (*closed).load(Ordering::Acquire) } {
+            return Err(PushError::Closed(block));
+        }
+        let pop_count = unsafe { &raw const (*pool).pop_count.0 };
+        let (slots_ptr, len) = unsafe {
+            let slots = &(*pool).slots;
+            (slots.as_ptr(), slots.len())
+        };
+        let push_cursor = unsafe { &raw const (*pool).push_cursor.0 };
+        let start = unsafe { (*push_cursor).fetch_add(1, Ordering::Relaxed) } % len;
+        on_cursor_reserved(start);
+
+        let raw = Box::into_raw(block);
+        for _pass in 0..MAX_PUSH_PASSES {
+            let pops_before = unsafe { (*pop_count).load(Ordering::Acquire) };
+            for offset in 0..len {
+                let idx = (start + offset) % len;
+                let slot = unsafe { slots_ptr.add(idx) };
+                match unsafe {
+                    (*slot).compare_exchange(
+                        ptr::null_mut(),
+                        raw,
+                        Ordering::Release,
+                        Ordering::Acquire,
+                    )
+                } {
                     Ok(_) => {
-                        let raw = Box::into_raw(block);
-                        unsafe {
-                            *(*slot).data.get() = raw;
-                            (*slot).seq.store(pos.wrapping_add(1), Ordering::Release);
-                        }
                         // `pool` and `slot` MUST NOT be touched after this store.
                         return Ok(());
                     }
+                    Err(observed) if observed == CLOSED_SENTINEL => {
+                        return Err(PushError::Closed(unsafe { Box::from_raw(raw) }));
+                    }
                     Err(_) => continue,
                 }
-            } else if diff < 0 {
-                return Err(PushError::Full(block));
-            } else {
-                std::hint::spin_loop();
+            }
+            if unsafe { (*closed).load(Ordering::Acquire) } {
+                return Err(PushError::Closed(unsafe { Box::from_raw(raw) }));
+            }
+            // If the consumer did not pop any slot during a full scan, every
+            // slot was genuinely occupied and the pool is full.
+            if unsafe { (*pop_count).load(Ordering::Acquire) } == pops_before {
+                break;
             }
         }
+        Err(PushError::Full(unsafe { Box::from_raw(raw) }))
     }
 }
 
 impl FreePoolConsumer {
     fn try_pop_slot(&self) -> Option<Box<Block>> {
-        let head = self.head.get();
-        let slot = &self.pool.slots[head & self.pool.mask];
-        let seq = slot.seq.load(Ordering::Acquire);
-        let diff = (seq as isize).wrapping_sub(head.wrapping_add(1) as isize);
-        if diff == 0 {
-            let raw = unsafe { *slot.data.get() };
-            let slot_count = self.pool.slots.len();
-            slot.seq
-                .store(head.wrapping_add(slot_count), Ordering::Release);
-            let next_head = head.wrapping_add(1);
-            self.head.set(next_head);
-            self.pool.dequeue_pos.0.store(next_head, Ordering::Release);
-            Some(unsafe { Box::from_raw(raw) })
-        } else {
-            None
+        let slots = &self.pool.slots;
+        let len = slots.len();
+        let start = self.head.get();
+        for offset in 0..len {
+            let idx = (start + offset) % len;
+            let slot = &slots[idx];
+            let ptr = slot.load(Ordering::Relaxed);
+            if !ptr.is_null() && ptr != CLOSED_SENTINEL {
+                // Single consumer: only we transition occupied -> null.
+                // `AcqRel` synchronizes with the producer's `Release` CAS.
+                let taken = slot.swap(ptr::null_mut(), Ordering::AcqRel);
+                debug_assert_eq!(taken, ptr);
+                self.head.set((idx + 1) % len);
+                self.pool.pop_count.0.fetch_add(1, Ordering::Release);
+                return Some(unsafe { Box::from_raw(taken) });
+            }
         }
+        None
     }
 
     /// Lock-free single-consumer pop. Returns [`PopError::Closed`] when the
@@ -321,23 +377,19 @@ impl FreePoolConsumer {
 
 impl Drop for FreePoolConsumer {
     fn drop(&mut self) {
-        // Atomically seal `enqueue_pos`. Every producer that succeeded CAS
-        // before `CLOSED_BIT` was set is bounded by `final_enqueue` and will
-        // commit its slot shortly; any producer after sees `CLOSED_BIT` and
-        // drops its block directly.
-        let final_enqueue = self
-            .pool
-            .enqueue_pos
-            .0
-            .fetch_or(CLOSED_BIT, Ordering::AcqRel)
-            & !CLOSED_BIT;
-        while self.head.get() != final_enqueue {
-            if let Some(block) = self.try_pop_slot() {
-                drop(block);
-            } else {
-                std::hint::spin_loop();
+        // Seal the pool in a single strictly bounded O(capacity) pass with
+        // zero spinning. Any producer whose CAS linearized before our swap on
+        // slot `i` has its block returned here and dropped; any producer whose
+        // CAS attempts after our swap observes `CLOSED_SENTINEL` and defers
+        // reclamation cleanly.
+        self.pool.closed.0.store(true, Ordering::Release);
+        for slot in self.pool.slots.iter() {
+            let prev = slot.swap(CLOSED_SENTINEL, Ordering::AcqRel);
+            if !prev.is_null() && prev != CLOSED_SENTINEL {
+                drop(unsafe { Box::from_raw(prev) });
             }
         }
+        drain_retired_blocks();
     }
 }
 
@@ -350,20 +402,22 @@ pub struct Block {
 
 impl Block {
     /// Returns this block to its owning [`FreePool`] without cloning or
-    /// dropping `Arc<FreePool>` on the steady-state real-time path.
+    /// dropping `Arc<FreePool>` or deallocating heap memory on the real-time
+    /// path. On `Full` or `Closed`, reclamation is deferred via
+    /// [`defer_drop_rt`] and freed off the RT path by [`drain_retired_blocks`].
     pub fn recycle_rt(self: Box<Self>) -> Result<(), RecycleError> {
         let pool = Arc::as_ptr(&self.recycle);
         // SAFETY: `self.recycle` keeps `*pool` alive until the slot's Release
-        // store publishes `self` to the consumer; `try_push_raw` does not
+        // CAS publishes `self` to the consumer; `try_push_raw` does not
         // touch `pool` after that store.
         match unsafe { FreePool::try_push_raw(pool, self) } {
             Ok(()) => Ok(()),
             Err(PushError::Full(block)) => {
-                drop(block);
+                defer_drop_rt(block);
                 Err(RecycleError::Full)
             }
             Err(PushError::Closed(block)) => {
-                drop(block);
+                defer_drop_rt(block);
                 Err(RecycleError::Closed)
             }
         }
@@ -377,6 +431,7 @@ pub(crate) fn receive_tail_block(
     pool: &FreePoolConsumer,
     timeout: Duration,
 ) -> Result<Box<Block>, String> {
+    drain_retired_blocks();
     match pool.try_pop() {
         Ok(block) => return Ok(block),
         Err(PopError::Closed) => return Err("Output pool closed during tail drain".to_string()),
@@ -673,9 +728,15 @@ mod tail_tests {
         });
         let token = Box::into_raw(extra);
         let before = RECYCLE_FAILED.load(Ordering::Relaxed);
+        let deferred_before = RETIRED_DEFERRED.load(Ordering::Relaxed);
         unsafe { release(token.cast()) };
         let after = RECYCLE_FAILED.load(Ordering::Relaxed);
         assert!(after > before, "RECYCLE_FAILED must increment on full ring");
+        assert!(
+            RETIRED_DEFERRED.load(Ordering::Relaxed) > deferred_before,
+            "full-ring release must defer reclamation off the RT path"
+        );
+        drain_retired_blocks();
 
         // The original block is still intact and recoverable.
         let popped = pool.try_pop().unwrap();
@@ -752,10 +813,124 @@ mod tail_tests {
         drop(pool);
         assert_eq!(weak.strong_count(), 1);
 
-        // Late FFI release after teardown safely drops `b2` without incrementing RECYCLE_FAILED.
+        // Late FFI release after teardown defers `b2` off the RT path without
+        // incrementing RECYCLE_FAILED; non-RT drain reclaims it with zero leaks.
         let failed_before = RECYCLE_FAILED.load(Ordering::Relaxed);
+        let deferred_before = RETIRED_DEFERRED.load(Ordering::Relaxed);
         unsafe { release(token.cast()) };
         assert_eq!(RECYCLE_FAILED.load(Ordering::Relaxed), failed_before);
+        assert!(
+            RETIRED_DEFERRED.load(Ordering::Relaxed) > deferred_before,
+            "closed-pool release must defer reclamation off the RT path"
+        );
+        drain_retired_blocks();
+        assert_eq!(weak.strong_count(), 0);
+    }
+
+    #[test]
+    fn paused_producer_after_cursor_reservation_does_not_stall_consumer() {
+        use std::sync::Barrier;
+
+        let (tx, pool) = FreePool::new(4);
+        let b1 = Box::new(Block {
+            channels: 2,
+            data: vec![1.0; 4],
+            recycle: Arc::clone(&tx),
+        });
+        let b2 = Box::new(Block {
+            channels: 2,
+            data: vec![2.0; 4],
+            recycle: Arc::clone(&tx),
+        });
+        drop(tx);
+
+        let paused = Arc::new(Barrier::new(2));
+        let resume = Arc::new(Barrier::new(2));
+        let paused_p1 = Arc::clone(&paused);
+        let resume_p1 = Arc::clone(&resume);
+
+        // Producer 1 claims its starting cursor and deterministically pauses
+        // before attempting the atomic slot CAS.
+        let p1 = std::thread::spawn(move || {
+            let pool_ptr = Arc::as_ptr(&b1.recycle);
+            unsafe {
+                FreePool::try_push_raw_with_hook(pool_ptr, b1, |_| {
+                    paused_p1.wait();
+                    resume_p1.wait();
+                })
+            }
+            .unwrap();
+        });
+
+        paused.wait();
+
+        // While Producer 1 is paused after reservation, Producer 2 publishes
+        // and the single consumer immediately acquires `b2` without stalling.
+        b2.recycle_rt().unwrap();
+        let acquired = pool.acquire_rt(Duration::from_millis(50)).unwrap();
+        assert_eq!(acquired.data[0], 2.0);
+        drop(acquired);
+
+        // Resuming Producer 1 completes its publication cleanly.
+        resume.wait();
+        p1.join().unwrap();
+        let acquired_p1 = pool.acquire_rt(Duration::from_millis(50)).unwrap();
+        assert_eq!(acquired_p1.data[0], 1.0);
+        drop(acquired_p1);
+        assert_eq!(pool.try_pop().unwrap_err(), PopError::Closed);
+    }
+
+    #[test]
+    fn consumer_drop_does_not_hang_with_paused_producer() {
+        use std::sync::Barrier;
+
+        let (tx, pool) = FreePool::new(4);
+        let weak = Arc::downgrade(&tx);
+        let b1 = Box::new(Block {
+            channels: 2,
+            data: vec![1.0; 4],
+            recycle: Arc::clone(&tx),
+        });
+        let b2 = Box::new(Block {
+            channels: 2,
+            data: vec![2.0; 4],
+            recycle: Arc::clone(&tx),
+        });
+        tx.try_push(b2).unwrap();
+        drop(tx);
+
+        let paused = Arc::new(Barrier::new(2));
+        let resume = Arc::new(Barrier::new(2));
+        let paused_p1 = Arc::clone(&paused);
+        let resume_p1 = Arc::clone(&resume);
+
+        let p1 = std::thread::spawn(move || {
+            let pool_ptr = Arc::as_ptr(&b1.recycle);
+            let res = unsafe {
+                FreePool::try_push_raw_with_hook(pool_ptr, b1, |_| {
+                    paused_p1.wait();
+                    resume_p1.wait();
+                })
+            };
+            match res {
+                Err(PushError::Closed(block)) => {
+                    defer_drop_rt(block);
+                }
+                other => panic!("expected PushError::Closed after consumer drop, got {other:?}"),
+            }
+        });
+
+        paused.wait();
+
+        // Drop the consumer while Producer 1 is still paused after cursor
+        // reservation. This must complete immediately without spinning/hanging.
+        drop(pool);
+
+        // Now allow Producer 1 to resume; it observes `CLOSED_SENTINEL` and
+        // defers drop cleanly.
+        resume.wait();
+        p1.join().unwrap();
+        drain_retired_blocks();
         assert_eq!(weak.strong_count(), 0);
     }
 

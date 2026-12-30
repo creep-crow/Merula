@@ -1380,6 +1380,7 @@ impl Pipeline {
                     let _ = unsafe { AvRevertMmThreadCharacteristics(task.handle) };
                     task.handle = std::ptr::null_mut();
                 }
+                crate::output_pool::drain_retired_blocks();
                 return Err(err.into_message());
             }
             if let Some(sink) = pool_sink.as_mut() {
@@ -1389,6 +1390,7 @@ impl Pipeline {
                         let _ = unsafe { AvRevertMmThreadCharacteristics(task.handle) };
                         task.handle = std::ptr::null_mut();
                     }
+                    crate::output_pool::drain_retired_blocks();
                     return Err("Output pool closed before tail drain".into());
                 };
                 loop {
@@ -1411,6 +1413,7 @@ impl Pipeline {
                             let _ = unsafe { AvRevertMmThreadCharacteristics(task.handle) };
                             task.handle = std::ptr::null_mut();
                         }
+                        crate::output_pool::drain_retired_blocks();
                         return Err(err.into_message());
                     }
                     first += frames as u64;
@@ -1422,10 +1425,12 @@ impl Pipeline {
             if !task.handle.is_null() {
                 stats.mmcss_reverted = unsafe { AvRevertMmThreadCharacteristics(task.handle) } != 0;
                 if !stats.mmcss_reverted {
+                    crate::output_pool::drain_retired_blocks();
                     return Err("Output handoff MMCSS revert failed".into());
                 }
                 task.handle = std::ptr::null_mut();
             }
+            crate::output_pool::drain_retired_blocks();
             // Audio handoff and all DSP tails are complete before recorder drain.
             recording.finish();
             *recording_result.lock().unwrap() = recording.json();
@@ -1786,6 +1791,7 @@ impl Pipeline {
                 Ok(Err(e)) => stats.error = Some(e),
                 Err(_) => stats.error = Some("Writer panic".to_string()),
             }
+            crate::output_pool::drain_retired_blocks();
             if let Some(ingress) = &ingress {
                 for (counter, count) in worker_unified_stats
                     .primary_dropped
