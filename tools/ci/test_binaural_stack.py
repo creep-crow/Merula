@@ -54,6 +54,7 @@ def fixture(
     outlined_room=False,
     outlined_poll=False,
     inline_tiers=False,
+    inline_early_read=False,
     tier_hops=(64, 512, 4096),
 ):
     # A tiny Windows x64 call graph with two mutually exclusive dispatches.
@@ -244,12 +245,17 @@ def fixture(
         caller = methods[4 if inline_decode else 5][1]
         caller[caller.index(7)] = transition
         emit = add(stack.EARLY + "emit", vector(stack.EARLY + "emit"))
-        read = add(stack.EARLY + "read")
         if outlined_room:
             emit = add(stack.ROOM + "reflect", emit)
-            read = add("<nsp_binaural::room::Bank>::sample", read)
         methods[8][1].append(emit)
-        methods[body][1].extend([add(stack.POSE_SAMPLE), add(stack.ROOM + "add", read)])
+        if inline_early_read:
+            room_add = add(stack.ROOM + "add")
+        else:
+            read = add(stack.EARLY + "read")
+            if outlined_room:
+                read = add("<nsp_binaural::room::Bank>::sample", read)
+            room_add = add(stack.ROOM + "add", read)
+        methods[body][1].extend([add(stack.POSE_SAMPLE), room_add])
 
         # Model the three overlap-save tiers and the direct FIR closure.
         # Keep the shapes independent of the checked tool's layout table.
@@ -1474,3 +1480,19 @@ class BinauralStackTests(unittest.TestCase):
             tier_hops=(60, 480, 3840, 64, 512, 4096),
         )
         self.assertLess(self.run_gate(symbols, records, rdata), stack.LIMIT)
+
+    def test_inlined_early_read_keeps_room_add_anchored_and_bounded(self):
+        symbols, records, rdata = fixture(
+            phase2=True,
+            inline_early_read=True,
+            frame_sizes={stack.ROOM + "add": stack.ROOM_DSP_LIMIT - 256},
+        )
+        self.assertLess(self.run_gate(symbols, records, rdata), stack.LIMIT)
+
+        symbols, records, rdata = fixture(
+            phase2=True,
+            inline_early_read=True,
+            frame_sizes={stack.ROOM + "add": stack.ROOM_DSP_LIMIT + 16},
+        )
+        with self.assertRaisesRegex(ValueError, "room-DSP admission chain"):
+            self.run_gate(symbols, records, rdata)

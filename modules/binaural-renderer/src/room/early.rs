@@ -4,8 +4,10 @@
 //! an old reflection. The listener-side delay is steered at reception.
 use super::clean;
 use crate::{
-    HeadPose, HybridSpatialConfig, SAMPLE_RATE_HZ, SPATIAL_SCALE, direct_path::REFERENCE_DELAY,
+    HeadPose, HybridSpatialConfig, MAX_SCENE_OBJECTS, SAMPLE_RATE_HZ, SPATIAL_SCALE,
+    direct_path::REFERENCE_DELAY,
 };
+use std::collections::HashMap;
 
 const WALLS: usize = 6;
 const FRAMES_PER_M: f64 = SAMPLE_RATE_HZ as f64 / 343.;
@@ -45,9 +47,12 @@ const BED_BIAS: f64 = 0.8;
 const SIDES: [f64; 2] = [1., -1.];
 type Point = [f64; 3];
 type Key = (u32, u64);
-const RAY_TABLE_CAPACITY: usize = 2048;
-const _: () =
-    assert!(RAY_TABLE_CAPACITY.is_power_of_two() && RAY_TABLE_CAPACITY >= crate::MAX_SCENE_OBJECTS);
+const NATIVE_SLOTS: usize = 4096;
+const SPARSE_INITIAL_CAPACITY: usize = 64;
+const ARRIVAL_CACHE_CAPACITY: usize = 64;
+const NONE_SLOT: u16 = u16::MAX;
+const _: () = assert!(ARRIVAL_CACHE_CAPACITY <= MAX_SCENE_OBJECTS);
+const _: () = assert!(MAX_SCENE_OBJECTS < u16::MAX as usize);
 
 fn axis(wall: usize) -> (usize, f64) {
     (wall / 2, SIDES[wall % 2])
@@ -62,7 +67,7 @@ fn dot([x, y, z]: Point, [a, b, c]: Point) -> f64 {
 }
 
 // Right ear axis expressed in the scene's right/up/back coordinates.
-fn right(pose: &HeadPose) -> Point {
+pub(super) fn right(pose: &HeadPose) -> Point {
     std::array::from_fn(|i| {
         let mut basis = [0.; 3];
         basis[i] = 1.;
@@ -70,7 +75,7 @@ fn right(pose: &HeadPose) -> Point {
     })
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub(super) struct Shape {
     size: Point,
 }
@@ -97,6 +102,30 @@ impl Shape {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) struct SlicePose {
+    right: Point,
+    listener: Point,
+    shape: Shape,
+    radius: f64,
+}
+
+impl SlicePose {
+    pub(super) fn new(shape: Shape, pose: &HeadPose, radius: f64) -> Self {
+        Self {
+            right: right(pose),
+            listener: shape.interior(pose.translated([0.; 3]).map(|x| -x)),
+            shape,
+            radius,
+        }
+    }
+
+    #[inline]
+    pub(super) fn right(&self) -> Point {
+        self.right
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct Ray {
     source: Point,
@@ -107,17 +136,19 @@ struct Ray {
     size: Point,
 }
 impl Ray {
-    fn new(shape: Shape, position: Point, pose: &HeadPose, radius: f64) -> Self {
-        let source = shape.interior(position);
-        let listener = shape.interior(pose.translated([0.; 3]).map(|x| -x));
+    fn from_slice(slice: SlicePose, source: Point) -> Self {
         Self {
             source,
-            listener,
-            right: right(pose),
-            radius,
-            direct: length(std::array::from_fn(|i| source[i] - listener[i])),
-            size: shape.size,
+            listener: slice.listener,
+            right: slice.right,
+            radius: slice.radius,
+            direct: length(std::array::from_fn(|i| source[i] - slice.listener[i])),
+            size: slice.shape.size,
         }
+    }
+
+    fn all_images(&self) -> [[Arrival; 2]; WALLS] {
+        std::array::from_fn(|wall| self.image(wall))
     }
 
     fn image(&self, wall: usize) -> [Arrival; 2] {
@@ -154,193 +185,238 @@ impl Ray {
     }
 }
 
-// Scene validation bounds the number of live rays. A fixed open-addressed
-// table keeps route lookup and replacement allocation-free on the callback.
-#[derive(Clone, Copy, Default)]
-struct RayContext {
-    listener: Point,
-    right: Point,
-    radius: f64,
-    size: Point,
-}
-
+// Scene validation bounds the number of live rays. Direct indexing for
+// native slot IDs (< 4096) with a preallocated sparse fallback keeps route
+// lookup, arrival reuse, and retirement allocation-free on the callback.
 #[derive(Clone, Copy)]
-struct RaySlot {
-    key_gen: u64,
+struct RayEntry {
+    generation: u64,
     source: Point,
-    key_slot: u32,
-    epoch: u32,
+    slot_id: u32,
+    epoch: u16,
+    arrival_idx: u16,
 }
 
-impl RaySlot {
-    const EMPTY: Self = Self {
-        key_gen: 0,
-        source: [0.; 3],
-        key_slot: 0,
-        epoch: 0,
-    };
+enum EmitArrivals {
+    SteadyCached(u16),
+    BlendCached {
+        from: u16,
+        to: u16,
+    },
+    SteadyDirect([[Arrival; 2]; WALLS]),
+    BlendDirect {
+        from: [[Arrival; 2]; WALLS],
+        to: [[Arrival; 2]; WALLS],
+    },
 }
 
 struct RayTable {
-    slots: Box<[RaySlot; RAY_TABLE_CAPACITY]>,
-    touched: Box<[u16; RAY_TABLE_CAPACITY]>,
-    len: usize,
-    prev_ctx: RayContext,
-    curr_ctx: RayContext,
-    epoch: u32,
+    native_prev: Vec<u16>,
+    sparse_prev: HashMap<u32, u16>,
+    entries: Vec<RayEntry>,
+    prev_arrivals: Vec<[[Arrival; 2]; WALLS]>,
+    curr_arrivals: Vec<[[Arrival; 2]; WALLS]>,
+    prev_ctx: SlicePose,
+    curr_ctx: SlicePose,
+    epoch: u16,
 }
 
 impl RayTable {
     fn new() -> Self {
         Self {
-            slots: Box::new([RaySlot::EMPTY; RAY_TABLE_CAPACITY]),
-            touched: Box::new([0; RAY_TABLE_CAPACITY]),
-            len: 0,
-            prev_ctx: RayContext::default(),
-            curr_ctx: RayContext::default(),
+            native_prev: vec![NONE_SLOT; NATIVE_SLOTS],
+            sparse_prev: HashMap::with_capacity(SPARSE_INITIAL_CAPACITY),
+            entries: Vec::with_capacity(MAX_SCENE_OBJECTS),
+            prev_arrivals: Vec::with_capacity(ARRIVAL_CACHE_CAPACITY),
+            curr_arrivals: Vec::with_capacity(ARRIVAL_CACHE_CAPACITY),
+            prev_ctx: SlicePose::default(),
+            curr_ctx: SlicePose::default(),
             epoch: 1,
         }
     }
 
+    #[cfg(test)]
+    fn working_set_bytes(&self) -> usize {
+        self.native_prev.capacity() * std::mem::size_of::<u16>()
+            + self.sparse_prev.capacity() * (std::mem::size_of::<(u32, u16)>() + 1)
+            + self.entries.capacity() * std::mem::size_of::<RayEntry>()
+            + (self.prev_arrivals.capacity() + self.curr_arrivals.capacity())
+                * std::mem::size_of::<[[Arrival; 2]; WALLS]>()
+    }
+
     #[inline]
-    fn hash(key: Key) -> usize {
-        let x = key.0.wrapping_mul(0x9e37_79b9) ^ (key.1 as u32).wrapping_mul(0x85eb_ca6b);
-        (x ^ (x >> 16)) as usize & (RAY_TABLE_CAPACITY - 1)
+    fn find(&self, slot_id: u32) -> Option<usize> {
+        let index = if (slot_id as usize) < NATIVE_SLOTS {
+            self.native_prev[slot_id as usize]
+        } else {
+            *self.sparse_prev.get(&slot_id)?
+        };
+        (index != NONE_SLOT).then_some(index as usize)
+    }
+
+    #[inline]
+    fn set_index(&mut self, slot_id: u32, index: u16) {
+        if (slot_id as usize) < NATIVE_SLOTS {
+            self.native_prev[slot_id as usize] = index;
+        } else {
+            self.sparse_prev.insert(slot_id, index);
+        }
+    }
+
+    #[inline]
+    fn remove_index(&mut self, slot_id: u32) {
+        if (slot_id as usize) < NATIVE_SLOTS {
+            self.native_prev[slot_id as usize] = NONE_SLOT;
+        } else {
+            self.sparse_prev.remove(&slot_id);
+        }
+    }
+
+    #[inline]
+    fn cache_arrivals(&mut self, arrivals: [[Arrival; 2]; WALLS]) -> u16 {
+        if self.curr_arrivals.len() < ARRIVAL_CACHE_CAPACITY {
+            let idx = self.curr_arrivals.len() as u16;
+            self.curr_arrivals.push(arrivals);
+            idx
+        } else {
+            NONE_SLOT
+        }
     }
 
     fn clear(&mut self) {
-        for &index in &self.touched[..self.len] {
-            self.slots[index as usize] = RaySlot::EMPTY;
+        for entry in &self.entries {
+            if (entry.slot_id as usize) < NATIVE_SLOTS {
+                self.native_prev[entry.slot_id as usize] = NONE_SLOT;
+            }
         }
-        self.len = 0;
-        self.prev_ctx = RayContext::default();
-        self.curr_ctx = RayContext::default();
+        self.sparse_prev.clear();
+        self.entries.clear();
+        self.prev_arrivals.clear();
+        self.curr_arrivals.clear();
+        self.prev_ctx = SlicePose::default();
+        self.curr_ctx = SlicePose::default();
         self.epoch = 1;
     }
 
     #[cfg(test)]
     fn get(&self, key: Key) -> Option<Ray> {
-        let mut index = Self::hash(key);
-        for _ in 0..RAY_TABLE_CAPACITY {
-            let slot = self.slots[index];
-            if slot.epoch == 0 {
-                return None;
-            }
-            if slot.key_slot == key.0 && slot.key_gen == key.1 {
-                let context = if slot.epoch == self.epoch {
-                    self.curr_ctx
-                } else {
-                    self.prev_ctx
-                };
-                return Some(Ray {
-                    source: slot.source,
-                    listener: context.listener,
-                    right: context.right,
-                    radius: context.radius,
-                    direct: length(std::array::from_fn(|i| {
-                        slot.source[i] - context.listener[i]
-                    })),
-                    size: context.size,
-                });
-            }
-            index = (index + 1) & (RAY_TABLE_CAPACITY - 1);
+        let index = self.find(key.0)?;
+        let entry = self.entries[index];
+        if entry.generation != key.1 {
+            return None;
         }
-        None
-    }
-
-    fn exchange(&mut self, key: Key, ray: Ray) -> Option<Ray> {
-        self.curr_ctx = RayContext {
-            listener: ray.listener,
-            right: ray.right,
-            radius: ray.radius,
-            size: ray.size,
+        let context = if entry.epoch == self.epoch {
+            self.curr_ctx
+        } else {
+            self.prev_ctx
         };
-        let mut index = Self::hash(key);
-        let previous_epoch = self.epoch.wrapping_sub(1);
-        let prev_ctx = self.prev_ctx;
-        for _ in 0..RAY_TABLE_CAPACITY {
-            let slot = &mut self.slots[index];
-            if slot.epoch == 0 {
-                if self.len == RAY_TABLE_CAPACITY {
-                    return None;
-                }
-                slot.key_slot = key.0;
-                slot.key_gen = key.1;
-                slot.source = ray.source;
-                slot.epoch = self.epoch;
-                self.touched[self.len] = index as u16;
-                self.len += 1;
-                return None;
-            }
-            if slot.key_slot == key.0 && slot.key_gen == key.1 {
-                let previous = (slot.epoch == previous_epoch).then(|| {
-                    let context = prev_ctx;
-                    Ray {
-                        source: slot.source,
-                        listener: context.listener,
-                        right: context.right,
-                        radius: context.radius,
-                        direct: length(std::array::from_fn(|i| {
-                            slot.source[i] - context.listener[i]
-                        })),
-                        size: context.size,
-                    }
-                });
-                slot.source = ray.source;
-                slot.epoch = self.epoch;
-                return previous;
-            }
-            index = (index + 1) & (RAY_TABLE_CAPACITY - 1);
-        }
-        None
+        Some(Ray::from_slice(context, entry.source))
     }
 
-    fn delete_at(&mut self, mut hole: usize) {
-        let mask = RAY_TABLE_CAPACITY - 1;
-        let mut next = (hole + 1) & mask;
-        loop {
-            let slot = self.slots[next];
-            if slot.epoch == 0 {
-                self.slots[hole] = RaySlot::EMPTY;
-                return;
+    fn exchange(&mut self, key: Key, slice: SlicePose, source: Point) -> EmitArrivals {
+        self.curr_ctx = slice;
+        let previous_epoch = self.epoch.wrapping_sub(1);
+        if let Some(index) = self.find(key.0) {
+            let entry = self.entries[index];
+            if entry.generation == key.1 && entry.epoch == previous_epoch {
+                if self.prev_ctx == slice && entry.source == source {
+                    if entry.arrival_idx != NONE_SLOT {
+                        let arrivals = self.prev_arrivals[entry.arrival_idx as usize];
+                        let arrival_idx = self.cache_arrivals(arrivals);
+                        let entry = &mut self.entries[index];
+                        entry.epoch = self.epoch;
+                        entry.arrival_idx = arrival_idx;
+                        return if arrival_idx != NONE_SLOT {
+                            EmitArrivals::SteadyCached(arrival_idx)
+                        } else {
+                            EmitArrivals::SteadyDirect(arrivals)
+                        };
+                    }
+                    let arrivals = Ray::from_slice(slice, source).all_images();
+                    let arrival_idx = self.cache_arrivals(arrivals);
+                    let entry = &mut self.entries[index];
+                    entry.epoch = self.epoch;
+                    entry.arrival_idx = arrival_idx;
+                    return if arrival_idx != NONE_SLOT {
+                        EmitArrivals::SteadyCached(arrival_idx)
+                    } else {
+                        EmitArrivals::SteadyDirect(arrivals)
+                    };
+                }
+                let to = Ray::from_slice(slice, source).all_images();
+                let to_idx = self.cache_arrivals(to);
+                let old_idx = entry.arrival_idx;
+                let old_source = entry.source;
+                let entry = &mut self.entries[index];
+                entry.source = source;
+                entry.epoch = self.epoch;
+                entry.arrival_idx = to_idx;
+                if old_idx != NONE_SLOT && to_idx != NONE_SLOT {
+                    return EmitArrivals::BlendCached {
+                        from: old_idx,
+                        to: to_idx,
+                    };
+                }
+                let from = if old_idx != NONE_SLOT {
+                    self.prev_arrivals[old_idx as usize]
+                } else {
+                    Ray::from_slice(self.prev_ctx, old_source).all_images()
+                };
+                return EmitArrivals::BlendDirect { from, to };
             }
-            let home = Self::hash((slot.key_slot, slot.key_gen));
-            let dist_next = next.wrapping_sub(home) & mask;
-            let dist_hole = hole.wrapping_sub(home) & mask;
-            if dist_hole < dist_next {
-                self.slots[hole] = slot;
-                hole = next;
-            }
-            next = (next + 1) & mask;
+            let to = Ray::from_slice(slice, source).all_images();
+            let arrival_idx = self.cache_arrivals(to);
+            let entry = &mut self.entries[index];
+            entry.generation = key.1;
+            entry.source = source;
+            entry.epoch = self.epoch;
+            entry.arrival_idx = arrival_idx;
+            return if arrival_idx != NONE_SLOT {
+                EmitArrivals::SteadyCached(arrival_idx)
+            } else {
+                EmitArrivals::SteadyDirect(to)
+            };
         }
+        let to = Ray::from_slice(slice, source).all_images();
+        if self.entries.len() < MAX_SCENE_OBJECTS {
+            let arrival_idx = self.cache_arrivals(to);
+            let idx = self.entries.len() as u16;
+            self.entries.push(RayEntry {
+                generation: key.1,
+                source,
+                slot_id: key.0,
+                epoch: self.epoch,
+                arrival_idx,
+            });
+            self.set_index(key.0, idx);
+            if arrival_idx != NONE_SLOT {
+                return EmitArrivals::SteadyCached(arrival_idx);
+            }
+        }
+        EmitArrivals::SteadyDirect(to)
     }
 
     fn finish(&mut self) {
-        let any_retired = self.touched[..self.len]
-            .iter()
-            .any(|&index| self.slots[index as usize].epoch != self.epoch);
-        if any_retired {
-            let mut i = 0;
-            while i < RAY_TABLE_CAPACITY {
-                let epoch = self.slots[i].epoch;
-                if epoch != 0 && epoch != self.epoch {
-                    self.delete_at(i);
-                } else {
-                    i += 1;
+        let mut i = 0;
+        while i < self.entries.len() {
+            if self.entries[i].epoch != self.epoch {
+                let retired_slot = self.entries[i].slot_id;
+                self.remove_index(retired_slot);
+                self.entries.swap_remove(i);
+                if i < self.entries.len() {
+                    let moved_slot = self.entries[i].slot_id;
+                    self.set_index(moved_slot, i as u16);
                 }
-            }
-            self.len = 0;
-            for (i, slot) in self.slots.iter().enumerate() {
-                if slot.epoch != 0 {
-                    self.touched[self.len] = i as u16;
-                    self.len += 1;
-                }
+            } else {
+                i += 1;
             }
         }
+        std::mem::swap(&mut self.prev_arrivals, &mut self.curr_arrivals);
+        self.curr_arrivals.clear();
         self.prev_ctx = self.curr_ctx;
-        if self.epoch == u32::MAX {
-            for &index in &self.touched[..self.len] {
-                self.slots[index as usize].epoch = 1;
+        if self.epoch == u16::MAX {
+            for entry in &mut self.entries {
+                entry.epoch = 1;
             }
             self.epoch = 2;
         } else {
@@ -395,8 +471,8 @@ const BASE: f64 = 2. + 2. / PHASES as f64;
 
 #[derive(Clone, Copy)]
 struct Arrival {
-    lag: usize,
-    index: usize,
+    lag: u16,
+    index: u16,
     gain: [f32; 2],
 }
 
@@ -406,12 +482,13 @@ impl Arrival {
         // lateral projections differ by at most sqrt(2), leaving over nine
         // causal samples at SEND even for a 110 mm head.
         let lag = (delay - BASE) as usize;
+        debug_assert!(lag < EARLY_RING_FRAMES);
         let phase = (delay - lag as f64 - BASE) * PHASES as f64;
         let index = (phase as usize).min(PHASES - 1);
         let t = phase - index as f64;
         Self {
-            lag,
-            index,
+            lag: lag as u16,
+            index: index as u16,
             gain: [(level * (1. - t)) as f32, (level * t) as f32],
         }
     }
@@ -495,10 +572,12 @@ impl Ear {
 
     #[inline(always)]
     fn scatter(&mut self, pos: usize, pcm: &[f32], ray: Arrival) {
+        let base_lag = usize::from(ray.lag);
+        let base_index = usize::from(ray.index);
         for (i, gain) in ray.gain.into_iter().enumerate() {
-            let phase = ray.index + i;
+            let phase = base_index + i;
             self.bins[phase % PHASES].line.scatter(
-                pos.wrapping_add(ray.lag + phase / PHASES),
+                pos.wrapping_add(base_lag + phase / PHASES),
                 pcm,
                 gain,
             );
@@ -508,10 +587,12 @@ impl Ear {
     #[inline(always)]
     fn blend(&mut self, pos: usize, a: &[f32], b: &[f32], from: Arrival, to: Arrival) {
         if from.index == to.index && from.lag == to.lag {
+            let base_lag = usize::from(to.lag);
+            let base_index = usize::from(to.index);
             for i in 0..2 {
-                let phase = to.index + i;
+                let phase = base_index + i;
                 self.bins[phase % PHASES].line.blend(
-                    pos.wrapping_add(to.lag + phase / PHASES),
+                    pos.wrapping_add(base_lag + phase / PHASES),
                     a,
                     b,
                     from.gain[i],
@@ -687,7 +768,13 @@ impl Node {
     }
 
     #[inline]
-    fn sample(&mut self, input: &Incident, pos: usize, mix: f32, out: &mut [f32; 2]) {
+    fn sample<const MOVING: bool>(
+        &mut self,
+        input: &Incident,
+        pos: usize,
+        mix: f32,
+        out: &mut [f32; 2],
+    ) {
         let bed = self
             .bed
             .process(input.beds.data[pos.wrapping_sub(self.bed.lag) & MASK]);
@@ -695,7 +782,11 @@ impl Node {
         for (ear, output) in out.iter_mut().enumerate() {
             let from = &mut self.current[ear];
             let to = &mut self.next[ear];
-            let shadow = from.amplitude + (to.amplitude - from.amplitude) * mix;
+            let shadow = if MOVING {
+                from.amplitude + (to.amplitude - from.amplitude) * mix
+            } else {
+                from.amplitude
+            };
             let x = (input.objects[ear].history.data[pos & HISTORY_MASK] + bed) * shadow;
             let y =
                 clean(x * (1. - finish.pole) * finish.pressure + self.pressure[ear] * finish.pole);
@@ -703,7 +794,7 @@ impl Node {
             let line = &mut self.line[ear];
             line[pos & 63] = y;
             let a = from.tap.process(line[pos.wrapping_sub(from.tap.lag) & 63]);
-            if mix == 0. {
+            if !MOVING || mix == 0. {
                 *output += a;
             } else {
                 let b = to.tap.process(line[pos.wrapping_sub(to.tap.lag) & 63]);
@@ -809,8 +900,7 @@ impl Early {
             + self.lines.capacity() * std::mem::size_of::<Incident>()
             + incident_heap
             + self.waves.iter().map(Vec::capacity).sum::<usize>() * std::mem::size_of::<f32>()
-            + 2 * std::mem::size_of::<RayContext>()
-            + RAY_TABLE_CAPACITY * (std::mem::size_of::<RaySlot>() + std::mem::size_of::<u16>())
+            + self.rays.working_set_bytes()
     }
 
     pub(super) fn reset(&mut self) {
@@ -844,27 +934,38 @@ impl Early {
     #[inline(never)]
     pub(super) fn emit(
         &mut self,
-        shape: Shape,
+        slice: SlicePose,
         key: Key,
         position: Point,
         pcm: &[f32],
         ramp: [f32; 2],
-        pose: &HeadPose,
     ) {
-        let ray = Ray::new(shape, position, pose, self.radius);
-        let previous = self.rays.exchange(key, ray).filter(|old| *old != ray);
+        let source = slice.shape.interior(position);
+        let arrivals = self.rays.exchange(key, slice, source);
+        let (from_ref, to_ref): (Option<&[[Arrival; 2]; WALLS]>, &[[Arrival; 2]; WALLS]) =
+            match &arrivals {
+                EmitArrivals::SteadyCached(idx) => (None, &self.rays.curr_arrivals[*idx as usize]),
+                EmitArrivals::BlendCached { from, to } => (
+                    Some(&self.rays.prev_arrivals[*from as usize]),
+                    &self.rays.curr_arrivals[*to as usize],
+                ),
+                EmitArrivals::SteadyDirect(to) => (None, to),
+                EmitArrivals::BlendDirect { from, to } => (Some(from), to),
+            };
         let [start, step] = ramp.map(|x| x / SPATIAL_SCALE);
         let inv = 1. / pcm.len() as f32;
         let mut furthest = 0;
+        let pos = self.pos;
+        let lines = &mut self.lines;
+        let [outgoing, incoming] = &mut self.waves;
         self.dispatch.run(
             #[inline(always)]
             || {
-                let [outgoing, incoming] = &mut self.waves;
                 for (chunk_idx, chunk) in pcm.chunks(MAX_ROOM_CHUNK).enumerate() {
                     let base = chunk_idx * MAX_ROOM_CHUNK;
                     let old_wave = &mut outgoing[..chunk.len()];
                     let new_wave = &mut incoming[..chunk.len()];
-                    if previous.is_some() {
+                    if let Some(from) = from_ref {
                         // Split the pressure before propagation. The source
                         // envelope and the path envelope are independent ramps.
                         for (i, ((a, b), &x)) in old_wave
@@ -878,33 +979,31 @@ impl Early {
                             *b = s * (u * inv);
                             *a = s - *b;
                         }
+                        for (wall, input) in lines.iter_mut().enumerate() {
+                            for ((line, from_tap), to_tap) in
+                                input.objects.iter_mut().zip(from[wall]).zip(to_ref[wall])
+                            {
+                                furthest = furthest
+                                    .max(usize::from(from_tap.lag))
+                                    .max(usize::from(to_tap.lag));
+                                line.blend(
+                                    pos.wrapping_add(base),
+                                    old_wave,
+                                    new_wave,
+                                    from_tap,
+                                    to_tap,
+                                );
+                            }
+                        }
                     } else {
                         for (i, (out, &x)) in new_wave.iter_mut().zip(chunk).enumerate() {
                             let u = (base + i + 1) as u32 as f32;
                             *out = x * (start + step * u);
                         }
-                    }
-                    for (wall, input) in self.lines.iter_mut().enumerate() {
-                        if let Some(old) = previous {
-                            for ((line, from), to) in input
-                                .objects
-                                .iter_mut()
-                                .zip(old.image(wall))
-                                .zip(ray.image(wall))
-                            {
-                                furthest = furthest.max(from.lag).max(to.lag);
-                                line.blend(
-                                    self.pos.wrapping_add(base),
-                                    old_wave,
-                                    new_wave,
-                                    from,
-                                    to,
-                                );
-                            }
-                        } else {
-                            for (line, tap) in input.objects.iter_mut().zip(ray.image(wall)) {
-                                furthest = furthest.max(tap.lag);
-                                line.scatter(self.pos.wrapping_add(base), new_wave, tap);
+                        for (wall, input) in lines.iter_mut().enumerate() {
+                            for (line, tap) in input.objects.iter_mut().zip(to_ref[wall]) {
+                                furthest = furthest.max(usize::from(tap.lag));
+                                line.scatter(pos.wrapping_add(base), new_wave, tap);
                             }
                         }
                     }
@@ -942,8 +1041,7 @@ impl Early {
         }
     }
 
-    pub(super) fn begin(&self, walls: &mut Walls, pose: &HeadPose) {
-        let direction = right(pose);
+    pub(super) fn begin(&self, walls: &mut Walls, direction: Point) {
         let fresh = walls.right.is_none();
         if walls.moving {
             for node in &mut walls.nodes {
@@ -966,22 +1064,73 @@ impl Early {
             for i in (1..=WARM).rev() {
                 let pos = self.pos.wrapping_sub(i);
                 for (node, input) in walls.nodes.iter_mut().zip(&self.lines) {
-                    node.sample(input, pos, 0., &mut [0.; 2]);
+                    node.sample::<false>(input, pos, 0., &mut [0.; 2]);
                 }
             }
         }
     }
 
-    #[inline(never)]
+    #[inline]
     pub(super) fn read(&self, walls: &mut Walls, progress: f32) -> [f32; 2] {
         let mut out = [0.; 2];
-        let mix = if walls.moving { progress } else { 0. };
-        for (node, input) in walls.nodes.iter_mut().zip(&self.lines) {
-            node.sample(input, self.pos, mix, &mut out);
+        if walls.moving {
+            for (node, input) in walls.nodes.iter_mut().zip(&self.lines) {
+                node.sample::<true>(input, self.pos, progress, &mut out);
+            }
+        } else {
+            for (node, input) in walls.nodes.iter_mut().zip(&self.lines) {
+                node.sample::<false>(input, self.pos, 0., &mut out);
+            }
         }
         out
     }
 
+    #[inline]
+    pub(super) fn read_block(
+        &mut self,
+        walls: &mut Walls,
+        n: usize,
+        offset: usize,
+        step: f32,
+    ) -> [&[f32]; 2] {
+        let [out_l, out_r] = &mut self.waves;
+        out_l[..n].fill(0.);
+        out_r[..n].fill(0.);
+        let base_pos = self.pos;
+        if walls.moving {
+            for (node, input) in walls.nodes.iter_mut().zip(&self.lines) {
+                for local in 0..n {
+                    let progress = ((offset + local + 1) as f32 * step).min(1.);
+                    let mut out = [0.; 2];
+                    node.sample::<true>(input, base_pos.wrapping_add(local), progress, &mut out);
+                    out_l[local] += out[0];
+                    out_r[local] += out[1];
+                }
+            }
+        } else {
+            for (node, input) in walls.nodes.iter_mut().zip(&self.lines) {
+                for local in 0..n {
+                    let mut out = [0.; 2];
+                    node.sample::<false>(input, base_pos.wrapping_add(local), 0., &mut out);
+                    out_l[local] += out[0];
+                    out_r[local] += out[1];
+                }
+            }
+        }
+        self.pending = self.pending.saturating_sub(n);
+        let clear_start = base_pos.wrapping_sub(EARLY_RING_FRAMES / 2) & MASK;
+        let first = n.min(RING - clear_start);
+        for input in &mut self.lines {
+            input.beds.data[clear_start..clear_start + first].fill(0.);
+            if first < n {
+                input.beds.data[..n - first].fill(0.);
+            }
+        }
+        self.pos = base_pos.wrapping_add(n);
+        [&out_l[..n], &out_r[..n]]
+    }
+
+    #[inline]
     pub(super) fn advance(&mut self) {
         self.pending = self.pending.saturating_sub(1);
         for input in &mut self.lines {
@@ -1004,16 +1153,17 @@ mod ray_table_tests {
     use super::*;
     use crate::MAX_SCENE_OBJECTS;
 
-    fn ray(seed: usize) -> Ray {
-        let x = seed as f64;
-        Ray {
-            source: [x, 0., 0.],
-            listener: [0., x, 0.],
+    fn slice(seed: usize) -> SlicePose {
+        SlicePose {
             right: [0., 0., 1.],
+            listener: [0., (seed % 7) as f64 * 0.05, 0.],
+            shape: Shape { size: [4., 5., 3.] },
             radius: 0.0875,
-            direct: x,
-            size: [4., 5., 3.],
         }
+    }
+
+    fn source(seed: usize) -> Point {
+        [0.1 + (seed % 31) as f64 * 0.04, 0.2, -0.3]
     }
 
     #[test]
@@ -1022,29 +1172,80 @@ mod ray_table_tests {
         // Early::emit stores one ray per (slot,generation) key. The six wall
         // images are derived from that ray and never consume table slots.
         let count = MAX_SCENE_OBJECTS;
+        let s0 = slice(0);
         for i in 0..count {
-            assert!(table.exchange((i as u32, i as u64), ray(i)).is_none());
+            assert!(matches!(
+                table.exchange((i as u32, i as u64), s0, source(i)),
+                EmitArrivals::SteadyCached(_) | EmitArrivals::SteadyDirect(_)
+            ));
         }
-        assert_eq!(table.len, count);
+        assert_eq!(table.entries.len(), count);
         table.finish();
+        let s1 = slice(1);
         for i in (1..count).step_by(2) {
-            assert!(
-                table
-                    .exchange((i as u32, i as u64), ray(i + count))
-                    .is_some()
-            );
+            assert!(matches!(
+                table.exchange((i as u32, i as u64), s1, source(i + count)),
+                EmitArrivals::BlendCached { .. } | EmitArrivals::BlendDirect { .. }
+            ));
         }
         table.finish();
-        assert_eq!(table.len, count / 2);
+        assert_eq!(table.entries.len(), count / 2);
         for i in 0..count {
             let found = table.get((i as u32, i as u64));
             if i % 2 == 0 {
                 assert!(found.is_none());
             } else {
-                assert_eq!(found.unwrap().source[0], (i + count) as f64);
+                assert_eq!(found.unwrap().source, source(i + count));
             }
         }
         table.clear();
-        assert_eq!(table.len, 0);
+        assert_eq!(table.entries.len(), 0);
+        assert!(table.sparse_prev.is_empty());
+        assert!(table.native_prev.iter().all(|&x| x == NONE_SLOT));
+    }
+
+    #[test]
+    fn ray_table_handles_generation_bumps_and_sparse_slots() {
+        let mut table = RayTable::new();
+        let s0 = slice(0);
+        let s1 = slice(1);
+        let sparse_id = NATIVE_SLOTS as u32 + 1234;
+        assert!(matches!(
+            table.exchange((7, 1), s0, source(1)),
+            EmitArrivals::SteadyCached(_)
+        ));
+        assert!(matches!(
+            table.exchange((sparse_id, 10), s0, source(2)),
+            EmitArrivals::SteadyCached(_)
+        ));
+        table.finish();
+
+        // Identical pose and source hits the steady cached-arrival path.
+        assert!(matches!(
+            table.exchange((sparse_id, 10), s0, source(2)),
+            EmitArrivals::SteadyCached(_)
+        ));
+        // Reused slot_id with bumped generation must not blend from retired source.
+        assert!(matches!(
+            table.exchange((7, 2), s0, source(3)),
+            EmitArrivals::SteadyCached(_)
+        ));
+        table.finish();
+
+        // Turning pose blends from cached previous arrivals for both native and sparse slots.
+        assert!(matches!(
+            table.exchange((7, 2), s1, source(3)),
+            EmitArrivals::BlendCached { .. }
+        ));
+        assert!(matches!(
+            table.exchange((sparse_id, 10), s1, source(2)),
+            EmitArrivals::BlendCached { .. }
+        ));
+        table.finish();
+        assert_eq!(table.entries.len(), 2);
+        table.clear();
+        assert_eq!(table.entries.len(), 0);
+        assert!(table.sparse_prev.is_empty());
+        assert!(table.native_prev.iter().all(|&x| x == NONE_SLOT));
     }
 }

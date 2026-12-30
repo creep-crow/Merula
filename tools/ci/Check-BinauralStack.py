@@ -1021,10 +1021,16 @@ def check(symbols, records, rdata=None, *, require_phase2=False):
         CROSSOVER + "settle",
     ):
         wrappers[parent, DESIGN + "reject"] = DESIGN + "reject_low"
+    early_read_present = any(
+        logical_name(fn.name) == EARLY + "read" for fn in symbols.values()
+    )
     if phase2:
         wrappers[STAGE, RETAIN] = POLL
         wrappers[ENGINE + "route", EARLY + "emit"] = ROOM + "reflect"
-        wrappers[ROOM + "add", EARLY + "read"] = "<nsp_binaural::room::Bank>::sample"
+        if early_read_present:
+            wrappers[ROOM + "add", EARLY + "read"] = (
+                "<nsp_binaural::room::Bank>::sample"
+            )
         # The generic render loop can be inlined into process_planar.
         # Similarly, each tier can inline execute into its own add method.
         # In both cases check the inner calls on the actual owning frame.
@@ -1147,7 +1153,8 @@ def check(symbols, records, rdata=None, *, require_phase2=False):
         expected_paths[TIMED] = {RENDER_AT}
         expected_paths[RENDER_AT].update({BRIR_RENDER, ROOM + "add", POSE_SAMPLE})
         expected_paths[ENGINE + "route"].add(EARLY + "emit")
-        expected_paths[ROOM + "add"] = {EARLY + "read"}
+        if early_read_present:
+            expected_paths[ROOM + "add"] = {EARLY + "read"}
         expected_paths[BRIR_RENDER] = {planar}
         expected_paths[planar] = set(tier_owners.values())
         for tier, owner in tier_owners.items():
@@ -1243,7 +1250,7 @@ def check(symbols, records, rdata=None, *, require_phase2=False):
             POSE_SAMPLE,
             EARLY + "emit",
             ROOM + "add",
-            EARLY + "read",
+            *((EARLY + "read",) if early_read_present else ()),
             BRIR_RENDER,
             planar,
             *tier_owners.values(),

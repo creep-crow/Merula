@@ -810,3 +810,116 @@ fn measured_wdr_rde_reports_a_bounded_fit_for_the_reference_geometry() {
             <= 2 * 48
     );
 }
+
+#[test]
+fn cached_early_geometry_matches_across_static_turning_generation_and_sparse_slots() {
+    const N: usize = 120;
+    let mut cfg = BinauralConfig::reference();
+    cfg.block_frames = N;
+    cfg.hybrid.room_dims_m = DIMS;
+    cfg.hybrid.externalization = 0.85;
+    cfg.hybrid.drr_front_protect_db = 0.;
+    cfg.equal_loudness_match = false;
+
+    let pcm_a: [f32; N] = std::array::from_fn(|i| 0.25 * (i as f32 * 0.13).sin());
+    let pcm_b: [f32; N] = std::array::from_fn(|i| 0.20 * (i as f32 * 0.21 + 0.4).cos());
+    let pos_a = SOURCE;
+    let pos_b = [-1.1, 0.45, -0.85];
+
+    let render_sequence = |slot_first: u32, slot_second: u32, gen_second: u64| -> Vec<[f32; 2]> {
+        let pose_slot = Arc::new(AtomicHeadPoseSlot::default());
+        let mut engine = BinauralEngine::new(cfg.clone(), pose_slot.clone()).unwrap();
+        let mut out = Vec::with_capacity(14 * N);
+        let mut l = [0.; N];
+        let mut r = [0.; N];
+        allocations::start();
+        for block in 0..14 {
+            // Blocks 0..4: static head, blocks 4..10: turning head,
+            // block 7: switch from first source to second (reused slot + gen bump or fresh slot),
+            // blocks 10..14: static head tail.
+            let yaw = if (4..10).contains(&block) {
+                (block - 3) as f64 * 0.14
+            } else if block >= 10 {
+                6. * 0.14
+            } else {
+                0.
+            };
+            let (s, c) = (0.5 * yaw).sin_cos();
+            let pose = HeadPose {
+                quat_xyzw: [0., 0., s as f32, c as f32],
+                pos_xyz_m: [0.08 * s as f32, 0.04 * c as f32, 0.],
+                flags: 3,
+                timestamp_ns: 1_000_000_000 + block as u64 * 2_500_000,
+            };
+            assert!(pose_slot.publish(pose));
+            let obj = if block < 7 {
+                Some(ObjectSlice {
+                    slot_id: slot_first,
+                    generation: 1,
+                    raw_xyz_m: pos_a,
+                    gain: 0.9,
+                    pcm: &pcm_a,
+                })
+            } else if block < 11 {
+                Some(ObjectSlice {
+                    slot_id: slot_second,
+                    generation: gen_second,
+                    raw_xyz_m: pos_b,
+                    gain: 0.85,
+                    pcm: &pcm_b,
+                })
+            } else {
+                None
+            };
+            let scene = SceneFrame {
+                seq: block as u64,
+                frames: N,
+                discontinuity: false,
+                beds: &[],
+                lfe: None,
+                objects: obj.as_slice(),
+            };
+            engine
+                .process_block_timed(
+                    &scene,
+                    &mut l,
+                    &mut r,
+                    pose.timestamp_ns + 50_000,
+                    2_500_000,
+                )
+                .unwrap();
+            for i in 0..N {
+                assert!(l[i].is_finite() && r[i].is_finite());
+                out.push([l[i], r[i]]);
+            }
+        }
+        allocations::assert_none();
+        out
+    };
+
+    // Native slot reused with bumped generation must match a brand-new slot
+    // (never blending from the retired generation) and match sparse slot IDs >= 4096.
+    let native_reused = render_sequence(3, 3, 2);
+    let native_fresh = render_sequence(3, 4, 1);
+    let sparse_reused = render_sequence(5000, 5000, 2);
+    let sparse_fresh = render_sequence(5000, 9001, 1);
+
+    assert!(native_reused.iter().flatten().any(|x| x.abs() > 1e-4));
+    for (label, other) in [
+        ("native_fresh", &native_fresh),
+        ("sparse_reused", &sparse_reused),
+        ("sparse_fresh", &sparse_fresh),
+    ] {
+        for (i, (a, b)) in native_reused.iter().zip(other).enumerate() {
+            for ear in 0..2 {
+                assert_eq!(
+                    a[ear].to_bits(),
+                    b[ear].to_bits(),
+                    "{label} diverged at frame {i} ear {ear}: {} vs {}",
+                    a[ear],
+                    b[ear]
+                );
+            }
+        }
+    }
+}
