@@ -147,6 +147,7 @@ const indexHtml=readFileSync(new URL('./index.html',import.meta.url),'utf8');
 const configHtml=readFileSync(new URL('./configuration.html',import.meta.url),'utf8');
 const styleCss=readFileSync(new URL('./style.css',import.meta.url),'utf8');
 const configCss=readFileSync(new URL('./configuration.css',import.meta.url),'utf8');
+const wizardCss=readFileSync(new URL('./sofa-wizard.css',import.meta.url),'utf8');
 
 function extractMediaBlock(css,header){
   const start=css.indexOf(header);
@@ -166,6 +167,8 @@ function extractMediaBlock(css,header){
 
 assert.match(styleCss,/\.sr-only\s*\{[^}]*clip-path:\s*inset\(50%\)/,'labels remain in the accessibility tree');
 assert.doesNotMatch(configCss,/outline\s*:\s*(?:none|0(?:\b|px))/i,'configuration commands must not suppress keyboard focus');
+assert.match(wizardCss,/:focus-visible[^{}]*\{[^}]*outline:\s*2px solid var\(--accent\)/,'SOFA wizard commands expose keyboard focus');
+assert.doesNotMatch(wizardCss,/transition\s*:\s*all/i,'SOFA wizard avoids broad transitions');
 assert.match(styleCss,/:focus-visible[^{}]*\{[^}]*outline:\s*2px solid var\(--focus-color,\s*var\(--accent\)\)[^}]*outline-offset:\s*-3px/,'shared commands have a contrasting inset outline');
 assert.match(styleCss,/:where\(canvas,\s*\.eq-graph-svg\):focus-visible\s*\{[^}]*outline:\s*1\.5px solid var\(--accent\)[^}]*outline-offset:\s*-4px/,'the analyzer and canvas have inset focus frames');
 assert.match(styleCss,/input\[type="range"\]:focus-visible::-(?:webkit-slider-thumb|moz-range-thumb)\s*\{[^}]*outline:\s*2px solid var\(--accent\)/,'the replay thumb has its own focus ring');

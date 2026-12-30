@@ -9,6 +9,7 @@ const u = @import("common.zig");
 const config_file = @import("config_file.zig");
 const backend = @import("backend.zig");
 const validate_binaural = @import("validate_binaural.zig");
+const module_guard = @import("module_guard.zig");
 
 const child_timeout_ms: u32 = 30_000;
 const max_scan_workers: u32 = 2;
@@ -18,6 +19,9 @@ const max_scan_states: usize = 16;
 pub const RequestContext = struct {
     home: []const u8,
     root: []const u8,
+    backend_runtime_dir: []const u8 = "",
+    fallback_web_dir: ?[]const u8 = null,
+    allow_runtime_fallback: bool = false,
 };
 
 const SubprocessLimiter = struct {
@@ -106,6 +110,7 @@ var sync_subprocess_limiter: SubprocessLimiter = .{};
 var scan_pool_mutex: std.Thread.Mutex = .{};
 var scan_pool: std.Thread.Pool = undefined;
 var scan_pool_initialized: bool = false;
+var audition_inflight = std.atomic.Value(usize).init(0);
 
 fn ensureScanPool() !*std.Thread.Pool {
     scan_pool_mutex.lock();
@@ -150,18 +155,78 @@ fn jsonPath(ctx: RequestContext, name: []const u8) ![]u8 {
     return u.join(&.{ ctx.home, name });
 }
 
-fn sendRawJson(stream: std.net.Stream, code: u16, bytes: []const u8) !void {
+fn sendRawResponse(stream: std.net.Stream, code: u16, content_type: []const u8, bytes: []const u8) !void {
     if (builtin.os.tag == .windows) {
-        try backend.sendResponse(stream, code, "application/json; charset=utf-8", bytes);
+        try backend.sendResponse(stream, code, content_type, bytes);
     } else {
         const headers = try u.fmt(
-            "HTTP/1.1 {d} Result\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {d}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n",
-            .{ code, bytes.len },
+            "HTTP/1.1 {d} Result\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n",
+            .{ code, content_type, bytes.len },
         );
         defer u.a.free(headers);
         try stream.writer().writeAll(headers);
         try stream.writer().writeAll(bytes);
     }
+}
+
+fn sendRawJson(stream: std.net.Stream, code: u16, bytes: []const u8) !void {
+    try sendRawResponse(stream, code, "application/json; charset=utf-8", bytes);
+}
+
+fn pathUnderHome(ctx: RequestContext, raw: []const u8) ![]u8 {
+    if (raw.len == 0 or std.mem.startsWith(u8, raw, "\\") or std.mem.startsWith(u8, raw, "//")) return error.InvalidPath;
+    const resolved = try std.fs.path.resolve(u.a, &.{ ctx.home, raw });
+    errdefer u.a.free(resolved);
+    const home = try std.fs.path.resolve(u.a, &.{ctx.home});
+    defer u.a.free(home);
+    const root = try std.fs.path.resolve(u.a, &.{ctx.root});
+    defer u.a.free(root);
+    const is_under = struct {
+        fn check(path: []const u8, base: []const u8) bool {
+            return path.len >= base.len and std.ascii.eqlIgnoreCase(path[0..base.len], base) and (path.len == base.len or path[base.len] == '\\' or path[base.len] == '/');
+        }
+    };
+    if (!is_under.check(resolved, home) and !is_under.check(resolved, root)) return error.InvalidPath;
+    if (builtin.os.tag == .windows) {
+        if (std.fs.cwd().statFile(resolved)) |stat| {
+            if (stat.kind == .file) {
+                const base = if (is_under.check(resolved, home)) home else root;
+                const verified = module_guard.resolveConfinedFileNoReparse(u.a, base, resolved) catch return error.InvalidPath;
+                u.a.free(resolved);
+                return verified;
+            }
+        } else |_| {}
+    }
+    return resolved;
+}
+
+fn forbiddenPiiKey(key: []const u8) bool {
+    const forbidden = [_][]const u8{ "path", "sofapath", "brirpath", "sofafile", "brirfile", "sofa_path", "brir_path", "file", "firfile", "fir_file", "filepath", "fullpath", "filename", "root", "inputs", "name", "label", "email", "user", "username", "hostname", "devicename", "directory", "folder", "manifest", "home", "dir", "uri", "url" };
+    for (forbidden) |item| if (std.ascii.eqlIgnoreCase(key, item)) return true;
+    return false;
+}
+
+fn pathLike(value: []const u8) bool {
+    const lower = std.ascii.allocLowerString(u.a, value) catch return true;
+    defer u.a.free(lower);
+    return std.mem.indexOf(u8, lower, ":\\") != null or std.mem.indexOf(u8, lower, ":/") != null or std.mem.indexOf(u8, lower, "\\") != null or std.mem.indexOf(u8, lower, "/users/") != null or std.mem.indexOf(u8, lower, "/home/") != null or std.mem.indexOf(u8, lower, "/tmp/") != null or std.mem.indexOf(u8, lower, "/var/") != null or std.mem.indexOf(u8, lower, "/etc/") != null or std.mem.startsWith(u8, lower, "~/") or std.mem.startsWith(u8, lower, "file://") or std.mem.indexOf(u8, lower, "..\\") != null or std.mem.indexOf(u8, lower, "../") != null or std.mem.endsWith(u8, lower, ".sofa") or std.mem.endsWith(u8, lower, ".wav");
+}
+
+fn containsPii(value: u.Value) bool {
+    return switch (value) {
+        .string => |text| pathLike(text),
+        .array => |items| for (items.items) |item| {
+            if (containsPii(item)) break true;
+        } else false,
+        .object => |object| blk: {
+            var iterator = object.iterator();
+            while (iterator.next()) |entry| {
+                if (forbiddenPiiKey(entry.key_ptr.*) or containsPii(entry.value_ptr.*)) break :blk true;
+            }
+            break :blk false;
+        },
+        else => false,
+    };
 }
 
 fn send(stream: std.net.Stream, code: u16, value: anytype) !void {
@@ -196,16 +261,39 @@ fn writeAtomicPosix(path: []const u8, bytes: []const u8) !void {
     try std.fs.cwd().rename(tmp, path);
 }
 
-fn writeLocked(path: []const u8, bytes: []const u8) !void {
+const FileWriteGuard = if (builtin.os.tag == .windows) struct {
+    lock: config_file.WriteLock,
+
+    fn acquire(path: []const u8) !@This() {
+        return .{ .lock = try config_file.WriteLock.acquire(path) };
+    }
+
+    fn release(self: *@This()) void {
+        self.lock.release();
+    }
+} else struct {
+    fn acquire(_: []const u8) !@This() {
+        posix_write_mutex.lock();
+        return .{};
+    }
+
+    fn release(_: *@This()) void {
+        posix_write_mutex.unlock();
+    }
+};
+
+fn writeUnlockedAtomic(path: []const u8, bytes: []const u8) !void {
     if (builtin.os.tag == .windows) {
-        var lock = try config_file.WriteLock.acquire(path);
-        defer lock.release();
         try u.write(path, bytes);
     } else {
-        posix_write_mutex.lock();
-        defer posix_write_mutex.unlock();
         try writeAtomicPosix(path, bytes);
     }
+}
+
+fn writeLocked(path: []const u8, bytes: []const u8) !void {
+    var guard = try FileWriteGuard.acquire(path);
+    defer guard.release();
+    try writeUnlockedAtomic(path, bytes);
 }
 
 fn writeTempRequestFile(path: []const u8, bytes: []const u8) !void {
@@ -502,12 +590,15 @@ fn libraryExists(path: []const u8, id: []const u8) bool {
     return false;
 }
 
-fn removeLibrary(path: []const u8, id: []const u8) !u64 {
+fn removeLibrary(path: []const u8, id: []const u8, expected_revision: ?u64) !u64 {
+    var guard = try FileWriteGuard.acquire(path);
+    defer guard.release();
     const bytes = try u.read(path);
     defer u.a.free(bytes);
     var document = try u.parse(bytes);
     defer document.deinit();
     const old_revision = u.number(u.field(document.value, "revision")) catch 0;
+    if (expected_revision) |expected| if (expected != old_revision) return error.RevisionConflict;
     const libraries = u.field(document.value, "libraries");
     if (libraries != .array) return error.InvalidLibraryFile;
     var kept = std.ArrayList(u.Value).init(u.a);
@@ -518,11 +609,13 @@ fn removeLibrary(path: []const u8, id: []const u8) !u64 {
     const revision = old_revision + 1;
     const output = try u.json(.{ .revision = revision, .libraries = kept.items });
     defer u.a.free(output);
-    try writeLocked(path, output);
+    try writeUnlockedAtomic(path, output);
     return revision;
 }
 
 fn patchLibrary(path: []const u8, id: []const u8, body: []const u8) !u64 {
+    var guard = try FileWriteGuard.acquire(path);
+    defer guard.release();
     const bytes = try u.read(path);
     defer u.a.free(bytes);
     var document = try u.parse(bytes);
@@ -531,8 +624,8 @@ fn patchLibrary(path: []const u8, id: []const u8, body: []const u8) !u64 {
     defer patch_document.deinit();
     if (patch_document.value != .object) return error.InvalidLibraryPatch;
     const old_revision = u.number(u.field(document.value, "revision")) catch 0;
-    const expected = u.field(patch_document.value, "expectedRevision");
-    if (expected != .null and (u.number(expected) catch std.math.maxInt(u64)) != old_revision) return error.RevisionConflict;
+    const expected = if (u.field(patch_document.value, "expectedRevision") != .null) u.field(patch_document.value, "expectedRevision") else u.field(patch_document.value, "revision");
+    if (expected != .null and (u.number(expected) catch return error.InvalidLibraryPatch) != old_revision) return error.RevisionConflict;
     const libraries = u.field(document.value, "libraries");
     if (libraries != .array) return error.InvalidLibraryFile;
     var found = false;
@@ -555,7 +648,7 @@ fn patchLibrary(path: []const u8, id: []const u8, body: []const u8) !u64 {
     try document.value.object.put("revision", .{ .integer = @intCast(revision) });
     const output = try u.json(document.value);
     defer u.a.free(output);
-    try writeLocked(path, output);
+    try writeUnlockedAtomic(path, output);
     return revision;
 }
 
@@ -1025,6 +1118,7 @@ fn runInspectSubprocess(
     var argv = std.ArrayList([]const u8).init(u.a);
     defer argv.deinit();
     var owned_args = std.ArrayList([]u8).init(u.a);
+    defer owned_args.deinit();
     defer for (owned_args.items) |arg| u.a.free(arg);
     const is_batch = isBatchWrapper(executable);
     if (is_batch) {
@@ -1037,7 +1131,9 @@ fn runInspectSubprocess(
     var body_document: ?std.json.Parsed(u.Value) = null;
     defer if (body_document) |*document| document.deinit();
     if (body.len != 0) {
-        body_document = u.parse(body) catch null;
+        body_document = u.parse(body) catch return error.InvalidRequest;
+    } else if (!std.mem.eql(u8, command, "inspect-sofa")) {
+        return error.InvalidRequest;
     }
     if (body_document) |*document| {
         const root = u.field(document.value, "root");
@@ -1058,7 +1154,7 @@ fn runInspectSubprocess(
                     try argv.append(path_arg);
                 }
             }
-            if (root == .string) {
+            if (root == .string and root.string.len != 0) {
                 const root_arg = try u.a.dupe(u8, root.string);
                 try owned_args.append(root_arg);
                 try argv.append("--root");
@@ -1073,6 +1169,38 @@ fn runInspectSubprocess(
                 try argv.append("--manifest");
                 try argv.append(manifest_arg);
             }
+            for ([_][]const u8{ "request", "output" }) |field_name| {
+                if (u.string(u.field(document.value, field_name)) catch null) |text| {
+                    const arg = try u.a.dupe(u8, text);
+                    try owned_args.append(arg);
+                    try argv.append(if (std.mem.eql(u8, field_name, "request")) "--request" else "--output");
+                    try argv.append(arg);
+                }
+            }
+            const max_candidates = u.number(u.field(document.value, "maxCandidates")) catch 0;
+            if (max_candidates != 0) {
+                const max_arg = try std.fmt.allocPrint(u.a, "{d}", .{max_candidates});
+                try owned_args.append(max_arg);
+                try argv.append("--max-candidates");
+                try argv.append(max_arg);
+            }
+            for ([_][]const u8{ "current", "libraryId" }) |field_name| {
+                if (u.string(u.field(document.value, field_name)) catch null) |text| {
+                    const arg = try u.a.dupe(u8, text);
+                    try owned_args.append(arg);
+                    try argv.append(if (std.mem.eql(u8, field_name, "current")) "--current" else "--library-id");
+                    try argv.append(arg);
+                }
+            }
+            if (u.field(document.value, "approvedRoots") == .array) {
+                for (u.field(document.value, "approvedRoots").array.items) |root_value| {
+                    const root_text = u.string(root_value) catch continue;
+                    const root_arg = try u.a.dupe(u8, root_text);
+                    try owned_args.append(root_arg);
+                    try argv.append("--approved-root");
+                    try argv.append(root_arg);
+                }
+            }
         }
     }
     if (is_batch) {
@@ -1082,6 +1210,7 @@ fn runInspectSubprocess(
     }
     const result = runChildBoundedWithCancel(u.a, argv.items, 4 * 1024 * 1024, child_timeout_ms, cancel_scan_id) catch |err| switch (err) {
         error.ChildCancelled => return error.ChildCancelled,
+        error.ChildTimedOut => return error.BinauralInspectTimeout,
         else => return null,
     };
     defer if (result.stderr.len != 0) u.a.free(result.stderr);
@@ -1144,25 +1273,58 @@ fn parseInspectedLibrary(
     }
     try results_buf.append(']');
 
-    const default_name = fallback_library_id orelse "sofa-library";
-    const input_name = if (body_document) |*document|
+    var generated_name: ?[]u8 = null;
+    defer if (generated_name) |name| u.a.free(name);
+    var input_name: []const u8 = if (body_document) |*document|
         u.string(u.field(document.value, "name")) catch
-            u.string(u.field(document.value, "id")) catch default_name
+            u.string(u.field(document.value, "id")) catch ""
     else
-        default_name;
+        "";
+    if (input_name.len == 0) {
+        if (fallback_library_id) |lib_id| {
+            input_name = lib_id;
+        } else {
+            const serial = scan_counter.fetchAdd(1, .monotonic) + 1;
+            generated_name = try std.fmt.allocPrint(u.a, "sofa-library-{d}", .{serial});
+            input_name = generated_name.?;
+        }
+    }
+    const owned_id = try alloc.dupe(u8, fallback_library_id orelse input_name);
     const owned_name = try alloc.dupe(u8, input_name);
     const mode_str = if (body_document) |*document| u.string(u.field(document.value, "mode")) catch "files" else "files";
     const owned_mode = try alloc.dupe(u8, mode_str);
     const root_str = if (body_document) |*document| u.string(u.field(document.value, "root")) catch "" else "";
     const owned_root = try alloc.dupe(u8, root_str);
+    const enabled = if (body_document) |*document|
+        (if (u.field(document.value, "enabled") == .bool) u.yes(u.field(document.value, "enabled")) else true)
+    else
+        true;
+
+    var inputs_arr = std.json.Array.init(alloc);
+    if (body_document) |*document| {
+        if (u.field(document.value, "inputs") == .array) {
+            for (u.field(document.value, "inputs").array.items) |input| {
+                if (input == .string) {
+                    try inputs_arr.append(.{ .string = try alloc.dupe(u8, input.string) });
+                }
+            }
+        }
+    }
 
     var lib_obj = std.json.ObjectMap.init(alloc);
-    try lib_obj.put("id", .{ .string = owned_name });
+    try lib_obj.put("id", .{ .string = owned_id });
     try lib_obj.put("name", .{ .string = owned_name });
     try lib_obj.put("mode", .{ .string = owned_mode });
     try lib_obj.put("root", .{ .string = owned_root });
     try lib_obj.put("revision", .{ .integer = 1 });
-    try lib_obj.put("entries", .{ .array = entries_arr });
+    try lib_obj.put("enabled", .{ .bool = enabled });
+    try lib_obj.put("inputs", .{ .array = inputs_arr });
+    if (body_document) |*document| {
+        if (u.string(u.field(document.value, "notes")) catch null) |notes_str| {
+            try lib_obj.put("notes", .{ .string = try alloc.dupe(u8, notes_str) });
+        }
+    }
+    try lib_obj.put("results", .{ .array = entries_arr });
     try lib_obj.put("summary", summary_val);
     try lib_obj.put("updatedAt", .{ .integer = std.time.milliTimestamp() });
 
@@ -1175,11 +1337,13 @@ fn parseInspectedLibrary(
         .library_value = .{ .object = lib_obj },
         .results_json = results_json,
         .summary_json = summary_json,
-        .id = owned_name,
+        .id = owned_id,
     };
 }
 
-fn upsertLibrary(path: []const u8, library_value: u.Value) !u64 {
+fn upsertLibrary(path: []const u8, library_value: *u.Value) !u64 {
+    var guard = try FileWriteGuard.acquire(path);
+    defer guard.release();
     const bytes = try readOrEmpty(path, "libraries");
     defer u.a.free(bytes);
     var existing = try u.parse(bytes);
@@ -1189,20 +1353,21 @@ fn upsertLibrary(path: []const u8, library_value: u.Value) !u64 {
     defer libraries.deinit();
     const old = u.field(existing.value, "libraries");
     if (old == .array) for (old.array.items) |entry| try libraries.append(entry);
-    const incoming_id = u.string(u.field(library_value, "id")) catch return error.InvalidLibraryPatch;
+    const incoming_id = u.string(u.field(library_value.*, "id")) catch return error.InvalidLibraryPatch;
+    const revision = old_revision + 1;
+    if (library_value.* == .object) try library_value.object.put("revision", .{ .integer = @intCast(revision) });
     var replaced = false;
     for (libraries.items) |*entry| {
         if (std.mem.eql(u8, u.string(u.field(entry.*, "id")) catch "", incoming_id)) {
-            entry.* = library_value;
+            entry.* = library_value.*;
             replaced = true;
             break;
         }
     }
-    if (!replaced) try libraries.append(library_value);
-    const revision = old_revision + 1;
+    if (!replaced) try libraries.append(library_value.*);
     const output = try u.json(.{ .revision = revision, .libraries = libraries.items });
     defer u.a.free(output);
-    try writeLocked(path, output);
+    try writeUnlockedAtomic(path, output);
     return revision;
 }
 
@@ -1231,6 +1396,10 @@ fn runAsyncScanJob(job: *AsyncScanJob) void {
     const ctx = RequestContext{ .home = job.home, .root = job.root };
     const raw_stdout = runInspectSubprocess(ctx, "inspect-sofa", job.body, job.scan_id) catch |err| switch (err) {
         error.ChildCancelled => return,
+        error.BinauralInspectTimeout => {
+            failScan(job.scan_id, "BinauralInspectTimeout");
+            return;
+        },
         else => {
             failScan(job.scan_id, "BinauralInspectFailed");
             return;
@@ -1256,7 +1425,7 @@ fn runAsyncScanJob(job: *AsyncScanJob) void {
     // scan never writes stale library entries.
     if (isScanCancelled(job.scan_id)) return;
 
-    const revision = upsertLibrary(job.libraries_path, inspected.library_value) catch {
+    const revision = upsertLibrary(job.libraries_path, &inspected.library_value) catch {
         failScan(job.scan_id, "LibraryWriteFailed");
         return;
     };
@@ -1346,19 +1515,227 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
             return true;
         }
     }
-    if (std.mem.eql(u8, tail, "libraries/candidates") and std.mem.eql(u8, method, "POST")) {
+    if ((std.mem.eql(u8, tail, "libraries/candidates") or std.mem.eql(u8, tail, "selection/candidates")) and std.mem.eql(u8, method, "POST")) {
+        var request = u.parse(body) catch {
+            try send(stream, 400, .{ .@"error" = "InvalidRequest" });
+            return true;
+        };
+        defer request.deinit();
+        if (request.value != .object) {
+            try send(stream, 400, .{ .@"error" = "InvalidRequest" });
+            return true;
+        }
+        const manifest_value = u.field(request.value, "manifest");
+        const manifest = if (manifest_value == .string) pathUnderHome(ctx, manifest_value.string) catch {
+            try send(stream, 400, .{ .@"error" = "InvalidPath" });
+            return true;
+        } else try jsonPath(ctx, "sofa-libraries.json");
+        defer u.a.free(manifest);
+        try request.value.object.put("manifest", .{ .string = try request.arena.allocator().dupe(u8, manifest) });
+        var approved = std.json.Array.init(request.arena.allocator());
+        try approved.append(.{ .string = try request.arena.allocator().dupe(u8, ctx.home) });
+        try approved.append(.{ .string = try request.arena.allocator().dupe(u8, ctx.root) });
+        if (u.read(libraries_path)) |library_bytes| {
+            defer u.a.free(library_bytes);
+            if (u.parse(library_bytes)) |library_doc_value| {
+                var library_doc = library_doc_value;
+                defer library_doc.deinit();
+                if (u.field(library_doc.value, "libraries") == .array) for (u.field(library_doc.value, "libraries").array.items) |library| {
+                    if (u.field(library, "enabled") == .bool and !u.yes(u.field(library, "enabled"))) continue;
+                    for ([_][]const u8{ "root", "path" }) |field_name| if (u.string(u.field(library, field_name)) catch null) |text| try approved.append(.{ .string = try request.arena.allocator().dupe(u8, text) });
+                    if (u.field(library, "inputs") == .array) for (u.field(library, "inputs").array.items) |input| if (input == .string) try approved.append(.{ .string = try request.arena.allocator().dupe(u8, input.string) });
+                };
+            } else |_| {}
+        } else |_| {}
+        try request.value.object.put("approvedRoots", .{ .array = approved });
+        const normalized = try u.json(request.value);
+        defer u.a.free(normalized);
         if (!sync_subprocess_limiter.tryAcquire()) {
             try send(stream, 503, .{ .@"error" = "ServerBusy" });
             return true;
         }
         defer sync_subprocess_limiter.release();
-        const result = try runInspectSubprocess(ctx, "build-candidates", body, null);
+        const result = runInspectSubprocess(ctx, "build-candidates", normalized, null) catch |err| switch (err) {
+            error.BinauralInspectTimeout => {
+                try send(stream, 504, .{ .@"error" = "BinauralInspectTimeout" });
+                return true;
+            },
+            else => null,
+        };
         if (result) |metadata| {
             defer u.a.free(metadata);
             try sendRawJson(stream, 200, metadata);
         } else {
             try send(stream, 502, .{ .@"error" = "BinauralInspectFailed" });
         }
+        return true;
+    }
+    if (std.mem.eql(u8, tail, "selection/preview") and std.mem.eql(u8, method, "POST")) {
+        var request = u.parse(body) catch {
+            try send(stream, 400, .{ .@"error" = "InvalidRequest" });
+            return true;
+        };
+        defer request.deinit();
+        if (request.value != .object) {
+            try send(stream, 400, .{ .@"error" = "InvalidRequest" });
+            return true;
+        }
+        if (std.mem.eql(u8, u.string(u.field(request.value, "action")) catch "", "preview")) {
+            if (u.field(request.value, "sofaPath") != .null) {
+                const safe = pathUnderHome(ctx, u.string(u.field(request.value, "sofaPath")) catch "") catch {
+                    try send(stream, 400, .{ .@"error" = "InvalidPath" });
+                    return true;
+                };
+                defer u.a.free(safe);
+                try request.value.object.put("sofaPath", .{ .string = try request.arena.allocator().dupe(u8, safe) });
+            }
+        }
+        if (builtin.os.tag != .windows) {
+            try send(stream, 503, .{ .@"error" = "BackendUnavailable" });
+            return true;
+        }
+        const reply = backend.requestWeb(ctx.backend_runtime_dir, ctx.fallback_web_dir, ctx.allow_runtime_fallback, "preview-binaural-profile", request.value) catch |err| {
+            const code: u16 = if (err == error.StalePreviewSession or err == error.BinauralPreviewUnavailable) 409 else if (err == error.BackendUnavailable) 503 else 400;
+            try send(stream, code, .{ .@"error" = @errorName(err) });
+            return true;
+        };
+        defer u.a.free(reply);
+        try sendRawJson(stream, 200, reply);
+        return true;
+    }
+    if (std.mem.eql(u8, tail, "selection/audition-audio") and std.mem.eql(u8, method, "POST")) {
+        const inflight = audition_inflight.fetchAdd(1, .acq_rel);
+        if (inflight >= 2) {
+            _ = audition_inflight.fetchSub(1, .acq_rel);
+            try send(stream, 503, .{ .@"error" = "AuditionBusy" });
+            return true;
+        }
+        defer _ = audition_inflight.fetchSub(1, .acq_rel);
+        var request = u.parse(body) catch {
+            try send(stream, 400, .{ .@"error" = "InvalidRequest" });
+            return true;
+        };
+        defer request.deinit();
+        if (request.value != .object) {
+            try send(stream, 400, .{ .@"error" = "InvalidRequest" });
+            return true;
+        }
+        for ([_][]const u8{ "sofaPath", "brirPath" }) |key| if (u.field(request.value, key) != .null) {
+            const safe = pathUnderHome(ctx, u.string(u.field(request.value, key)) catch "") catch {
+                try send(stream, 400, .{ .@"error" = "InvalidPath" });
+                return true;
+            };
+            defer u.a.free(safe);
+            try request.value.object.put(key, .{ .string = try request.arena.allocator().dupe(u8, safe) });
+        };
+        if (request.value.object.getPtr("hptf")) |hptf_ptr| if (hptf_ptr.* == .object and hptf_ptr.object.get("firFile") != null) {
+            const safe = pathUnderHome(ctx, u.string(hptf_ptr.object.get("firFile").?) catch "") catch {
+                try send(stream, 400, .{ .@"error" = "InvalidPath" });
+                return true;
+            };
+            defer u.a.free(safe);
+            try hptf_ptr.object.put("firFile", .{ .string = try request.arena.allocator().dupe(u8, safe) });
+        };
+        const tmp_dir = try jsonPath(ctx, "tmp-audition");
+        defer u.a.free(tmp_dir);
+        try std.fs.cwd().makePath(tmp_dir);
+        var nonce_bytes: [16]u8 = undefined;
+        std.crypto.random.bytes(&nonce_bytes);
+        const nonce = std.fmt.fmtSliceHexLower(&nonce_bytes);
+        const request_path = try u.fmt("{s}\\request-{s}.json", .{ tmp_dir, nonce });
+        defer u.a.free(request_path);
+        const output_path = try u.fmt("{s}\\output-{s}.wav", .{ tmp_dir, nonce });
+        defer u.a.free(output_path);
+        const sanitized = try u.json(request.value);
+        defer u.a.free(sanitized);
+        try writeUnlockedAtomic(request_path, sanitized);
+        defer u.remove(request_path);
+        try request.value.object.put("request", .{ .string = try request.arena.allocator().dupe(u8, request_path) });
+        try request.value.object.put("output", .{ .string = try request.arena.allocator().dupe(u8, output_path) });
+        const request_json = try u.json(request.value);
+        defer u.a.free(request_json);
+        const inspected = runInspectSubprocess(ctx, "render-audition", request_json, null) catch |err| switch (err) {
+            error.BinauralInspectTimeout => {
+                try send(stream, 504, .{ .@"error" = "BinauralInspectTimeout" });
+                return true;
+            },
+            else => null,
+        };
+        if (inspected) |result| u.a.free(result) else {
+            try send(stream, 502, .{ .@"error" = "BinauralInspectFailed" });
+            return true;
+        }
+        defer u.remove(output_path);
+        const audio = u.read(output_path) catch {
+            try send(stream, 502, .{ .@"error" = "BinauralInspectFailed" });
+            return true;
+        };
+        defer u.a.free(audio);
+        const riff_valid = audio.len >= 44 and std.mem.eql(u8, audio[0..4], "RIFF") and std.mem.eql(u8, audio[8..12], "WAVE") and (@as(u64, std.mem.readInt(u32, audio[4..8], .little)) + 8 == audio.len);
+        if (audio.len > 4 * 1024 * 1024 or !riff_valid) {
+            try send(stream, 502, .{ .@"error" = "InvalidWave" });
+            return true;
+        }
+        try sendRawResponse(stream, 200, "audio/wav", audio);
+        return true;
+    }
+    if (std.mem.eql(u8, tail, "calibration/compile-personal-l1") and std.mem.eql(u8, method, "POST")) {
+        var request = u.parse(body) catch {
+            try send(stream, 400, .{ .@"error" = "InvalidRequest" });
+            return true;
+        };
+        defer request.deinit();
+        if (request.value != .object) {
+            try send(stream, 400, .{ .@"error" = "InvalidRequest" });
+            return true;
+        }
+        for ([_][]const u8{ "leftFiles", "rightFiles" }) |key| if (request.value.object.getPtr(key)) |files_ptr| if (files_ptr.* == .array) {
+            for (files_ptr.array.items, 0..) |item, index| {
+                const safe = pathUnderHome(ctx, u.string(item) catch "") catch {
+                    try send(stream, 400, .{ .@"error" = "InvalidPath" });
+                    return true;
+                };
+                defer u.a.free(safe);
+                files_ptr.array.items[index] = .{ .string = try request.arena.allocator().dupe(u8, safe) };
+            }
+        };
+        const output_dir = try jsonPath(ctx, "calibrations");
+        defer u.a.free(output_dir);
+        try std.fs.cwd().makePath(output_dir);
+        var nonce_bytes: [16]u8 = undefined;
+        std.crypto.random.bytes(&nonce_bytes);
+        const output_path = try u.fmt("{s}\\personal-l1-{s}.wav", .{ output_dir, std.fmt.fmtSliceHexLower(&nonce_bytes) });
+        defer u.a.free(output_path);
+        const request_path = try u.fmt("{s}.json", .{output_path});
+        defer u.a.free(request_path);
+        const sanitized = try u.json(request.value);
+        defer u.a.free(sanitized);
+        try writeUnlockedAtomic(request_path, sanitized);
+        defer u.remove(request_path);
+        var keep_output = false;
+        defer if (!keep_output) u.remove(output_path);
+        try request.value.object.put("request", .{ .string = try request.arena.allocator().dupe(u8, request_path) });
+        try request.value.object.put("output", .{ .string = try request.arena.allocator().dupe(u8, output_path) });
+        const request_json = try u.json(request.value);
+        defer u.a.free(request_json);
+        if (!sync_subprocess_limiter.tryAcquire()) {
+            try send(stream, 503, .{ .@"error" = "ServerBusy" });
+            return true;
+        }
+        defer sync_subprocess_limiter.release();
+        const reply = runInspectSubprocess(ctx, "compile-personal-l1", request_json, null) catch |err| switch (err) {
+            error.BinauralInspectTimeout => {
+                try send(stream, 504, .{ .@"error" = "BinauralInspectTimeout" });
+                return true;
+            },
+            else => null,
+        } orelse {
+            try send(stream, 502, .{ .@"error" = "CalibrationCompilerUnavailable" });
+            return true;
+        };
+        keep_output = true;
+        defer u.a.free(reply);
+        try sendRawJson(stream, 200, reply);
         return true;
     }
     if (std.mem.startsWith(u8, tail, "libraries/scan/")) {
@@ -1386,7 +1763,7 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
             return true;
         }
     }
-    if (std.mem.startsWith(u8, tail, "libraries/") and !std.mem.startsWith(u8, tail, "libraries/scan")) {
+    if (std.mem.startsWith(u8, tail, "libraries/") and !std.mem.eql(u8, tail, "libraries/scan") and !std.mem.startsWith(u8, tail, "libraries/scan/")) {
         const rest = tail["libraries/".len..];
         if (std.mem.endsWith(u8, rest, "/rescan") and std.mem.count(u8, rest, "/") == 1) {
             if (std.mem.eql(u8, method, "POST")) {
@@ -1396,7 +1773,26 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
                     try send(stream, 404, .{ .@"error" = "NotFound" });
                     return true;
                 }
-                const scan_id = enqueueAsyncScan(ctx, libraries_path, body, id) catch |err| switch (err) {
+                var scan_body: []u8 = try u.a.dupe(u8, body);
+                defer u.a.free(scan_body);
+                if (body.len == 0 or std.mem.eql(u8, std.mem.trim(u8, body, " \r\n\t"), "{}")) {
+                    const stored = try u.read(libraries_path);
+                    defer u.a.free(stored);
+                    var stored_doc = try u.parse(stored);
+                    defer stored_doc.deinit();
+                    const stored_libraries = u.field(stored_doc.value, "libraries");
+                    if (stored_libraries != .array) return error.InvalidLibraryFile;
+                    for (stored_libraries.array.items) |entry| if (std.mem.eql(u8, u.string(u.field(entry, "id")) catch "", id)) {
+                        const inputs = u.field(entry, "inputs");
+                        const mode = u.field(entry, "mode");
+                        const root = u.field(entry, "root");
+                        const encoded = try u.json(.{ .mode = mode, .root = root, .inputs = inputs, .name = u.field(entry, "name"), .enabled = u.field(entry, "enabled"), .notes = u.field(entry, "notes") });
+                        u.a.free(scan_body);
+                        scan_body = encoded;
+                        break;
+                    };
+                }
+                const scan_id = enqueueAsyncScan(ctx, libraries_path, scan_body, id) catch |err| switch (err) {
                     error.ScanQueueFull => {
                         try send(stream, 503, .{ .@"error" = "ServerBusy" });
                         return true;
@@ -1420,7 +1816,35 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
                 return true;
             }
             if (std.mem.eql(u8, method, "DELETE")) {
-                const revision = try removeLibrary(libraries_path, id);
+                var expected_revision: ?u64 = null;
+                if (body.len != 0) {
+                    var delete_document = u.parse(body) catch {
+                        try send(stream, 400, .{ .@"error" = "InvalidRequest" });
+                        return true;
+                    };
+                    defer delete_document.deinit();
+                    if (delete_document.value != .object) {
+                        try send(stream, 400, .{ .@"error" = "InvalidRequest" });
+                        return true;
+                    }
+                    const supplied = u.field(delete_document.value, "revision");
+                    const supplied_expected = u.field(delete_document.value, "expectedRevision");
+                    if (supplied != .null) expected_revision = u.number(supplied) catch {
+                        try send(stream, 400, .{ .@"error" = "InvalidRequest" });
+                        return true;
+                    };
+                    if (supplied_expected != .null) expected_revision = u.number(supplied_expected) catch {
+                        try send(stream, 400, .{ .@"error" = "InvalidRequest" });
+                        return true;
+                    };
+                }
+                const revision = removeLibrary(libraries_path, id, expected_revision) catch |err| switch (err) {
+                    error.RevisionConflict => {
+                        try send(stream, 409, .{ .@"error" = "RevisionConflict" });
+                        return true;
+                    },
+                    else => return err,
+                };
                 try send(stream, 200, .{ .revision = revision, .removedId = id });
                 return true;
             }
@@ -1440,16 +1864,53 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
                 return true;
             }
             if (std.mem.eql(u8, method, "GET")) {
-                try send(stream, 200, .{ .revision = 1, .library = .{ .id = id } });
+                const bytes = try u.read(libraries_path);
+                defer u.a.free(bytes);
+                var document = try u.parse(bytes);
+                defer document.deinit();
+                const libraries = u.field(document.value, "libraries");
+                if (libraries != .array) {
+                    try send(stream, 500, .{ .@"error" = "InvalidLibraryFile" });
+                    return true;
+                }
+                for (libraries.array.items) |entry| {
+                    if (std.mem.eql(u8, u.string(u.field(entry, "id")) catch "", id)) {
+                        const encoded = try u.json(entry);
+                        defer u.a.free(encoded);
+                        try sendRawJson(stream, 200, encoded);
+                        return true;
+                    }
+                }
+                try send(stream, 404, .{ .@"error" = "NotFound" });
                 return true;
             }
         }
     }
     if (std.mem.eql(u8, tail, "selection/summary") and std.mem.eql(u8, method, "POST")) {
-        if (std.mem.indexOf(u8, body, "\"path\"") != null or std.mem.indexOf(u8, body, "\"paths\"") != null or std.mem.indexOf(u8, body, "\"subjectId\"") != null or std.mem.indexOf(u8, body, "\"filePath\"") != null) {
+        var incoming = u.parse(body) catch {
+            try send(stream, 400, .{ .@"error" = "InvalidRequest" });
+            return true;
+        };
+        defer incoming.deinit();
+        if (incoming.value != .object or containsPii(incoming.value)) {
             try send(stream, 400, .{ .@"error" = "PiiNotAllowed" });
             return true;
         }
+        const allowed = [_][]const u8{ "sessionId", "mode", "rounds", "roundCount", "localizationScore", "timbreScore", "holdoutConsistent", "decision", "winnerClusterId", "completedAt", "aborted", "auditionMode", "candidateCount", "choice" };
+        var iterator = incoming.value.object.iterator();
+        while (iterator.next()) |entry| {
+            var known = false;
+            for (allowed) |key| if (std.mem.eql(u8, entry.key_ptr.*, key)) {
+                known = true;
+                break;
+            };
+            if (!known) {
+                try send(stream, 400, .{ .@"error" = "InvalidSummary" });
+                return true;
+            }
+        }
+        var history_lock = try FileWriteGuard.acquire(history_path);
+        defer history_lock.release();
         var existing: []const u8 = "[]";
         var owns_existing = false;
         if (u.read(history_path)) |bytes| {
@@ -1457,33 +1918,28 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
             owns_existing = true;
         } else |_| {}
         defer if (owns_existing) u.a.free(@constCast(existing));
-        const trimmed = std.mem.trim(u8, existing, " \r\n\t");
-        var combined = if (trimmed.len >= 2 and trimmed[0] == '[' and trimmed[trimmed.len - 1] == ']')
-            try u.fmt("{s}{s}{s}]", .{ trimmed[0 .. trimmed.len - 1], if (trimmed.len > 2) "," else "", body })
-        else
-            try u.fmt("[{s}]", .{body});
-        defer u.a.free(combined);
-        var count: usize = 1;
-        if (u.parse(combined)) |parsed| {
-            var document = parsed;
-            defer document.deinit();
-            if (document.value == .array) {
-                count = document.value.array.items.len;
-                if (count > 32) {
-                    var kept = std.ArrayList(u.Value).init(u.a);
-                    defer kept.deinit();
-                    for (document.value.array.items[count - 31 ..]) |entry| try kept.append(entry);
-                    const bounded = try u.json(kept.items);
-                    u.a.free(combined);
-                    combined = bounded;
-                    count = kept.items.len;
-                }
-            }
-        } else |_| {
+        var history = u.parse(existing) catch {
+            try send(stream, 400, .{ .@"error" = "InvalidSummary" });
+            return true;
+        };
+        defer history.deinit();
+        if (history.value != .array) {
             try send(stream, 400, .{ .@"error" = "InvalidSummary" });
             return true;
         }
-        try writeLocked(history_path, combined);
+        var entries = std.ArrayList(u.Value).init(u.a);
+        defer entries.deinit();
+        for (history.value.array.items) |entry| try entries.append(entry);
+        try entries.append(incoming.value);
+        if (entries.items.len > 32) {
+            const drop = entries.items.len - 32;
+            std.mem.copyForwards(u.Value, entries.items[0..32], entries.items[drop..]);
+            entries.items.len = 32;
+        }
+        const combined = try u.json(entries.items);
+        defer u.a.free(combined);
+        const count = entries.items.len;
+        try writeUnlockedAtomic(history_path, combined);
         try send(stream, 200, .{ .saved = true, .count = count });
         return true;
     }
@@ -1637,14 +2093,14 @@ test "parseInspectedLibrary parses NDJSON once and upserts structured library" {
 
     try std.testing.expectEqualStrings("studio-lib", inspected.id);
     try std.testing.expect(inspected.library_value == .object);
-    const entries = u.field(inspected.library_value, "entries");
-    try std.testing.expect(entries == .array and entries.array.items.len == 2);
+    const results = u.field(inspected.library_value, "results");
+    try std.testing.expect(results == .array and results.array.items.len == 2);
     try std.testing.expect(std.mem.indexOf(u8, inspected.results_json, "room-a.sofa") != null);
     try std.testing.expect(std.mem.indexOf(u8, inspected.summary_json, "\"valid\":2") != null);
 
-    const rev1 = try upsertLibrary(libraries_path, inspected.library_value);
+    const rev1 = try upsertLibrary(libraries_path, &inspected.library_value);
     try std.testing.expectEqual(@as(u64, 1), rev1);
-    const rev2 = try upsertLibrary(libraries_path, inspected.library_value);
+    const rev2 = try upsertLibrary(libraries_path, &inspected.library_value);
     try std.testing.expectEqual(@as(u64, 2), rev2);
 
     const saved_bytes = try u.read(libraries_path);
@@ -1797,9 +2253,9 @@ test "8 concurrent scans leave HTTP worker pool responsive with low status-poll 
     var poll_statuses: [8]u16 = [_]u16{0} ** 8;
 
     const ScanTask = struct {
-        fn run(c: RequestContext, lat_out: *i64, status_out: *u16, id_out: *u64) void {
+        fn run(req_ctx: RequestContext, lat_out: *i64, status_out: *u16, id_out: *u64) void {
             const t0 = std.time.milliTimestamp();
-            var reply = dispatchForTest(c, "POST", "/api/web/binaural/libraries/scan", "{\"mode\":\"files\",\"inputs\":[\"room.sofa\"]}") catch return;
+            var reply = dispatchForTest(req_ctx, "POST", "/api/web/binaural/libraries/scan", "{\"mode\":\"files\",\"inputs\":[\"room.sofa\"]}") catch return;
             defer reply.deinit();
             lat_out.* = std.time.milliTimestamp() - t0;
             status_out.* = reply.status;
@@ -1811,9 +2267,9 @@ test "8 concurrent scans leave HTTP worker pool responsive with low status-poll 
         }
     };
     const PollTask = struct {
-        fn run(c: RequestContext, lat_out: *i64, status_out: *u16) void {
+        fn run(req_ctx: RequestContext, lat_out: *i64, status_out: *u16) void {
             const t0 = std.time.milliTimestamp();
-            var reply = dispatchForTest(c, "GET", "/api/web/binaural/libraries", "") catch return;
+            var reply = dispatchForTest(req_ctx, "GET", "/api/web/binaural/libraries", "") catch return;
             defer reply.deinit();
             lat_out.* = std.time.milliTimestamp() - t0;
             status_out.* = reply.status;
@@ -1942,16 +2398,16 @@ test "8 concurrent compile-fr requests leave at least 6 HTTP workers free" {
     var poll_statuses: [8]u16 = [_]u16{0} ** 8;
 
     const CompileTask = struct {
-        fn run(c: RequestContext, status_out: *u16) void {
-            var reply = dispatchForTest(c, "POST", "/api/web/binaural/calibration/compile-fr", "{\"format\":\"rew\",\"curve\":\"100,0\"}") catch return;
+        fn run(req_ctx: RequestContext, status_out: *u16) void {
+            var reply = dispatchForTest(req_ctx, "POST", "/api/web/binaural/calibration/compile-fr", "{\"format\":\"rew\",\"curve\":\"100,0\"}") catch return;
             defer reply.deinit();
             status_out.* = reply.status;
         }
     };
     const PollTask = struct {
-        fn run(c: RequestContext, lat_out: *i64, status_out: *u16) void {
+        fn run(req_ctx: RequestContext, lat_out: *i64, status_out: *u16) void {
             const t0 = std.time.milliTimestamp();
-            var reply = dispatchForTest(c, "GET", "/api/web/binaural/libraries", "") catch return;
+            var reply = dispatchForTest(req_ctx, "GET", "/api/web/binaural/libraries", "") catch return;
             defer reply.deinit();
             lat_out.* = std.time.milliTimestamp() - t0;
             status_out.* = reply.status;

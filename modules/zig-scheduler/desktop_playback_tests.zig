@@ -10,6 +10,13 @@ fn valid() Config {
     return .{ .bridgeDll = "C:\\fixture\\bridge.dll", .asioDll = "C:\\fixture\\asio.dll", .driver = "asio:test" };
 }
 
+test "processing-only headphone calibration reload requests binaural preparation" {
+    const settings: @import("binaural.zig").Settings = .{ .mode = .hybrid, .sofaFile = "C:/fixture/head.sofa" };
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"processing\":{\"headphoneCalibration\":{\"source\":\"personal\"}}}", .{});
+    defer parsed.deinit();
+    try std.testing.expect(@import("desktop_playback.zig").liveBinauralNeedsPreparation(parsed.value, settings));
+}
+
 test "phase3 output calibration and low latency parity" {
     var value = valid();
     value.renderer = "binaural";
