@@ -753,6 +753,12 @@ pub fn derive_sofa_common_response_from_profile(
     profile: &crate::sofa::Profile,
 ) -> Result<FrequencyResponse, CalibrationError> {
     let ctf = profile.common_transfer_function();
+    // Reject an empty or all-zero CTF before taking logarithms.  The DTF
+    // preparation floor is deterministic, and exposing its conditioning keeps
+    // this check on the control plane rather than in the audio callback.
+    if !ctf.conditioning().is_valid() {
+        return Err(CalibrationError::NoCommonBand);
+    }
     if ctf.sample_rate_hz != 48_000
         || (ctf.joint_power_scale - std::f32::consts::FRAC_1_SQRT_2).abs() > 1e-3
         || ctf.fft_len < 2
@@ -780,6 +786,19 @@ pub fn derive_sofa_common_response_from_profile(
     FrequencyResponse::new(frequencies, db)
 }
 
+/// Validate source metadata before attaching the renderer's DFEQ.  Unknown
+/// metadata is intentionally rejected by this explicit opt-in guard, while
+/// legacy profile loading remains compatible until a caller asks to apply EQ.
+pub fn validate_profile_dfeq(profile: &crate::sofa::Profile) -> Result<(), CalibrationError> {
+    match profile.hrir_compensation() {
+        crate::sofa::HrirCompensation::Uncompensated => Ok(()),
+        crate::sofa::HrirCompensation::DiffuseField
+        | crate::sofa::HrirCompensation::FreeField
+        | crate::sofa::HrirCompensation::HeadphoneEq => Err(CalibrationError::DoubleCompensation),
+        crate::sofa::HrirCompensation::Unknown => Err(CalibrationError::AmbiguousCompensation),
+    }
+}
+
 /// Convert 5128 measurements into a normalized headphone correction. With a
 /// SOFA input this evaluates `N(C-P) + N(F-C)` and keeps `N(F-C)` for
 /// diagnostics. Algebraically this is `N(F-P)`, while the explicit C path
@@ -802,6 +821,13 @@ pub fn calibrate_5128_with_profile(
     profile: &crate::sofa::Profile,
     options: &CalibrationOptions,
 ) -> Result<CalibrationCurve, CalibrationError> {
+    // A profile with explicit pre-applied equalization cannot safely be used
+    // as a second reference for the DFEQ/HpTF control path.  Unknown metadata
+    // remains accepted here for backwards compatibility, while callers that
+    // apply the renderer DFEQ directly can use `validate_profile_dfeq`.
+    if profile.hrir_compensation().already_equalized() {
+        return Err(CalibrationError::DoubleCompensation);
+    }
     let sofa_common = Some(derive_sofa_common_response_from_profile(profile)?);
     calibrate_5128_inner(input, options, sofa_common)
 }
