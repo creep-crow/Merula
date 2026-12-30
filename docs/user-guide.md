@@ -29,20 +29,20 @@ Use absolute paths to local files of at most 128 MiB each. An invalid file preve
 
 Multichannel WAV files need the indicated channel order and 32-bit float or signed PCM samples. Leave the decay limit blank to retain the measured decay. A shorter time in seconds shortens a tail with a reliable decay estimate. Leave this field blank for four-channel matrices. Avoid loading the same room again in output convolution.
 
-During playback, you can switch between prepared modes and adjust head radius (70–110 mm), the direct object limit (0–64), Ambisonic order (3 or 4) and near-field compensation (DVF). In hybrid mode, DVF affects direct objects closer than 1 m.
+During playback, you can switch between prepared modes and adjust room level (0–1), midband RT60 (0.1–0.8 s), LFE gain (−24 to 10 dB), **Front protection (dB)** (0–24 dB, default 3 dB), **Room dimensions (m)** (Width, Depth and Height, 2.5–12 m per axis, total volume 30–250 m³, default 4.2 × 5 × 2.8 m), head radius (70–110 mm), the direct object limit (0–64), Ambisonic order (3 or 4) and near-field compensation (DVF). Front protection and virtual room dimensions appear in **Hybrid spatial** mode and apply live without restarting playback. In hybrid mode, DVF affects direct objects closer than 1 m.
 
 If a source below you changes tone during a handoff and you have CPU headroom, compare third and fourth order on the same passage. Fourth order often preserves more directional detail, though the balance between ears can get worse in some directions. Return to third order if playback breaks up. Headphone EQ affects every direction and cannot correct an isolated directional difference.
 
 ### Head tracking and Windows spatial sound
 
-Tracking is off by default. In **Head tracking**, enable a source, save and restart playback. Face the screen, wait for a fresh sample and choose **Recenter now** or press `Ctrl+Alt+H` on the configuration page. The shortcut is local to that page. After 100 ms without a sample the renderer eases toward neutral. It smoothly reacquires the pose when reports resume.
+Tracking is off by default. In **Head tracking (restart required)**, pick a **Tracker source** first (this checks **Enable head tracking** automatically), configure its settings, save and restart playback. Face the screen, wait for a fresh sample and choose **Recenter now** or press `Ctrl+Alt+H` on the configuration page. The shortcut is local to that page. After 100 ms without a sample the renderer eases toward neutral. It smoothly reacquires the pose when reports resume.
 
 | Source | Setup |
 |---|---|
-| OpenTrack | Send six little-endian doubles to `127.0.0.1:4242` in centimetres and degrees. The reversal mask uses 1 for yaw, 2 for pitch and 4 for roll. Add the values to reverse multiple axes. |
-| CCTrack | Choose USB-IMU and enter the serial port number, such as 5 for COM5. Keep the factory conjugated quaternion output. Merula discards stale startup packets. |
-| Supperware MIDI | Choose **List inputs** and select a device or use `merula-scheduler.exe list-tracker-midi` to find its interface ID. Enable quaternion SysEx output on the tracker. Listing inputs leaves devices closed and unchanged. |
-| Bridgehead OSC | Match the local UDP port and OSC address to the [Bridgehead profile](https://supperware.net/headtracker/profile-txt/). Send four floats in `qw,qx,qy,qz` order in one message. Profiles that send four separate messages are incompatible. |
+| OpenTrack | Choose **OpenTrack · 127.0.0.1:4242** and send six little-endian doubles to `127.0.0.1:4242` in centimetres and degrees. Use the **Reverse rotation** dropdown to invert Yaw, Pitch, Roll, or a combination of axes if any direction is reversed. |
+| CCTrack | Choose **CCTrack · USB-CDC** and enter the COM port number, such as 5 for COM5. Keep the factory conjugated quaternion output. Merula discards stale startup packets. |
+| Supperware MIDI | Choose **Supperware · USB-MIDI**, click **List inputs**, and pick a device from **MIDI inputs** (or choose **Custom device ID…** to paste an ID from `merula-scheduler.exe list-tracker-midi`). Enable quaternion output on the tracker. Listing inputs leaves devices closed and unchanged. |
+| Bridgehead OSC | Choose **Supperware Bridgehead · OSC** and match the local UDP port and OSC address to the [Bridgehead profile](https://supperware.net/headtracker/profile-txt/). Send four floats in `qw,qx,qy,qz` order in one message. Profiles that send four separate messages are incompatible. |
 
 With WASAPI shared output, the configuration page and tray warn if Windows Sonic, Dolby Atmos or DTS is also processing the selected output. The warning names the active format. Turn off Windows spatial sound on that endpoint, or select exclusive mode in Merula, save and restart. Check the endpoint manually if the format is unknown or unavailable. Merula leaves Windows settings unchanged.
 

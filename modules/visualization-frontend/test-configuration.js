@@ -662,17 +662,17 @@ console.log('PASS binaural profile safety, stereo DSP field attribution and defa
   ['crossfeed.lowpassHz',399],['crossfeed.lowpassHz',1501],
   ['crossfeed.itdUs',-1],['crossfeed.itdUs',401],
  ])check(field,invalid);
- for(const [index,value] of [[0,0.99],[1,30.01],[2,NaN]]){
+ for(const [index,value] of [[0,1],[0,2.49],[1,12.01],[2,NaN]]){
   const config=structuredClone(base);
   config.binaural.roomDimsM[index]=value;
   assert.equal(binauralErrors(config)[0]?.field,`binaural.roomDimsM.${index}`);
  }
- for(const dims of [[1,1,1],[30,30,30]]){
+ for(const dims of [[2.5,4,3],[10,5,5],[2.5,12,3]]){
   const config=structuredClone(base);
   config.binaural.roomDimsM=dims;
   assert.deepEqual(binauralErrors(config),[]);
  }
- for(const dims of [[1,2],[1,2,3,4],{},'1,2,3']){
+ for(const dims of [[3,3,3],[2.5,2.5,2.5],[10,10,3],[12,12,12],[1,2],[1,2,3,4],{},'1,2,3']){
   const config=structuredClone(base);
   config.binaural.roomDimsM=dims;
   assert.equal(binauralErrors(config)[0]?.field,'binaural.roomDimsM');
@@ -786,6 +786,16 @@ console.log('PASS binaural rate drafts, decoder/DVF defaults and structural vali
  switchTrackerSource(draft,{port:8000,oscPath:'/q',midiDevice:'invalid'});
  assert.deepEqual(draft,{source:'none',enabled:false,port:8000,oscPath:'/q'});
  assert.deepEqual(binauralErrors(tracked(draft)),[]);
+ const fromNone={source:'midi',enabled:false};
+ switchTrackerSource(fromNone,{source:'none',enabled:false});
+ assert.equal(fromNone.enabled,true,'switching from none to a concrete tracker auto-enables tracking');
+ const fromOmitted={source:'opentrack',enabled:false};
+ switchTrackerSource(fromOmitted,undefined);
+ assert.equal(fromOmitted.enabled,true,'switching from omitted tracker defaults to a concrete tracker auto-enables tracking');
+ assert.equal(fromOmitted.port,4242);
+ const pausedSwitch={source:'osc',enabled:false,port:4242};
+ switchTrackerSource(pausedSwitch,{source:'opentrack',enabled:false,port:4242});
+ assert.equal(pausedSwitch.enabled,false,'switching between concrete sources preserves paused state');
  const active={source:'osc',enabled:true,oscPath:'/x//q',serialPort:7};
  switchTrackerSource(active,{oscPath:'/q'});
  assert.equal(active.serialPort,7);

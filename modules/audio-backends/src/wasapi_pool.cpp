@@ -47,6 +47,7 @@ constexpr size_t kRenderRingFrames = 16384;
 constexpr size_t kRenderRingMask = kRenderRingFrames - 1;
 constexpr size_t kResamplerBatchFrames = 512;
 constexpr unsigned kMaxRecoveryAttempts = 8;
+constexpr UINT32 kWasapiFlagLowLatencyTracked = 1u;
 
 constexpr bool supportedDeviceRate(UINT32 rate) noexcept {
   return rate == 44100 || rate == 48000 || rate == 88200 || rate == 96000 ||
@@ -412,6 +413,20 @@ struct WasapiPool {
   UINT32 requestedPeriodFrames = 480;
   UINT32 requestedRate = 0;  // Zero follows GetMixFormat, exclusive always requests an exact rate.
   bool rateAware = false;     // v1/v2 preserve their original format limits and drain contract.
+  bool lowLatencyTracked = false;  // Exclusive 48 kHz low-latency tracked binaural ring floor.
+
+  uint64_t computeTargetFill(UINT32 cap, UINT32 outRate) const noexcept {
+    if (exclusive && lowLatencyTracked && outRate == kSourceSampleRate) {
+      return std::clamp<uint64_t>(
+          static_cast<uint64_t>((std::max)(cap, requestedPeriodFrames)),
+          kMinPeriodFrames,
+          8192ULL);
+    }
+    return std::clamp<uint64_t>(
+        static_cast<uint64_t>((std::max)(cap, requestedPeriodFrames)) * 3ULL,
+        1024ULL,
+        8192ULL);
+  }
 
   std::atomic<UINT32> deviceFrames{0};
   std::atomic<UINT32> deviceBits{32};
@@ -501,8 +516,13 @@ struct WasapiPool {
   bool volumeInitialized = false, volumeCom = false;
   float volumeMaxDb = 0;
 
-  WasapiPool(const wchar_t* id, bool x, UINT32 period, UINT32 rate, bool v3)
-      : endpoint(id), exclusive(x), requestedPeriodFrames(period), requestedRate(rate), rateAware(v3) {
+  WasapiPool(const wchar_t* id, bool x, UINT32 period, UINT32 rate, bool v3, bool lowLatency = false)
+      : endpoint(id),
+        exclusive(x),
+        requestedPeriodFrames(period),
+        requestedRate(rate),
+        rateAware(v3),
+        lowLatencyTracked(lowLatency) {
 #ifdef NSP_WASAPI_TRACE
     trace.open();
 #endif
@@ -928,7 +948,14 @@ struct WasapiPool {
 
       // 3. Resample 48 kHz -> endpointSampleRate with HighQualitySinc + ClockRateServo.
       const UINT32 outRate = endpointSampleRate.load(std::memory_order_acquire);
-      const double ticks = kSourceSampleRate * clockServo.Ratio();
+      // Nominal 128-frame periods at 48 kHz (2,666,666.67 ns) round to whole
+      // nanoseconds (~0.125 ppm). Ignore sub-0.5 ppm servo noise so exact
+      // 48 kHz unity bypass stays active until real crystal drift appears.
+      const double servoRatio =
+          (outRate == kSourceSampleRate && std::abs(clockServo.Ppm()) < 0.5)
+              ? 1.0
+              : clockServo.Ratio();
+      const double ticks = kSourceSampleRate * servoRatio;
       const double step = ticks / outRate;
       activeStep.store(step, std::memory_order_relaxed);
 
@@ -939,10 +966,7 @@ struct WasapiPool {
           spatial::HighQualitySincSession::Lookahead(step, unityBypass);
       sourceLookahead.store(requiredLookahead, std::memory_order_relaxed);
       const UINT32 cap = deviceFrames.load(std::memory_order_acquire);
-      const uint64_t targetFill = std::clamp<uint64_t>(
-          static_cast<uint64_t>((std::max)(cap, requestedPeriodFrames)) * 3ULL,
-          1024ULL,
-          8192ULL);
+      const uint64_t targetFill = computeTargetFill(cap, outRate);
 
       // Limit the batch in source-frame units. A discontinuity has the
       // same zero-extension boundary as EOF, but must not cross segments.
@@ -1109,9 +1133,8 @@ struct WasapiPool {
       // source target.  A 441-frame period with an 882-frame endpoint used to
       // wait for 3,528 frames while the worker intentionally stopped at 2,646,
       // leaving exclusive streams stuck in phase 1 forever.
-      const UINT32 workerTargetFrames = static_cast<UINT32>(std::clamp<uint64_t>(
-          static_cast<uint64_t>((std::max)(capacity, requestedPeriodFrames)) * 3ULL,
-          1024ULL, 8192ULL));
+      const UINT32 workerTargetFrames =
+          static_cast<UINT32>(computeTargetFill(capacity, ep.sampleRate));
       const UINT32 exclusivePreroll = static_cast<UINT32>(std::clamp<uint64_t>(
           (std::max)(static_cast<uint64_t>(capacity) * 4ULL,
                     static_cast<uint64_t>(requestedPeriodFrames) * 2ULL),
@@ -1246,6 +1269,9 @@ struct WasapiPool {
           started = true;
         }
         committedRenderReadPos.store(renderRing.readPos.load(std::memory_order_relaxed), std::memory_order_release);
+        if (at != 0) {
+          SetEvent(inputReadyEvent);
+        }
 
         const uint64_t curRenderGapEpoch = clockGapEpoch.load(std::memory_order_acquire);
         if (curRenderGapEpoch != seenRenderGapEpoch) {
@@ -1396,14 +1422,17 @@ struct WasapiPool {
 
 static std::atomic<HRESULT> lastOpenError{S_OK};
 
-static void* openPool(const wchar_t* id, UINT32 exclusive, UINT32 periodFrames, UINT32 rate, bool rateAware) noexcept {
+static void* openPool(const wchar_t* id, UINT32 exclusive, UINT32 periodFrames, UINT32 rate, bool rateAware,
+                      UINT32 flags = 0) noexcept {
   if (!id || !*id || exclusive > 1 || periodFrames < kMinPeriodFrames || periodFrames > kMaxPeriodFrames ||
+      (flags & ~kWasapiFlagLowLatencyTracked) != 0 ||
       (!supportedDeviceRate(rate) && (exclusive || rate != 0))) {
     lastOpenError = E_INVALIDARG;
     return nullptr;
   }
   try {
-    auto pool = std::make_unique<WasapiPool>(id, exclusive != 0, periodFrames, rate, rateAware);
+    auto pool = std::make_unique<WasapiPool>(
+        id, exclusive != 0, periodFrames, rate, rateAware, (flags & kWasapiFlagLowLatencyTracked) != 0);
     auto* p = pool.get();
     if (!p->handlesValid()) {
       const HRESULT hr = HRESULT_FROM_WIN32(GetLastError());
@@ -1432,11 +1461,18 @@ static void* openPool(const wchar_t* id, UINT32 exclusive, UINT32 periodFrames, 
   return nullptr;
 }
 
+// v4 extends v3 with explicit opt-in flags (e.g. low-latency tracked exclusive
+// ring target floor) while keeping ABI version 1 and v1/v2/v3 compatibility.
+extern "C" NSP_WASAPI_EXPORT void* nsp_wasapi_open_v4(const wchar_t* id, UINT32 exclusive, UINT32 periodFrames,
+                                                     UINT32 requestedRate, UINT32 flags) {
+  return openPool(id, exclusive, periodFrames, requestedRate, true, flags);
+}
+
 // v3 uses device frames for periodFrames. A shared zero follows the mix on
 // initial open and recovery. All nonzero requests must match exactly.
 extern "C" NSP_WASAPI_EXPORT void* nsp_wasapi_open_v3(const wchar_t* id, UINT32 exclusive, UINT32 periodFrames,
                                                      UINT32 requestedRate) {
-  return openPool(id, exclusive, periodFrames, requestedRate, true);
+  return openPool(id, exclusive, periodFrames, requestedRate, true, 0);
 }
 
 extern "C" NSP_WASAPI_EXPORT void* nsp_wasapi_open_v2(const wchar_t* id, UINT32 exclusive, UINT32 periodFrames) {
@@ -1531,10 +1567,14 @@ extern "C" NSP_WASAPI_EXPORT void nsp_wasapi_stats(void* context, char* out, UIN
   auto* p = static_cast<WasapiPool*>(context);
   const auto state = p->state.load(std::memory_order_acquire);
   char rate[16] = "null", buffer[16] = "null", lookahead[16] = "null";
+  uint64_t ringTarget = 0;
   if (state == static_cast<UINT32>(PoolState::running)) {
-    snprintf(rate, sizeof(rate), "%u", p->endpointSampleRate.load(std::memory_order_acquire));
-    snprintf(buffer, sizeof(buffer), "%u", p->deviceFrames.load(std::memory_order_relaxed));
+    const UINT32 curRate = p->endpointSampleRate.load(std::memory_order_acquire);
+    const UINT32 curCap = p->deviceFrames.load(std::memory_order_relaxed);
+    snprintf(rate, sizeof(rate), "%u", curRate);
+    snprintf(buffer, sizeof(buffer), "%u", curCap);
     snprintf(lookahead, sizeof(lookahead), "%u", p->sourceLookahead.load(std::memory_order_relaxed));
+    ringTarget = p->computeTargetFill(curCap, curRate);
   }
   snprintf(
       out,
@@ -1543,7 +1583,7 @@ extern "C" NSP_WASAPI_EXPORT void nsp_wasapi_stats(void* context, char* out, UIN
       "\"deviceSampleRate\":%s,\"endpointSampleRate\":%s,\"deviceBits\":%u,\"validBits\":%u,"
       "\"deviceFloat\":%s,\"deviceBufferFrames\":%s,\"devicePeriodMs\":%.6f,\"reportedStreamLatencyMs\":%.6f,"
       "\"receivedFrames\":%llu,\"writtenFrames\":%llu,\"writtenSeconds\":%.12f,\"releasedBlocks\":%llu,\"blocks\":%llu,"
-      "\"continuityGaps\":%llu,\"resamplerLookaheadSourceFrames\":%s,"
+      "\"continuityGaps\":%llu,\"resamplerLookaheadSourceFrames\":%s,\"renderRingTargetFrames\":%llu,"
       "\"silenceFrames\":%llu,\"overflow\":%llu,\"queueHighWater\":%llu,\"nativeCopiesBeforeWasapi\":1,"
       "\"recoveries\":%llu,\"clockPpm\":%.3f,\"clockPhaseMs\":%.4f,\"clockResets\":%llu,\"unityBypassFrames\":%llu,\"sincResampledFrames\":%llu,\"phase\":%u,\"stallPhase\":%u,\"hr\":%ld}",
       p->exclusive ? "exclusive" : "shared",
@@ -1564,6 +1604,7 @@ extern "C" NSP_WASAPI_EXPORT void nsp_wasapi_stats(void* context, char* out, UIN
       (unsigned long long)p->blocks.load(std::memory_order_relaxed),
       (unsigned long long)p->continuityGaps.load(std::memory_order_relaxed),
       lookahead,
+      (unsigned long long)ringTarget,
       (unsigned long long)p->silence.load(std::memory_order_relaxed),
       (unsigned long long)p->overflow.load(std::memory_order_relaxed),
       (unsigned long long)p->highWater.load(std::memory_order_relaxed),

@@ -932,6 +932,8 @@ function applyValidationError(detail,options={}){
   if(targetPath==='binaural.decoder')baseText=t('config.err.binauralDecoder');
   if(targetPath==='binaural.nearFieldDvf')baseText=t('config.err.binauralDvf');
   if(targetPath==='binaural.decayTrimS')baseText=t('config.err.binauralDecayTrim');
+  if(targetPath==='binaural.drrFrontProtectDb')baseText=t('config.err.binauralDrrFrontProtect');
+  if(targetPath==='binaural.roomDimsM'||targetPath?.startsWith('binaural.roomDimsM.'))baseText=t('config.err.binauralRoomDims');
   if(targetPath?.startsWith('binaural.headTracking.')){
    const key=targetPath.split('.').at(-1);
    if(Object.hasOwn(trackerLabels,key))baseText=t(trackerLabels[key][1]);
@@ -943,7 +945,8 @@ function applyValidationError(detail,options={}){
  const fullText=eqText??(guide?baseText:baseText+expectedText);
  message(fullText,true,options);
  const disabledGain=['pcmCapture.stereoGainDb','pcmCapture.allowPaddedStereo'].includes(targetPath)&&findInput(targetPath)?.disabled;
- const jsonOnly=disabledGain||code==='BinauralRequiresStereoDsp'||(!findInput(targetPath)&&/^(?:binaural(?:\.|$)|lsac\.|notebookFilterFile|notebookVirtualBass|outputProcessing\.loudness|outputLayout$)/.test(targetPath));
+ const roomDimsTarget=targetPath==='binaural.roomDimsM'?findInput('binaural.roomDimsM.0'):null;
+ const jsonOnly=disabledGain||code==='BinauralRequiresStereoDsp'||(!findInput(targetPath)&&!roomDimsTarget&&/^(?:binaural(?:\.|$)|lsac\.|notebookFilterFile|notebookVirtualBass|outputProcessing\.loudness|outputLayout$)/.test(targetPath));
  if(code==='InvalidJson'||code==='DuplicateField'||code==='SyntaxError'||code==='UnknownField'||(code==='LossyNumber'&&!targetPath)||jsonOnly){
   const fullJson=$('fullJsonDetails');
   if(fullJson)fullJson.open=true;
@@ -963,8 +966,16 @@ function applyValidationError(detail,options={}){
    if(extraTarget.parentElement?.dataset)extraTarget.parentElement.dataset.invalid='true';
   }
  }
+ if(roomDimsTarget){
+  for(const axisPath of ['binaural.roomDimsM.1','binaural.roomDimsM.2']){
+   const axisTarget=findInput(axisPath);
+   if(!axisTarget)continue;
+   axisTarget.setAttribute('aria-invalid','true');
+   if(axisTarget.parentElement?.dataset)axisTarget.parentElement.dataset.invalid='true';
+  }
+ }
  eqController?.syncScopeErrorIndicators?.(allInvalidPaths);
- const target=findInput(targetPath);
+ const target=findInput(targetPath)||roomDimsTarget;
  if(!target)return;
  target.setAttribute('aria-invalid','true');
  const errId=fieldErrorId(targetPath);
@@ -1675,6 +1686,7 @@ if(chooseOutput)chooseOutput.onclick=()=>{
 function updateActionButtons(){
  syncHostConnectionUi();
  updateRecenterControl();
+ updateMidiPickerConnection();
  updateSpatialWarning();
  renderFirstRunSetup();
  refreshStereoDownmix?.();
@@ -3172,7 +3184,10 @@ function renderLsacFilter(body){
   }}});
  };
 }
-let recenterUi=null,recenterRequest=null;
+let recenterUi=null,recenterRequest=null,midiPickerUi=null;
+function updateMidiPickerConnection(){
+ midiPickerUi?.syncConnection?.();
+}
 function isCrossfeedTrackingMode(){
  const draftCrossfeed=working?.renderer==='binaural'&&working?.binaural?.mode==='crossfeed';
  const liveCrossfeed=sessionRunning&&lastStatus?.backend?.session?.playback?.renderer==='binaural'&&lastStatus?.backend?.session?.playback?.binaural?.mode==='crossfeed';
@@ -3263,73 +3278,179 @@ async function recenterTracker(){
  updateRecenterControl();
  schedulePoll(250);
 }
-function midiInputPicker(panel,input){
+function midiInputPicker(panel,tracker){
  const row=document.createElement('div');
- row.className='config-field';
+ row.className='config-field endpoint-field';
  const label=document.createElement('label');
- label.textContent=t('config.tracking.midiInputs');
+ label.setAttribute('for','trackerMidiInputs');
+ const title=document.createElement('span');
+ title.textContent=t('config.tracking.midiInputs');
+ label.append(title);
  const group=document.createElement('div');
  group.className='endpoint-picker-row';
  const select=document.createElement('select');
  select.id='trackerMidiInputs';
  select.dataset.midiInputs='true';
- label.setAttribute('for',select.id);
  const scan=document.createElement('button');
  scan.type='button';
+ scan.className='endpoint-refresh';
  scan.dataset.scanMidi='true';
  scan.textContent=t('config.tracking.scanMidi');
  scan.setAttribute('aria-controls',select.id);
+ group.append(select,scan);
+
+ const input=document.createElement('input');
+ input.type='text';
+ input.className='endpoint-custom-input';
+ input.dataset.path='binaural.headTracking.midiDevice';
+ input.dataset.kind='text';
+ input.placeholder=t('config.tracking.midiCustomPlaceholder');
+ input.setAttribute('aria-label',t('config.tracking.midiCustomAria',{label:t(trackerLabels.midiDevice[0])}));
+ input._initialConfigured=getPath(working,'binaural.headTracking.midiDevice');
+ input.value=String(tracker.midiDevice??'');
+ input._trackerStart=input.value;
+
  const feedback=document.createElement('small');
  feedback.id='trackerMidiStatus';
  feedback.setAttribute('role','status');
  addDescribedBy(select,feedback.id);
- const empty=document.createElement('option');
- empty.value='';empty.textContent=t('config.tracking.selectMidi');empty.disabled=true;
- select.append(empty);select.disabled=true;
+ addDescribedBy(input,feedback.id);
+
  let available=[];
- function sync(){
-  select.value=available.find(device=>device.midiDevice===input.value)?.midiDevice??'';
+ let explicitCustomMode=false;
+ let scanning=false;
+ let statusKey='config.tracking.midiNote';
+
+ function syncOptions(){
+  select.replaceChildren();
+  const empty=document.createElement('option');
+  empty.value='';
+  empty.textContent=t('config.tracking.selectMidi');
+  select.append(empty);
+
+  const nameCounts=new Map();
+  for(const item of available){
+   const cleanName=typeof item.name==='string'?item.name.trim():'';
+   if(cleanName)nameCounts.set(cleanName,(nameCounts.get(cleanName)??0)+1);
+  }
+  const seenNames=new Map();
+  let unnamedIndex=0;
+  for(const item of available){
+   const option=document.createElement('option');
+   option.value=item.midiDevice;
+   option.title=item.midiDevice;
+   option.dataset.i18nPreserve='';
+   const cleanName=typeof item.name==='string'?item.name.trim():'';
+   if(cleanName){
+    if(nameCounts.get(cleanName)>1){
+     const count=(seenNames.get(cleanName)??0)+1;
+     seenNames.set(cleanName,count);
+     option.textContent=`${cleanName} (${count})`;
+    }else{
+     option.textContent=cleanName;
+    }
+   }else{
+    unnamedIndex+=1;
+    option.textContent=t('config.tracking.midiUnnamed',{index:unnamedIndex});
+   }
+   select.append(option);
+  }
+
+  const customOpt=document.createElement('option');
+  customOpt.value=CUSTOM_ENDPOINT_VALUE;
+  customOpt.textContent=t('config.tracking.midiCustomOption');
+  select.append(customOpt);
+
+  const currentVal=String(input.value??'');
+  const matched=currentVal?available.find(device=>device.midiDevice===currentVal):null;
+  if(explicitCustomMode||(currentVal&&!matched)){
+   select.value=CUSTOM_ENDPOINT_VALUE;
+   input.hidden=false;
+  }else if(matched){
+   select.value=matched.midiDevice;
+   input.hidden=true;
+  }else{
+   select.value='';
+   input.hidden=true;
+  }
  }
- input.addEventListener('input',sync);
+
+ function syncConnection(){
+  scan.disabled=scanning||!hostConnected;
+  if(!hostConnected){
+   feedback.textContent=t('config.tracking.midiOffline');
+  }else if(scanning){
+   feedback.textContent=t('config.tracking.scanningMidi');
+  }else{
+   feedback.textContent=t(statusKey);
+  }
+ }
+
+ const onManualEdit=()=>{
+  clearFieldError(input);
+  input._trackerEdited=true;
+  markDirty();
+ };
+ input.addEventListener('input',onManualEdit);
+ input.addEventListener('change',onManualEdit);
+
  select.addEventListener('change',()=>{
-  if(select.disabled||!available.some(device=>device.midiDevice===select.value))return;
+  clearFieldError(input);
+  select.removeAttribute('aria-invalid');
+  if(select.value===CUSTOM_ENDPOINT_VALUE){
+   explicitCustomMode=true;
+   input.hidden=false;
+   input.focus?.();
+   return;
+  }
+  explicitCustomMode=false;
+  input.hidden=true;
+  if(select.value===''){
+   input.value='';
+   input._trackerEdited=true;
+   markDirty();
+   return;
+  }
+  if(!available.some(device=>device.midiDevice===select.value))return;
   input.value=select.value;
   input._trackerEdited=true;
-  clearFieldError(input);
   markDirty();
  });
+
  scan.onclick=async()=>{
-  if(scan.disabled)return;
-  scan.disabled=true;select.disabled=true;
-  feedback.textContent=t('config.tracking.scanningMidi');
+  if(scan.disabled||!hostConnected)return;
+  scanning=true;
+  syncConnection();
   try{
    const result=await ensureAuthorizedGet('head-tracking/midi-inputs');
    if(findInput(input.dataset.path)!==input)return;
    if(result?.inputsOpened!==false||!Array.isArray(result.devices))throw Error('MidiInputsUnavailable');
    available=result.devices.filter(item=>item?.selectable===true&&typeof item.midiDevice==='string'&&item.midiDevice);
-   select.replaceChildren(empty);
-   const names=new Set();
-   for(const item of available){
-    const option=document.createElement('option');
-    option.value=item.midiDevice;
-    option.textContent=item.name&&!names.has(item.name)?item.name:item.midiDevice;
-    option.title=item.midiDevice;
-    names.add(item.name);
-    select.append(option);
-   }
    // A scan never selects a device or rewrites an existing manual ID.
-   sync();
-   select.disabled=available.length===0;
-   feedback.textContent=t(available.length?'config.tracking.midiFound':'config.tracking.midiEmpty');
-  }catch{
-   feedback.textContent=t('config.tracking.midiFailed');
+   syncOptions();
+   statusKey=available.length?'config.tracking.midiFound':'config.tracking.midiEmpty';
+  }catch(error){
+   if(error?.offline){
+    hostConnected=false;
+    setHostOfflineStatus();
+    updateActionButtons();
+   }else{
+    statusKey='config.tracking.midiFailed';
+   }
   }finally{
-   scan.disabled=false;
+   scanning=false;
+   syncConnection();
   }
  };
- group.append(select,scan);row.append(label,group,feedback);panel.append(row);
+
+ row.append(label,group,input,feedback);
+ panel.append(row);
+ midiPickerUi={syncConnection};
+ syncOptions();
+ syncConnection();
 }
 function renderHeadTracking(container){
+ midiPickerUi=null;
  const saved=working.binaural.headTracking;
  // A malformed object is kept intact for repair in the JSON editor.
  if(saved!==undefined&&(!saved||typeof saved!=='object'||Array.isArray(saved)))return;
@@ -3391,7 +3512,16 @@ function renderHeadTracking(container){
   sources.unshift({value:tracker.source??'',label:String(tracker.source),disabled:true});
  }
  add('source','text',sources,t('config.tracking.note'));
- add('enabled','checkbox');
+ const enabledLocked=tracker.source==='none'&&tracker.enabled===false;
+ const enabledControl=add('enabled','checkbox',null,tracker.source==='none'?t('config.tracking.enableDisabledNote'):'');
+ enabledControl.disabled=enabledLocked;
+ if(tracker.source==='none'&&!enabledLocked){
+  // Keep an imported {source: "none", enabled: true} (or non-boolean) state
+  // focusable and repairable in the form, then lock once explicitly cleared.
+  enabledControl.addEventListener('change',()=>{
+   if(!enabledControl.checked)enabledControl.disabled=true;
+  });
+ }
  if(tracker.source==='opentrack'){
   const axes=[t('config.tracking.yaw'),t('config.tracking.pitch'),t('config.tracking.roll')];
   const options=Array.from({length:8},(_,value)=>({
@@ -3409,7 +3539,7 @@ function renderHeadTracking(container){
  }else if(tracker.source==='usb-imu'){
   add('serialPort','integer',null,t('config.tracking.serialNote'));
  }else if(tracker.source==='midi'){
-  midiInputPicker(panel,add('midiDevice','text',null,t('config.tracking.midiNote')));
+  midiInputPicker(panel,tracker);
  }
 }
 function renderHeadProfile(container){
@@ -3448,6 +3578,7 @@ function renderHeadProfile(container){
 }
 function render(){
  recenterUi=null;
+ midiPickerUi=null;
  refreshStereoDownmix=null;
  routePreview=null;eqController=null;endpointPickers=[];gainUnitButtons=[];delayUnitButtons=[];unitFieldBindings=[];masterLabelEl=null;trimHeaderEl=null;delayHeaderEl=null;eqFeedbackEl=null;refreshConvolutionUi=null;$('fields').replaceChildren();
  syncSchemaVersionMeta();
@@ -3765,6 +3896,25 @@ function render(){
    field(body,'binaural.externalization',t('config.binaural.depth'));
    field(body,'binaural.rt60MidS',t('config.binaural.rt60'));
    field(body,'binaural.lfeGainDb',t('config.binaural.lfe'));
+   field(body,'binaural.drrFrontProtectDb',t('config.binaural.drrFrontProtect'));
+   const roomDimsGroup=document.createElement('div');
+   roomDimsGroup.className='room-dims-group';
+   roomDimsGroup.setAttribute('role','group');
+   const roomDimsTitle=document.createElement('div');
+   roomDimsTitle.className='room-dims-title';
+   roomDimsTitle.id='binaural-room-dims-title';
+   roomDimsTitle.textContent=t('config.binaural.roomDims');
+   roomDimsGroup.setAttribute('aria-labelledby',roomDimsTitle.id);
+   const roomDimsFields=document.createElement('div');
+   roomDimsFields.className='room-dims-fields';
+   for(const [index,key] of [[0,'config.binaural.roomWidth'],[1,'config.binaural.roomDepth'],[2,'config.binaural.roomHeight']]){
+    field(roomDimsFields,`binaural.roomDimsM.${index}`,t(key));
+   }
+   const roomDimsNote=document.createElement('p');
+   roomDimsNote.className='room-dims-note';
+   roomDimsNote.textContent=t('config.binaural.roomDimsNote');
+   roomDimsGroup.append(roomDimsTitle,roomDimsFields,roomDimsNote);
+   body.append(roomDimsGroup);
    const geometryBody=subdisclosure(body.parentElement,'binaural-geometry',t('config.binaural.geometryDisclosure'));
    field(geometryBody,'binaural.headRadiusMm',t('config.binaural.radius'));
    const dvf=field(geometryBody,'binaural.nearFieldDvf',t('config.binaural.dvf'),'checkbox',null,t('config.binaural.dvfNote'));
@@ -3774,9 +3924,6 @@ function render(){
    }
    field(geometryBody,'binaural.maxDirectObjects',t('config.binaural.objects'),'integer');
    field(geometryBody,'binaural.hoaOrder',t('config.binaural.order'),'integer',[3,4]);
-   for(const [index,key] of [[0,'config.binaural.roomLength'],[1,'config.binaural.roomWidth'],[2,'config.binaural.roomHeight']])
-    field(geometryBody,`binaural.roomDimsM.${index}`,t(key),'number');
-   field(geometryBody,'binaural.drrFrontProtectDb',t('config.binaural.drrFrontProtect'),'number');
    field(geometryBody,'binaural.lowLatencyMode',t('config.binaural.lowLatencyMode'),'text',[
     {value:'auto',label:t('config.binaural.lowLatencyAuto')},{value:'standard',label:t('config.binaural.lowLatencyStandard')},{value:'jit',label:t('config.binaural.lowLatencyJit')}
    ]);
@@ -6025,6 +6172,10 @@ function collect(options){
    }
    continue;
   }
+  if(input.dataset.path==='binaural.headTracking.enabled'&&input.disabled){
+   if(input._trackerEdited)setPath(value,input.dataset.path,false);
+   continue;
+  }
   if(input.disabled)continue;
   const path=input.dataset.path;
   const kind=input.dataset.kind;
@@ -6072,7 +6223,12 @@ function collect(options){
   if(path==='unifiedPrimaryPolicy'&&input.value==='legacy'&&value.unifiedPrimaryPolicy===undefined)continue;
   try{
    const nextVal=kind==='checkbox'?input.checked:kind==='toggle'?isButtonPressed(input):unitKind?resolveUnitRawValue(input,unitKind):(kind==='integer'||kind==='number'?numeric(input.value,kind==='integer')-Number(input.dataset.offset??0):input.value);
-   setPath(value,path,nextVal);
+   if(path.startsWith('binaural.roomDimsM.')){
+    const index=Number(path.slice('binaural.roomDimsM.'.length));
+    value.binaural??={};
+    if(!Array.isArray(value.binaural.roomDimsM))value.binaural.roomDimsM=[];
+    value.binaural.roomDimsM[index]=nextVal;
+   }else setPath(value,path,nextVal);
   }catch(error){
    // Skip a partial numeric edit only as its source is being left. The
    // preceding valid draft in working remains available on the next visit.

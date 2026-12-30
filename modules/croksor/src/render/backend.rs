@@ -98,6 +98,71 @@ impl Backend {
     pub(super) fn channels(&self) -> usize {
         self.layout().channels
     }
+    pub(super) fn is_binaural_jit_active(&self) -> bool {
+        matches!(self, Self::Binaural(b) if b.jit_direct_handoff_active())
+    }
+    pub(super) fn process_binaural_jit<'a, F>(
+        &'a mut self,
+        seq: u64,
+        count: usize,
+        data: &[u8],
+        object_tap: &mut telemetry::Producer,
+        out: &mut [f32],
+        on_subblock: F,
+    ) -> Result<Option<&'a [f32]>, String>
+    where
+        F: FnMut(usize, &[f32], [f32; 2]) -> Result<(), String>,
+    {
+        match self {
+            Self::Binaural(b) => b.render_jit_subblocks(
+                seq,
+                &[(0, count, data, 0)],
+                object_tap,
+                false,
+                None,
+                out,
+                on_subblock,
+            ),
+            _ => err("Binaural JIT handoff requires binaural backend"),
+        }
+    }
+    pub(super) fn process_binaural_jit_unified<'a, F>(
+        &'a mut self,
+        seq: u64,
+        packets: &[Option<Packet>; crate::unified_input::LANES],
+        tap: &mut telemetry::Producer,
+        output: &mut [f32],
+        upmixed_bed: Option<&[f32]>,
+        on_subblock: F,
+    ) -> Result<Option<&'a [f32]>, String>
+    where
+        F: FnMut(usize, &[f32], [f32; 2]) -> Result<(), String>,
+    {
+        let mut sources = [(0, 0, &[][..], 0); crate::unified_input::LANES];
+        let mut len = 0;
+        for packet in packets.iter().flatten() {
+            let raw_lease = packet.source_lease
+                | if packet.discontinuity {
+                    super::SOURCE_LEASE_DISCONTINUITY
+                } else {
+                    0
+                };
+            sources[len] = (packet.lane, packet.count, packet.data.as_slice(), raw_lease);
+            len += 1;
+        }
+        match self {
+            Self::Binaural(b) => b.render_jit_subblocks(
+                seq,
+                &sources[..len],
+                tap,
+                true,
+                upmixed_bed,
+                output,
+                on_subblock,
+            ),
+            _ => err("Binaural JIT handoff requires binaural backend"),
+        }
+    }
     pub(super) fn last_hptf_gate(&self) -> [f32; 2] {
         match self {
             Self::Binaural(b) => b.last_hptf_gate(),

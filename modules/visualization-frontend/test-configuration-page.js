@@ -105,6 +105,12 @@ const recenterPosts=[];
 let recenterErrorResponse=null;
 let midiQueries=0;
 const midiDevice='\\\\?\\usb#vid_1234&pid_1060#device';
+let mockMidiDevices=[
+ {name:'Unusable port',midiDevice:null,selectable:false},
+ {name:'Supperware fixture',midiDevice,selectable:true},
+ {name:'Ambiguous port',midiDevice:'\\\\?\\duplicate',selectable:false}
+];
+let midiInputsOffline=false;
 let presetSeq=0;
 let playback={renderer:'roar',bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',master:1};
 let backendConfig={version:1,spatialFormat:'WindowsSonic',fullTiming:false};
@@ -130,11 +136,8 @@ globalThis.fetch=async(url,options={})=>{
  else if(url.endsWith('/head-tracking/midi-inputs')){
   assert.equal(options.headers['X-NSP-Token'],'fixture');
   midiQueries++;
-  body={inputsOpened:false,devices:[
-   {name:'Unusable port',midiDevice:null,selectable:false},
-   {name:'Supperware fixture',midiDevice,selectable:true},
-   {name:'Ambiguous port',midiDevice:'\\\\?\\duplicate',selectable:false}
-  ]};
+  if(midiInputsOffline)throw new TypeError('Failed to fetch');
+  body={inputsOpened:false,devices:structuredClone(mockMidiDevices)};
  }
  else if(url.endsWith('/dsp/apply')){
   const request=JSON.parse(options.body);
@@ -2246,10 +2249,33 @@ try{
    };
    assert.equal(tracker('source').value,'none');
    assert.equal(tracker('enabled').checked,false);
+   assert.equal(tracker('enabled').disabled,true,'Enable head tracking is disabled when source is None');
+   assert.match(tracker('enabled').parentElement.querySelector('small').textContent,/tracker source/i);
+   // Imported {source: "none", enabled: true} must remain repairable instead of checked+disabled.
+   applyJson({...start,binaural:{...start.binaural,headTracking:{source:'none',enabled:true}}});
+   assert.equal(tracker('source').value,'none');
+   assert.equal(tracker('enabled').checked,true);
+   assert.equal(tracker('enabled').disabled,false,'imported {source: "none", enabled: true} stays enabled for UI repair');
+   const savesBeforeBrokenTracking=saves;
+   await submit();
+   assert.equal(saves,savesBeforeBrokenTracking,'submitting {source: "none", enabled: true} is blocked before repair');
+   assert.equal(focusedElement,tracker('enabled'),'validation focuses the repairable Enable head tracking checkbox');
+   tracker('enabled').checked=false;
+   tracker('enabled').listeners.change();
+   assert.equal(tracker('enabled').disabled,true,'unchecking Enable head tracking while source is None locks the toggle');
+   await saveTracking({source:'none',enabled:false});
+   applyJson(start);
    source('opentrack');
+   assert.equal(tracker('enabled').disabled,false,'selecting a concrete tracker enables the toggle');
+   assert.equal(tracker('enabled').checked,true,'switching from none to a concrete tracker auto-checks Enable head tracking');
+   change('binaural.headTracking.invertAxes','5');
+   await saveTracking({enabled:true,source:'opentrack',port:4242,invertAxes:5});
+   // Scenario: pausing a configured tracker preserves source and transport fields.
+   tracker('enabled').checked=false;
+   tracker('enabled').listeners.change();
+   await saveTracking({enabled:false,source:'opentrack',port:4242,invertAxes:5});
    tracker('enabled').checked=true;
    tracker('enabled').listeners.change();
-   change('binaural.headTracking.invertAxes','5');
    await saveTracking({enabled:true,source:'opentrack',port:4242,invertAxes:5});
    source('osc');
    assert.equal(tracker('invertAxes'),undefined);
@@ -2278,18 +2304,60 @@ try{
    change('binaural.headTracking.serialPort','7');
    await saveTracking({enabled:true,source:'usb-imu',port:8000,invertAxes:0,oscPath:'/q',serialPort:7});
    source('midi');
-   await submit();
-   assert.equal(focusedElement,tracker('midiDevice'));
    const picker=element('fields').querySelector('[data-midi-inputs]');
+   const scanBtn=element('fields').querySelector('[data-scan-midi]');
+   const midiRow=picker.parentElement.parentElement;
+   assert.equal(tracker('midiDevice').hidden,true,'raw MIDI device ID stays hidden until custom mode or unmatched saved ID');
+   assert.equal(midiRow.children[1],picker.parentElement,'friendly MIDI dropdown and List inputs appear before raw input');
+   assert.equal(midiRow.children[2],tracker('midiDevice'));
+   await submit();
+   assert.equal(focusedElement,picker,'validation focuses the visible MIDI inputs dropdown when raw input is hidden');
    assert.equal(midiQueries,0,'opening the MIDI configuration must not scan devices');
-   await element('fields').querySelector('[data-scan-midi]').onclick();
+   await scanBtn.onclick();
    assert.equal(midiQueries,1);
    assert.equal(tracker('midiDevice').value,'','listing inputs never activates the first device');
-   assert.equal(picker.disabled,false);
-   assert.deepEqual(picker.children.map(item=>item.value),['',midiDevice]);
+   assert.equal(tracker('midiDevice').hidden,true);
+   assert.ok(!picker.disabled);
+   assert.deepEqual(picker.children.map(item=>item.value),['',midiDevice,'__custom__']);
+   picker.value='__custom__';picker.listeners.change();
+   assert.equal(tracker('midiDevice').hidden,false,'choosing Custom device ID reveals the raw input');
+   assert.equal(focusedElement,tracker('midiDevice'));
    picker.value=midiDevice;picker.listeners.change();
+   assert.equal(tracker('midiDevice').hidden,true,'choosing a friendly MIDI input hides the raw input again');
    assert.equal(tracker('midiDevice').value,midiDevice);
    await saveTracking({enabled:true,source:'midi',port:8000,invertAxes:0,oscPath:'/q',serialPort:7,midiDevice});
+   // Duplicate MIDI device names render with numbered friendly suffixes and keep raw WinMM ID in title.
+   const dupA='\\\\?\\usb#vid_1234&pid_1060#first';
+   const dupB='\\\\?\\usb#vid_1234&pid_1060#second';
+   const prevMockMidi=mockMidiDevices;
+   mockMidiDevices=[
+    {name:'Supperware Head Tracker',midiDevice:dupA,selectable:true},
+    {name:'Supperware Head Tracker',midiDevice:dupB,selectable:true},
+    {name:'Supperware fixture',midiDevice,selectable:true}
+   ];
+   await scanBtn.onclick();
+   mockMidiDevices=prevMockMidi;
+   assert.deepEqual(
+    picker.children.slice(1,-1).map(item=>[item.textContent,item.title]),
+    [['Supperware Head Tracker (1)',dupA],['Supperware Head Tracker (2)',dupB],['Supperware fixture',midiDevice]]
+   );
+   assert.equal(tracker('midiDevice').value,midiDevice,'rescanning never overwrites an existing saved device ID');
+   // Unmatched saved MIDI device ID reveals custom input while offline scan disables List inputs.
+   applyJson({...playback,binaural:{...playback.binaural,headTracking:{enabled:true,source:'midi',midiDevice:'\\\\?\\usb#vid_1234&pid_1060#unmatched'}}});
+   assert.equal(tracker('midiDevice').hidden,false,'an unmatched saved MIDI ID stays visible for editing');
+   assert.equal(element('fields').querySelector('[data-midi-inputs]').value,'__custom__');
+   midiInputsOffline=true;
+   const offlineScanBtn=element('fields').querySelector('[data-scan-midi]');
+   await offlineScanBtn.onclick();
+   midiInputsOffline=false;
+   assert.equal(offlineScanBtn.disabled,true,'List inputs is disabled when the host goes offline');
+   const midiStatusEl=offlineScanBtn.parentElement.parentElement.querySelector('small');
+   assert.equal(midiStatusEl.id,'trackerMidiStatus');
+   assert.match(midiStatusEl.textContent,/offline/i);
+   // Recover online state before continuing.
+   await element('retryNow').onclick();
+   assert.equal(offlineScanBtn.disabled,false,'List inputs re-enables once the host reconnects');
+   applyJson({...playback,binaural:{...playback.binaural,headTracking:{enabled:true,source:'midi',port:8000,invertAxes:0,oscPath:'/q',serialPort:7,midiDevice}}});
    change('binaural.headTracking.midiDevice','invalid');
    source('usb-imu');
    change('binaural.headTracking.serialPort','not-a-number');
@@ -2297,13 +2365,17 @@ try{
    change('binaural.headTracking.port','');
    change('binaural.headTracking.oscPath','');
    source('none');
+   assert.equal(tracker('enabled').disabled,true,'returning to None disables Enable head tracking');
+   assert.equal(tracker('enabled').checked,false);
    element('toJson').onclick();
    const restoredDraft=JSON.parse(element('rawConfig').value);
    assert.deepEqual(restoredDraft.binaural.headTracking,{enabled:false,source:'none',port:8000,invertAxes:0,oscPath:'/q',serialPort:7,midiDevice});
    validatePlayback(restoredDraft);
    source('opentrack');
+   assert.equal(tracker('enabled').checked,true);
    source('none');
    assert.equal(tracker('enabled').checked,false);
+   assert.equal(tracker('enabled').disabled,true);
    assert.equal(tracker('serialPort'),undefined);
    applyJson(start);
    await submit();
@@ -2317,6 +2389,120 @@ try{
   assert.deepEqual(JSON.parse(element('rawConfig').value).outputProcessing.loudness,loudness);
   change('binaural.mode','hybrid');
   chooseProfile('sadie-h7');
+  {
+   const alignmentPaths=['binaural.drrFrontProtectDb','binaural.roomDimsM.0','binaural.roomDimsM.1','binaural.roomDimsM.2'];
+   assert.equal(input('binaural.drrFrontProtectDb').value,'3');
+   assert.equal(input('binaural.roomDimsM.0').value,'4.2');
+   assert.equal(input('binaural.roomDimsM.1').value,'5');
+   assert.equal(input('binaural.roomDimsM.2').value,'2.8');
+   for(const path of alignmentPaths){
+    const ctl=input(path);
+    assert.equal(ctl.attrs.role,'spinbutton',path);
+    assert.equal(ctl.dataset.scrub,'',path);
+    let ancestor=ctl.parentElement,insideGeometry=false;
+    while(ancestor){
+     if(ancestor.dataset?.section==='binaural-geometry')insideGeometry=true;
+     ancestor=ancestor.parentElement;
+    }
+    assert.equal(insideGeometry,false,`${path} should render inline outside Acoustic geometry`);
+   }
+   assert.equal(input('binaural.drrFrontProtectDb').attrs['aria-valuemin'],'0');
+   assert.equal(input('binaural.drrFrontProtectDb').attrs['aria-valuemax'],'24');
+   assert.equal(input('binaural.roomDimsM.2').attrs['aria-valuemin'],'2.5');
+   assert.equal(input('binaural.roomDimsM.2').attrs['aria-valuemax'],'12');
+
+   change('binaural.drrFrontProtectDb','6.5');
+   change('binaural.roomDimsM.0','6.4');
+   change('binaural.roomDimsM.1','7.2');
+   change('binaural.roomDimsM.2','3.1');
+   for(const hiddenMode of ['crossfeed','brir']){
+    change('binaural.mode',hiddenMode);
+    for(const path of alignmentPaths)assert.equal(input(path),undefined,`${path} hidden in ${hiddenMode}`);
+   }
+   change('binaural.mode','hybrid');
+   assert.equal(input('binaural.drrFrontProtectDb').value,'6.5');
+   assert.equal(input('binaural.roomDimsM.0').value,'6.4');
+   assert.equal(input('binaural.roomDimsM.1').value,'7.2');
+   assert.equal(input('binaural.roomDimsM.2').value,'3.1');
+
+   const savesBeforeValid=saves;
+   await submit();
+   assert.equal(saves,savesBeforeValid+1,element('result').textContent);
+   assert.equal(Array.isArray(playback.binaural.roomDimsM),true);
+   assert.deepEqual(playback.binaural.roomDimsM,[6.4,7.2,3.1]);
+   assert.equal(playback.binaural.drrFrontProtectDb,6.5);
+
+   // Live-reloadable classification: editing room alignment does not require restart.
+   const savedSnapshot=structuredClone(playback);
+   change('binaural.drrFrontProtectDb','4.5');
+   change('binaural.roomDimsM.0','5.5');
+   element('toJson').onclick();
+   const liveDraft=JSON.parse(element('rawConfig').value);
+   assert.equal(Array.isArray(liveDraft.binaural.roomDimsM),true);
+   assert.deepEqual(liveDraft.binaural.roomDimsM,[5.5,7.2,3.1]);
+   assert.equal(liveDraft.binaural.drrFrontProtectDb,4.5);
+   assert.equal(hasStructuralChanges(savedSnapshot,liveDraft),false);
+
+   // Out-of-range form inputs: scrubber rejects on change/blur, and an unblurred draft is caught client-side before submission.
+   for(const [path,badVal,prevVal,pattern] of [
+    ['binaural.roomDimsM.0','1','5.5',/2\.5.*12/],
+    ['binaural.roomDimsM.2','12.5','3.1',/2\.5.*12/],
+    ['binaural.drrFrontProtectDb','30','4.5',/0.*24/],
+   ]){
+    change(path,badVal);
+    assert.equal(input(path).value,prevVal,`${path}=${badVal} reverts on scrubber change`);
+    const beforeReject=saves;
+    const ctl=input(path);
+    ctl.value=badVal;
+    ctl.listeners.input();
+    await submit();
+    assert.equal(saves,beforeReject,`${path}=${badVal} must not submit`);
+    assert.equal(focusedElement,ctl,`focus ${path}`);
+    assert.equal(ctl.attrs['aria-invalid'],'true',`aria-invalid ${path}`);
+    assert.match(element('result').textContent,pattern,path);
+    change(path,prevVal);
+   }
+
+   // Volume out-of-range via inline form controls (per-axis valid, volume < 30 m³ or > 250 m³).
+   for(const [w,d,h] of [['3','3','3'],['10','10','3']]){
+    change('binaural.roomDimsM.0',w);
+    change('binaural.roomDimsM.1',d);
+    change('binaural.roomDimsM.2',h);
+    const beforeReject=saves;
+    await submit();
+    assert.equal(saves,beforeReject,`volume [${w},${d},${h}] must not submit`);
+    assert.equal(focusedElement,input('binaural.roomDimsM.0'),`focus volume [${w},${d},${h}]`);
+    for(const idx of [0,1,2])assert.equal(input(`binaural.roomDimsM.${idx}`).attrs['aria-invalid'],'true',`aria-invalid volume axis ${idx}`);
+    assert.match(element('result').textContent,/30.*250/,`volume error text [${w},${d},${h}]`);
+   }
+
+   // Out-of-range Full JSON values (per-axis and volume) also target the inline controls before submission.
+   for(const [fieldPath,focusPath,mutate,pattern] of [
+    ['binaural.roomDimsM.0','binaural.roomDimsM.0',cfg=>{cfg.binaural.roomDimsM=[1,5,2.8];},/2\.5.*12/],
+    ['binaural.roomDimsM','binaural.roomDimsM.0',cfg=>{cfg.binaural.roomDimsM=[3,3,3];},/30.*250/],
+    ['binaural.roomDimsM','binaural.roomDimsM.0',cfg=>{cfg.binaural.roomDimsM=[10,10,3];},/30.*250/],
+    ['binaural.drrFrontProtectDb','binaural.drrFrontProtectDb',cfg=>{cfg.binaural.drrFrontProtectDb=30;},/0.*24/],
+   ]){
+    const badJson=structuredClone(playback);
+    badJson.binaural.mode='hybrid';
+    mutate(badJson);
+    applyJson(badJson);
+    const beforeReject=saves;
+    await submit();
+    assert.equal(saves,beforeReject,`${fieldPath} JSON must not submit`);
+    assert.equal(focusedElement,input(focusPath),`focus JSON ${fieldPath}`);
+    assert.match(element('result').textContent,pattern,fieldPath);
+   }
+
+   // Restore clean hybrid defaults before continuing.
+   const cleanHybrid=structuredClone(playback);
+   cleanHybrid.binaural.mode='hybrid';
+   cleanHybrid.binaural.roomDimsM=[4.2,5,2.8];
+   cleanHybrid.binaural.drrFrontProtectDb=3;
+   applyJson(cleanHybrid);
+   await submit();
+   chooseProfile('sadie-h7');
+  }
   change('binaural.headRadiusMm','92.5');
   change('binaural.maxDirectObjects','24');
   change('binaural.hoaOrder','4');
@@ -6979,11 +7165,12 @@ console.log('PASS plain-language validation errors, localized dropdowns, runtime
    assert.equal(el('dirtyState').textContent,'Structural changes apply on next session restart');
    assert.equal(el('save').disabled,false);
 
-   // Clicking Save for Next Restart must block persistence and focus binaural.headTracking.midiDevice.
+   // Clicking Save for Next Restart must block persistence and focus the visible MIDI inputs dropdown
+   // (raw midiDevice input stays hidden until Custom device ID... is chosen).
    clearFocused();
    await el('save').onclick();
    assert.deepEqual(counts(),{putCalls:0,dspCalls:0},'Empty midiDevice blocks both PUT and POST dsp/apply');
-   assert.equal(getFocused(),byPath('binaural.headTracking.midiDevice'),'Validation error focuses midiDevice input');
+   assert.equal(getFocused(),el('fields').querySelector('[data-midi-inputs]'),'Validation error focuses visible MIDI inputs dropdown');
 
    // Switch to USB-CDC (usb-imu) with empty serialPort.
    const sourceSel2=byPath('binaural.headTracking.source');

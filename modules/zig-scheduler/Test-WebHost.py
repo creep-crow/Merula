@@ -110,6 +110,21 @@ def check_headphone_errors(request, headers, revision, saved_path):
         "InvalidBinauralConfig",
         "binaural.roomDimsM.1",
     )
+    reject(
+        {"binaural": {"roomDimsM": [1, 5, 2.8]}},
+        "InvalidBinauralConfig",
+        "binaural.roomDimsM.0",
+    )
+    reject(
+        {"binaural": {"roomDimsM": [3, 3, 3]}},
+        "InvalidBinauralConfig",
+        "binaural.roomDimsM",
+    )
+    reject(
+        {"binaural": {"roomDimsM": [10, 10, 3]}},
+        "InvalidBinauralConfig",
+        "binaural.roomDimsM",
+    )
     reject({"binaural": {"mode": "brir"}}, "BinauralBrirRequired", "binaural.brirFile")
     reject(
         {"binaural": {"headTracking": {"enabled": True}}},
