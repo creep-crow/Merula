@@ -252,6 +252,95 @@ fn continuous_projection_has_unit_power_and_does_not_follow_a_reused_slot() {
 }
 
 #[test]
+fn small_angle_slew_preserves_unit_power_and_exact_endpoint() {
+    let mut room = discrete_pair(120);
+    let x = [1.; 120];
+    let mut block = [[0.; 2]; 120];
+    let mut source = object(&x, cartesian(20_f64.to_radians(), 0., 1.));
+    let pose = HeadPose::default();
+    assert!(room.process_scene(&frame(120, &[source], &[]), &pose, &mut block));
+    // Small angular step (~2 deg, 1 - dot << 0.05) exercises the polynomial fast path.
+    source.raw_xyz_m = cartesian(22_f64.to_radians(), 0., 1.);
+    assert!(room.process_scene(&frame(120, &[source], &[]), &pose, &mut block));
+    for (i, &[l, r]) in block.iter().enumerate() {
+        assert!(
+            (l * l + r * r - 1.).abs() < 5e-7,
+            "small-angle slew sample {i} power drift: l={l} r={r}"
+        );
+    }
+    let end_sample = block[119];
+    // Next static block at the same target must match the exact t = 1.0 endpoint.
+    assert!(room.process_scene(&frame(120, &[source], &[]), &pose, &mut block));
+    assert_eq!(end_sample, block[0]);
+
+    // Step right near the 0.05 threshold (~18 deg) also stays within 5e-7 unit power.
+    source.raw_xyz_m = cartesian(40_f64.to_radians(), 0., 1.);
+    assert!(room.process_scene(&frame(120, &[source], &[]), &pose, &mut block));
+    for (i, &[l, r]) in block.iter().enumerate() {
+        assert!(
+            (l * l + r * r - 1.).abs() < 5e-7,
+            "boundary-angle slew sample {i} power drift: l={l} r={r}"
+        );
+    }
+    let boundary_end = block[119];
+    assert!(room.process_scene(&frame(120, &[source], &[]), &pose, &mut block));
+    assert_eq!(boundary_end, block[0]);
+}
+
+#[test]
+fn validated_engine_path_handles_mixed_low_and_high_slot_ids_without_allocations() {
+    let slot = std::sync::Arc::new(nsp_binaural::AtomicHeadPoseSlot::default());
+    let room = BrirRoom::new(labelled_room(), 120).unwrap();
+    let mut engine = BinauralEngine::with_brir(
+        BinauralConfig {
+            block_frames: 120,
+            mode: BinauralMode::MeasuredControlRoomBrir,
+            equal_loudness_match: false,
+            ..BinauralConfig::reference()
+        },
+        std::sync::Arc::clone(&slot),
+        room,
+    )
+    .unwrap();
+    let x = [0.01_f32; 120];
+    let mut sources = [object(&x, [1., 0., -1.]); 160];
+    let beds = [
+        BedSlice {
+            channel: BedChannel::FrontLeft,
+            pcm: &x,
+        },
+        BedSlice {
+            channel: BedChannel::FrontRight,
+            pcm: &x,
+        },
+    ];
+    let mut l = [0.0_f32; 120];
+    let mut r = [0.0_f32; 120];
+    allocations::start();
+    for i in 0..200 {
+        slot.publish(yaw(i as f64 * 0.008));
+        for (j, o) in sources.iter_mut().enumerate() {
+            o.slot_id = if j % 2 == 0 {
+                j as u32
+            } else {
+                0x7fff_ffff - j as u32
+            };
+            o.generation = (i / 25) as u64;
+            o.raw_xyz_m = [j as f64 - 80., (i % 19) as f64 - 9., -1.];
+        }
+        let scene = SceneFrame {
+            discontinuity: i % 67 == 0,
+            ..frame(120, &sources[..160 - (i % 17)], &beds)
+        };
+        engine
+            .process_block_timed(&scene, &mut l, &mut r, (i as u64 + 1) * 2_500_000, 0)
+            .unwrap();
+        assert!(l.iter().chain(&r).all(|v| v.is_finite()));
+    }
+    allocations::assert_none();
+}
+
+#[test]
 fn objects_translate_beds_only_rotate_and_coincidence_uses_world_front() {
     let mut room = discrete_pair(8);
     let x = [1.; 8];

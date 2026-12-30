@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes as C
+import json
 from pathlib import Path
 import sys
 
@@ -166,6 +167,26 @@ def load_croksor_library(
     return lib
 
 
+def finish_pipeline_report(
+    lib,
+    handle,
+    *,
+    max_bytes: int = 1024 * 1024,
+) -> dict:
+    """Finish a croksor pipeline handle and decode its JSON summary report."""
+    size = lib.nsp_pipeline_finish(handle, None, 0)
+    assert 0 < size < max_bytes, (
+        f"Unexpected nsp_pipeline_finish report size: {size} "
+        f"(expected 0 < size < {max_bytes})"
+    )
+    buf = C.create_string_buffer(size)
+    written = lib.nsp_pipeline_finish(handle, buf, size)
+    assert written == size, (
+        f"nsp_pipeline_finish length mismatch: got {written}, expected {size}"
+    )
+    return json.loads(buf.value)
+
+
 __all__ = [
     "CALLBACK",
     "PACKET_SIGNATURES",
@@ -180,6 +201,7 @@ __all__ = [
     "build_croksor",
     "build_zig_env",
     "croksor_build_command",
+    "finish_pipeline_report",
     "load_croksor_library",
     "prepend_llvm_to_path",
     "resolve_llvm_bin",
