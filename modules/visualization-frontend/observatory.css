@@ -246,6 +246,32 @@
   .signal-path-details #signalPathDiagMeta { font-size: var(--text-sm); }
   #signalPathSummary > .status-row:first-child { display: grid; gap: 3px; margin-bottom: 4px; }
   #signalPathSummary > .status-row:first-child b { max-width: 100%; text-align: start; }
+  .signal-tracking-bar {
+    display: grid;
+    gap: 6px;
+    margin-block: 8px;
+    padding: 8px 10px;
+    border-top: 1px solid var(--border-hairline);
+    border-bottom: 1px solid var(--border-hairline);
+    border-inline-start: 2px solid var(--border-control);
+    background-color: color-mix(in srgb, var(--bg-raised) 50%, transparent);
+  }
+  .signal-tracking-bar[hidden] { display: none; }
+  .signal-tracking-bar[data-tone="warn"] { border-inline-start-color: var(--status-warn); }
+  .signal-tracking-bar[data-tone="live"] { border-inline-start-color: var(--status-live); }
+  .signal-tracking-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 4px 8px;
+  }
+  .signal-tracking-header strong { font-size: var(--text-sm); font-weight: 600; color: var(--ink-primary); }
+  .signal-tracking-source { font-family: var(--font-mono); font-size: var(--text-micro); color: var(--ink-secondary); }
+  .signal-tracking-feedback { color: var(--ink-secondary); line-height: 1.4; }
+  .signal-tracking-bar[data-tone="warn"] .signal-tracking-feedback { color: var(--ink-warning); }
+  .signal-tracking-bar[data-tone="live"] .signal-tracking-feedback { color: var(--ink-live); }
+  #signalPathRecenter { justify-self: start; }
   .signal-inspector details p, .inspector-notes p { user-select: text; }
   .signal-inspector details[open] { padding-bottom: 8px; }
   .heading-panel p { padding-block: 2px; }

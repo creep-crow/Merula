@@ -24,7 +24,7 @@ import {renderBinaspectView} from './binaspect-view.js';
 import {prepareListenerOccluders,coveredListenerLine} from './listener-occlusion.js';
 import {createViewProjector,namedView,dragView,keyboardOrbitView,keyboardZoomView} from './view-camera.js';
 import {scenarios,scenarioObjects,metricScenario} from './navigation-scenarios.js';
-import {FrontendDiagnostics,deviceRateRows,formatSampleRate,spatialAudioState,trackerRows} from './diagnostics.js';
+import {FrontendDiagnostics,deviceRateRows,formatRecenterError,formatSampleRate,formatTrackerFault,isRecenterShortcut,requestHeadRecenter,spatialAudioState,trackerRows,trackerSourceLabel} from './diagnostics.js';
 import {uiReady,t,getLanguage} from './i18n.js';
 import {syncToggleButton,syncToggleGroup,announceStatus} from './a11y.js';
 await uiReady;
@@ -1547,7 +1547,114 @@ document.addEventListener('keydown',e=>{
   if(!$('connection').hidden){e.preventDefault();showSources(false);return;}
   if(!isInteractiveTarget(e.target))$('clearSelection').click();
 });
-function disconnect(){socketGeneration++;clearInterval(signalPathTimer);outputLevel=null;showOutputLevel();$('signalPath').hidden=true;if($('binaspectPanel'))$('binaspectPanel').hidden=true;$('signalSpatialWarning').hidden=true;if($('signalPathDiagnostics'))$('signalPathDiagnostics').open=false;if(socket){socket.close();socket=null;}negotiated=false;syncConnectButton();}
+let obsRecenterToken=null,obsRecenterRequest=null,obsRecenterPollTimer=null,obsLastTracking=null;
+function clearObsRecenterPoll(){
+  if(obsRecenterPollTimer!=null){clearTimeout(obsRecenterPollTimer);obsRecenterPollTimer=null;}
+}
+function renderSignalPathTracking(binaural,mode,tracking){
+  const bar=$('signalPathTracking'),button=$('signalPathRecenter'),feedback=$('signalPathTrackingFeedback'),sourceEl=$('signalPathTrackingSource');
+  obsLastTracking=binaural&&tracking&&trackerSourceLabel(tracking.source)?{mode,tracking}:null;
+  if(!bar||!button||!feedback)return;
+  if(!obsLastTracking){
+    bar.hidden=true;
+    button.disabled=true;
+    bar.dataset.tone='';
+    clearObsRecenterPoll();
+    obsRecenterRequest=null;
+    return;
+  }
+  bar.hidden=false;
+  const sourceName=trackerSourceLabel(tracking.source);
+  if(sourceEl&&sourceEl.textContent!==sourceName)sourceEl.textContent=sourceName;
+  const crossfeed=mode===0;
+  const ready=!crossfeed&&tracking.fresh===true&&tracking.fault==null;
+  const req=obsRecenterRequest;
+  button.disabled=crossfeed||!ready||req?.phase==='pending';
+  let text='',tone='';
+  if(crossfeed){
+    text=t('config.tracking.crossfeedFixed');
+  }else if(req?.phase==='pending'){
+    text=t('config.tracking.pending');
+  }else if(req?.phase==='failed'){
+    text=formatRecenterError(req.error);
+    tone='warn';
+  }else if(ready){
+    text=t(req?.phase==='done'?'config.tracking.centered':'config.tracking.ready');
+    tone='live';
+  }else{
+    text=formatTrackerFault(tracking.fault,tracking.faultDetail);
+    tone=tracking.fault&&tracking.fault!=='noData'?'warn':'';
+  }
+  if(feedback.textContent!==text)feedback.textContent=text;
+  if(bar.dataset.tone!==tone)bar.dataset.tone=tone;
+}
+async function pollObsRecenterConfirmation(request){
+  if(obsRecenterRequest!==request||request.phase!=='pending')return;
+  try{
+    const response=await fetch('/api/web/status',{cache:'no-store'});
+    const data=response.ok?await response.json():null;
+    if(obsRecenterRequest!==request)return;
+    const session=data?.backend?.sessionState==='running'?data.backend.session:null;
+    if(!session||session.id!==request.sessionId){
+      request.phase='failed';
+      request.error={code:'SessionNotRunning'};
+      renderSignalPathTracking(Boolean(obsLastTracking),obsLastTracking?.mode,obsLastTracking?.tracking);
+      return;
+    }
+    if(session.headTrackingStatus?.recenteredUs===request.revision){
+      request.phase='done';
+      renderSignalPathTracking(Boolean(obsLastTracking),obsLastTracking?.mode,obsLastTracking?.tracking);
+      return;
+    }
+  }catch{}
+  if(obsRecenterRequest!==request)return;
+  if(Date.now()-request.start>=2500){
+    request.phase='failed';
+    request.error=null;
+    renderSignalPathTracking(Boolean(obsLastTracking),obsLastTracking?.mode,obsLastTracking?.tracking);
+    return;
+  }
+  obsRecenterPollTimer=setTimeout(()=>pollObsRecenterConfirmation(request),250);
+  obsRecenterPollTimer?.unref?.();
+}
+async function recenterFromObservatory(){
+  const button=$('signalPathRecenter');
+  if(!obsLastTracking||!button||button.disabled)return;
+  clearObsRecenterPoll();
+  const request={phase:'pending',start:Date.now(),revision:null,sessionId:null,error:null};
+  obsRecenterRequest=request;
+  renderSignalPathTracking(true,obsLastTracking.mode,obsLastTracking.tracking);
+  try{
+    const reply=await requestHeadRecenter({
+      getToken:()=>obsRecenterToken,
+      setToken:next=>{obsRecenterToken=next;},
+    });
+    if(obsRecenterRequest!==request)return;
+    if(reply?.queued===true&&Number.isSafeInteger(reply.revisionUs)&&reply.revisionUs>0){
+      request.revision=reply.revisionUs;
+      request.sessionId=reply.sessionId??null;
+      pollObsRecenterConfirmation(request);
+      return;
+    }
+    request.phase='failed';
+  }catch(error){
+    if(obsRecenterRequest!==request)return;
+    request.error=error;
+    request.phase='failed';
+  }
+  renderSignalPathTracking(Boolean(obsLastTracking),obsLastTracking?.mode,obsLastTracking?.tracking);
+}
+if($('signalPathRecenter'))$('signalPathRecenter').onclick=recenterFromObservatory;
+window.addEventListener('keydown',e=>{
+  if(!isRecenterShortcut(e))return;
+  if(!$('connection').hidden)return;
+  const button=$('signalPathRecenter');
+  if(!obsLastTracking||!button||button.disabled||$('signalPath').hidden)return;
+  e.preventDefault?.();
+  if(!$('signalPath').open)$('signalPath').open=true;
+  return recenterFromObservatory();
+});
+function disconnect(){socketGeneration++;clearInterval(signalPathTimer);clearObsRecenterPoll();obsRecenterRequest=null;renderSignalPathTracking(false,null,null);outputLevel=null;showOutputLevel();$('signalPath').hidden=true;if($('binaspectPanel'))$('binaspectPanel').hidden=true;$('signalSpatialWarning').hidden=true;if($('signalPathDiagnostics'))$('signalPathDiagnostics').open=false;if(socket){socket.close();socket=null;}negotiated=false;syncConnectButton();}
 function updateHistoryControls(){
   for(const button of historyButtons){
     const seconds=Number(button.dataset.window);
@@ -1833,6 +1940,7 @@ function watchSignalPath(http, generation) {
         peakRow,
         ...(maxRow?[maxRow]:[]),
       ]);
+      renderSignalPathTracking(binaural, mode, status?.headTracking ?? null);
       $('signalPathPreview').textContent=[backend,measured?peakLabel:null].filter(Boolean).join(' · ');
       $('signalPathSummary').title=t('app.signal.postDspHelp');
       const rates=deviceRateRows(status);
@@ -1915,6 +2023,7 @@ function watchSignalPath(http, generation) {
       if (generation === socketGeneration) {
         outputLevel=null;
         showOutputLevel();
+        renderSignalPathTracking(false, null, null);
         $('signalPath').hidden = true;
         if ($('binaspectPanel')) $('binaspectPanel').hidden = true;
         $('signalSpatialWarning').hidden = true;

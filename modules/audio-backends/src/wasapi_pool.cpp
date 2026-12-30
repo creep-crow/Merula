@@ -578,8 +578,8 @@ struct WasapiPool {
     out->exclusive = exclusive;
 #ifndef NSP_WASAPI_MOCK_TEST
     // The host calls this only for binaural output. Leave all other paths,
-    // including pre-P2 hosts, free of spatial COM work and extra threads.
-    if (state.load(std::memory_order_acquire) != static_cast<UINT32>(PoolState::running)) {
+    // including pre-P2 hosts and exclusive mode, free of spatial COM work and extra threads.
+    if (exclusive || state.load(std::memory_order_acquire) != static_cast<UINT32>(PoolState::running)) {
       spatialMonitor.reset();
       return 0;
     }

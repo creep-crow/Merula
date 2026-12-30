@@ -29,6 +29,7 @@ struct BrowserBindingCore{
  QueueProbe p;HANDLE client=nullptr,hostDup=nullptr;uintptr_t edgeBase=0;std::vector<Link>links;
  EdgeVtables vtables=edge156Vtables;
  CompareHandles compare=nullptr;
+ QueryObject queryObject=nullptr;
 
  bool read(HANDLE process,uintptr_t at,void*out,size_t n){SIZE_T got=0;return ReadProcessMemory(process,(void*)at,out,n,&got)&&got==n;}
  template<class T>bool value(HANDLE process,uintptr_t at,T&out){return read(process,at,&out,sizeof(out));}
@@ -46,12 +47,14 @@ struct BrowserBindingCore{
   HANDLE snap=CreateToolhelp32Snapshot(TH32CS_SNAPMODULE|TH32CS_SNAPMODULE32,host);MODULEENTRY32W mod{};mod.dwSize=sizeof(mod);
   if(snap!=INVALID_HANDLE_VALUE){if(Module32FirstW(snap,&mod))p.image=(uintptr_t)mod.modBaseAddr;CloseHandle(snap);}
   if(changed)AdjustTokenPrivileges(token,FALSE,&old,0,nullptr,nullptr);if(token)CloseHandle(token);
-  compare=(CompareHandles)GetProcAddress(GetModuleHandleW(L"kernelbase.dll"),"CompareObjectHandles");return p.process&&hostDup&&client&&compare&&p.image&&p.select_pcm_profile();
+  compare=(CompareHandles)GetProcAddress(GetModuleHandleW(L"kernelbase.dll"),"CompareObjectHandles");
+  queryObject=(QueryObject)GetProcAddress(GetModuleHandleW(L"ntdll.dll"),"NtQueryObject");
+  return p.process&&hostDup&&client&&compare&&queryObject&&p.image&&p.select_pcm_profile();
  }
  bool event(HANDLE process,uintptr_t handle,HANDLE&copy){
-  if(!handle||!DuplicateHandle(process,(HANDLE)handle,GetCurrentProcess(),&copy,0,FALSE,0))return false;
-  BYTE info[1024]{};ULONG n=0;auto query=(QueryObject)GetProcAddress(GetModuleHandleW(L"ntdll.dll"),"NtQueryObject");
-  bool ok=query(copy,2,info,sizeof(info),&n)>=0&&((UNICODE_STRING*)info)->Length==10&&!wcsncmp(((UNICODE_STRING*)info)->Buffer,L"Event",5);
+  if(!handle||!queryObject||!DuplicateHandle(process,(HANDLE)handle,GetCurrentProcess(),&copy,0,FALSE,0))return false;
+  BYTE info[1024]{};ULONG n=0;
+  bool ok=queryObject(copy,2,info,sizeof(info),&n)>=0&&((UNICODE_STRING*)info)->Length==10&&!wcsncmp(((UNICODE_STRING*)info)->Buffer,L"Event",5);
   if(!ok){CloseHandle(copy);copy=nullptr;}return ok;
  }
  std::vector<QueueInfo>queues(){

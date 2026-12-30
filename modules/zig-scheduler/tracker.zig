@@ -66,14 +66,76 @@ pub const Report = struct {
     source: []const u8,
     fresh: bool,
     fault: ?[]const u8,
+    faultDetail: ?[]const u8 = null,
     received: u64,
     rejected: u64,
     published: u64,
     dropped: u64,
     ageUs: ?u64,
+
+    // Preserve the legacy 8-field wire shape whenever faultDetail is null.
+    pub fn jsonStringify(self: Report, stream: anytype) !void {
+        try stream.beginObject();
+        inline for (std.meta.fields(Report)) |field| {
+            if (!std.mem.eql(u8, field.name, "faultDetail") or self.faultDetail != null) {
+                try stream.objectField(field.name);
+                try stream.write(@field(self, field.name));
+            }
+        }
+        try stream.endObject();
+    }
 };
 
 const Fault = enum(u64) { none, socket, device, publish, noData, stale };
+pub const FaultDetail = enum(u64) {
+    none,
+    udpPortInUse,
+    udpBindFailed,
+    udpSocketFailed,
+    serialInvalidPort,
+    serialOpenFailed,
+    serialConfigureFailed,
+    serialReadFailed,
+    midiInvalidDevice,
+    midiAmbiguousDevice,
+    midiDeviceUnavailable,
+    midiDeviceRemoved,
+    midiOpenFailed,
+    midiLibraryUnavailable,
+    midiBusy,
+    midiIoFailed,
+};
+
+fn socketFaultDetail(err: anyerror) FaultDetail {
+    return switch (err) {
+        error.UdpPortInUse => .udpPortInUse,
+        error.UdpBindFailed => .udpBindFailed,
+        else => .udpSocketFailed,
+    };
+}
+
+fn serialFaultDetail(err: anyerror) FaultDetail {
+    return switch (err) {
+        error.InvalidTrackerPort => .serialInvalidPort,
+        error.TrackerSerialOpen => .serialOpenFailed,
+        error.TrackerSerialState, error.TrackerSerialFlush, error.TrackerSerialConfigure, error.TrackerSerialTimeouts => .serialConfigureFailed,
+        else => .serialReadFailed,
+    };
+}
+
+fn midiFaultDetail(err: anyerror) FaultDetail {
+    return switch (err) {
+        error.InvalidMidiDevice => .midiInvalidDevice,
+        error.AmbiguousMidiDevice => .midiAmbiguousDevice,
+        error.MidiDeviceUnavailable => .midiDeviceUnavailable,
+        error.MidiDeviceRemoved, error.MidiDeviceChanged => .midiDeviceRemoved,
+        error.MidiOpen, error.MidiPrepare, error.MidiStart => .midiOpenFailed,
+        error.MidiLibrary => .midiLibraryUnavailable,
+        error.MidiBusy => .midiBusy,
+        else => .midiIoFailed,
+    };
+}
+
 const Counters = struct {
     received: u64 = 0,
     rejected: u64 = 0,
@@ -81,14 +143,17 @@ const Counters = struct {
     published: u64 = 0,
     last_ns: u64 = 0,
     fault: Fault = .none,
+    fault_detail: FaultDetail = .none,
 
     fn report(self: Counters, source: Source, now: u64) Report {
         const elapsed = now -| self.last_ns;
         const fault = if (self.fault != .none) self.fault else if (self.last_ns == 0) Fault.noData else if (elapsed > stale_ns) Fault.stale else Fault.none;
+        const detail: ?[]const u8 = if (self.fault != .none and self.fault_detail != .none) @tagName(self.fault_detail) else null;
         return .{
             .source = @tagName(source),
             .fresh = fault == .none,
             .fault = if (fault == .none) null else @tagName(fault),
+            .faultDetail = detail,
             .received = self.received,
             .rejected = self.rejected,
             .published = self.published,
@@ -110,7 +175,7 @@ const Snapshot = struct {
         _ = self.version.fetchAdd(1, .seq_cst);
         inline for (fields, 0..) |field, i| {
             const v = @field(counters, field.name);
-            self.words[i].store(if (field.type == Fault) @intFromEnum(v) else v, .seq_cst);
+            self.words[i].store(if (field.type == Fault or field.type == FaultDetail) @intFromEnum(v) else v, .seq_cst);
         }
         _ = self.version.fetchAdd(1, .seq_cst);
     }
@@ -122,7 +187,7 @@ const Snapshot = struct {
             var result: Counters = undefined;
             inline for (fields, 0..) |field, i| {
                 const word = self.words[i].load(.seq_cst);
-                @field(result, field.name) = if (field.type == Fault) @enumFromInt(word) else word;
+                @field(result, field.name) = if (field.type == Fault or field.type == FaultDetail) @enumFromInt(word) else word;
             }
             if (self.version.load(.seq_cst) == before) return result;
         }
@@ -137,19 +202,24 @@ const Receiver = struct {
     fn init(port: u16) !Receiver {
         // Own a Winsock reference even in isolation (including unit tests).
         var data: c.WSADATA = undefined;
-        if (c.WSAStartup(0x0202, &data) != 0) return error.Socket;
+        if (c.WSAStartup(0x0202, &data) != 0) return error.UdpSocketFailed;
         errdefer _ = c.WSACleanup();
         const socket = c.WSASocketW(c.AF_INET, c.SOCK_DGRAM, c.IPPROTO_UDP, null, 0, c.WSA_FLAG_NO_HANDLE_INHERIT);
-        if (socket == c.INVALID_SOCKET) return error.Socket;
+        if (socket == c.INVALID_SOCKET) return error.UdpSocketFailed;
         errdefer _ = c.closesocket(socket);
         const exclusive: c_int = 1;
         if (c.setsockopt(socket, c.SOL_SOCKET, c.SO_EXCLUSIVEADDRUSE, @ptrCast(&exclusive), @sizeOf(c_int)) != 0)
-            return error.Socket;
+            return error.UdpSocketFailed;
         var mode: c_ulong = 1;
         const fionbio: c_long = @bitCast(@as(u32, 0x8004667e));
-        if (c.ioctlsocket(socket, fionbio, &mode) != 0) return error.Socket;
+        if (c.ioctlsocket(socket, fionbio, &mode) != 0) return error.UdpSocketFailed;
         const addr = std.net.Address.initIp4(loopback, port);
-        if (c.bind(socket, @ptrCast(&addr.any), @intCast(addr.getOsSockLen())) != 0) return error.Socket;
+        if (c.bind(socket, @ptrCast(&addr.any), @intCast(addr.getOsSockLen())) != 0) {
+            return switch (c.WSAGetLastError()) {
+                c.WSAEADDRINUSE, c.WSAEACCES => error.UdpPortInUse,
+                else => error.UdpBindFailed,
+            };
+        }
         return .{ .socket = socket };
     }
 
@@ -162,7 +232,7 @@ const Receiver = struct {
         var descriptor = c.WSAPOLLFD{ .fd = self.socket, .events = c.POLLRDNORM, .revents = 0 };
         // Wakes on receipt. The timeout only bounds shutdown on a quiet port.
         const result = c.WSAPoll(&descriptor, 1, 20);
-        if (result < 0 or (result > 0 and descriptor.revents & c.POLLRDNORM == 0)) return error.Socket;
+        if (result < 0 or (result > 0 and descriptor.revents & c.POLLRDNORM == 0)) return error.UdpSocketFailed;
         return result > 0;
     }
 
@@ -187,7 +257,7 @@ const Receiver = struct {
                         counters.rejected += 1;
                         continue;
                     },
-                    else => return error.Socket,
+                    else => return error.UdpSocketFailed,
                 }
             }
             const timestamp_ns = qpcNs();
@@ -317,8 +387,10 @@ pub const Session = struct {
             counters.published += 1;
             counters.last_ns = pose.timestamp_ns;
             counters.fault = .none;
+            counters.fault_detail = .none;
         } else {
             counters.fault = .publish;
+            counters.fault_detail = .none;
         }
     }
 
@@ -326,6 +398,7 @@ pub const Session = struct {
         var receiver = try Receiver.init(self.config.port);
         defer receiver.deinit();
         counters.fault = .none;
+        counters.fault_detail = .none;
         self.status.write(counters.*);
         while (!self.stopping.isSet()) {
             if (receiver.pending == null and !try receiver.wait()) continue;
@@ -339,6 +412,7 @@ pub const Session = struct {
         var reader = try Reader.init(identifier);
         defer reader.deinit();
         counters.fault = .none;
+        counters.fault_detail = .none;
         self.status.write(counters.*);
         const before = counters.*;
         while (!self.stopping.isSet()) {
@@ -363,14 +437,17 @@ pub const Session = struct {
         var counters: Counters = .{};
         while (!self.stopping.isSet()) {
             switch (self.config.source) {
-                .opentrack, .osc => self.udp(&counters) catch {
+                .opentrack, .osc => self.udp(&counters) catch |err| {
                     counters.fault = .socket;
+                    counters.fault_detail = socketFaultDetail(err);
                 },
-                .@"usb-imu" => self.device(&counters, protocols.UsbReader, self.config.serialPort.?) catch {
+                .@"usb-imu" => self.device(&counters, protocols.UsbReader, self.config.serialPort.?) catch |err| {
                     counters.fault = .device;
+                    counters.fault_detail = serialFaultDetail(err);
                 },
-                .midi => self.device(&counters, @import("tracker_midi.zig").Reader, self.config.midiDevice.?) catch {
+                .midi => self.device(&counters, @import("tracker_midi.zig").Reader, self.config.midiDevice.?) catch |err| {
                     counters.fault = .device;
+                    counters.fault_detail = midiFaultDetail(err);
                 },
                 .none => unreachable,
             }
@@ -464,7 +541,7 @@ test "OpenTrack loopback drains bursts and rejects oversized, truncated and malf
     var sender = try Receiver.init(0);
     defer sender.deinit();
     const dest = try testAddress(receiver.socket);
-    try std.testing.expectError(error.Socket, Receiver.init(dest.getPort()));
+    try std.testing.expectError(error.UdpPortInUse, Receiver.init(dest.getPort()));
     const config = Config{ .enabled = true, .source = .opentrack };
     var counts = Counters{};
     const start = qpcNs();
@@ -596,6 +673,7 @@ test "tracker worker starts neutral, consumes real OSC loopback packets and join
     const busy = session.report().?;
     try std.testing.expect(!busy.fresh and busy.ageUs == null and busy.received == 0);
     try std.testing.expectEqualStrings("socket", busy.fault.?);
+    try std.testing.expectEqualStrings("udpPortInUse", busy.faultDetail.?);
     reservation.deinit();
     reserved = false;
     const available = c.GetTickCount64() + 4000;
@@ -603,7 +681,9 @@ test "tracker worker starts neutral, consumes real OSC loopback packets and join
         if (session.report()) |s| if (std.mem.eql(u8, s.fault orelse "", "noData")) break;
         c.Sleep(5);
     }
-    try std.testing.expectEqualStrings("noData", session.report().?.fault.?);
+    const waiting = session.report().?;
+    try std.testing.expectEqualStrings("noData", waiting.fault.?);
+    try std.testing.expect(waiting.faultDetail == null);
     const packet = "/pose\x00\x00\x00,ffff\x00\x00\x00" ++ "\x3f\x00\x00\x00" ** 4;
     const deadline = c.GetTickCount64() + 2000;
     while (c.GetTickCount64() < deadline) {
@@ -654,6 +734,37 @@ test "serial and MIDI poller count malformed and coalesced frames over reconnect
         try std.testing.expectEqual(@as(u64, attempt), s.dropped);
         try std.testing.expect(recipient.last.timestamp_ns > 0 and recipient.last.timestamp_ns <= qpcNs());
     }
+}
+
+test "typed faultDetail preserves MIDI, serial, and UDP bind causes in atomic snapshots" {
+    try std.testing.expectEqual(FaultDetail.midiInvalidDevice, midiFaultDetail(error.InvalidMidiDevice));
+    try std.testing.expectEqual(FaultDetail.midiAmbiguousDevice, midiFaultDetail(error.AmbiguousMidiDevice));
+    try std.testing.expectEqual(FaultDetail.midiDeviceUnavailable, midiFaultDetail(error.MidiDeviceUnavailable));
+    try std.testing.expectEqual(FaultDetail.midiDeviceRemoved, midiFaultDetail(error.MidiDeviceRemoved));
+    try std.testing.expectEqual(FaultDetail.midiOpenFailed, midiFaultDetail(error.MidiOpen));
+    try std.testing.expectEqual(FaultDetail.midiLibraryUnavailable, midiFaultDetail(error.MidiLibrary));
+    try std.testing.expectEqual(FaultDetail.midiBusy, midiFaultDetail(error.MidiBusy));
+    try std.testing.expectEqual(FaultDetail.midiIoFailed, midiFaultDetail(error.MidiQueue));
+    try std.testing.expectEqual(FaultDetail.serialInvalidPort, serialFaultDetail(error.InvalidTrackerPort));
+    try std.testing.expectEqual(FaultDetail.serialOpenFailed, serialFaultDetail(error.TrackerSerialOpen));
+    try std.testing.expectEqual(FaultDetail.serialConfigureFailed, serialFaultDetail(error.TrackerSerialConfigure));
+    try std.testing.expectEqual(FaultDetail.serialReadFailed, serialFaultDetail(error.TrackerSerialRead));
+    try std.testing.expectEqual(FaultDetail.udpPortInUse, socketFaultDetail(error.UdpPortInUse));
+    try std.testing.expectEqual(FaultDetail.udpBindFailed, socketFaultDetail(error.UdpBindFailed));
+    try std.testing.expectEqual(FaultDetail.udpSocketFailed, socketFaultDetail(error.UdpSocketFailed));
+
+    var snapshot = Snapshot{};
+    snapshot.write(.{ .fault = .device, .fault_detail = .midiDeviceUnavailable });
+    const read_back = snapshot.read().?;
+    const rep = read_back.report(.midi, 100);
+    try std.testing.expect(!rep.fresh);
+    try std.testing.expectEqualStrings("device", rep.fault.?);
+    try std.testing.expectEqualStrings("midiDeviceUnavailable", rep.faultDetail.?);
+
+    snapshot.write(.{ .fault = .socket, .fault_detail = .udpPortInUse });
+    const udp_rep = snapshot.read().?.report(.opentrack, 100);
+    try std.testing.expectEqualStrings("socket", udp_rep.fault.?);
+    try std.testing.expectEqualStrings("udpPortInUse", udp_rep.faultDetail.?);
 }
 
 test "Session.device delegates blocking wait, caps idle wakeups and stamps poses after wait returns" {
