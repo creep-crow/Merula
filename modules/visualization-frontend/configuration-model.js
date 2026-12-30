@@ -332,6 +332,7 @@ export function switchTrackerSource(tracker,previous){
  if(tracker.source==='opentrack')tracker.port=4242;
  else if(tracker.invertAxes!==undefined)tracker.invertAxes=0;
  if(tracker.source==='none')tracker.enabled=false;
+ else if((previous?.source??'none')==='none')tracker.enabled=true;
  for(const [key,source] of [['port','osc'],['oscPath','osc'],['serialPort','usb-imu'],['midiDevice','midi']]){
   if(tracker.source===source||!Object.hasOwn(tracker,key))continue;
   // Validate the field independently, as a disabled draft. The current

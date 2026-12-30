@@ -424,4 +424,21 @@ assert.deepEqual(unusedKeys, [], 'Found unused i18n keys in i18n-messages.js');
 assert.deepEqual(strayCjk, [], 'Found hardcoded CJK characters in runtime JS files');
 assert.ok(keyRefs >= 200, `Expected >=200 keyed references, scanned ${keyRefs}`);
 
+const bannedJargon = [
+  'invertAxes',
+  'WinMM interface ID',
+  'WinMM 设备接口 ID',
+  'SysEx (40/01)',
+  'SysEx 输出（40/01）',
+  'SimpleFreeFieldHRIR',
+  'SingleRoomMIMOSRIR',
+];
+for (const lang of ['en', 'zh']) {
+  for (const [key, text] of Object.entries(messages[lang])) {
+    for (const term of bannedJargon) {
+      assert.ok(!text.includes(term), `${lang}:${key} must not expose raw jargon "${term}"`);
+    }
+  }
+}
+
 console.log(`PASS keyed i18n: ${enKeys.length} paired keys, ${keyRefs} references, 0 missing, 0 unused, plural & placeholder parity verified`);
