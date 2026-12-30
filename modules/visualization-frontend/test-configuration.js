@@ -827,3 +827,97 @@ console.log('PASS binaural rate drafts, decoder/DVF defaults and structural vali
  }
 }
 console.log('PASS tracker input bounds, disabled drafts, structural reloads and OSC addresses');
+
+{
+ const rawMarker=raw=>({__draftRaw:String(raw)});
+ const base=finish(prepare({
+  ...original,
+  outputBackend:'asio',
+  outputLayout:'7.1.4',
+  bufferFrames:256,
+  prebufferFrames:512,
+  drainTimeoutMs:200,
+  sourceStream:0,
+  pcmCapture:{enabled:true,sourcePid:1234,stereoGainDb:-3,allowPaddedStereo:true},
+  outputProcessing:{
+   bypass:false,
+   trim:Array(12).fill(1),
+   delayFrames:Array(12).fill(0),
+   limiter:{enabled:true,ceiling:0.99,releaseMs:50,lookaheadFrames:48},
+   eq:{enabled:true,preampDb:-2,globalBands:[{enabled:true,type:'PK',frequencyHz:100,gainDb:3,q:1.4}],channelBands:{}},
+   convolution:{enabled:false,gainDb:0,globalFile:null,channelFiles:{}}
+  }
+ },'playback'));
+ const baseSnapshot=structuredClone(base);
+
+ // 1. Raw unparsed markers on structural fields never throw in prepare/finish and classify as structural.
+ const structuralMutations=[
+  ['bufferFrames',cfg=>{cfg.bufferFrames=rawMarker('');}],
+  ['prebufferFrames',cfg=>{cfg.prebufferFrames=rawMarker('');}],
+  ['drainTimeoutMs',cfg=>{cfg.drainTimeoutMs=rawMarker('abc');}],
+  ['sourceStream',cfg=>{cfg.sourceStream=rawMarker('');}],
+  ['routing.physicalChannels.0',cfg=>{cfg.routing.physicalChannels[0]=rawMarker('');}],
+  ['pcmCapture.sourcePid',cfg=>{cfg.pcmCapture.sourcePid=rawMarker('');}],
+  ['pcmCapture.allowPaddedStereo',cfg=>{cfg.pcmCapture.allowPaddedStereo=rawMarker('indeterminate');}],
+ ];
+ for(const [label,mutate] of structuralMutations){
+  const draft=structuredClone(base);
+  mutate(draft);
+  const draftSnapshot=structuredClone(draft);
+  assert.doesNotThrow(()=>finish(prepare(draft,'playback')),`prepare/finish must not throw for ${label}`);
+  assert.equal(hasStructuralChanges(base,draft),true,`Raw marker on structural field ${label} must be structural`);
+  assert.deepEqual(draft,draftSnapshot,`hasStructuralChanges must not mutate draft for ${label}`);
+ }
+ assert.deepEqual(base,baseSnapshot,'hasStructuralChanges must not mutate baseline');
+
+ // WASAPI and AoIP numeric structural markers
+ const wasapiBase=finish(prepare({...original,outputBackend:'wasapi',outputLayout:'7.1.4',wasapi:{endpointId:'ep-1',mode:'shared',periodFrames:480},lsac:{enabled:true,filterFile:'C:/f.nbf'}},'playback'));
+ const wasapiDraft=structuredClone(wasapiBase);
+ wasapiDraft.wasapi.periodFrames=rawMarker('');
+ assert.equal(hasStructuralChanges(wasapiBase,wasapiDraft),true,'Raw marker on wasapi.periodFrames must be structural');
+
+ const aoipBase=finish(prepare({...original,outputBackend:'aoip',aoip:{interfaceIp:'10.0.0.1',masterIp:'10.0.0.2',mac:'00:11:22:33:44:55',name:'Merula',txLatencyUs:4000,framesPerPacket:32,prebufferFrames:960}},'playback'));
+ for(const key of ['txLatencyUs','framesPerPacket','prebufferFrames']){
+  const aoipDraft=structuredClone(aoipBase);
+  aoipDraft.aoip[key]=rawMarker('');
+  assert.equal(hasStructuralChanges(aoipBase,aoipDraft),true,`Raw marker on aoip.${key} must be structural`);
+ }
+
+ // 2. Raw unparsed markers on live-DSP fields are stripped by stripLiveDspFields and never classify as structural.
+ const liveMutations=[
+  ['master',cfg=>{cfg.master=rawMarker('');}],
+  ['pcmCapture.stereoGainDb',cfg=>{cfg.pcmCapture.stereoGainDb=rawMarker('');}],
+  ['outputProcessing.trim.0',cfg=>{cfg.outputProcessing.trim[0]=rawMarker('');}],
+  ['outputProcessing.delayFrames.0',cfg=>{cfg.outputProcessing.delayFrames[0]=rawMarker('bad');}],
+  ['outputProcessing.eq.preampDb',cfg=>{cfg.outputProcessing.eq.preampDb=rawMarker('');}],
+  ['outputProcessing.eq.globalBands.0.gainDb',cfg=>{cfg.outputProcessing.eq.globalBands[0].gainDb=rawMarker('');}],
+  ['outputProcessing.convolution.gainDb',cfg=>{cfg.outputProcessing.convolution.gainDb=rawMarker('');}],
+ ];
+ for(const [label,mutate] of liveMutations){
+  const draft=structuredClone(base);
+  mutate(draft);
+  assert.doesNotThrow(()=>finish(prepare(draft,'playback')),`prepare/finish must not throw for live field ${label}`);
+  assert.equal(hasStructuralChanges(base,draft),false,`Raw marker on live-DSP field ${label} must not be structural`);
+ }
+
+ // Live-only pcmCapture.stereoGainDb marker on a profile without pcmCapture must not materialize empty pcmCapture diff.
+ const noPcmBase=finish(prepare({...original,outputBackend:'asio'},'playback'));
+ const noPcmDraft=structuredClone(noPcmBase);
+ noPcmDraft.pcmCapture={stereoGainDb:rawMarker('')};
+ assert.equal(hasStructuralChanges(noPcmBase,noPcmDraft),false,'Invalid stereoGainDb on profile without pcmCapture must remain non-structural');
+
+ // 3. Incomplete head-tracking transport drafts and combined structural + invalid live-DSP edits classify as structural.
+ const binBase=finish(prepare({renderer:'binaural',outputBackend:'asio',driver:'asio:{test}',binaural:{headTracking:{enabled:false,source:'none'}}},'playback'));
+ for(const ht of [
+  {enabled:true,source:'midi',midiDevice:null},
+  {enabled:true,source:'usb-imu',serialPort:null},
+  {enabled:true,source:'usb-imu',serialPort:rawMarker('')},
+ ]){
+  const draft=structuredClone(binBase);
+  draft.binaural.headTracking=ht;
+  draft.binaural.sofaLibrary=rawMarker('{bad json');
+  draft.outputProcessing.eq={enabled:true,preampDb:rawMarker(''),globalBands:[],channelBands:{}};
+  assert.equal(hasStructuralChanges(binBase,draft),true,`Incomplete headTracking ${JSON.stringify(ht)} with invalid live DSP must be structural`);
+ }
+}
+console.log('PASS lenient draft raw markers normalize safely and preserve structural vs live-DSP classification');

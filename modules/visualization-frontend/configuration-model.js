@@ -1010,6 +1010,7 @@ export function stripLiveDspFields(config){
   // Missing and explicit true are the same default. A real policy change
   // changes the capture stream classifier and needs a new session.
   if(copy.pcmCapture.allowPaddedStereo===true)delete copy.pcmCapture.allowPaddedStereo;
+  if(Object.keys(copy.pcmCapture).length===0)delete copy.pcmCapture;
  }
  if(copy.outputProcessing){
   delete copy.outputProcessing.bypass;

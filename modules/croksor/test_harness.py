@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes as C
+import json
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -143,6 +144,80 @@ class CroksorHarnessTests(unittest.TestCase):
         self.assertTrue(callable(release))
         self.assertTrue(callable(process))
         self.assertTrue(callable(publish))
+
+    def test_finish_pipeline_report_is_exported(self) -> None:
+        self.assertIn("finish_pipeline_report", _test_harness.__all__)
+
+    def test_finish_pipeline_report_parses_valid_and_failing_reports(self) -> None:
+        finish_cb_type = C.CFUNCTYPE(
+            _test_harness.PIPELINE_SIGNATURES["nsp_pipeline_finish"][1],
+            *_test_harness.PIPELINE_SIGNATURES["nsp_pipeline_finish"][0],
+        )
+
+        for payload_obj in (
+            {"passed": True, "renderer": "lira", "outputFrames": 4352},
+            {"passed": False, "discontinuities": 1, "resyncCount": 0},
+        ):
+            with self.subTest(passed=payload_obj["passed"]):
+                encoded = json.dumps(payload_obj).encode("utf-8") + b"\0"
+                calls: list[tuple[bool, int]] = []
+
+                @finish_cb_type
+                def fake_finish(_handle, buf_ptr, buf_size):
+                    calls.append((buf_ptr is None, buf_size))
+                    if buf_ptr is None:
+                        return len(encoded)
+                    C.memmove(buf_ptr, encoded, len(encoded))
+                    return len(encoded)
+
+                lib = SimpleNamespace(nsp_pipeline_finish=fake_finish)
+                report = _test_harness.finish_pipeline_report(lib, 0x1234)
+                self.assertEqual(report, payload_obj)
+                self.assertEqual(calls, [(True, 0), (False, len(encoded))])
+
+    def test_finish_pipeline_report_rejects_non_positive_and_oversized_lengths(
+        self,
+    ) -> None:
+        for bad_size, max_bytes in (
+            (0, 1024 * 1024),
+            (-1, 1024 * 1024),
+            (1024 * 1024, 1024 * 1024),
+            (1024 * 1024 + 1, 1024 * 1024),
+            (64, 64),
+            (65, 64),
+        ):
+            with self.subTest(size=bad_size, max_bytes=max_bytes):
+                calls: list[tuple[object, object, int]] = []
+
+                def fake_finish(handle, buf, size, *, _ret=bad_size):
+                    calls.append((handle, buf, size))
+                    return _ret
+
+                lib = SimpleNamespace(nsp_pipeline_finish=fake_finish)
+                with self.assertRaises(AssertionError):
+                    _test_harness.finish_pipeline_report(
+                        lib, object(), max_bytes=max_bytes
+                    )
+                self.assertEqual(len(calls), 1)
+                self.assertIsNone(calls[0][1])
+                self.assertEqual(calls[0][2], 0)
+
+    def test_finish_pipeline_report_rejects_second_call_length_mismatch(self) -> None:
+        encoded = b'{"passed": true}\0'
+        for second_return in (0, len(encoded) - 1, len(encoded) + 1):
+            with self.subTest(second_return=second_return):
+                calls: list[int] = []
+
+                def fake_finish(_handle, buf, size, *, _ret=second_return):
+                    calls.append(size)
+                    if buf is None:
+                        return len(encoded)
+                    return _ret
+
+                lib = SimpleNamespace(nsp_pipeline_finish=fake_finish)
+                with self.assertRaises(AssertionError):
+                    _test_harness.finish_pipeline_report(lib, object())
+                self.assertEqual(calls, [0, len(encoded)])
 
 
 if __name__ == "__main__":

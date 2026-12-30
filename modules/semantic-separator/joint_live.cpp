@@ -22,13 +22,13 @@ constexpr const char* inferenceBackend="NPU-OpenVINO-shared-fixed";
 constexpr const char* inferenceBackend="NPU-OpenVINO";
 #endif
 struct Live {
- Joint pipeline;unsigned latency;uint64_t frame=0,epochStart=0;unsigned epoch=0;
- std::atomic<uint64_t>available{0},fallback{0},warmup{0},resets{0};
+ Joint pipeline;unsigned latency;uint64_t frame=0;unsigned epoch=0;
+ std::atomic<uint64_t>available{0},fallback{0},resets{0};
  std::atomic<int64_t>lastFallbackAgeUs{-1};
  Live(const wchar_t*model,const wchar_t*fs,unsigned delay):pipeline(model,fs),latency(delay){if(delay!=960)throw std::runtime_error("Joint live latency must be 960 frames");}
  uint64_t submit(const float*input,unsigned nextEpoch){
   if(!nextEpoch||nextEpoch>=0xffffff)return 0;
-  if(epoch!=nextEpoch){epoch=nextEpoch;epochStart=frame;resets++;}
+  if(epoch!=nextEpoch){epoch=nextEpoch;resets++;}
   const auto first=frame;frame+=B;
   return pipeline.submit(input,first,epoch)?first+1:0;
  }
@@ -55,13 +55,6 @@ struct Live {
   return pipeline.result[last%R].stamp.load(std::memory_order_acquire)==tag(sourceEpoch,last)
       && pipeline.result[source%R].stamp.load(std::memory_order_acquire)==tag(sourceEpoch,source);
  }
- bool process(const float*input,float*out,unsigned nextEpoch){
-  if(!nextEpoch||nextEpoch>=0xffffff){std::fill_n(out,12*B,0.f);return false;}
-  const auto first=frame;
-  submit(input,nextEpoch);
-  if(first-epochStart>=latency)return read(first-latency,nextEpoch,out);
-  std::fill_n(out,12*B,0.f);warmup++;return false;
- }
 };
 }
 extern "C" __declspec(dllexport) void*nsp_joint_open(const wchar_t*model,const wchar_t*fs,unsigned latency){try{return new Live(model,fs,latency);}catch(const std::exception&e){snprintf(errorText,sizeof(errorText),"%s",e.what());return nullptr;}}
@@ -71,13 +64,6 @@ extern "C" __declspec(dllexport) const char*nsp_joint_backend(void*p){
  return p?static_cast<Live*>(p)->pipeline.model.actualBackend():inferenceBackend;
 #else
  return inferenceBackend;
-#endif
-}
-extern "C" __declspec(dllexport) const char*nsp_joint_acceleration_error(void*p){
-#if defined(NSP_JOINT_DIRECTML) || defined(NSP_JOINT_ORT_CPU)
- return p?static_cast<Live*>(p)->pipeline.model.accelerationFailure():"";
-#else
- return "";
 #endif
 }
 #ifdef NSP_JOINT_DIRECTML
@@ -90,7 +76,6 @@ extern "C" __declspec(dllexport) int nsp_joint_uses_cpu(){
  return 0;
 #endif
 }
-extern "C" __declspec(dllexport) int nsp_joint_process(void*p,const float*input,float*out,unsigned n,unsigned epoch){if(!p||!input||!out||n!=B)return -1;return ((Live*)p)->process(input,out,epoch)?1:0;}
 // Ticket is the exact source-frame origin plus one. Zero is a rejected input.
 extern "C" __declspec(dllexport) uint64_t nsp_joint_submit(void*p,const float*input,unsigned n,unsigned epoch){
  if(!p||!input||n!=B)return 0;
@@ -122,8 +107,8 @@ extern "C" __declspec(dllexport) void nsp_joint_stats(void*p,char*out,unsigned s
 #if defined(NSP_JOINT_DIRECTML) || defined(NSP_JOINT_ORT_CPU)
  const char* inferenceBackend=q.model.actualBackend();
 #endif
- snprintf(out,size,"{\"pipelineId\":1,\"candidateAvailable\":true,\"latencyFrames\":%u,\"latencyMs\":%.3f,\"upmixDelayMs\":0,\"srcFilterDelayFrames\":%lld,\"modelHops\":%llu,\"meanInferenceUs\":%.2f,\"maxInferenceUs\":%lld,\"availableBlocks\":%llu,\"fallbackBlocks\":%llu,\"warmupBlocks\":%llu,\"inputDrops\":%llu,\"errors\":%llu,\"resets\":%llu,\"postDrops\":%llu,\"queueHighWater\":%llu,\"handoffPcmCopiedBytes\":%llu,\"inferenceBackend\":\"%s\",\"residualBackend\":\"FreeSurround 480/240 joint\",\"experimentalDirect48\":%s}",
- s.latency,s.latency/48.,(long long)q.srcDelay,(unsigned long long)hops,hops?double(q.totalUs.load())/hops:0.,(long long)q.maxUs.load(),(unsigned long long)s.available.load(),(unsigned long long)s.fallback.load(),(unsigned long long)s.warmup.load(),(unsigned long long)q.drops.load(),(unsigned long long)q.errors.load(),(unsigned long long)s.resets.load(),(unsigned long long)q.postDrops.load(),(unsigned long long)q.postHighWater.load(),(unsigned long long)q.handoffCopiedBytes.load(),inferenceBackend,ExperimentalDirect48?"true":"false");
+ snprintf(out,size,"{\"pipelineId\":1,\"candidateAvailable\":true,\"latencyFrames\":%u,\"latencyMs\":%.3f,\"upmixDelayMs\":0,\"srcFilterDelayFrames\":%lld,\"modelHops\":%llu,\"meanInferenceUs\":%.2f,\"maxInferenceUs\":%lld,\"availableBlocks\":%llu,\"fallbackBlocks\":%llu,\"warmupBlocks\":0,\"inputDrops\":%llu,\"errors\":%llu,\"resets\":%llu,\"postDrops\":%llu,\"queueHighWater\":%llu,\"handoffPcmCopiedBytes\":%llu,\"inferenceBackend\":\"%s\",\"residualBackend\":\"FreeSurround 480/240 joint\",\"experimentalDirect48\":%s}",
+ s.latency,s.latency/48.,(long long)q.srcDelay,(unsigned long long)hops,hops?double(q.totalUs.load())/hops:0.,(long long)q.maxUs.load(),(unsigned long long)s.available.load(),(unsigned long long)s.fallback.load(),(unsigned long long)q.drops.load(),(unsigned long long)q.errors.load(),(unsigned long long)s.resets.load(),(unsigned long long)q.postDrops.load(),(unsigned long long)q.postHighWater.load(),(unsigned long long)q.handoffCopiedBytes.load(),inferenceBackend,ExperimentalDirect48?"true":"false");
  std::string error;
  {
   std::lock_guard<std::mutex> lock(q.failureMutex);

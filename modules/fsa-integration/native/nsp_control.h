@@ -321,7 +321,19 @@ static int nsp_map_status_response(const char *body,size_t body_len,uint64_t now
 /* This is advisory only. It must never change hook ownership, trigger a stop,
    or mistake the capture frontend's spatialFormat for the output format. */
 enum { NSP_SPATIAL_MISSING, NSP_SPATIAL_CLEAR, NSP_SPATIAL_WARNING };
-static int nsp_spatial_observation(const char *body) {
+static NSP_SpatialFormat nsp_parse_spatial_format(const char *format) {
+    if(!format)return NSP_SPATIAL_FMT_NONE;
+    if(!strcmp(format,"WindowsSonic"))return NSP_SPATIAL_FMT_WINDOWS_SONIC;
+    if(!strcmp(format,"DolbyAtmosForHeadphones"))return NSP_SPATIAL_FMT_ATMOS_HEADPHONES;
+    if(!strcmp(format,"DolbyAtmosForSpeakers"))return NSP_SPATIAL_FMT_ATMOS_SPEAKERS;
+    if(!strcmp(format,"DolbyAtmosForHomeTheater"))return NSP_SPATIAL_FMT_ATMOS_HT;
+    if(!strcmp(format,"DTSHeadphoneX"))return NSP_SPATIAL_FMT_DTS_HEADPHONES;
+    if(!strcmp(format,"DTSXUltra"))return NSP_SPATIAL_FMT_DTS_ULTRA;
+    if(!strcmp(format,"DTSXForHomeTheater"))return NSP_SPATIAL_FMT_DTS_HT;
+    return NSP_SPATIAL_FMT_NONE;
+}
+static int nsp_spatial_observation(const char *body,NSP_SpatialFormat *format_out) {
+    if(format_out)*format_out=NSP_SPATIAL_FMT_NONE;
     const char *session=nsp_json_find_value(body,"session");
     const char *playback=nsp_json_find_value(session,"playback");
     const char *wasapi=nsp_json_find_value(playback,"wasapi");
@@ -335,10 +347,10 @@ static int nsp_spatial_observation(const char *body) {
        !nsp_json_find_bool(spatial,"doubleSpatialization",&risk))return NSP_SPATIAL_MISSING;
     int shared=!strcmp(mode,"shared");
     if(!shared && strcmp(mode,"exclusive"))return NSP_SPATIAL_MISSING;
-    int active=!strcmp(format,"WindowsSonic") || !strcmp(format,"DolbyAtmosForHeadphones") || !strcmp(format,"DTSHeadphoneX") ||
-        !strcmp(format,"DolbyAtmosForSpeakers") || !strcmp(format,"DolbyAtmosForHomeTheater") ||
-        !strcmp(format,"DTSXUltra") || !strcmp(format,"DTSXForHomeTheater");
+    NSP_SpatialFormat parsed=nsp_parse_spatial_format(format);
+    int active=parsed!=NSP_SPATIAL_FMT_NONE;
     if((!active && strcmp(format,"off")) || risk!=(active && shared))return NSP_SPATIAL_MISSING;
+    if(risk && format_out)*format_out=parsed;
     return risk?NSP_SPATIAL_WARNING:NSP_SPATIAL_CLEAR;
 }
 static int nsp_playback_json_output_ready(const char *json,size_t len) {
@@ -667,6 +679,7 @@ typedef struct NSP_TimeVal {
 } NSP_TimeVal;
 /* Worker only. The command-line fallback has no live endpoint observation. */
 static int nsp_spatial_output=NSP_SPATIAL_MISSING;
+static NSP_SpatialFormat nsp_spatial_format=NSP_SPATIAL_FMT_NONE;
 static int nsp_status_http(void) {
     wchar_t runtime_path[MAX_PATH];
     if(!nsp_runtime_merula_path(L"runtime.json",runtime_path,MAX_PATH))return NSP_UNKNOWN;
@@ -807,7 +820,7 @@ static int nsp_status_http(void) {
                             ULARGE_INTEGER now;now.LowPart=ft.dwLowDateTime;now.HighPart=ft.dwHighDateTime;
                             uint64_t seconds=now.QuadPart/10000000ULL-11644473600ULL;
                             result=nsp_map_status_response(body,body_len,seconds);
-                            if(result==NSP_RUNNING)nsp_spatial_output=nsp_spatial_observation(body);
+                            if(result==NSP_RUNNING)nsp_spatial_output=nsp_spatial_observation(body,&nsp_spatial_format);
                             if(result==NSP_UNKNOWN){
                                 char cat[64];
                                 if(nsp_extract_fault_category(body,cat,sizeof(cat)))nsp_record_fault_category_ascii(cat);
@@ -889,6 +902,7 @@ static int nsp_control_process(const wchar_t *action) {
 }
 static int nsp_poll_status(int locked) {
     nsp_spatial_output=NSP_SPATIAL_MISSING;
+    nsp_spatial_format=NSP_SPATIAL_FMT_NONE;
     int has_pending=0;
     if(nsp_pending_control){
         if(WaitForSingleObject(nsp_pending_control,0)==WAIT_TIMEOUT)has_pending=1;
