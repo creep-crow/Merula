@@ -1375,13 +1375,13 @@ function jsonValuesEqual(a,b){
  }
  let countA=0;
  for(const k in a){
-  if(!Object.prototype.hasOwnProperty.call(a,k))continue;
+  if(!Object.hasOwn(a,k))continue;
   countA++;
-  if(!Object.prototype.hasOwnProperty.call(b,k)||!jsonValuesEqual(a[k],b[k]))return false;
+  if(!Object.hasOwn(b,k)||!jsonValuesEqual(a[k],b[k]))return false;
  }
  let countB=0;
  for(const k in b){
-  if(Object.prototype.hasOwnProperty.call(b,k))countB++;
+  if(Object.hasOwn(b,k))countB++;
  }
  return countA===countB;
 }
