@@ -112,7 +112,7 @@ extern "ole32" fn CoUninitialize() callconv(std.os.windows.WINAPI) void;
 extern "ole32" fn CoCreateInstance(rclsid: *const ComGuid, pUnkOuter: ?*anyopaque, dwClsContext: u32, riid: *const ComGuid, ppv: *?*anyopaque) callconv(std.os.windows.WINAPI) i32;
 extern "ole32" fn CoTaskMemFree(pv: ?*anyopaque) callconv(std.os.windows.WINAPI) void;
 extern "ole32" fn PropVariantClear(pvar: *PropVariant) callconv(std.os.windows.WINAPI) i32;
-const Context = struct { root: []const u8, home: []const u8, backend_runtime_dir: []const u8, fallback_web_dir: ?[]const u8 = null, allow_runtime_fallback: bool = false, ini: []const u8, port: u16, token: []const u8, owner: u32, language: []const u8 = "en", isolated_preview: bool = false, profiles: *ProfileReload };
+const Context = struct { root: []const u8, home: []const u8, backend_runtime_dir: []const u8, fallback_web_dir: ?[]const u8 = null, allow_runtime_fallback: bool = false, ini: []const u8, port: u16, token: []const u8, owner: u32, language: []const u8 = "en", isolated_preview: bool = false, profiles: *ProfileReload, preset_cache: *PresetMetadataCache };
 
 fn send(stream: std.net.Stream, code: u16, value: anytype) !void {
     const bytes = try u.json(value);
@@ -1264,13 +1264,223 @@ fn presetPath(ctx: Context, name: []const u8) ![]u8 {
     defer a.free(filename);
     return u.join(&.{ dir, filename });
 }
+fn statModifiedMs(mtime: i128) i64 {
+    const ms = @divFloor(mtime, std.time.ns_per_ms);
+    return if (ms < 0) 0 else @intCast(ms);
+}
 fn fileModifiedMs(path: []const u8) i64 {
     const file = std.fs.cwd().openFile(path, .{}) catch return 0;
     defer file.close();
     const stat = file.stat() catch return 0;
-    const ms = @divFloor(stat.mtime, std.time.ns_per_ms);
-    return if (ms < 0) 0 else @intCast(ms);
+    return statModifiedMs(stat.mtime);
 }
+fn openPresetFile(path: []const u8) !std.fs.File {
+    if (@import("builtin").os.tag == .windows and module_guard.isWindowsDriveAbsolute(path)) {
+        const file_handle = try module_guard.openFileNoReparse(
+            a,
+            path,
+            module_guard.win.GENERIC_READ,
+            module_guard.win.FILE_SHARE_READ | module_guard.win.FILE_SHARE_WRITE | module_guard.win.FILE_SHARE_DELETE,
+            null,
+            module_guard.win.OPEN_EXISTING,
+            module_guard.win.FILE_ATTRIBUTE_NORMAL,
+            null,
+        );
+        return .{ .handle = file_handle };
+    }
+    return std.fs.cwd().openFile(path, .{});
+}
+const PresetMetadataCache = struct {
+    const Entry = struct {
+        mtime: i128,
+        size: u64,
+        revision: [64]u8,
+        valid: bool,
+        structural_json: ?[]u8,
+    };
+
+    const Hit = struct {
+        revision: [64]u8,
+        valid: bool,
+        matches_active_structure: bool,
+    };
+
+    allocator: std.mem.Allocator,
+    mutex: std.Thread.Mutex = .{},
+    scope_dir: ?[]u8 = null,
+    scope_root: ?[]u8 = null,
+    entries: std.StringHashMapUnmanaged(Entry) = .{},
+
+    fn init(allocator: std.mem.Allocator) PresetMetadataCache {
+        return .{ .allocator = allocator };
+    }
+
+    fn clearEntriesLocked(self: *PresetMetadataCache) void {
+        var it = self.entries.iterator();
+        while (it.next()) |kv| {
+            self.allocator.free(kv.key_ptr.*);
+            if (kv.value_ptr.structural_json) |s| self.allocator.free(s);
+        }
+        self.entries.clearRetainingCapacity();
+    }
+
+    fn deinit(self: *PresetMetadataCache) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.clearEntriesLocked();
+        self.entries.deinit(self.allocator);
+        if (self.scope_dir) |d| self.allocator.free(d);
+        if (self.scope_root) |r| self.allocator.free(r);
+        self.scope_dir = null;
+        self.scope_root = null;
+    }
+
+    fn matchesScopeLocked(self: *const PresetMetadataCache, dir_path: []const u8, root: []const u8) bool {
+        const sd = self.scope_dir orelse return false;
+        const sr = self.scope_root orelse return false;
+        return std.mem.eql(u8, sd, dir_path) and std.mem.eql(u8, sr, root);
+    }
+
+    fn ensureScopeLocked(self: *PresetMetadataCache, dir_path: []const u8, root: []const u8) !void {
+        if (self.matchesScopeLocked(dir_path, root)) return;
+        const new_dir = try self.allocator.dupe(u8, dir_path);
+        errdefer self.allocator.free(new_dir);
+        const new_root = try self.allocator.dupe(u8, root);
+        self.clearEntriesLocked();
+        if (self.scope_dir) |d| self.allocator.free(d);
+        if (self.scope_root) |r| self.allocator.free(r);
+        self.scope_dir = new_dir;
+        self.scope_root = new_root;
+    }
+
+    fn lookup(
+        self: *PresetMetadataCache,
+        dir_path: []const u8,
+        root: []const u8,
+        filename: []const u8,
+        mtime: i128,
+        size: u64,
+        active_structural_json: ?[]const u8,
+    ) ?Hit {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (!self.matchesScopeLocked(dir_path, root)) return null;
+        const entry = self.entries.get(filename) orelse return null;
+        if (entry.mtime != mtime or entry.size != size) return null;
+        const matches_active = if (active_structural_json) |active_json|
+            (if (entry.structural_json) |s| std.mem.eql(u8, active_json, s) else false)
+        else
+            false;
+        return .{
+            .revision = entry.revision,
+            .valid = entry.valid,
+            .matches_active_structure = matches_active,
+        };
+    }
+
+    fn put(
+        self: *PresetMetadataCache,
+        dir_path: []const u8,
+        root: []const u8,
+        filename: []const u8,
+        mtime: i128,
+        size: u64,
+        rev: [64]u8,
+        valid: bool,
+        structural_json: ?[]const u8,
+    ) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        try self.ensureScopeLocked(dir_path, root);
+        const owned_json = if (structural_json) |s| try self.allocator.dupe(u8, s) else null;
+        errdefer if (owned_json) |s| self.allocator.free(s);
+        if (self.entries.getPtr(filename)) |existing| {
+            if (existing.structural_json) |old| self.allocator.free(old);
+            existing.* = .{
+                .mtime = mtime,
+                .size = size,
+                .revision = rev,
+                .valid = valid,
+                .structural_json = owned_json,
+            };
+            return;
+        }
+        const owned_key = try self.allocator.dupe(u8, filename);
+        errdefer self.allocator.free(owned_key);
+        try self.entries.put(self.allocator, owned_key, .{
+            .mtime = mtime,
+            .size = size,
+            .revision = rev,
+            .valid = valid,
+            .structural_json = owned_json,
+        });
+    }
+
+    fn pruneMissing(
+        self: *PresetMetadataCache,
+        dir_path: []const u8,
+        root: []const u8,
+        seen: *const std.StringHashMapUnmanaged(void),
+    ) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (!self.matchesScopeLocked(dir_path, root)) return;
+        var to_remove = std.ArrayListUnmanaged([]const u8){};
+        defer to_remove.deinit(self.allocator);
+        var it = self.entries.keyIterator();
+        while (it.next()) |key_ptr| {
+            if (!seen.contains(key_ptr.*)) {
+                to_remove.append(self.allocator, key_ptr.*) catch return;
+            }
+        }
+        for (to_remove.items) |key| {
+            if (self.entries.fetchRemove(key)) |removed| {
+                self.allocator.free(removed.key);
+                if (removed.value.structural_json) |s| self.allocator.free(s);
+            }
+        }
+    }
+
+    fn clearScope(self: *PresetMetadataCache, dir_path: []const u8, root: []const u8) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (!self.matchesScopeLocked(dir_path, root)) return;
+        self.clearEntriesLocked();
+    }
+
+    fn invalidateName(self: *PresetMetadataCache, dir_path: []const u8, root: []const u8, name: []const u8) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (!self.matchesScopeLocked(dir_path, root)) return;
+        var buf: [presets.max_name_len + 5]u8 = undefined;
+        const filename = std.fmt.bufPrint(&buf, "{s}.json", .{name}) catch return;
+        var to_remove = std.ArrayListUnmanaged([]const u8){};
+        defer to_remove.deinit(self.allocator);
+        var it = self.entries.keyIterator();
+        while (it.next()) |key_ptr| {
+            if (std.ascii.eqlIgnoreCase(key_ptr.*, filename)) {
+                to_remove.append(self.allocator, key_ptr.*) catch return;
+            }
+        }
+        for (to_remove.items) |key| {
+            if (self.entries.fetchRemove(key)) |removed| {
+                self.allocator.free(removed.key);
+                if (removed.value.structural_json) |s| self.allocator.free(s);
+            }
+        }
+    }
+
+    fn count(self: *PresetMetadataCache) usize {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.entries.count();
+    }
+};
+const PresetListMetrics = struct {
+    file_opens: usize = 0,
+    cache_hits: usize = 0,
+    cache_misses: usize = 0,
+};
 const PresetSummary = struct {
     name: []const u8,
     revision: []const u8,
@@ -1281,6 +1491,95 @@ const PresetSummary = struct {
 };
 fn presetSummaryLessThan(_: void, lhs: PresetSummary, rhs: PresetSummary) bool {
     return std.mem.lessThan(u8, lhs.name, rhs.name);
+}
+fn collectPresetSummaries(
+    alloc: std.mem.Allocator,
+    cache: *PresetMetadataCache,
+    dir_path: []const u8,
+    root: []const u8,
+    session_running: bool,
+    effective_active_rev: ?[]const u8,
+    active_playback: ?playback.Config,
+    metrics: ?*PresetListMetrics,
+) ![]PresetSummary {
+    var dir = std.fs.cwd().openDir(dir_path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => {
+            cache.clearScope(dir_path, root);
+            return &[_]PresetSummary{};
+        },
+        else => return err,
+    };
+    defer dir.close();
+
+    const active_structural_json: ?[]u8 = if (session_running)
+        if (active_playback) |ap| backend.normalizedStructuralJson(alloc, ap) catch null else null
+    else
+        null;
+
+    var items = std.ArrayList(PresetSummary).init(alloc);
+    var seen = std.StringHashMapUnmanaged(void){};
+    var iter = dir.iterate();
+    while (try iter.next()) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.name, ".json")) continue;
+        const name = entry.name[0 .. entry.name.len - ".json".len];
+        if (!presets.isValidName(name)) continue;
+        const file_path = try std.fs.path.join(alloc, &.{ dir_path, entry.name });
+        const file = openPresetFile(file_path) catch continue;
+        defer file.close();
+        if (metrics) |m| m.file_opens += 1;
+        const stat = file.stat() catch continue;
+        const modified_ms = statModifiedMs(stat.mtime);
+
+        var rev_buf: [64]u8 = undefined;
+        var valid = false;
+        var live_compatible: ?bool = if (session_running) false else null;
+
+        if (cache.lookup(dir_path, root, entry.name, stat.mtime, stat.size, active_structural_json)) |hit| {
+            if (metrics) |m| m.cache_hits += 1;
+            rev_buf = hit.revision;
+            valid = hit.valid;
+            if (session_running) {
+                live_compatible = hit.valid and hit.matches_active_structure;
+            }
+        } else {
+            if (metrics) |m| m.cache_misses += 1;
+            const bytes = file.readToEndAlloc(a, 8 * 1024 * 1024) catch continue;
+            defer a.free(bytes);
+            rev_buf = revision(bytes);
+            var structural_json: ?[]u8 = null;
+            defer if (structural_json) |s| a.free(s);
+            if (playback.parseConfined(a, bytes, root)) |parsed| {
+                defer parsed.deinit();
+                valid = true;
+                structural_json = backend.normalizedStructuralJson(a, parsed.value) catch null;
+                if (session_running) {
+                    live_compatible = if (active_structural_json) |active_json|
+                        (if (structural_json) |s| std.mem.eql(u8, active_json, s) else false)
+                    else
+                        false;
+                }
+            } else |_| {}
+            cache.put(dir_path, root, entry.name, stat.mtime, stat.size, rev_buf, valid, structural_json) catch {};
+        }
+
+        const rev_copy = try alloc.dupe(u8, &rev_buf);
+        const name_copy = try alloc.dupe(u8, name);
+        const seen_key = try alloc.dupe(u8, entry.name);
+        try seen.put(alloc, seen_key, {});
+        const active = if (effective_active_rev) |ar| std.mem.eql(u8, rev_copy, ar) else false;
+        try items.append(.{
+            .name = name_copy,
+            .revision = rev_copy,
+            .modifiedMs = modified_ms,
+            .active = active,
+            .liveCompatible = live_compatible,
+            .valid = valid,
+        });
+    }
+    cache.pruneMissing(dir_path, root, &seen);
+    std.mem.sort(PresetSummary, items.items, {}, presetSummaryLessThan);
+    return items.items;
 }
 fn listPresets(ctx: Context, stream: std.net.Stream) !void {
     var arena = std.heap.ArenaAllocator.init(a);
@@ -1304,52 +1603,19 @@ fn listPresets(ctx: Context, stream: std.net.Stream) !void {
 
     const dir_path = try presetsDir(ctx);
     defer a.free(dir_path);
-    var dir = std.fs.cwd().openDir(dir_path, .{ .iterate = true }) catch |err| switch (err) {
-        error.FileNotFound => return send(stream, 200, .{
-            .presets = &[_]PresetSummary{},
-            .sessionRunning = backend_status.running,
-            .activeRevision = effective_active_rev,
-        }),
-        else => return err,
-    };
-    defer dir.close();
-
-    var items = std.ArrayList(PresetSummary).init(alloc);
-    var iter = dir.iterate();
-    while (try iter.next()) |entry| {
-        if (entry.kind != .file) continue;
-        if (!std.mem.endsWith(u8, entry.name, ".json")) continue;
-        const name = entry.name[0 .. entry.name.len - ".json".len];
-        if (!presets.isValidName(name)) continue;
-        const file_path = try std.fs.path.join(alloc, &.{ dir_path, entry.name });
-        const bytes = u.read(file_path) catch continue;
-        defer a.free(bytes);
-        const rev_buf = revision(bytes);
-        const rev_copy = try alloc.dupe(u8, &rev_buf);
-        const name_copy = try alloc.dupe(u8, name);
-        const modified_ms = fileModifiedMs(file_path);
-        var valid = false;
-        var live_compatible: ?bool = if (backend_status.running) false else null;
-        if (playback.parseConfined(a, bytes, ctx.root)) |parsed| {
-            defer parsed.deinit();
-            valid = true;
-            if (backend_status.running) {
-                live_compatible = if (backend_status.active_playback) |ap| (backend.onlyLiveDspChanged(ap.value, parsed.value) catch false) else false;
-            }
-        } else |_| {}
-        const active = if (effective_active_rev) |ar| std.mem.eql(u8, rev_copy, ar) else false;
-        try items.append(.{
-            .name = name_copy,
-            .revision = rev_copy,
-            .modifiedMs = modified_ms,
-            .active = active,
-            .liveCompatible = live_compatible,
-            .valid = valid,
-        });
-    }
-    std.mem.sort(PresetSummary, items.items, {}, presetSummaryLessThan);
+    const active_playback: ?playback.Config = if (backend_status.active_playback) |ap| ap.value else null;
+    const items = try collectPresetSummaries(
+        alloc,
+        ctx.preset_cache,
+        dir_path,
+        ctx.root,
+        backend_status.running,
+        effective_active_rev,
+        active_playback,
+        null,
+    );
     try send(stream, 200, .{
-        .presets = items.items,
+        .presets = items,
         .sessionRunning = backend_status.running,
         .activeRevision = effective_active_rev,
     });
@@ -1481,6 +1747,7 @@ fn putPreset(ctx: Context, raw_name: []const u8, bytes: []const u8, stream: std.
     } else {
         try u.write(path, encoded);
     }
+    ctx.preset_cache.invalidateName(dir_path, ctx.root, name);
     const rev = revision(encoded);
     const modified_ms = fileModifiedMs(path);
     try send(stream, 200, .{
@@ -1498,12 +1765,15 @@ fn deletePreset(ctx: Context, raw_name: []const u8, stream: std.net.Stream) !voi
         return sendValidationError(stream, describePlaybackError(arena.allocator(), err, null));
     };
     defer a.free(name);
+    const dir_path = try presetsDir(ctx);
+    defer a.free(dir_path);
     const path = try presetPath(ctx, name);
     defer a.free(path);
     std.fs.cwd().deleteFile(path) catch |err| switch (err) {
         error.FileNotFound => return send(stream, 404, .{ .@"error" = "PresetNotFound", .field = "name", .expected = "Existing preset name" }),
         else => return err,
     };
+    ctx.preset_cache.invalidateName(dir_path, ctx.root, name);
     try send(stream, 200, .{ .deleted = true, .name = name });
 }
 fn activatePreset(ctx: Context, raw_name: []const u8, bytes: []const u8, stream: std.net.Stream) !void {
@@ -2167,8 +2437,11 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
     const fallback_web_dir: ?[]const u8 = if (explicit_home or std.ascii.eqlIgnoreCase(backend_runtime_dir, home)) null else home;
     var profiles = ProfileReload{};
     defer profiles.deinit();
+    var preset_cache = PresetMetadataCache.init(a);
+    defer preset_cache.deinit();
     const ctx = Context{
         .profiles = &profiles,
+        .preset_cache = &preset_cache,
         .root = root,
         .home = home,
         .backend_runtime_dir = backend_runtime_dir,
@@ -2269,4 +2542,175 @@ test "classifyRecenterFailure maps missing session, crossfeed, stale, faulted, a
     try std.testing.expectEqualStrings("TrackerFaulted", faulted_res.code);
     try std.testing.expectEqualStrings("socket", faulted_res.fault.?);
     try std.testing.expectEqualStrings("udpPortInUse", faulted_res.faultDetail.?);
+}
+
+test "collectPresetSummaries caches metadata by mtime and size, handles invalid/modified/deleted presets, and resets on root change" {
+    const testing_alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realpathAlloc(testing_alloc, ".");
+    defer testing_alloc.free(dir_path);
+    const root_a = "C:\\fixture\\root-a";
+    const root_b = "C:\\fixture\\root-b";
+
+    const live_json = "{\"driver\":\"asio:test\",\"master\":0.75,\"sampleRate\":48000}";
+    const structural_json = "{\"driver\":\"asio:test\",\"master\":1.0,\"sampleRate\":96000}";
+    const invalid_json = "{not valid json";
+
+    try tmp.dir.writeFile(.{ .sub_path = "Alpha.json", .data = live_json });
+    try tmp.dir.writeFile(.{ .sub_path = "Beta.json", .data = structural_json });
+    try tmp.dir.writeFile(.{ .sub_path = "Broken.json", .data = invalid_json });
+
+    var active_parsed = try playback.parseConfined(testing_alloc, "{\"driver\":\"asio:test\",\"master\":1.0,\"sampleRate\":48000}", root_a);
+    defer active_parsed.deinit();
+    const alpha_rev = revision(live_json);
+
+    var cache = PresetMetadataCache.init(testing_alloc);
+    defer cache.deinit();
+
+    // 1. Cold scan while session is running: P opens, P misses, 0 hits.
+    var arena1 = std.heap.ArenaAllocator.init(testing_alloc);
+    defer arena1.deinit();
+    var m1 = PresetListMetrics{};
+    const first = try collectPresetSummaries(arena1.allocator(), &cache, dir_path, root_a, true, &alpha_rev, active_parsed.value, &m1);
+    try std.testing.expectEqual(@as(usize, 3), first.len);
+    try std.testing.expectEqual(@as(usize, 3), m1.file_opens);
+    try std.testing.expectEqual(@as(usize, 3), m1.cache_misses);
+    try std.testing.expectEqual(@as(usize, 0), m1.cache_hits);
+
+    try std.testing.expectEqualStrings("Alpha", first[0].name);
+    try std.testing.expectEqualStrings(&alpha_rev, first[0].revision);
+    try std.testing.expect(first[0].active);
+    try std.testing.expectEqual(@as(?bool, true), first[0].liveCompatible);
+    try std.testing.expect(first[0].valid);
+    try std.testing.expect(first[0].modifiedMs >= 0);
+
+    try std.testing.expectEqualStrings("Beta", first[1].name);
+    try std.testing.expect(!first[1].active);
+    try std.testing.expectEqual(@as(?bool, false), first[1].liveCompatible);
+    try std.testing.expect(first[1].valid);
+
+    try std.testing.expectEqualStrings("Broken", first[2].name);
+    try std.testing.expect(!first[2].active);
+    try std.testing.expectEqual(@as(?bool, false), first[2].liveCompatible);
+    try std.testing.expect(!first[2].valid);
+
+    // 2. Warm refresh: P opens, 0 misses, P hits, identical summary fields.
+    var arena2 = std.heap.ArenaAllocator.init(testing_alloc);
+    defer arena2.deinit();
+    var m2 = PresetListMetrics{};
+    const second = try collectPresetSummaries(arena2.allocator(), &cache, dir_path, root_a, true, &alpha_rev, active_parsed.value, &m2);
+    try std.testing.expectEqual(first.len, second.len);
+    try std.testing.expectEqual(@as(usize, 3), m2.file_opens);
+    try std.testing.expectEqual(@as(usize, 0), m2.cache_misses);
+    try std.testing.expectEqual(@as(usize, 3), m2.cache_hits);
+    for (first, second) |lhs, rhs| {
+        try std.testing.expectEqualStrings(lhs.name, rhs.name);
+        try std.testing.expectEqualStrings(lhs.revision, rhs.revision);
+        try std.testing.expectEqual(lhs.modifiedMs, rhs.modifiedMs);
+        try std.testing.expectEqual(lhs.active, rhs.active);
+        try std.testing.expectEqual(lhs.liveCompatible, rhs.liveCompatible);
+        try std.testing.expectEqual(lhs.valid, rhs.valid);
+    }
+
+    // 3. Idle session returns liveCompatible = null while still hitting the cache.
+    var arena_idle = std.heap.ArenaAllocator.init(testing_alloc);
+    defer arena_idle.deinit();
+    var m_idle = PresetListMetrics{};
+    const idle = try collectPresetSummaries(arena_idle.allocator(), &cache, dir_path, root_a, false, &alpha_rev, null, &m_idle);
+    try std.testing.expectEqual(@as(usize, 3), m_idle.cache_hits);
+    for (idle) |item| {
+        try std.testing.expectEqual(@as(?bool, null), item.liveCompatible);
+    }
+
+    // 4. Modifying a file (different size/content) invalidates only that preset.
+    const beta_now_live = "{\"driver\":\"asio:test\",\"master\":0.50,\"sampleRate\":48000,\"drainTimeoutMs\":1500}";
+    try tmp.dir.writeFile(.{ .sub_path = "Beta.json", .data = beta_now_live });
+    var arena3 = std.heap.ArenaAllocator.init(testing_alloc);
+    defer arena3.deinit();
+    var m3 = PresetListMetrics{};
+    const third = try collectPresetSummaries(arena3.allocator(), &cache, dir_path, root_a, true, &alpha_rev, active_parsed.value, &m3);
+    try std.testing.expectEqual(@as(usize, 1), m3.cache_misses);
+    try std.testing.expectEqual(@as(usize, 2), m3.cache_hits);
+    const beta_new_rev = revision(beta_now_live);
+    try std.testing.expectEqualStrings(&beta_new_rev, third[1].revision);
+    try std.testing.expectEqual(@as(?bool, true), third[1].liveCompatible);
+
+    // 5. Explicit invalidation handles same-size/same-mtime overwrites safely.
+    cache.invalidateName(dir_path, root_a, "Alpha");
+    var arena4 = std.heap.ArenaAllocator.init(testing_alloc);
+    defer arena4.deinit();
+    var m4 = PresetListMetrics{};
+    _ = try collectPresetSummaries(arena4.allocator(), &cache, dir_path, root_a, true, &alpha_rev, active_parsed.value, &m4);
+    try std.testing.expectEqual(@as(usize, 1), m4.cache_misses);
+    try std.testing.expectEqual(@as(usize, 2), m4.cache_hits);
+
+    // 6. Deleting a preset prunes its cached entry on refresh.
+    try tmp.dir.deleteFile("Broken.json");
+    var arena5 = std.heap.ArenaAllocator.init(testing_alloc);
+    defer arena5.deinit();
+    var m5 = PresetListMetrics{};
+    const fifth = try collectPresetSummaries(arena5.allocator(), &cache, dir_path, root_a, true, &alpha_rev, active_parsed.value, &m5);
+    try std.testing.expectEqual(@as(usize, 2), fifth.len);
+    try std.testing.expectEqual(@as(usize, 2), cache.count());
+    try std.testing.expectEqual(@as(usize, 2), m5.cache_hits);
+
+    // 7. Changing ctx.root resets cache scope and forces re-parsing.
+    var arena6 = std.heap.ArenaAllocator.init(testing_alloc);
+    defer arena6.deinit();
+    var m6 = PresetListMetrics{};
+    _ = try collectPresetSummaries(arena6.allocator(), &cache, dir_path, root_b, true, &alpha_rev, active_parsed.value, &m6);
+    try std.testing.expectEqual(@as(usize, 2), m6.cache_misses);
+    try std.testing.expectEqual(@as(usize, 0), m6.cache_hits);
+}
+
+test "collectPresetSummaries scaling benchmark for 10, 50, and 200 presets" {
+    const testing_alloc = std.testing.allocator;
+    const counts = [_]usize{ 10, 50, 200 };
+    const root = "C:\\fixture\\bench-root";
+    var active_parsed = try playback.parseConfined(testing_alloc, "{\"driver\":\"asio:test\",\"master\":1.0,\"sampleRate\":48000}", root);
+    defer active_parsed.deinit();
+
+    for (counts) |preset_count| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir_path = try tmp.dir.realpathAlloc(testing_alloc, ".");
+        defer testing_alloc.free(dir_path);
+
+        for (0..preset_count) |i| {
+            var name_buf: [32]u8 = undefined;
+            const filename = try std.fmt.bufPrint(&name_buf, "Preset-{d:0>3}.json", .{i});
+            var body_buf: [128]u8 = undefined;
+            const sr: u32 = if (i % 2 == 0) 48000 else 96000;
+            const body = try std.fmt.bufPrint(&body_buf, "{{\"driver\":\"asio:test\",\"master\":0.{d:0>2},\"sampleRate\":{d}}}", .{ (i % 90) + 10, sr });
+            try tmp.dir.writeFile(.{ .sub_path = filename, .data = body });
+        }
+
+        var cache = PresetMetadataCache.init(testing_alloc);
+        defer cache.deinit();
+
+        var cold_arena = std.heap.ArenaAllocator.init(testing_alloc);
+        defer cold_arena.deinit();
+        var cold_metrics = PresetListMetrics{};
+        const cold_start = std.time.nanoTimestamp();
+        const cold_items = try collectPresetSummaries(cold_arena.allocator(), &cache, dir_path, root, true, null, active_parsed.value, &cold_metrics);
+        const cold_ns = std.time.nanoTimestamp() - cold_start;
+
+        var warm_arena = std.heap.ArenaAllocator.init(testing_alloc);
+        defer warm_arena.deinit();
+        var warm_metrics = PresetListMetrics{};
+        const warm_start = std.time.nanoTimestamp();
+        const warm_items = try collectPresetSummaries(warm_arena.allocator(), &cache, dir_path, root, true, null, active_parsed.value, &warm_metrics);
+        const warm_ns = std.time.nanoTimestamp() - warm_start;
+
+        try std.testing.expectEqual(preset_count, cold_items.len);
+        try std.testing.expectEqual(preset_count, warm_items.len);
+        try std.testing.expectEqual(preset_count, cold_metrics.file_opens);
+        try std.testing.expectEqual(preset_count, cold_metrics.cache_misses);
+        try std.testing.expectEqual(@as(usize, 0), cold_metrics.cache_hits);
+        try std.testing.expectEqual(preset_count, warm_metrics.file_opens);
+        try std.testing.expectEqual(@as(usize, 0), warm_metrics.cache_misses);
+        try std.testing.expectEqual(preset_count, warm_metrics.cache_hits);
+        try std.testing.expect(cold_ns >= 0 and warm_ns >= 0);
+    }
 }
