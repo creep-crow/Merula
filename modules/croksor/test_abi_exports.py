@@ -119,6 +119,28 @@ class AbiExportsContractTests(unittest.TestCase):
         expected = MOD.expected_exports(manifest, ["aoip-output"])
         self.assertEqual(_verify_scheduler_lookups(scheduler_dir, expected), [])
 
+    def test_phase2_pipeline_lookups_have_a_matching_export(self) -> None:
+        script = MODULE_DIR.parent.parent / "tools/ci/Measure-Phase2Pipeline.py"
+        text = script.read_text(encoding="utf-8")
+        lookups = set(re.findall(r"\blib\.(nsp_\w+)\b", text))
+        self.assertTrue(
+            lookups, "Expected FFI symbol lookups in Measure-Phase2Pipeline.py"
+        )
+        manifest = MOD.load_manifest(MODULE_DIR)
+        core_exports = MOD.expected_exports(manifest, [])
+        unlisted = sorted(lookups - core_exports)
+        self.assertEqual(
+            unlisted,
+            [],
+            f"Unlisted Croksor lookup in Measure-Phase2Pipeline.py: {', '.join(unlisted)}",
+        )
+        for required in (
+            "nsp_pipeline_prepare_binaural_ext_v1",
+            "nsp_pipeline_commit_binaural_ext_v1",
+            "nsp_pipeline_discard_binaural_ext_v1",
+        ):
+            self.assertIn(required, lookups)
+
     def test_scheduler_lookup_check_rejects_missing_owner(self) -> None:
         manifest = MOD.load_manifest(MODULE_DIR)
         expected = MOD.expected_exports(manifest, ["aoip-output"])

@@ -103,6 +103,9 @@ class Phase2PipelineTests(unittest.TestCase):
             enforce_budget=True,
         )
         self.assertTrue(summary["within_budget"])
+        self.assertEqual(summary["measurement_kind"], "nominal_estimate")
+        self.assertFalse(summary["measured"])
+        self.assertIn("not a hardware-measured P2.8c gate", summary["note"])
         self.assertEqual(summary["configured_max_frames"], 600)
         self.assertEqual(summary["configured_max_ms"], 12.5)
 
@@ -167,6 +170,79 @@ class Phase2PipelineTests(unittest.TestCase):
                 low_latency_tracked=True,
                 configured_backend="wasapi_exclusive_128f",
                 enforce_budget=True,
+            )
+
+    def test_backend_buffering_summary_reads_runtime_backend_stats(self):
+        wasapi_report = {
+            "mode": "exclusive",
+            "deviceBufferFrames": 128,
+            "stats": {
+                "renderRingTargetFrames": 128,
+                "resamplerLookaheadSourceFrames": 0,
+                "deviceBufferFrames": 128,
+            },
+        }
+        summary = pipeline.backend_buffering_summary(
+            120,
+            48,
+            low_latency_tracked=True,
+            configured_backend="wasapi_exclusive_128f",
+            enforce_budget=True,
+            backend_stats=wasapi_report,
+        )
+        self.assertEqual(summary["measurement_kind"], "runtime_stats")
+        self.assertTrue(summary["measured"])
+        self.assertEqual(summary["configured_max_frames"], 600)
+        self.assertEqual(summary["configured_max_ms"], 12.5)
+        self.assertTrue(summary["within_budget"])
+
+        # Runtime WASAPI stats showing a 1024-frame ring floor must fail the 15 ms gate.
+        fallback_report = {
+            "stats": {
+                "renderRingTargetFrames": 1024,
+                "resamplerLookaheadSourceFrames": 0,
+                "deviceBufferFrames": 128,
+            }
+        }
+        with self.assertRaises(RuntimeError):
+            pipeline.backend_buffering_summary(
+                120,
+                48,
+                low_latency_tracked=True,
+                configured_backend="wasapi_exclusive_128f",
+                enforce_budget=True,
+                backend_stats=fallback_report,
+            )
+
+        # Runtime ASIO stats with 2-period reserve and 0 lookahead pass; 146f lookahead fails.
+        asio_stats = {
+            "bufferFrames": 128,
+            "asioRingFrames": 256,
+            "resamplerLookaheadSourceFrames": 0,
+            "outputLatencyFrames": 128,
+        }
+        asio_summary = pipeline.backend_buffering_summary(
+            120,
+            48,
+            low_latency_tracked=True,
+            configured_backend="asio_128f",
+            enforce_budget=True,
+            backend_stats=asio_stats,
+        )
+        self.assertEqual(asio_summary["measurement_kind"], "runtime_stats")
+        self.assertTrue(asio_summary["measured"])
+        self.assertEqual(asio_summary["configured_max_frames"], 584)
+        self.assertTrue(asio_summary["within_budget"])
+
+        with self.assertRaises(RuntimeError):
+            pipeline.backend_buffering_summary(
+                120,
+                48,
+                low_latency_tracked=True,
+                configured_backend="asio_128f",
+                enforce_budget=True,
+                backend_stats=asio_stats
+                | {"resamplerLookaheadSourceFrames": 146, "outputLatencyFrames": 256},
             )
 
 

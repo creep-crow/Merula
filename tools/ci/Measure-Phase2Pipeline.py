@@ -67,12 +67,18 @@ def backend_buffering_summary(
     sample_rate_hz=SAMPLE_RATE_HZ,
     budget_ms=BACKEND_LATENCY_BUDGET_MS,
     enforce_budget=False,
+    backend_stats=None,
 ):
     """Compute backend-inclusive fixed buffering latency floors at 48 kHz.
 
     Covers WASAPI Exclusive 128f, ASIO 128f, and ASIO 64f alongside the
-    in-process memory sink. Fails when ``enforce_budget`` is true and the
-    configured low-latency tracked path exceeds ``budget_ms`` (15.0 ms).
+    in-process memory sink. When ``backend_stats`` is omitted, the output is
+    explicitly marked as a ``nominal_estimate`` computed from configured
+    constants rather than a hardware-measured P2.8c gate. When runtime
+    ``backend_stats`` JSON (containing e.g. ``renderRingTargetFrames``,
+    ``resamplerLookaheadSourceFrames``, and ``deviceBufferFrames``) is
+    provided, the configured backend entry uses the observed runtime stats and
+    is marked ``runtime_stats``.
     """
     require(packet_frames > 0, "packet_frames must be positive")
     require(limiter_lookahead_frames >= 0, "limiter_lookahead_frames must be >= 0")
@@ -83,7 +89,7 @@ def backend_buffering_summary(
 
     wasapi_period = 128
     wasapi_ring_target = wasapi_period if low_latency_tracked else 1024
-    wasapi_resampler_lookahead = 0 if low_latency_tracked else 0
+    wasapi_resampler_lookahead = 0
     wasapi_hw_double_buffer = wasapi_period * 2
     wasapi_total = (
         packet_frames
@@ -152,9 +158,156 @@ def backend_buffering_summary(
         configured_backend in backends,
         f"unknown configured backend: {configured_backend}",
     )
+
+    measurement_kind = "nominal_estimate"
+    measurement_note = (
+        "Nominal analytical buffering estimate from configured constants; "
+        "Measure-Phase2Pipeline.py uses an in-process memory sink and does not "
+        "open a physical WASAPI/ASIO device (not a hardware-measured P2.8c gate)."
+    )
+    if backend_stats is not None:
+        require(isinstance(backend_stats, dict), "backend_stats must be a JSON object")
+        raw_stats = (
+            backend_stats["stats"]
+            if isinstance(backend_stats.get("stats"), dict)
+            else backend_stats
+        )
+        measurement_kind = "runtime_stats"
+        measurement_note = (
+            "Computed from runtime backend stats JSON supplied via --backend-stats."
+        )
+        if configured_backend == "wasapi_exclusive_128f":
+            ring_target = raw_stats.get("renderRingTargetFrames")
+            lookahead = raw_stats.get("resamplerLookaheadSourceFrames")
+            device_buf = raw_stats.get("deviceBufferFrames")
+            if device_buf is None:
+                device_buf = backend_stats.get("deviceBufferFrames")
+            require(
+                isinstance(ring_target, (int, float))
+                and not isinstance(ring_target, bool)
+                and ring_target >= 0,
+                "runtime WASAPI stats missing valid renderRingTargetFrames",
+            )
+            require(
+                isinstance(lookahead, (int, float))
+                and not isinstance(lookahead, bool)
+                and lookahead >= 0,
+                "runtime WASAPI stats missing valid resamplerLookaheadSourceFrames",
+            )
+            require(
+                isinstance(device_buf, (int, float))
+                and not isinstance(device_buf, bool)
+                and device_buf > 0,
+                "runtime WASAPI stats missing valid deviceBufferFrames",
+            )
+            obs_period = int(device_buf)
+            obs_ring = int(ring_target)
+            obs_lookahead = int(lookahead)
+            obs_hw = obs_period * 2
+            obs_total = (
+                packet_frames
+                + BINAURAL_COMMON_DELAY_FRAMES
+                + limiter_lookahead_frames
+                + obs_lookahead
+                + obs_ring
+                + obs_hw
+            )
+            backends[configured_backend] = {
+                "period_frames": obs_period,
+                "packet_frames": packet_frames,
+                "binaural_delay_frames": BINAURAL_COMMON_DELAY_FRAMES,
+                "limiter_lookahead_frames": limiter_lookahead_frames,
+                "resampler_lookahead_frames": obs_lookahead,
+                "ring_target_frames": obs_ring,
+                "hardware_double_buffer_frames": obs_hw,
+                "min_total_frames": obs_total,
+                "max_total_frames": obs_total,
+                "min_total_ms": frames_to_ms(obs_total),
+                "max_total_ms": frames_to_ms(obs_total),
+                "within_budget": (obs_total * 1000.0 / sample_rate_hz) <= budget_ms,
+            }
+        else:
+            obs_period = raw_stats.get(
+                "bufferFrames", backend_stats.get("deviceBufferFrames")
+            )
+            obs_lookahead = raw_stats.get(
+                "resamplerLookaheadSourceFrames",
+                backend_stats.get("resamplerLookaheadSourceFrames"),
+            )
+            obs_ring = raw_stats.get(
+                "asioRingFrames", backend_stats.get("asioRingFrames")
+            )
+            obs_driver = raw_stats.get(
+                "outputLatencyFrames", backend_stats.get("outputLatencyFrames")
+            )
+            require(
+                isinstance(obs_period, (int, float))
+                and not isinstance(obs_period, bool)
+                and obs_period > 0,
+                "runtime ASIO stats missing valid bufferFrames",
+            )
+            require(
+                isinstance(obs_lookahead, (int, float))
+                and not isinstance(obs_lookahead, bool)
+                and obs_lookahead >= 0,
+                "runtime ASIO stats missing valid resamplerLookaheadSourceFrames",
+            )
+            require(
+                isinstance(obs_ring, (int, float))
+                and not isinstance(obs_ring, bool)
+                and obs_ring >= 0,
+                "runtime ASIO stats missing valid asioRingFrames",
+            )
+            obs_period_i = int(obs_period)
+            obs_lookahead_i = int(obs_lookahead)
+            obs_ring_i = int(obs_ring)
+            software_min = obs_ring_i + obs_lookahead_i
+            primed = math.ceil(software_min / packet_frames) * packet_frames
+            if (
+                isinstance(obs_driver, (int, float))
+                and not isinstance(obs_driver, bool)
+                and obs_driver >= 0
+            ):
+                driver_min = int(obs_driver)
+                driver_max = int(obs_driver)
+            else:
+                driver_min = obs_period_i
+                driver_max = obs_period_i * 2
+            min_total = (
+                primed
+                + BINAURAL_COMMON_DELAY_FRAMES
+                + limiter_lookahead_frames
+                + driver_min
+            )
+            max_total = (
+                primed
+                + BINAURAL_COMMON_DELAY_FRAMES
+                + limiter_lookahead_frames
+                + driver_max
+            )
+            backends[configured_backend] = {
+                "period_frames": obs_period_i,
+                "software_periods": round(obs_ring_i / obs_period_i, 4),
+                "resampler_lookahead_frames": obs_lookahead_i,
+                "software_min_frames": software_min,
+                "primed_frames": primed,
+                "binaural_delay_frames": BINAURAL_COMMON_DELAY_FRAMES,
+                "limiter_lookahead_frames": limiter_lookahead_frames,
+                "driver_output_latency_min_frames": driver_min,
+                "driver_output_latency_max_frames": driver_max,
+                "min_total_frames": min_total,
+                "max_total_frames": max_total,
+                "min_total_ms": frames_to_ms(min_total),
+                "max_total_ms": frames_to_ms(max_total),
+                "within_budget": (max_total * 1000.0 / sample_rate_hz) <= budget_ms,
+            }
+
     selected = backends[configured_backend]
     selected_max_ms = selected["max_total_frames"] * 1000.0 / sample_rate_hz
     summary = {
+        "measurement_kind": measurement_kind,
+        "measured": measurement_kind == "runtime_stats",
+        "note": measurement_note,
         "sample_rate_hz": sample_rate_hz,
         "low_latency_tracked": bool(low_latency_tracked),
         "packet_frames": packet_frames,
@@ -169,8 +322,9 @@ def backend_buffering_summary(
         require(
             summary["within_budget"],
             (
-                f"configured backend {configured_backend} buffering latency "
-                f"{selected_max_ms:.2f} ms ({selected['max_total_frames']} frames) "
+                f"configured backend {configured_backend} ({measurement_kind}) "
+                f"buffering latency {selected_max_ms:.2f} ms "
+                f"({selected['max_total_frames']} frames) "
                 f"exceeds {budget_ms:.2f} ms budget"
             ),
         )
@@ -315,15 +469,17 @@ def run(args, out, result):
     lib.nsp_pipeline_set_head_pose.argtypes = [C.c_void_p, C.POINTER(Head)]
     lib.nsp_pipeline_set_head_pose.restype = C.c_int
     if args.low_latency_tracked:
-        lib.nsp_pipeline_prepare_binaural_ext.argtypes = [
+        lib.nsp_pipeline_prepare_binaural_ext_v1.argtypes = [
             C.c_void_p,
             C.POINTER(BinauralTlvEntry),
             C.c_uint32,
             C.POINTER(C.c_void_p),
         ]
-        lib.nsp_pipeline_prepare_binaural_ext.restype = C.c_int
-        lib.nsp_pipeline_commit_binaural_ext.argtypes = [C.c_void_p]
-        lib.nsp_pipeline_commit_binaural_ext.restype = C.c_int
+        lib.nsp_pipeline_prepare_binaural_ext_v1.restype = C.c_int
+        lib.nsp_pipeline_commit_binaural_ext_v1.argtypes = [C.c_void_p]
+        lib.nsp_pipeline_commit_binaural_ext_v1.restype = C.c_int
+        lib.nsp_pipeline_discard_binaural_ext_v1.argtypes = [C.c_void_p]
+        lib.nsp_pipeline_discard_binaural_ext_v1.restype = None
     fixture = runpy.run_path(str(ROOT / "tools/ci/Measure-Phase2Loudness.py"))[
         "room_fixture"
     ]
@@ -362,6 +518,7 @@ def run(args, out, result):
         C.sizeof(abi.ReloadV4), 4, C.addressof(dsp), C.addressof(replacement)
     )
     prepared = C.c_void_p()
+    ext_prepared = C.c_void_p()
     scalar = {mode: cfg(2, mode) for mode in range(3)}
     callbacks, callback_errors, submissions, poses, metrics = [], [], [], [], []
     last_input = threading.Event()
@@ -428,12 +585,12 @@ def run(args, out, result):
         if args.low_latency_tracked:
             mode_val = C.c_uint32(LOW_LATENCY_MODE_JIT)
             tlv = BinauralTlvEntry(TAG_LOW_LATENCY_MODE, 4, C.addressof(mode_val))
-            ext_prepared = C.c_void_p()
-            rc = lib.nsp_pipeline_prepare_binaural_ext(
+            rc = lib.nsp_pipeline_prepare_binaural_ext_v1(
                 pipe, C.byref(tlv), 1, C.byref(ext_prepared)
             )
             require(rc == 0 and ext_prepared, f"low-latency TLV prepare failed {rc}")
-            rc = lib.nsp_pipeline_commit_binaural_ext(ext_prepared)
+            rc = lib.nsp_pipeline_commit_binaural_ext_v1(ext_prepared)
+            ext_prepared = C.c_void_p()  # consumed even on rejection
             require(rc == 0, f"low-latency TLV commit failed {rc}")
         rc = lib.nsp_pipeline_prepare_output_reload(
             pipe, C.byref(swap), None, C.byref(prepared)
@@ -482,6 +639,8 @@ def run(args, out, result):
         read_metrics(total)
     finally:
         try:
+            if ext_prepared:
+                lib.nsp_pipeline_discard_binaural_ext_v1(ext_prepared)
             if prepared:
                 lib.nsp_pipeline_discard_output_reload(prepared)
             native = finish()
@@ -651,6 +810,10 @@ def analyze(args, result, native, callbacks, poses, submissions, metrics, lookah
             for i, cb in zip(active, block_cb_indices)
         ]
     )
+    backend_stats = None
+    backend_stats_path = getattr(args, "backend_stats", None)
+    if backend_stats_path is not None:
+        backend_stats = json.loads(Path(backend_stats_path).read_text(encoding="utf8"))
     try:
         backend_latency = backend_buffering_summary(
             expected_frames,
@@ -658,6 +821,7 @@ def analyze(args, result, native, callbacks, poses, submissions, metrics, lookah
             low_latency_tracked=low_latency_tracked,
             configured_backend=configured_backend,
             enforce_budget=low_latency_tracked,
+            backend_stats=backend_stats,
         )
     except RuntimeError as exc:
         check(False, str(exc))
@@ -667,6 +831,7 @@ def analyze(args, result, native, callbacks, poses, submissions, metrics, lookah
             low_latency_tracked=low_latency_tracked,
             configured_backend=configured_backend,
             enforce_budget=False,
+            backend_stats=backend_stats,
         )
     result.update(
         native_passed=native["passed"],
@@ -743,8 +908,9 @@ def main():
         "--low-latency-tracked",
         action="store_true",
         help=(
-            "Enable 120-frame direct JIT handoff and fail if the configured "
-            "backend-inclusive buffering latency exceeds 15 ms"
+            "Enable 120-frame direct JIT handoff and check the configured "
+            "backend buffering latency (nominal estimate unless --backend-stats "
+            "is supplied) against the 15 ms budget"
         ),
     )
     parser.add_argument(
@@ -752,6 +918,15 @@ def main():
         choices=("wasapi_exclusive_128f", "asio_128f", "asio_64f"),
         default="wasapi_exclusive_128f",
         help="Target backend for backend-inclusive buffering latency reporting",
+    )
+    parser.add_argument(
+        "--backend-stats",
+        type=Path,
+        default=None,
+        help=(
+            "Optional runtime backend output/stats JSON (e.g. wasapi-output.json) "
+            "used instead of nominal constants for backend buffering latency"
+        ),
     )
     args = parser.parse_args()
     if not (

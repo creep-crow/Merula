@@ -172,6 +172,129 @@ void TestStereoReserve() {
     preferred = 128;
     driverRate = 48000;
 }
+
+void TestLowLatencyJitUnityBypassAndHighRateReserve() {
+    using namespace spatial;
+    // 1. At 48 kHz / 128f with lowLatencyJit + clockSync, a small nonzero servo
+    //    correction (> 0.001 ppm, < 0.5 ppm) must keep zero-lookahead unity
+    //    bypass active, while larger crystal drift (>= 0.5 ppm) seamlessly
+    //    engages Sinc resampling using retained history.
+    {
+        AsioDeviceConfig cfg;
+        cfg.endpointFilter = L"asio:test";
+        cfg.sourceChannels = 2;
+        cfg.sourceChannelIndices = {0, 1};
+        cfg.asioSampleRate = 48000.;
+        cfg.asioBufferFrames = 128;
+        cfg.lowLatencyJit = true;
+        preferred = 128;
+        driverRate = 48000;
+        AsioRenderer driver(cfg);
+        driver.EnableClockSync(true);
+        InterleavedPcmQueue pcm(2);
+        std::vector<float> audio(2 * 32768);
+        for (std::size_t f = 0; f < 32768; ++f) {
+            audio[2 * f] = 0.25f;
+            audio[2 * f + 1] = -0.25f;
+        }
+        pcm.AppendFloat(std::move(audio));
+        driver.Prime(pcm);
+        driver.Start();
+        driver.Service(pcm, true, 0);
+        Expect(driver.ResamplerLookaheadSourceFrames() == 0,
+               "48 kHz lowLatencyJit initial lookahead was nonzero");
+        Expect(driver.MaximumBufferFrames() == 256,
+               "48 kHz lowLatencyJit initial reserve was not 2 periods (256f)");
+        Expect(driver.Stats()[0].asioRingFrames == 256,
+               "48 kHz lowLatencyJit initial ring fill was not 256f");
+
+        // Feed a tiny +10 ppm clock offset until servo Ppm() is in (0.01, 0.5).
+        double elapsedNs = 1'000'000'000.0;
+        bool observedSmallServo = false;
+        for (unsigned tick = 0; tick < 120; ++tick) {
+            elapsedNs += (128.0 / 48000.0) * (1.0 + 10e-6) * 1e9;
+            testClockNs = static_cast<std::uint64_t>(std::llround(elapsedNs));
+            current->Tick(tick & 1);
+            driver.Service(pcm, true, 0);
+            driver.DiscardConsumed(pcm);
+            const auto stats = driver.Stats()[0];
+            if (std::abs(stats.resampleAdjustmentPpm) > 0.01) {
+                Expect(std::abs(stats.resampleAdjustmentPpm) < 0.5,
+                       "Small servo test overshot 0.5 ppm deadband");
+                Expect(driver.ResamplerLookaheadSourceFrames() == 0,
+                       "48 kHz lowLatencyJit dropped unity bypass under small nonzero servo correction");
+                Expect(driver.MaximumBufferFrames() == 256,
+                       "48 kHz lowLatencyJit expanded reserve under small nonzero servo correction");
+                Expect(stats.asioRingFrames == 256,
+                       "48 kHz lowLatencyJit ring depth changed under small nonzero servo correction");
+                const std::size_t half = tick & 1;
+                Expect(current->memory[half][0] == 0.25f && current->memory[2 + half][0] == -0.25f,
+                       "48 kHz lowLatencyJit unity bypass output was not bit-exact");
+                observedSmallServo = true;
+                break;
+            }
+        }
+        Expect(observedSmallServo, "ClockRateServo never exceeded 0.01 ppm during small-drift test");
+
+        // Now inject +500 ppm drift so servo exceeds the 0.5 ppm deadband and
+        // transitions smoothly into Sinc resampling using retained history.
+        bool engagedSinc = false;
+        for (unsigned tick = 0; tick < 200; ++tick) {
+            elapsedNs += (128.0 / 48000.0) * (1.0 + 500e-6) * 1e9;
+            testClockNs = static_cast<std::uint64_t>(std::llround(elapsedNs));
+            current->Tick(tick & 1);
+            driver.Service(pcm, true, 0);
+            driver.DiscardConsumed(pcm);
+            const auto stats = driver.Stats()[0];
+            Expect(stats.starvationFrames == 0,
+                   "48 kHz lowLatencyJit starved during unity->Sinc transition");
+            if (std::abs(stats.resampleAdjustmentPpm) >= 0.5 &&
+                driver.ResamplerLookaheadSourceFrames() > 0) {
+                engagedSinc = true;
+                break;
+            }
+        }
+        Expect(engagedSinc, "48 kHz lowLatencyJit did not engage Sinc above 0.5 ppm drift");
+        driver.Pause();
+        testClockNs = 0;
+    }
+
+    // 2. At 96 kHz / 128f, lowLatencyJit must NOT cut the reserve to 2 periods:
+    //    Sinc resampling still runs and the 8 ms (6-period = 768f) floor must hold.
+    {
+        AsioDeviceConfig cfg;
+        cfg.endpointFilter = L"asio:test";
+        cfg.sourceChannels = 2;
+        cfg.sourceChannelIndices = {0, 1};
+        cfg.asioSampleRate = 96000.;
+        cfg.asioBufferFrames = 128;
+        cfg.lowLatencyJit = true;
+        preferred = 128;
+        driverRate = 96000;
+        AsioRenderer driver(cfg);
+        driver.EnableClockSync(true);
+        InterleavedPcmQueue pcm(2);
+        pcm.AppendFloat(std::vector<float>(2 * 4096, 0.25f));
+        driver.Prime(pcm);
+        driver.Start();
+        driver.Service(pcm, true, 0);
+        const auto initial = driver.Stats()[0];
+        Expect(initial.asioRingFrames == 6U * 128U,
+               "96 kHz lowLatencyJit cut ASIO reserve below 6 periods (768f)");
+        Expect(driver.ResamplerLookaheadSourceFrames() > 0,
+               "96 kHz lowLatencyJit disabled Sinc lookahead");
+        for (long i = 0; i < 6; ++i) current->Tick(i & 1);
+        const auto drained = driver.Stats()[0];
+        double seconds{};
+        Expect(drained.starvationFrames == 0 && drained.asioRingFrames == 0 &&
+               driver.DeviceFrames(seconds) == 6U * 128U,
+               "96 kHz lowLatencyJit 6-period clustered callbacks starved");
+        driver.Pause();
+    }
+    preferred = 128;
+    driverRate = 48000;
+    testClockNs = 0;
+}
 }
 
 int main() {
@@ -411,6 +534,7 @@ int main() {
         clockConfig.physicalChannels={0,1};
         TestCallbackLifetime(clockConfig);
         TestStereoReserve();
+        TestLowLatencyJitUnityBypassAndHighRateReserve();
         TestSincHistoryOnReopen();
         // DVS can block start() for 500 ms. Start before capture with silence,
         // keep source frame zero across a long idle, then arm the same running

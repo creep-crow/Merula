@@ -303,7 +303,8 @@ struct AsioRenderer::Impl {
         // At high stereo rates, two or three short callbacks can elapse in
         // less than a millisecond. Reserve at least 8 ms of device frames,
         // rounded to whole callbacks. A reset can change both factors.
-        minimumPeriods = route.lowLatencyJit
+        const bool lowLatency48k = route.lowLatencyJit && std::abs(rate - 48000.0) <= 0.1;
+        minimumPeriods = lowLatency48k
             ? 2U
             : (route.sourceChannels == 2 && rate > 48000.
                 ? static_cast<unsigned>(std::ceil(rate / (125. * bufferFrames))) : 0U);
@@ -500,8 +501,10 @@ struct AsioRenderer::Impl {
         previousBeginNs=begin;
         SetEvent(wake.Get());
     }
+    static constexpr double kNominalDeadbandPpm = 0.001;
+    static constexpr double kLowLatencyUnityDeadbandPpm = 0.5;
     unsigned SoftwarePeriods() const noexcept {
-        if (config.lowLatencyJit) return std::max(2U, minimumPeriods);
+        if (config.lowLatencyJit && std::abs(rate - 48000.0) <= 0.1) return std::max(2U, minimumPeriods);
         return std::max(clockSync ? 3U : 2U, minimumPeriods);
     }
     bool IsLowLatencyUnityBypass() const noexcept {
@@ -517,8 +520,14 @@ struct AsioRenderer::Impl {
     }
     double PhaseStep() const noexcept {
         // A nominal device clock rounded to nanoseconds can produce a tiny
-        // nonzero servo reading. Ignore corrections below one part per billion.
-        const double ratio = clockSync && std::abs(clockServo.Ppm()) >= 0.001 ? clockServo.Ratio() : 1.;
+        // nonzero servo reading. In 48 kHz low-latency JIT mode, use a 0.5 ppm
+        // deadband (matching WASAPI) so sub-0.5 ppm timing noise keeps
+        // zero-lookahead unity bypass active while preserving sinc history.
+        const double deadbandPpm =
+            (config.lowLatencyJit && std::abs(rate - 48000.0) <= 0.1)
+                ? kLowLatencyUnityDeadbandPpm
+                : kNominalDeadbandPpm;
+        const double ratio = clockSync && std::abs(clockServo.Ppm()) >= deadbandPpm ? clockServo.Ratio() : 1.;
         return kPhaseRate / rate * ratio;
     }
     double MaximumResampleStep(double deviceRate) const noexcept {

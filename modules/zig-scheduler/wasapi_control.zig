@@ -96,9 +96,10 @@ const OpenApi = struct {
         const low_latency_tracked = binaural and exclusive and config.sampleRate == 48000 and
             (if (config.binaural) |b| b.lowLatencyMode == .jit and b.headTracking.enabled else false);
         // Only old 48 kHz profiles can use a pre-v3 DLL. Never retry a failed
-        // v3/v4 negotiation with a less restrictive format or a different mode.
-        const handle = if (low_latency_tracked and self.v4 != null)
-            self.v4.?(endpoint, 1, sink.periodFrames, 48000, flag_low_latency_tracked)
+        // v3/v4 negotiation with a less restrictive format or a different mode,
+        // and never silently fall back to open_v3 in low-latency tracked mode.
+        const handle = if (low_latency_tracked)
+            (self.v4 orelse return error.WasapiLowLatencyAbiRequired)(endpoint, 1, sink.periodFrames, 48000, flag_low_latency_tracked)
         else if (binaural and self.v3 != null)
             self.v3.?(endpoint, @intFromBool(exclusive), sink.periodFrames, @intFromFloat(config.requestedDeviceSampleRate() orelse 0))
         else if (config.sampleRate != 48000)
@@ -604,4 +605,66 @@ test "WASAPI output preserves null clock observations and drains only once on ev
     try std.testing.expectError(error.WasapiUnsupportedFormat, session.drain());
     try std.testing.expectError(error.WasapiUnsupportedFormat, session.drain());
     try std.testing.expectEqual(@as(u32, 1), fake.drains);
+}
+
+test "WASAPI low-latency tracked mode requires open_v4 without silent v3 fallback" {
+    const Fake = struct {
+        var called: u32 = 0;
+        var version: u32 = 0;
+        var mode: u32 = 0;
+        var period: u32 = 0;
+        var rate: u32 = 0;
+        var flags: u32 = 0;
+
+        fn shared(_: [*:0]const u16) callconv(.C) ?*anyopaque {
+            called += 1;
+            version = 1;
+            return &called;
+        }
+        fn v3(_: [*:0]const u16, exclusive: u32, frames: u32, requested: u32) callconv(.C) ?*anyopaque {
+            called += 1;
+            version = 3;
+            mode = exclusive;
+            period = frames;
+            rate = requested;
+            flags = 0;
+            return &called;
+        }
+        fn v4(_: [*:0]const u16, exclusive: u32, frames: u32, requested: u32, open_flags: u32) callconv(.C) ?*anyopaque {
+            called += 1;
+            version = 4;
+            mode = exclusive;
+            period = frames;
+            rate = requested;
+            flags = open_flags;
+            return &called;
+        }
+    };
+    const id = std.unicode.utf8ToUtf16LeStringLiteral("fixture");
+    var config = playback.Config{
+        .renderer = "binaural",
+        .outputBackend = "wasapi",
+        .sampleRate = 48000,
+        .wasapi = .{ .endpointId = "fixture", .mode = "exclusive", .periodFrames = 128 },
+        .binaural = .{ .lowLatencyMode = .jit, .headTracking = .{ .enabled = true } },
+    };
+    var api_without_v4 = OpenApi{ .shared = Fake.shared, .v2 = null, .v3 = Fake.v3, .v4 = null, .last_error = null };
+    try std.testing.expectError(error.WasapiLowLatencyAbiRequired, api_without_v4.open(id, &config));
+    try std.testing.expectEqual(@as(u32, 0), Fake.called);
+
+    // Non-48 kHz or non-JIT paths still use v3 normally without requiring v4.
+    config.sampleRate = 96000;
+    _ = try api_without_v4.open(id, &config);
+    try std.testing.expectEqual(@as(u32, 3), Fake.version);
+    try std.testing.expectEqual(@as(u32, 96000), Fake.rate);
+
+    // With v4 present, 48 kHz exclusive tracked JIT opens via v4 with flag_low_latency_tracked.
+    config.sampleRate = 48000;
+    var api_with_v4 = OpenApi{ .shared = Fake.shared, .v2 = null, .v3 = Fake.v3, .v4 = Fake.v4, .last_error = null };
+    _ = try api_with_v4.open(id, &config);
+    try std.testing.expectEqual(@as(u32, 4), Fake.version);
+    try std.testing.expectEqual(@as(u32, 1), Fake.mode);
+    try std.testing.expectEqual(@as(u32, 128), Fake.period);
+    try std.testing.expectEqual(@as(u32, 48000), Fake.rate);
+    try std.testing.expectEqual(OpenApi.flag_low_latency_tracked, Fake.flags);
 }
