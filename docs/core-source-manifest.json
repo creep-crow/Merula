@@ -1796,10 +1796,10 @@
     },
     {
       "path": "modules/binaural-renderer/tests/filters.rs",
-      "sha256": "ce638fa059493b2d57ffce6ebbb2b9df8e6071d36af670d214528140a12d78dc",
+      "sha256": "f18cf042930555bcfa584b66d3aa14e3e7ceabdf18f2179e945368f884f9509f",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 19760
+      "bytes": 19209
     },
     {
       "path": "modules/binaural-renderer/tests/mode_alignment.rs",
@@ -1812,8 +1812,8 @@
       "path": "modules/binaural-renderer/tests/phase0_contracts.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "c0289ce067398c24942f097e89d0c63aac8df43964f75bbeb253405ce6b66202",
-      "bytes": 64236
+      "sha256": "b304fdaff0d0f794bebe42a42a76a6965c2e213eedaa513c4d2a28baf0a8a116",
+      "bytes": 60865
     },
     {
       "path": "modules/binaural-renderer/tests/phase1_diffuse.rs",
@@ -1824,10 +1824,10 @@
     },
     {
       "path": "modules/binaural-renderer/tests/phase1_holdout.rs",
-      "sha256": "353ceca7c0468d1c67d2fc938ffe08cb3442dff1d34e9a7076903a74d9dffc68",
+      "sha256": "d9f038a9989e8043a33fde2729e782f19528733d4b1a33ea50229b3b8fce21e0",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 12395
+      "bytes": 11856
     },
     {
       "path": "modules/binaural-renderer/tests/phase1_motion.rs",
@@ -1838,17 +1838,17 @@
     },
     {
       "path": "modules/binaural-renderer/tests/phase1_native_hoa.rs",
-      "sha256": "8c9b005c060e2297ffeb2a53720a3e39df05f7c7799ff1476567cedb58482825",
+      "sha256": "f5aee539aaa126a37c7a9f744f85de92341a4758ca298cf1d97209d7c855c221",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 21514
+      "bytes": 20910
     },
     {
       "path": "modules/binaural-renderer/tests/phase1_scene.rs",
-      "sha256": "58900f87b2291dd35283414956087d320dc4c8cd8c6c41bbfabba04faf038dcc",
+      "sha256": "d5995aa2e3f7fda5f037aabac33729512e46cf42dc03fb244ce39187c57555b3",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 50606
+      "bytes": 47733
     },
     {
       "path": "modules/binaural-renderer/tests/phase2_brir_profile.rs",
@@ -1861,8 +1861,8 @@
       "path": "modules/binaural-renderer/tests/phase2_brir_scene.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "063209c48686499e65bd89dc9ede4ea8304ad8552492edabd5e43e61a2131f63",
-      "bytes": 29080
+      "sha256": "9de664f527aae4e29471a23976a1514079fc93732622bdc884e2458d4774dcbe",
+      "bytes": 30887
     },
     {
       "path": "modules/binaural-renderer/tests/phase2_early.rs",
@@ -1875,8 +1875,8 @@
       "path": "modules/binaural-renderer/tests/phase2_integration.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "beb8efffa244f128751db2421df5e82293617db925da232668ba3e7a81afcdbb",
-      "bytes": 29923
+      "sha256": "9d41aa8ceded372487ccd2d50f8b29632f898ee190bc544939536cf4eb61a528",
+      "bytes": 29028
     },
     {
       "path": "modules/binaural-renderer/tests/phase2_late.rs",
@@ -1903,8 +1903,8 @@
       "path": "modules/binaural-renderer/tests/phase2_pose.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "a1c862707306fc215e9c7bfeb6d1d667df016bc142e3a2de30f5a3b22f31ed8d",
-      "bytes": 13685
+      "sha256": "d6b22f34be98b09cff46e55f50174b1fe663837548671af99a1c569565d41780",
+      "bytes": 13181
     },
     {
       "path": "modules/binaural-renderer/tests/phase2_realtime.rs",
@@ -1978,10 +1978,10 @@
     },
     {
       "path": "modules/binaural-renderer/tests/support/phase1_h7_columns.rs",
-      "sha256": "f5f4a847371c7b96729fcac9e00fc5064e0bc188b7ab3574d08d2198aa885227",
+      "sha256": "a1c21abcc63499658b7941acf05ce10eec2cf65afb42b8ae8a7d88bf73fc217d",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 4022
+      "bytes": 3732
     },
     {
       "path": "modules/binaural-renderer/tests/support/phase1_moving.rs",
@@ -1996,6 +1996,13 @@
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "sha256": "d27fd8fac40d4d58ff9ac4f42c3e54012dc7f850db89399622e34fb810b62412",
       "bytes": 16080
+    },
+    {
+      "path": "modules/binaural-renderer/tests/support/scene_harness.rs",
+      "sha256": "af36c811b79d635625597a59d915e866b2b242bd8a0b03120840f5b2c0806494",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "bytes": 4153
     },
     {
       "path": "modules/binaural-renderer/vector/Cargo.lock",

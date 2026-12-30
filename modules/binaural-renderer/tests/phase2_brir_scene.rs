@@ -10,39 +10,11 @@ use nsp_binaural::{
 use std::f64::consts::FRAC_PI_2;
 #[path = "support/allocations.rs"]
 mod allocations;
+#[path = "support/scene_harness.rs"]
+mod scene_harness;
+use scene_harness::{compare, frame, yaw_rad as yaw};
 
 const N: usize = 480;
-const ERROR: f64 = 3.162_277_660_168_379e-6;
-
-fn frame<'a>(n: usize, objects: &'a [ObjectSlice<'a>], beds: &'a [BedSlice<'a>]) -> SceneFrame<'a> {
-    SceneFrame {
-        seq: 0,
-        frames: n,
-        discontinuity: false,
-        objects,
-        beds,
-        lfe: None,
-    }
-}
-
-fn object(pcm: &[f32], point: [f64; 3]) -> ObjectSlice<'_> {
-    ObjectSlice {
-        slot_id: 1,
-        generation: 7,
-        raw_xyz_m: point,
-        gain: 1.,
-        pcm,
-    }
-}
-
-fn yaw(angle: f64) -> HeadPose {
-    let (s, c) = (0.5 * angle).sin_cos();
-    HeadPose {
-        quat_xyzw: [0., 0., s as f32, c as f32],
-        flags: 1,
-        ..HeadPose::default()
-    }
-}
 
 fn row(index: usize, direction: [f64; 3], ir: [Vec<f32>; 2]) -> BrirEmitter {
     BrirEmitter {
@@ -88,24 +60,6 @@ fn reference(dest: &mut [[f64; 2]], offset: usize, x: &[f32], gain: f64, h: &[Ve
             }
         }
     }
-}
-
-fn compare(got: &[[f32; 2]], expected: &[[f64; 2]]) -> f64 {
-    assert_eq!(got.len(), expected.len());
-    let mut peak = 0_f64;
-    for (n, (a, b)) in got.iter().zip(expected).enumerate() {
-        for e in 0..2 {
-            let error = (f64::from(a[e]) - b[e]).abs();
-            assert!(
-                error < ERROR,
-                "sample {n}, ear {e}, {:?} vs {:?}, err {error:e}",
-                a,
-                b
-            );
-            peak = peak.max(error);
-        }
-    }
-    peak
 }
 
 #[test]
@@ -158,7 +112,7 @@ fn every_bed_and_signed_objects_reproduce_independent_direct_convolution() {
             ObjectSlice {
                 gain,
                 slot_id: i as u32,
-                ..object(&wave, response.direction.map(|v| 3. * v))
+                ..scene_harness::object_with(1, 7, response.direction.map(|v| 3. * v), &wave)
             }
         })
         .collect();
@@ -222,7 +176,7 @@ fn continuous_projection_has_unit_power_and_does_not_follow_a_reused_slot() {
     let mut room = discrete_pair(N);
     let x = [1.; N];
     let mut block = [[0.; 2]; N];
-    let mut source = object(&x, [-1., 0., 0.]);
+    let mut source = scene_harness::object_with(1, 7, [-1., 0., 0.], &x);
     let pose = HeadPose::default();
     assert!(room.process_scene(&frame(N, &[source], &[]), &pose, &mut block));
     assert!(block.iter().all(|&v| v == [1., 0.]));
@@ -256,7 +210,7 @@ fn small_angle_slew_preserves_unit_power_and_exact_endpoint() {
     let mut room = discrete_pair(120);
     let x = [1.; 120];
     let mut block = [[0.; 2]; 120];
-    let mut source = object(&x, cartesian(20_f64.to_radians(), 0., 1.));
+    let mut source = scene_harness::object_with(1, 7, cartesian(20_f64.to_radians(), 0., 1.), &x);
     let pose = HeadPose::default();
     assert!(room.process_scene(&frame(120, &[source], &[]), &pose, &mut block));
     // Small angular step (~2 deg, 1 - dot << 0.05) exercises the polynomial fast path.
@@ -303,7 +257,7 @@ fn validated_engine_path_handles_mixed_low_and_high_slot_ids_without_allocations
     )
     .unwrap();
     let x = [0.01_f32; 120];
-    let mut sources = [object(&x, [1., 0., -1.]); 160];
+    let mut sources = [scene_harness::object_with(1, 7, [1., 0., -1.], &x); 160];
     let beds = [
         BedSlice {
             channel: BedChannel::FrontLeft,
@@ -351,7 +305,7 @@ fn objects_translate_beds_only_rotate_and_coincidence_uses_world_front() {
         ..HeadPose::default()
     };
     // Finite front point seen to the left. A far front ray stays centred.
-    let source = object(&x, [0., 0., -1.]);
+    let source = scene_harness::object_with(1, 7, [0., 0., -1.], &x);
     assert!(room.process_scene(&frame(8, &[source], &[]), &listener, &mut out));
     assert_eq!(out[0], [1., 0.]);
     let bed = BedSlice {
@@ -365,7 +319,7 @@ fn objects_translate_beds_only_rotate_and_coincidence_uses_world_front() {
         pos_xyz_m: listener.pos_xyz_m,
         ..yaw(FRAC_PI_2)
     };
-    let at_head = object(&x, [1., 0., -1.]);
+    let at_head = scene_harness::object_with(1, 7, [1., 0., -1.], &x);
     room.reset();
     assert!(room.process_scene(&frame(8, &[at_head], &[]), &turned, &mut out));
     assert_eq!(out[0], [0., 1.]);
@@ -394,7 +348,7 @@ fn two_listener_orientations_resolve_the_same_ray_to_different_room_tails() {
         let mut got = [[0.; 2]; 120];
         let mut expected = [[0.; 2]; 120];
         reference(&mut expected, 0, &x, 1., &impulses[index].ir);
-        let source = object(&x, direction);
+        let source = scene_harness::object_with(1, 7, direction, &x);
         room.reset();
         assert!(room.process_scene(&frame(120, &[source], &[]), &pose, &mut got));
         compare(&got, &expected);
@@ -412,7 +366,7 @@ fn rejected_blocks_do_not_publish_routes_or_erase_a_pending_reflection() {
     let mut room = BrirRoom::new(p, N).unwrap();
     let mut x = [0.; N];
     x[0] = 1.;
-    let front = object(&x, [0., 0., -1.]);
+    let front = scene_harness::object_with(1, 7, [0., 0., -1.], &x);
     let valid = frame(N, std::slice::from_ref(&front), &[]);
     let pose = HeadPose::default();
     let mut out = [[0.; 2]; N];
@@ -477,7 +431,7 @@ fn changing_scene_and_sized_sub_blocks_do_not_allocate_or_free() {
     let mut room = BrirRoom::new(labelled_room(), N).unwrap();
     let mut out = [[0.; 2]; N];
     let x = [0.01; N];
-    let mut sources = [object(&x, [1., 0., -1.]); 160];
+    let mut sources = [scene_harness::object_with(1, 7, [1., 0., -1.], &x); 160];
     allocations::start();
     for i in 0..1000 {
         let len = [127, 120, 480][i % 3];
@@ -659,7 +613,7 @@ fn polar_rays_approach_the_measured_or_phantom_centre_from_both_sides() {
         let x = [1., 0., 0., 0., 0., 0., 0., 0.];
         room.reset();
         assert!(room.process_scene(
-            &frame(8, &[object(&x, ray)], &[]),
+            &frame(8, &[scene_harness::object_with(1, 7, ray, &x)], &[]),
             &HeadPose::default(),
             &mut y
         ));
@@ -702,7 +656,7 @@ fn polar_rays_approach_the_measured_or_phantom_centre_from_both_sides() {
                 let mut previous = [0.; 2];
                 for step in -40..=40 {
                     let x = f64::from(step) * 0.005;
-                    let source = object(&[1.; 8], ray(x, x));
+                    let source = scene_harness::object_with(1, 7, ray(x, x), &[1.; 8]);
                     let scene = frame(8, std::slice::from_ref(&source), &[]);
                     let (mut left, mut right) = ([[0.; 2]; 8], [[0.; 2]; 8]);
                     let pose = HeadPose::default();
@@ -754,7 +708,7 @@ fn arbitrary_ray_inside_a_spherical_face_uses_three_speakers() {
     x[0] = 1.;
     let mut got = [[0.; 2]; 16];
     let mut expected = [[0.; 2]; 16];
-    let input = object(&x, [-4., 12., -3.]);
+    let input = scene_harness::object_with(1, 7, [-4., 12., -3.], &x);
     for (i, coefficient) in [3., 4., 12.].into_iter().enumerate() {
         expected[i][0] = coefficient * g / 13.;
         expected[8 + i][1] = -0.5 * coefficient * g / 13.;
@@ -825,7 +779,7 @@ fn external_wdr_room_reproduces_retained_directions_in_both_ears() {
     let mut coverage = [0, 0];
     for r in &source {
         let mut got = vec![[0.; 2]; frames];
-        let obj = object(&x, r.direction);
+        let obj = scene_harness::object_with(1, 7, r.direction, &x);
         room.reset();
         for (i, out) in got.chunks_exact_mut(N).enumerate() {
             let objects = if i == 0 {

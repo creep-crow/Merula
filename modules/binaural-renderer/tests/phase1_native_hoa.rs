@@ -10,18 +10,13 @@ use std::sync::Arc;
 
 #[path = "support/allocations.rs"]
 mod allocations;
+#[path = "support/scene_harness.rs"]
+mod scene_harness;
+use scene_harness::MINUS_110_DB;
 
 const N: usize = 127;
-const EMPTY: SceneFrame<'static> = SceneFrame {
-    seq: 0,
-    frames: N,
-    discontinuity: false,
-    objects: &[],
-    beds: &[],
-    lfe: None,
-};
+const EMPTY: SceneFrame<'static> = scene_harness::empty_frame(N);
 const DECODERS: [DecoderMode; 2] = [DecoderMode::MagLsPc, DecoderMode::BiMagLs];
-const LIMIT: f64 = 3.162_277_660_168_379e-6; // -110 dBFS
 type Stereo = [[f32; N]; 2];
 
 fn config(decoder: DecoderMode) -> BinauralConfig {
@@ -130,7 +125,7 @@ fn interrupted_order_and_radius_fades_preserve_previous_arrivals() {
             }
         }
         eprintln!("{decoder:?}, interrupted decoder fade residual {worst:e}, tail {old_peak:e}");
-        assert!(old_peak > 1e-4 && worst < LIMIT);
+        assert!(old_peak > 1e-4 && worst < MINUS_110_DB);
     }
 }
 
@@ -198,7 +193,7 @@ fn world_fields_rotate_once_and_ignore_translation_through_live_edits() {
             previous = yaw;
         }
         eprintln!("{decoder:?}, order/radius/yaw residual {worst:e}");
-        assert!(worst < LIMIT);
+        assert!(worst < MINUS_110_DB);
     }
 }
 
@@ -298,7 +293,7 @@ fn multiple_fields_share_a_block_with_direct_objects_beds_and_lfe() {
             }
         }
         eprintln!("{decoder:?}, mixed object/bed/field/LFE residual {worst:e}");
-        assert!(worst < LIMIT);
+        assert!(worst < MINUS_110_DB);
     }
 }
 
@@ -518,7 +513,7 @@ fn native_stream_is_invariant_to_hop_and_callback_boundaries() {
             } else {
                 for (x, y) in observed.iter().flatten().zip(reference.iter().flatten()) {
                     assert!(
-                        f64::from((x - y).abs()) < LIMIT,
+                        f64::from((x - y).abs()) < MINUS_110_DB,
                         "{decoder:?} n={n} {x} vs {y}"
                     );
                 }
