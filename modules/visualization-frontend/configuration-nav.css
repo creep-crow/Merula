@@ -14,6 +14,10 @@
     scroll-margin-top: calc(var(--topbar-h) + var(--config-jump-h) + 10px);
   }
 
+  @media (max-width: 767px), (pointer: coarse) {
+    .configuration { --config-jump-h: 52px; }
+  }
+
   @media (max-width: 767px) {
     .config-navigator {
       margin-inline: calc(-1 * var(--page-edge));
@@ -128,6 +132,29 @@
   }
   .map-heading span, .map-caption { font-size: var(--text-sm); }
   .map-caption[data-reading] { color: var(--ink-primary); font-variant-numeric: tabular-nums; }
+  .config-navigator::before,
+  .config-navigator::after {
+    content: "";
+    position: absolute;
+    inset-block: 0;
+    width: 28px;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity var(--motion-feedback) var(--ease-out-sharp);
+    z-index: 1;
+  }
+  .config-navigator::before {
+    inset-inline-start: 0;
+    background: linear-gradient(to right, var(--bg-surface) 22%, transparent);
+  }
+  .config-navigator::after {
+    inset-inline-end: 0;
+    background: linear-gradient(to left, var(--bg-surface) 22%, transparent);
+  }
+  .config-navigator[data-overflow-start="true"]::before,
+  .config-navigator[data-overflow-end="true"]::after {
+    opacity: 1;
+  }
   .config-navigator nav {
     display: flex;
     align-items: center;
@@ -142,7 +169,7 @@
     flex: 0 0 auto;
     width: auto;
     min-width: 0;
-    min-height: 36px;
+    min-height: max(36px, var(--ctl-h));
     padding: 4px 12px;
     border-radius: 999px;
     border: 1px solid var(--border-hairline);
@@ -170,6 +197,8 @@
   }
   @media (min-width: 1260px) {
     .speaker-map { display: block; }
+    .config-navigator::before,
+    .config-navigator::after { display: none; }
     .config-navigator nav {
       display: grid;
       gap: 0;
@@ -235,6 +264,8 @@
     .speaker-point text { stroke: Canvas; }
     .speaker-point[data-lit], .speaker-point:focus-visible { color: Highlight; }
     .config-navigator, .config-navigator nav button { border-color: ButtonBorder; }
+    .config-navigator::before,
+    .config-navigator::after { display: none; }
     .config-navigator nav button[aria-current] { border-color: Highlight; }
     @media (min-width: 1260px) {
       .config-navigator { border-color: transparent; }

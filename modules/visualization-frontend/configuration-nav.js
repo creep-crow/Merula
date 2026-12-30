@@ -27,10 +27,29 @@ export function createConfigNavigator(rail, fields) {
   const desktop = typeof matchMedia === 'function' ? matchMedia('(min-width: 1260px)') : {matches: false};
   const topbar = document.querySelector?.('.merula-topbar');
 
+  function syncOverflow() {
+    if (desktop.matches || rail.hidden || !nav ||
+        typeof nav.scrollWidth !== 'number' || typeof nav.clientWidth !== 'number') {
+      rail.removeAttribute?.('data-overflow-start');
+      rail.removeAttribute?.('data-overflow-end');
+      return;
+    }
+    const maxScroll = Math.max(0, nav.scrollWidth - nav.clientWidth);
+    const scrollLeft = typeof nav.scrollLeft === 'number' ? nav.scrollLeft : 0;
+    if (maxScroll > 1 && scrollLeft > 1) rail.setAttribute?.('data-overflow-start', 'true');
+    else rail.removeAttribute?.('data-overflow-start');
+    if (maxScroll > 1 && scrollLeft < maxScroll - 1) rail.setAttribute?.('data-overflow-end', 'true');
+    else rail.removeAttribute?.('data-overflow-end');
+  }
+
   function revealPill(link) {
-    if (!link || desktop.matches || !nav || typeof nav.scrollWidth !== 'number') return;
+    if (!link || desktop.matches || !nav || typeof nav.scrollWidth !== 'number') {
+      syncOverflow();
+      return;
+    }
     if (nav.scrollWidth <= nav.clientWidth) {
       if (typeof nav.scrollLeft === 'number' && nav.scrollLeft !== 0) nav.scrollLeft = 0;
+      syncOverflow();
       return;
     }
     const left = link.offsetLeft;
@@ -42,6 +61,7 @@ export function createConfigNavigator(rail, fields) {
     } else if (right > viewRight - 12) {
       nav.scrollLeft = Math.min(nav.scrollWidth - nav.clientWidth, right - nav.clientWidth + 12);
     }
+    syncOverflow();
   }
 
   function mark(link, forceReveal = false) {
@@ -57,7 +77,10 @@ export function createConfigNavigator(rail, fields) {
 
   function follow() {
     pending = false;
-    if (!links.length || rail.hidden) return;
+    if (!links.length || rail.hidden) {
+      syncOverflow();
+      return;
+    }
     const navWidth = nav?.clientWidth ?? 0;
     const shouldReveal = needsReveal || navWidth !== lastNavWidth;
     needsReveal = false;
@@ -65,7 +88,7 @@ export function createConfigNavigator(rail, fields) {
     const topbarBottom = topbar?.getBoundingClientRect?.().bottom ?? 0;
     const top = desktop.matches
       ? topbarBottom + 72
-      : topbarBottom + (rail.offsetHeight || 44) + 28;
+      : topbarBottom + (rail.offsetHeight || 52) + 28;
     let current = links[0];
     for (const section of links) {
       if (section.target.getBoundingClientRect().top > top) break;
@@ -77,6 +100,7 @@ export function createConfigNavigator(rail, fields) {
     if (focus && focus.target.getBoundingClientRect().bottom > top &&
         focus.target.getBoundingClientRect().top < innerHeight - 65) current = focus;
     mark(current.button, shouldReveal);
+    syncOverflow();
   }
 
   function schedule() {
@@ -89,6 +113,7 @@ export function createConfigNavigator(rail, fields) {
     needsReveal = true;
     schedule();
   }
+  nav?.addEventListener?.('scroll', syncOverflow, {passive: true});
   window.addEventListener('scroll', schedule, {passive: true});
   window.addEventListener('resize', scheduleReveal);
   if (typeof desktop.addEventListener === 'function') {
@@ -118,7 +143,10 @@ export function createConfigNavigator(rail, fields) {
     rail.hidden = !layout;
     nav.replaceChildren();
     map.replaceChildren();
-    if (!layout) return;
+    if (!layout) {
+      syncOverflow();
+      return;
+    }
     const targets = [...fields.children, document.getElementById('fullJsonDetails')];
     for (const target of targets) {
       const key = target.dataset.section;
@@ -149,6 +177,7 @@ export function createConfigNavigator(rail, fields) {
       });
     }
     mountSpeakerMap(map, fields.querySelector('[data-section="calibration"]'), layout, labels);
+    syncOverflow();
     schedule();
   };
 }

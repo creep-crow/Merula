@@ -6885,14 +6885,14 @@
     },
     {
       "path": "modules/visualization-frontend/configuration-nav.css",
-      "sha256": "6219f0381528cb6d37f51df7ad4649cc5a893e891a0726bac2432bbd5ee81f21",
+      "sha256": "d04236f6ae65ef44c7737fcc9d7e795b557cac909b0425df118bde4365c42434",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 8579
     },
     {
       "path": "modules/visualization-frontend/configuration-nav.js",
-      "sha256": "0fccacaa8566960e68e198393f5ad7300f1ab9c48463c4330bdbb6810356c95d",
+      "sha256": "521c7c5fbca6797408db5ec914ee28e13c03290e9c86e0bcc62317bd257b75e1",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 6043
@@ -6901,8 +6901,8 @@
       "path": "modules/visualization-frontend/configuration.css",
       "sourcePath": "modules/visualization-frontend/configuration.css",
       "sourceSha256": "eeca443b1f3b6cdebea74b469a4f0d83140e0ec7f2bacfc44c572b9486e4a579",
-      "sha256": "94959b363dc624414def4f861711199b5173a261f907600184adca5c60c5c32f",
-      "bytes": 32288
+      "sha256": "88b5559505aec4142c7a5522de04586c1b87258a65d3bc8a8d0649926407355e",
+      "bytes": 32315
     },
     {
       "path": "modules/visualization-frontend/configuration.html",
@@ -7147,7 +7147,7 @@
     },
     {
       "path": "modules/visualization-frontend/shell.css",
-      "sha256": "cb40b4b70c59f26a1d2999ce31a181bd4f127a1a0c13eafd4535c84d02051458",
+      "sha256": "2626dea19800dd260936d32ab9ace8d68d058a870d7b661c02ec55628cceecad",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 7864
@@ -7247,8 +7247,8 @@
       "path": "modules/visualization-frontend/test-configuration-page.js",
       "sourcePath": "modules/visualization-frontend/test-configuration-page.js",
       "sourceSha256": "37b60370ecf58bfc3f9dfc5c7398ec3fdcfc925ec4ec272e1514cb19be83fdd6",
-      "sha256": "d17e693c23fa58a4853700dbd50cda16268f1c7df2973030a00f155f348dadd8",
-      "bytes": 474885
+      "sha256": "26b962fe615d9b5986a32ec37826f5d27e366530f0f6d0de4e6bc98ff25b538d",
+      "bytes": 481907
     },
     {
       "path": "modules/visualization-frontend/test-configuration.js",
