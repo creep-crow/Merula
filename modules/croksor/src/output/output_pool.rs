@@ -86,6 +86,19 @@ static RETIRED_CONSUMER: Mutex<RetiredConsumer> = Mutex::new(RetiredConsumer {
     tail: (&raw const RETIRED_STUB.0).cast_mut(),
 });
 
+// Counts retired blocks currently popped from `RETIRED_CONSUMER` and being
+// dropped outside the lock so `drain_retired_blocks()` waits for any in-flight
+// `FreePool::drop` on the reclaimer thread before calling `stop_if_idle()`.
+static IN_FLIGHT_RECLAIM: AtomicUsize = AtomicUsize::new(0);
+
+struct InFlightReclaimGuard;
+
+impl Drop for InFlightReclaimGuard {
+    fn drop(&mut self) {
+        IN_FLIGHT_RECLAIM.fetch_sub(1, Ordering::Release);
+    }
+}
+
 #[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -346,6 +359,21 @@ fn reclaimer_loop(my_stop: Arc<AtomicBool>, controller: &'static ReclaimerContro
         if controller.active_pools.load(Ordering::Acquire) == 0
             && controller.in_flight_defer.load(Ordering::Acquire) == 0
         {
+            // Give a control thread finishing teardown (`Pipeline::finish` ->
+            // `drain_retired_blocks` -> `stop_if_idle`) one poll interval to
+            // stop and synchronously join this thread before falling back to
+            // detached `FreeLibraryAndExitThread` self-exit for orphaned late
+            // FFI releases.
+            if !my_stop.load(Ordering::Acquire) {
+                std::thread::park_timeout(RECLAIMER_POLL_INTERVAL);
+            }
+            if my_stop.load(Ordering::Acquire) {
+                break ptr::null_mut();
+            }
+            let (drained, inconsistent) = drain_retired_blocks_inner();
+            if drained > 0 || inconsistent {
+                continue;
+            }
             if let Some(module) = controller.try_self_exit(&my_stop) {
                 break module;
             }
@@ -445,10 +473,15 @@ fn drain_retired_blocks_inner() -> (usize, bool) {
             let mut consumer = RETIRED_CONSUMER
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            consumer.try_pop()
+            let item = consumer.try_pop();
+            if matches!(item, PopRetired::Node(_)) {
+                IN_FLIGHT_RECLAIM.fetch_add(1, Ordering::AcqRel);
+            }
+            item
         };
         match popped {
             PopRetired::Node(raw) => {
+                let _guard = InFlightReclaimGuard;
                 inconsistent_retries = 0;
                 // SAFETY: `try_pop` only returns non-stub `Block` pointers after
                 // observing a non-null `next` with `Acquire` ordering, guaranteeing
@@ -478,7 +511,17 @@ fn drain_retired_blocks_inner() -> (usize, bool) {
 /// post-join control-thread teardown). Must never be called on an active MMCSS
 /// thread.
 pub fn drain_retired_blocks() -> usize {
-    drain_retired_blocks_inner().0
+    let mut total = 0;
+    loop {
+        let (drained, inconsistent) = drain_retired_blocks_inner();
+        total += drained;
+        if !inconsistent && IN_FLIGHT_RECLAIM.load(Ordering::Acquire) == 0 {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    RECLAIMER.stop_if_idle();
+    total
 }
 
 /// Bounded lock-free MPSC free-list for preallocated output [`Block`]s.
@@ -1726,5 +1769,35 @@ mod tail_tests {
             0,
             "FreePool must be reclaimed once dropped on the non-RT control thread"
         );
+    }
+
+    #[test]
+    fn drain_retired_blocks_synchronously_joins_reclaimer_after_reclaimer_drops_last_block() {
+        let _guard = GLOBAL_COUNTER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (tx, rx) = FreePool::new(2).unwrap();
+        let weak = Arc::downgrade(&tx);
+        tx.try_push(Box::new(Block::new(2, vec![0.0; 16], Arc::clone(&tx))))
+            .unwrap();
+        // Drop both pool handles while the block is still queued in `rx` ->
+        // `FreePoolConsumer::drop` defers that block to the reclaimer thread.
+        drop(tx);
+        drop(rx);
+
+        // Let the reclaimer thread pop and drop the final `Block` (and thus
+        // run `FreePool::drop` on the reclaimer thread itself).
+        wait_for_reclaim(&weak, Duration::from_secs(2));
+        assert_eq!(weak.strong_count(), 0);
+
+        // Control-thread `drain_retired_blocks()` must synchronously stop and
+        // join the reclaimer thread when no pools remain active.
+        drain_retired_blocks();
+        if RECLAIMER.active_pools.load(Ordering::Acquire) == 0 {
+            assert!(
+                RECLAIMER.active_thread_id().is_none(),
+                "drain_retired_blocks must synchronously join an idle reclaimer before DLL unload"
+            );
+        }
     }
 }

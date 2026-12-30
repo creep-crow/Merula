@@ -715,64 +715,21 @@ class HeadphoneOutputTests(unittest.TestCase):
 import ctypes as c
 import os
 from pathlib import Path
-import struct
 import sys
 import threading
 import time
 
 dll_path = Path(sys.argv[1])
-U32, F32, F64, PTR = c.c_uint32, c.c_float, c.c_double, c.c_void_p
-RELEASE = c.CFUNCTYPE(None, PTR)
-PUBLISH = c.CFUNCTYPE(
-    c.c_int, PTR, c.c_uint64, c.POINTER(F32), U32, U32, U32, PTR, RELEASE
+sys.path.insert(0, sys.argv[2])
+from test_binaural_output import (
+    OutputV3,
+    PTR,
+    PUBLISH,
+    U32,
+    burst_packet,
+    headphone_config,
+    output_config,
 )
-
-class NativeBinauralConfig(c.Structure):
-    _fields_ = [
-        ("size", U32),
-        ("version", U32),
-        ("mode", U32),
-        ("max_direct", U32),
-        ("order", U32),
-        ("radius_mm", F32),
-        ("rt60", F32),
-        ("dimensions", F32 * 3),
-        ("front_db", F32),
-        ("angle", F32),
-        ("feed", F32),
-        ("cutoff", F32),
-        ("delay_us", F32),
-        ("sofa", c.c_char_p),
-        ("brir", c.c_char_p),
-        ("hptf", c.c_char_p),
-        ("hptf_compensation_db", F32),
-        ("equal_loudness_match", U32),
-    ]
-
-class OutputV3(c.Structure):
-    _fields_ = [
-        ("size", U32),
-        ("version", U32),
-        ("channels", U32),
-        ("sample_rate", U32),
-        ("bypass", U32),
-        ("limiter", U32),
-        ("lookahead_frames", U32),
-        ("reserved", U32),
-        ("master", F64),
-        ("ceiling", F64),
-        ("release_ms", F64),
-        ("trim", F64 * 32),
-        ("delay_frames", U32 * 32),
-        ("eq_enabled", U32),
-        ("eq_global_count", U32),
-        ("eq_preamp_db", F64),
-        ("eq_global_bands", c.c_ubyte * (16 * 32)),
-        ("eq_channel_counts", U32 * 32),
-        ("eq_channel_bands", c.c_ubyte * (16 * 32 * 32)),
-        ("mute_mask", U32),
-        ("invert_mask", U32),
-    ]
 
 kernel32 = c.WinDLL("kernel32", use_last_error=True)
 kernel32.FreeLibrary.argtypes = [PTR]
@@ -780,10 +737,7 @@ kernel32.FreeLibrary.restype = c.c_int
 kernel32.GetModuleHandleW.argtypes = [c.c_wchar_p]
 kernel32.GetModuleHandleW.restype = PTR
 
-packet = (
-    struct.pack("<4I4f", 1, 480, 16, 5, 0, 0, 0, 1)
-    + struct.pack("<f", 0.125) * 480
-)
+packet = burst_packet(0, 0)
 
 for cycle in range(2):
     with os.add_dll_directory(str(dll_path.parent)):
@@ -805,34 +759,12 @@ for cycle in range(2):
     dll.nsp_pipeline_destroy.argtypes = [PTR]
     dll.nsp_pipeline_destroy.restype = None
 
-    cfg = NativeBinauralConfig(
-        size=c.sizeof(NativeBinauralConfig),
-        version=1,
-        mode=0,
-        max_direct=16,
-        order=3,
-        radius_mm=87.5,
-        rt60=0.28,
-        dimensions=(4.2, 5.0, 2.8),
-        front_db=3.0,
-        angle=30.0,
-        feed=-4.5,
-        cutoff=700.0,
-        delay_us=220.0,
-    )
-    dsp = OutputV3(
-        size=c.sizeof(OutputV3),
-        version=3,
-        channels=2,
-        sample_rate=48000,
-        limiter=1,
-        lookahead_frames=48,
-        master=1.0,
-        ceiling=0.89,
-        release_ms=50.0,
-        trim=(F64 * 32)(*([1.0] * 32)),
-    )
+    cfg = headphone_config(1)
+    assert cfg.size == 88, f"cycle {cycle}: unexpected NativeBinauralConfig size {cfg.size}"
+    dsp = output_config(lookahead=48)
+    assert dsp.size == 17488, f"cycle {cycle}: unexpected OutputV3 size {dsp.size}"
     ready = threading.Event()
+
     @PUBLISH
     def on_publish(_ctx, _first, _pcm, frames, channels, tail, token, release):
         if tail == 0 and frames > 0 and channels == 2:
@@ -849,7 +781,7 @@ for cycle in range(2):
         == 0
     )
     for seq in range(4):
-        assert dll.nsp_pipeline_submit(pipe, seq, 1, packet, len(packet)) == 0
+        assert dll.nsp_pipeline_submit(pipe, seq, 2, packet, len(packet)) == 0
     assert ready.wait(5.0), f"cycle {cycle}: timed out waiting for published PCM"
     assert dll.nsp_pipeline_finish(pipe, None, 0) > 0
     dll.nsp_pipeline_destroy(pipe)
@@ -863,7 +795,13 @@ for cycle in range(2):
     time.sleep(0.25)
 """
         result = subprocess.run(
-            [sys.executable, "-c", script, str(CROKSOR_DLL)],
+            [
+                sys.executable,
+                "-c",
+                script,
+                str(CROKSOR_DLL),
+                str(Path(__file__).resolve().parent),
+            ],
             check=False,
             capture_output=True,
             text=True,
