@@ -5,7 +5,7 @@ use std::{
     ffi::c_void,
     fmt, ptr,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -41,49 +41,77 @@ const CLOSED_SENTINEL: *mut Block = ptr::without_provenance_mut(1);
 const _: () = assert!(std::mem::align_of::<Block>() >= 2);
 
 const MAX_PUSH_PASSES: usize = 4;
-const RETIRED_CAPACITY: usize = 128;
+const RECLAIMER_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 #[repr(align(64))]
 struct CachePadded<T>(T);
 
-static RETIRED_BLOCKS: [AtomicPtr<Block>; RETIRED_CAPACITY] =
-    [const { AtomicPtr::new(ptr::null_mut()) }; RETIRED_CAPACITY];
-static RETIRED_CURSOR: CachePadded<AtomicUsize> = CachePadded(AtomicUsize::new(0));
+static RETIRED_HEAD: CachePadded<AtomicPtr<Block>> = CachePadded(AtomicPtr::new(ptr::null_mut()));
+static RECLAIMER_THREAD: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
 
-/// Defers deallocation of `block` off real-time (MMCSS) threads by stashing it
-/// in a lock-free fixed-capacity retirement table. Returns `true` if deferred,
-/// or `false` if the retirement table overflowed and fell back to inline drop.
-fn defer_drop_rt(block: Box<Block>) -> bool {
-    let raw = Box::into_raw(block);
-    let start = RETIRED_CURSOR.0.fetch_add(1, Ordering::Relaxed) % RETIRED_CAPACITY;
-    for offset in 0..RETIRED_CAPACITY {
-        let idx = (start + offset) % RETIRED_CAPACITY;
-        if RETIRED_BLOCKS[idx]
-            .compare_exchange(ptr::null_mut(), raw, Ordering::Release, Ordering::Relaxed)
-            .is_ok()
-        {
-            RETIRED_DEFERRED.fetch_add(1, Ordering::Relaxed);
-            return true;
-        }
-    }
-    // Emergency overflow fallback to prevent leaks if non-RT drain is never called.
-    drop(unsafe { Box::from_raw(raw) });
-    false
+/// Ensures the persistent non-RT reclaimer daemon thread is running.
+/// Called on non-RT [`FreePool::new`] so the thread is already live before any
+/// [`Block`] can be constructed or retired from an MMCSS real-time thread.
+fn ensure_reclaimer_started() {
+    let _ = RECLAIMER_THREAD.get_or_init(|| {
+        std::thread::Builder::new()
+            .name("croksor-pool-reclaimer".to_string())
+            .spawn(|| {
+                loop {
+                    if drain_retired_blocks() > 0 {
+                        continue;
+                    }
+                    std::thread::park_timeout(RECLAIMER_POLL_INTERVAL);
+                }
+            })
+            .ok()
+            .map(|handle| handle.thread().clone())
+    });
 }
 
-/// Reclaims any blocks previously deferred off real-time threads.
-/// Intended to be called on non-RT lifecycle boundaries (pool creation,
-/// consumer teardown, EOF drain, and post-MMCSS-revert exit paths).
-pub fn drain_retired_blocks() -> usize {
-    let mut drained = 0;
-    for slot in &RETIRED_BLOCKS {
-        if !slot.load(Ordering::Relaxed).is_null() {
-            let ptr = slot.swap(ptr::null_mut(), Ordering::AcqRel);
-            if !ptr.is_null() {
-                drop(unsafe { Box::from_raw(ptr) });
-                drained += 1;
-            }
+/// Defers deallocation of `block` off real-time (MMCSS) threads by pushing it
+/// onto an unbounded lock-free intrusive Treiber stack and waking the
+/// persistent non-RT reclaimer thread. Never allocates, never locks, never
+/// overflows, and never drops `Block`/`Vec`/`Arc` inline on the caller.
+fn defer_drop_rt(block: Box<Block>) {
+    let raw = Box::into_raw(block);
+    let mut head = RETIRED_HEAD.0.load(Ordering::Relaxed);
+    loop {
+        // SAFETY: `raw` is exclusively owned by this thread until the CAS succeeds.
+        unsafe { (*raw).retired_next.store(head, Ordering::Relaxed) };
+        match RETIRED_HEAD
+            .0
+            .compare_exchange_weak(head, raw, Ordering::Release, Ordering::Relaxed)
+        {
+            Ok(_) => break,
+            Err(observed) => head = observed,
         }
+    }
+    RETIRED_DEFERRED.fetch_add(1, Ordering::Relaxed);
+    if head.is_null() {
+        if let Some(Some(reclaimer)) = RECLAIMER_THREAD.get() {
+            reclaimer.unpark();
+        }
+    }
+}
+
+/// Reclaims any blocks currently queued on the lock-free retirement stack.
+/// Invoked automatically by the persistent non-RT reclaimer thread and also
+/// called eagerly on non-RT lifecycle boundaries (pool creation, consumer
+/// teardown, EOF drain, and post-MMCSS-revert exit paths).
+pub fn drain_retired_blocks() -> usize {
+    if RETIRED_HEAD.0.load(Ordering::Acquire).is_null() {
+        return 0;
+    }
+    let mut cur = RETIRED_HEAD.0.swap(ptr::null_mut(), Ordering::AcqRel);
+    let mut drained = 0;
+    while !cur.is_null() {
+        // SAFETY: `AcqRel` swap acquires all `Release` pushes on `RETIRED_HEAD`
+        // and grants this thread exclusive ownership of the detached list.
+        let next = unsafe { (*cur).retired_next.load(Ordering::Relaxed) };
+        drop(unsafe { Box::from_raw(cur) });
+        cur = next;
+        drained += 1;
     }
     drained
 }
@@ -196,6 +224,7 @@ impl FreePool {
     /// Creates a bounded lock-free free-list with exact `capacity` (`>= 1`).
     pub fn new(capacity: usize) -> (Arc<Self>, FreePoolConsumer) {
         assert!(capacity > 0, "FreePool capacity must be > 0");
+        ensure_reclaimer_started();
         drain_retired_blocks();
         let slots: Vec<AtomicPtr<Block>> = (0..capacity)
             .map(|_| AtomicPtr::new(ptr::null_mut()))
@@ -398,13 +427,24 @@ pub struct Block {
     pub channels: usize,
     pub data: Vec<f32>,
     pub recycle: Arc<FreePool>,
+    retired_next: AtomicPtr<Block>,
 }
 
 impl Block {
+    pub fn new(channels: usize, data: Vec<f32>, recycle: Arc<FreePool>) -> Self {
+        Self {
+            channels,
+            data,
+            recycle,
+            retired_next: AtomicPtr::new(ptr::null_mut()),
+        }
+    }
+
     /// Returns this block to its owning [`FreePool`] without cloning or
     /// dropping `Arc<FreePool>` or deallocating heap memory on the real-time
     /// path. On `Full` or `Closed`, reclamation is deferred via
-    /// [`defer_drop_rt`] and freed off the RT path by [`drain_retired_blocks`].
+    /// [`defer_drop_rt`] onto the unbounded intrusive retirement stack and
+    /// freed off the RT path by the persistent non-RT reclaimer thread.
     pub fn recycle_rt(self: Box<Self>) -> Result<(), RecycleError> {
         let pool = Arc::as_ptr(&self.recycle);
         // SAFETY: `self.recycle` keeps `*pool` alive until the slot's Release
@@ -507,8 +547,9 @@ unsafe extern "C" fn release(token: *mut c_void) {
     RELEASED.fetch_add(1, Ordering::Relaxed);
     // Called exactly once after successful publication, never for rejected blocks.
     let block = unsafe { Box::from_raw(token.cast::<Block>()) };
-    // After renderer/writer teardown the consumer is gone; `recycle_rt` drops
-    // the returned block safely. No Pipeline pointer is retained by a lease.
+    // After renderer/writer teardown the consumer is gone; `recycle_rt` defers
+    // reclamation to the persistent non-RT reclaimer safely. No Pipeline pointer
+    // is retained by a lease.
     if let Err(RecycleError::Full) = block.recycle_rt() {
         RECYCLE_FAILED.fetch_add(1, Ordering::Relaxed);
     }
@@ -622,12 +663,8 @@ mod tail_tests {
         for capacity in [1, 8, 31, 32, 64, 256] {
             let (tx, pool) = FreePool::new(capacity + 1);
             for _ in 0..=capacity {
-                tx.try_push(Box::new(Block {
-                    channels: 2,
-                    data: Vec::new(),
-                    recycle: Arc::clone(&tx),
-                }))
-                .unwrap();
+                tx.try_push(Box::new(Block::new(2, Vec::new(), Arc::clone(&tx))))
+                    .unwrap();
             }
             drop(tx);
             limit_binaural_tail(&pool, capacity).unwrap();
@@ -642,11 +679,7 @@ mod tail_tests {
     #[test]
     fn tail_pool_times_out_with_unreturned_lease_and_accepts_late_release() {
         let (recycle, pool) = FreePool::new(1);
-        let block = Box::new(Block {
-            channels: 2,
-            data: vec![0.; 960],
-            recycle,
-        });
+        let block = Box::new(Block::new(2, vec![0.; 960], recycle));
         let token = Box::into_raw(block);
         let timeout = Duration::from_millis(10);
         assert!(matches!(
@@ -673,11 +706,11 @@ mod tail_tests {
         let (work_tx, work_rx) = sync_channel::<Box<Block>>(CAPACITY);
         for i in 0..CAPACITY {
             pool_tx
-                .try_push(Box::new(Block {
-                    channels: 2,
-                    data: vec![i as f32; 4],
-                    recycle: Arc::clone(&pool_tx),
-                }))
+                .try_push(Box::new(Block::new(
+                    2,
+                    vec![i as f32; 4],
+                    Arc::clone(&pool_tx),
+                )))
                 .unwrap();
         }
         drop(pool_tx);
@@ -714,18 +747,10 @@ mod tail_tests {
     #[test]
     fn full_ring_release_increments_recycle_failed_without_leaking() {
         let (tx, pool) = FreePool::new(1);
-        tx.try_push(Box::new(Block {
-            channels: 2,
-            data: vec![1.0; 8],
-            recycle: Arc::clone(&tx),
-        }))
-        .unwrap();
+        tx.try_push(Box::new(Block::new(2, vec![1.0; 8], Arc::clone(&tx))))
+            .unwrap();
 
-        let extra = Box::new(Block {
-            channels: 2,
-            data: vec![2.0; 8],
-            recycle: Arc::clone(&tx),
-        });
+        let extra = Box::new(Block::new(2, vec![2.0; 8], Arc::clone(&tx)));
         let token = Box::into_raw(extra);
         let before = RECYCLE_FAILED.load(Ordering::Relaxed);
         let deferred_before = RETIRED_DEFERRED.load(Ordering::Relaxed);
@@ -762,11 +787,7 @@ mod tail_tests {
         }
 
         let (tx, pool) = FreePool::new(2);
-        let block = Box::new(Block {
-            channels: 2,
-            data: vec![0.5; 16],
-            recycle: Arc::clone(&tx),
-        });
+        let block = Box::new(Block::new(2, vec![0.5; 16], Arc::clone(&tx)));
         let ptr_before = std::ptr::from_ref(block.as_ref());
         drop(tx);
 
@@ -795,16 +816,8 @@ mod tail_tests {
     fn late_release_after_consumer_drop_is_safe_and_leak_free() {
         let (tx, pool) = FreePool::new(2);
         let weak = Arc::downgrade(&tx);
-        let b1 = Box::new(Block {
-            channels: 2,
-            data: vec![1.0; 8],
-            recycle: Arc::clone(&tx),
-        });
-        let b2 = Box::new(Block {
-            channels: 2,
-            data: vec![2.0; 8],
-            recycle: Arc::clone(&tx),
-        });
+        let b1 = Box::new(Block::new(2, vec![1.0; 8], Arc::clone(&tx)));
+        let b2 = Box::new(Block::new(2, vec![2.0; 8], Arc::clone(&tx)));
         tx.try_push(b1).unwrap();
         drop(tx);
 
@@ -832,16 +845,8 @@ mod tail_tests {
         use std::sync::Barrier;
 
         let (tx, pool) = FreePool::new(4);
-        let b1 = Box::new(Block {
-            channels: 2,
-            data: vec![1.0; 4],
-            recycle: Arc::clone(&tx),
-        });
-        let b2 = Box::new(Block {
-            channels: 2,
-            data: vec![2.0; 4],
-            recycle: Arc::clone(&tx),
-        });
+        let b1 = Box::new(Block::new(2, vec![1.0; 4], Arc::clone(&tx)));
+        let b2 = Box::new(Block::new(2, vec![2.0; 4], Arc::clone(&tx)));
         drop(tx);
 
         let paused = Arc::new(Barrier::new(2));
@@ -886,16 +891,8 @@ mod tail_tests {
 
         let (tx, pool) = FreePool::new(4);
         let weak = Arc::downgrade(&tx);
-        let b1 = Box::new(Block {
-            channels: 2,
-            data: vec![1.0; 4],
-            recycle: Arc::clone(&tx),
-        });
-        let b2 = Box::new(Block {
-            channels: 2,
-            data: vec![2.0; 4],
-            recycle: Arc::clone(&tx),
-        });
+        let b1 = Box::new(Block::new(2, vec![1.0; 4], Arc::clone(&tx)));
+        let b2 = Box::new(Block::new(2, vec![2.0; 4], Arc::clone(&tx)));
         tx.try_push(b2).unwrap();
         drop(tx);
 
@@ -939,12 +936,8 @@ mod tail_tests {
         // Normal EOF handoff: render worker transfers FreePoolConsumer before closing output.
         let (tx, consumer) = FreePool::new(2);
         for v in [1.0_f32, 2.0_f32] {
-            tx.try_push(Box::new(Block {
-                channels: 2,
-                data: vec![v; 4],
-                recycle: Arc::clone(&tx),
-            }))
-            .unwrap();
+            tx.try_push(Box::new(Block::new(2, vec![v; 4], Arc::clone(&tx))))
+                .unwrap();
         }
         drop(tx);
 
@@ -974,12 +967,8 @@ mod tail_tests {
 
         // Early error exit: handoff channel dropped without sending does not block writer.
         let (tx2, consumer2) = FreePool::new(1);
-        tx2.try_push(Box::new(Block {
-            channels: 2,
-            data: vec![0.0; 4],
-            recycle: Arc::clone(&tx2),
-        }))
-        .unwrap();
+        tx2.try_push(Box::new(Block::new(2, vec![0.0; 4], Arc::clone(&tx2))))
+            .unwrap();
         drop(tx2);
 
         let (out_tx2, out_rx2) = sync_channel::<Box<Block>>(1);
@@ -994,5 +983,99 @@ mod tail_tests {
         drop(handoff_tx2);
         drop(out_tx2);
         assert!(writer2.join().unwrap());
+    }
+
+    #[test]
+    fn burst_over_128_retired_blocks_never_drops_inline_and_reclaims_automatically() {
+        const BURST: usize = 256;
+
+        let (tx, pool) = FreePool::new(1);
+        let weak = Arc::downgrade(&tx);
+        tx.try_push(Box::new(Block::new(2, vec![1.0; 4], Arc::clone(&tx))))
+            .unwrap();
+
+        let reclaimer = RECLAIMER_THREAD
+            .get()
+            .and_then(|opt| opt.as_ref())
+            .expect("persistent non-RT reclaimer thread must be running");
+        assert_ne!(
+            reclaimer.id(),
+            std::thread::current().id(),
+            "reclaimer must run on a separate non-RT thread"
+        );
+
+        let tokens: Vec<*mut Block> = (0..BURST)
+            .map(|i| Box::into_raw(Box::new(Block::new(2, vec![i as f32; 4], Arc::clone(&tx)))))
+            .collect();
+
+        let failed_before = RECYCLE_FAILED.load(Ordering::Relaxed);
+        let deferred_before = RETIRED_DEFERRED.load(Ordering::Relaxed);
+        for token in tokens {
+            unsafe { release(token.cast()) };
+        }
+        assert!(
+            RECYCLE_FAILED.load(Ordering::Relaxed) >= failed_before + BURST as u64,
+            "every full-ring release must increment RECYCLE_FAILED"
+        );
+        assert!(
+            RETIRED_DEFERRED.load(Ordering::Relaxed) >= deferred_before + BURST as u64,
+            "every retired block (>128) must be deferred off-RT with zero inline overflow drops"
+        );
+
+        drop(tx);
+        let original = pool.try_pop().unwrap();
+        assert_eq!(original.data[0], 1.0);
+        drop(original);
+        drop(pool);
+
+        // Do NOT call `drain_retired_blocks()` manually: the persistent non-RT
+        // reclaimer must reclaim all 256 blocks and drop the `Arc<FreePool>`.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while weak.strong_count() > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            weak.strong_count(),
+            0,
+            "persistent non-RT reclaimer must reclaim all >128 deferred blocks automatically"
+        );
+    }
+
+    #[test]
+    fn late_release_after_final_lifecycle_drain_reclaims_without_manual_drain() {
+        let (tx, pool) = FreePool::new(2);
+        let weak = Arc::downgrade(&tx);
+        let b1 = Box::new(Block::new(2, vec![1.0; 8], Arc::clone(&tx)));
+        let b2 = Box::new(Block::new(2, vec![2.0; 8], Arc::clone(&tx)));
+        tx.try_push(b1).unwrap();
+        drop(tx);
+
+        let token = Box::into_raw(b2);
+        // Simulate full pipeline teardown including the final post-join drain.
+        drop(pool);
+        drain_retired_blocks();
+        assert_eq!(weak.strong_count(), 1);
+
+        // Late FFI release arrives AFTER the final lifecycle drain.
+        let failed_before = RECYCLE_FAILED.load(Ordering::Relaxed);
+        let deferred_before = RETIRED_DEFERRED.load(Ordering::Relaxed);
+        unsafe { release(token.cast()) };
+        assert_eq!(RECYCLE_FAILED.load(Ordering::Relaxed), failed_before);
+        assert!(
+            RETIRED_DEFERRED.load(Ordering::Relaxed) > deferred_before,
+            "post-drain late release must defer reclamation off the RT path"
+        );
+
+        // Do NOT call `drain_retired_blocks()` manually: the persistent non-RT
+        // reclaimer must automatically reclaim both the block and `Arc<FreePool>`.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while weak.strong_count() > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            weak.strong_count(),
+            0,
+            "post-drain late release must not leak Block or Arc<FreePool>"
+        );
     }
 }

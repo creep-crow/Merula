@@ -704,11 +704,11 @@ mod loopback_recovery_tests {
         let (free_tx, free_rx) = FreePool::new(POOL_SIZE);
         for _ in 0..POOL_SIZE {
             free_tx
-                .try_push(Box::new(Block {
-                    channels: CHANNELS,
-                    data: vec![0.25; FPP * CHANNELS],
-                    recycle: free_tx.clone(),
-                }))
+                .try_push(Box::new(Block::new(
+                    CHANNELS,
+                    vec![0.25; FPP * CHANNELS],
+                    free_tx.clone(),
+                )))
                 .unwrap();
         }
         (free_tx, free_rx)
@@ -1415,11 +1415,11 @@ mod loopback_recovery_tests {
                 let (free_tx, free_rx) = FreePool::new(pool_blocks);
                 for _ in 0..pool_blocks {
                     free_tx
-                        .try_push(Box::new(Block {
-                            channels: TEST_CHANNELS,
-                            data: vec![0.0; BLOCK_FRAMES * TEST_CHANNELS],
-                            recycle: free_tx.clone(),
-                        }))
+                        .try_push(Box::new(Block::new(
+                            TEST_CHANNELS,
+                            vec![0.0; BLOCK_FRAMES * TEST_CHANNELS],
+                            free_tx.clone(),
+                        )))
                         .unwrap();
                 }
 

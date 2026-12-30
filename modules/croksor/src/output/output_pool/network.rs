@@ -1985,11 +1985,7 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     fn block(channels: usize, data: Vec<f32>, tx: &Arc<FreePool>) -> Box<Block> {
-        Box::new(Block {
-            channels,
-            data,
-            recycle: tx.clone(),
-        })
+        Box::new(Block::new(channels, data, tx.clone()))
     }
     fn pool() -> (Arc<FreePool>, FreePoolConsumer) {
         FreePool::new(16)
@@ -2589,18 +2585,9 @@ mod tests {
             data[i * 2] = v;
             data[i * 2 + 1] = -v;
         }
-        s.push(
-            0,
-            256,
-            false,
-            Box::new(Block {
-                channels: 2,
-                data,
-                recycle: tx,
-            }),
-        )
-        .ok()
-        .unwrap();
+        s.push(0, 256, false, Box::new(Block::new(2, data, tx)))
+            .ok()
+            .unwrap();
 
         let step1 = 1.0 + 75e-6;
         let step2 = 1.0 - 50e-6;

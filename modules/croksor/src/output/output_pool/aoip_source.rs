@@ -1573,11 +1573,7 @@ mod tests {
         )
     }
     fn block(tx: &Arc<FreePool>, frames: usize) -> Box<Block> {
-        Box::new(Block {
-            channels: 2,
-            data: vec![0.5; frames * 2],
-            recycle: tx.clone(),
-        })
+        Box::new(Block::new(2, vec![0.5; frames * 2], tx.clone()))
     }
     fn prepare(a: &mut Adapter, flow: usize, ts: u64, frames: usize) -> Result<bool, PrepareError> {
         a.prepare(flow, ts, frames, &[Some(0), Some(1)], 3, &mut [0; 1536])
@@ -1724,11 +1720,11 @@ mod tests {
         let (free_tx, free_rx) = FreePool::new(40);
         for _ in 0..40 {
             free_tx
-                .try_push(Box::new(Block {
+                .try_push(Box::new(Block::new(
                     channels,
-                    data: template.clone(),
-                    recycle: free_tx.clone(),
-                }))
+                    template.clone(),
+                    free_tx.clone(),
+                )))
                 .unwrap();
         }
 
@@ -1893,11 +1889,11 @@ mod tests {
             .prepare(0, 0, 32, &[Some(0), Some(1)], 3, &mut pcm)
             .unwrap();
         for i in 0..4u64 {
-            let b = Box::new(Block {
-                channels: 2,
-                data: vec![0.25 + (i as f32) * 0.1; 32 * 2],
-                recycle: free_tx.clone(),
-            });
+            let b = Box::new(Block::new(
+                2,
+                vec![0.25 + (i as f32) * 0.1; 32 * 2],
+                free_tx.clone(),
+            ));
             publisher.publish(i * 32, 32, false, b).unwrap();
         }
         adapter.poll();
@@ -1933,11 +1929,11 @@ mod tests {
         let (free_tx, free_rx) = FreePool::new(POOL_SIZE);
         for _ in 0..POOL_SIZE {
             free_tx
-                .try_push(Box::new(Block {
-                    channels: CHANNELS,
-                    data: vec![0.25; BLOCK_FRAMES * CHANNELS],
-                    recycle: free_tx.clone(),
-                }))
+                .try_push(Box::new(Block::new(
+                    CHANNELS,
+                    vec![0.25; BLOCK_FRAMES * CHANNELS],
+                    free_tx.clone(),
+                )))
                 .unwrap();
         }
         let map_a: [Option<usize>; 8] = std::array::from_fn(Some);
@@ -2156,11 +2152,7 @@ mod tests {
         let (free_tx, free_rx) = FreePool::new(POOL_SIZE);
         for _ in 0..POOL_SIZE {
             free_tx
-                .try_push(Box::new(Block {
-                    channels: 2,
-                    data: vec![0.5; 32 * 2],
-                    recycle: free_tx.clone(),
-                }))
+                .try_push(Box::new(Block::new(2, vec![0.5; 32 * 2], free_tx.clone())))
                 .unwrap();
         }
         let mut pcm = [0u8; 32 * 2 * 3];
@@ -2239,11 +2231,7 @@ mod tests {
         let (free_tx, free_rx) = FreePool::new(POOL_SIZE);
         for _ in 0..POOL_SIZE {
             free_tx
-                .try_push(Box::new(Block {
-                    channels: 2,
-                    data: vec![0.5; 32 * 2],
-                    recycle: free_tx.clone(),
-                }))
+                .try_push(Box::new(Block::new(2, vec![0.5; 32 * 2], free_tx.clone())))
                 .unwrap();
         }
         let mut pcm = [0u8; 32 * 2 * 3];
@@ -2333,11 +2321,7 @@ mod tests {
         let (free_tx, free_rx) = FreePool::new(POOL_SIZE);
         for _ in 0..POOL_SIZE {
             free_tx
-                .try_push(Box::new(Block {
-                    channels: 2,
-                    data: vec![0.25; 32 * 2],
-                    recycle: free_tx.clone(),
-                }))
+                .try_push(Box::new(Block::new(2, vec![0.25; 32 * 2], free_tx.clone())))
                 .unwrap();
         }
         let mut pcm = [0u8; 32 * 2 * 3];
@@ -2429,11 +2413,7 @@ mod tests {
                     data[f * CHANNELS + c] = sine;
                 }
             }
-            Box::new(Block {
-                channels: CHANNELS,
-                data,
-                recycle: free_tx.clone(),
-            })
+            Box::new(Block::new(CHANNELS, data, free_tx.clone()))
         };
         let blk0 = make_block(0);
         let blk1 = make_block(BLOCK_FRAMES);
@@ -2547,11 +2527,7 @@ mod tests {
         let (free_tx, free_rx) = FreePool::new(POOL_SIZE);
         for _ in 0..POOL_SIZE {
             free_tx
-                .try_push(Box::new(Block {
-                    channels: 2,
-                    data: vec![0.25; 32 * 2],
-                    recycle: free_tx.clone(),
-                }))
+                .try_push(Box::new(Block::new(2, vec![0.25; 32 * 2], free_tx.clone())))
                 .unwrap();
         }
         let mut pcm = [0u8; 32 * 2 * 3];
@@ -2610,11 +2586,11 @@ mod tests {
         let (free_tx, free_rx) = FreePool::new(40);
         for _ in 0..40 {
             free_tx
-                .try_push(Box::new(Block {
-                    channels: 2,
-                    data: vec![0.25; block_frames * 2],
-                    recycle: free_tx.clone(),
-                }))
+                .try_push(Box::new(Block::new(
+                    2,
+                    vec![0.25; block_frames * 2],
+                    free_tx.clone(),
+                )))
                 .unwrap();
         }
         let mut payload = vec![0u8; fpp * 2 * 3];
@@ -2716,11 +2692,11 @@ mod tests {
         let (free_tx, free_rx) = FreePool::new(40);
         for _ in 0..40 {
             free_tx
-                .try_push(Box::new(Block {
-                    channels: 2,
-                    data: vec![0.25; BLOCK_FRAMES * 2],
-                    recycle: free_tx.clone(),
-                }))
+                .try_push(Box::new(Block::new(
+                    2,
+                    vec![0.25; BLOCK_FRAMES * 2],
+                    free_tx.clone(),
+                )))
                 .unwrap();
         }
         let mut payload = [0u8; FPP * 2 * 3];
@@ -2788,11 +2764,7 @@ mod tests {
         let (free_tx, free_rx) = FreePool::new(POOL_SIZE);
         for _ in 0..POOL_SIZE {
             free_tx
-                .try_push(Box::new(Block {
-                    channels: 2,
-                    data: vec![0.25; 32 * 2],
-                    recycle: free_tx.clone(),
-                }))
+                .try_push(Box::new(Block::new(2, vec![0.25; 32 * 2], free_tx.clone())))
                 .unwrap();
         }
         let mut pcm = [0xffu8; 32 * 2 * 3];
@@ -2964,11 +2936,11 @@ mod tests {
         let (free_tx, free_rx) = FreePool::new(POOL_SIZE);
         for _ in 0..POOL_SIZE {
             free_tx
-                .try_push(Box::new(Block {
-                    channels: CHANNELS,
-                    data: template.clone(),
-                    recycle: free_tx.clone(),
-                }))
+                .try_push(Box::new(Block::new(
+                    CHANNELS,
+                    template.clone(),
+                    free_tx.clone(),
+                )))
                 .unwrap();
         }
 
@@ -3265,11 +3237,7 @@ mod tests {
                 }
             }
             free_tx
-                .try_push(Box::new(Block {
-                    channels: CHANNELS,
-                    data,
-                    recycle: free_tx.clone(),
-                }))
+                .try_push(Box::new(Block::new(CHANNELS, data, free_tx.clone())))
                 .unwrap();
         }
 
@@ -3382,11 +3350,7 @@ mod tests {
                 }
             }
             free_tx
-                .try_push(Box::new(Block {
-                    channels: CHANNELS,
-                    data,
-                    recycle: free_tx.clone(),
-                }))
+                .try_push(Box::new(Block::new(CHANNELS, data, free_tx.clone())))
                 .unwrap();
         }
 
@@ -3504,11 +3468,11 @@ mod tests {
         let (recycle_tx, _recycle_rx) = FreePool::new(8);
 
         let make_block = |val: f32| {
-            Box::new(Block {
-                channels: CHANNELS,
-                data: vec![val; BLOCK_FRAMES * CHANNELS],
-                recycle: recycle_tx.clone(),
-            })
+            Box::new(Block::new(
+                CHANNELS,
+                vec![val; BLOCK_FRAMES * CHANNELS],
+                recycle_tx.clone(),
+            ))
         };
 
         let mut payload_a = vec![0u8; FPP * map_a.len() * 3];
@@ -3607,11 +3571,7 @@ mod tests {
                 data[f * channels + c] = sample;
             }
         }
-        Box::new(Block {
-            channels,
-            data,
-            recycle: recycle.clone(),
-        })
+        Box::new(Block::new(channels, data, recycle.clone()))
     }
 
     fn assert_flows_aligned(payload0: &[u8], ch0: usize, payload1: &[u8], ch1: usize, fpp: usize) {
@@ -5578,11 +5538,7 @@ mod tests {
             let data = (first..first + BLOCK_FRAMES as u64)
                 .flat_map(|frame| (0..12).map(move |ch| value(frame, ch) as f32 / 8_388_608.))
                 .collect();
-            let block = Box::new(Block {
-                channels: 12,
-                data,
-                recycle: recycle.clone(),
-            });
+            let block = Box::new(Block::new(12, data, recycle.clone()));
             publisher
                 .publish(first, BLOCK_FRAMES, false, block)
                 .unwrap();
@@ -5663,11 +5619,11 @@ mod tests {
         adapter.commit(1);
 
         let publish = |first: u64| {
-            let blk = Box::new(Block {
-                channels: CHANNELS,
-                data: vec![0.25; BLOCK_FRAMES * CHANNELS],
-                recycle: recycle.clone(),
-            });
+            let blk = Box::new(Block::new(
+                CHANNELS,
+                vec![0.25; BLOCK_FRAMES * CHANNELS],
+                recycle.clone(),
+            ));
             publisher.publish(first, BLOCK_FRAMES, false, blk).unwrap();
         };
 

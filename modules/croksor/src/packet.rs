@@ -1218,11 +1218,11 @@ impl Pipeline {
         let (out_free_pool, out_free_rx) = crate::output_pool::FreePool::new(capacity + 1);
         for _ in 0..capacity + 1 {
             out_free_pool
-                .try_push(Box::new(crate::output_pool::Block {
+                .try_push(Box::new(crate::output_pool::Block::new(
                     channels,
-                    data: vec![0f32; n as usize * channels],
-                    recycle: Arc::clone(&out_free_pool),
-                }))
+                    vec![0f32; n as usize * channels],
+                    Arc::clone(&out_free_pool),
+                )))
                 .expect("preallocated output pool must accept initial blocks");
         }
         drop(out_free_pool);
