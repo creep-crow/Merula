@@ -8688,9 +8688,10 @@
     },
     {
       "path": "tools/windows_acl_staging.py",
+      "sha256": "e7d2ec5627db96e5e70a5898bd9cb1ecf5a95cf16a8e86ae5932ac516ae4d56b",
       "origin": "public-maintained",
-      "bytes": 2235,
-      "sha256": "e7d2ec5627db96e5e70a5898bd9cb1ecf5a95cf16a8e86ae5932ac516ae4d56b"
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "bytes": 2235
     },
     {
       "path": "tools/zig-scheduler/Confirm-EndpointRestore.ps1",
