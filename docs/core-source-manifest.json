@@ -7557,10 +7557,10 @@
     },
     {
       "path": "modules/zig-scheduler/_scheduler_test_support.py",
-      "sha256": "90e423ee264867bbef610c50a4a4da2e8c6b440538916784516b7599d664efbb",
+      "sha256": "3e5007682bed65fa3aca6f20b780f4df7f22e1683c096e514658723695b23e17",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 6844
+      "bytes": 5279
     },
     {
       "path": "modules/zig-scheduler/aoip_config.zig",
@@ -8163,8 +8163,8 @@
       "path": "tools/asio-output/Test-ControlWorker.py",
       "sourcePath": "tools/asio-output/Test-ControlWorker.py",
       "sourceSha256": "4ae0c1a1964239fa19ae1be1ab58edd4df1def13f3fae67fca9875bc387e0d36",
-      "sha256": "b16f2c12de4289c64065608006c367dbe0851b997a5131f91f79d1ce41c3b357",
-      "bytes": 9556
+      "sha256": "02235a90b9ab31a88d2e38c908c764967beaec649325c90d4df677760a6c0c8c",
+      "bytes": 7561
     },
     {
       "path": "tools/asio-output/Test-DeviceModule.py",
@@ -8526,8 +8526,8 @@
     },
     {
       "path": "tools/ci/test_toolchain_paths.py",
-      "bytes": 25366,
-      "sha256": "9c61cb1d4e66fc54d588c3454422be971c2166eb4e904351fb062f1f4e05d663"
+      "bytes": 25027,
+      "sha256": "96b3d8e71392e44b6e3209b75766ea0877e71101e3f0155823ee8d213884d6ee"
     },
     {
       "path": "tools/ci/test_workflow_action_pins.py",
@@ -8685,6 +8685,13 @@
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 8744
+    },
+    {
+      "path": "tools/windows_acl_staging.py",
+      "sha256": "e7d2ec5627db96e5e70a5898bd9cb1ecf5a95cf16a8e86ae5932ac516ae4d56b",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "bytes": 2235
     },
     {
       "path": "tools/zig-scheduler/Confirm-EndpointRestore.ps1",
