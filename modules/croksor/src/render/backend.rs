@@ -114,14 +114,14 @@ impl Backend {
         F: FnMut(usize, &[f32], [f32; 2]) -> Result<(), String>,
     {
         match self {
-            Self::Binaural(b) => b.process_with_subblock_handoff(
+            Self::Binaural(b) => b.render_jit_subblocks(
                 seq,
                 &[(0, count, data, 0)],
                 object_tap,
                 false,
                 None,
                 out,
-                Some(on_subblock),
+                on_subblock,
             ),
             _ => err("Binaural JIT handoff requires binaural backend"),
         }
@@ -151,14 +151,14 @@ impl Backend {
             len += 1;
         }
         match self {
-            Self::Binaural(b) => b.process_with_subblock_handoff(
+            Self::Binaural(b) => b.render_jit_subblocks(
                 seq,
                 &sources[..len],
                 tap,
                 true,
                 upmixed_bed,
                 output,
-                Some(on_subblock),
+                on_subblock,
             ),
             _ => err("Binaural JIT handoff requires binaural backend"),
         }

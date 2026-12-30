@@ -576,6 +576,29 @@ pub(super) struct Stage {
     last_hptf_gate: [f32; 2],
     jit_ring: JitSubblockRing,
 }
+trait SubblockHandoff {
+    const ENABLED: bool;
+    fn publish(&mut self, subblock: usize, pcm: &[f32], gate: [f32; 2]) -> Result<(), String>;
+}
+struct NoSubblockHandoff;
+impl SubblockHandoff for NoSubblockHandoff {
+    const ENABLED: bool = false;
+    #[inline(always)]
+    fn publish(&mut self, _: usize, _: &[f32], _: [f32; 2]) -> Result<(), String> {
+        Ok(())
+    }
+}
+struct FnSubblockHandoff<F>(F);
+impl<F> SubblockHandoff for FnSubblockHandoff<F>
+where
+    F: FnMut(usize, &[f32], [f32; 2]) -> Result<(), String>,
+{
+    const ENABLED: bool = true;
+    #[inline(always)]
+    fn publish(&mut self, subblock: usize, pcm: &[f32], gate: [f32; 2]) -> Result<(), String> {
+        (self.0)(subblock, pcm, gate)
+    }
+}
 impl Stage {
     unsafe fn new(native: *const NativeBinauralConfig, compact: bool) -> Result<Self, String> {
         let native = unsafe { NativeBinauralConfig::read_checked(native) }
@@ -637,17 +660,53 @@ impl Stage {
         upmix: Option<&[f32]>,
         out: &mut [f32],
     ) -> Result<Option<&'a [f32]>, String> {
-        self.process_with_subblock_handoff(
-            seq,
-            sources,
-            tap,
-            unified,
-            upmix,
-            out,
-            None::<fn(usize, &[f32], [f32; 2]) -> Result<(), String>>,
-        )
+        let (low_latency_mode, frames) = self.prepare_process(out)?;
+        let last = &mut self.last;
+        let planar = &mut self.planar[..];
+        let engine = &mut self.engine;
+        let transition = &mut self.transition;
+        let live = &self.live;
+        let lanes = &mut self.lanes;
+        let scratch = &mut self.objects;
+        let jit_ring = &mut self.jit_ring;
+        let policy = live.hptf_compensation_policy.load(Ordering::Acquire);
+        let mut gate_start = transition.last_hptf_gate();
+        let mut gate_end = gate_start;
+        let mut handoff = NoSubblockHandoff;
+        let render = |input: &SceneIngest, block: DecodedBlock<'_>| {
+            Self::render_decoded_block(
+                seq,
+                low_latency_mode,
+                frames,
+                policy,
+                last,
+                planar,
+                engine,
+                transition,
+                live,
+                lanes,
+                scratch,
+                jit_ring,
+                &mut gate_start,
+                &mut gate_end,
+                &mut handoff,
+                input,
+                block,
+            )?;
+            Ok(planar)
+        };
+        let pcm = self
+            .ingest
+            .decode_sources(seq, sources, Some(tap), unified, upmix, render)?;
+        if frames == JIT_SUBBLOCK_FRAMES && low_latency_mode != 1 {
+            jit_ring.sync_planar(seq, pcm);
+        }
+        for (i, row) in out.chunks_exact_mut(2).enumerate() {
+            row.copy_from_slice(&[pcm[i], pcm[480 + i]]);
+        }
+        self.finalize_process(seq, low_latency_mode, frames, gate_start, gate_end, out)
     }
-    pub(super) fn process_with_subblock_handoff<'a, F>(
+    pub(super) fn render_jit_subblocks<'a, F>(
         &'a mut self,
         seq: u64,
         sources: &[(usize, usize, &[u8], u64)],
@@ -655,11 +714,59 @@ impl Stage {
         unified: bool,
         upmix: Option<&[f32]>,
         out: &mut [f32],
-        mut on_subblock: Option<F>,
+        on_subblock: F,
     ) -> Result<Option<&'a [f32]>, String>
     where
         F: FnMut(usize, &[f32], [f32; 2]) -> Result<(), String>,
     {
+        let (low_latency_mode, frames) = self.prepare_process(out)?;
+        let last = &mut self.last;
+        let planar = &mut self.planar[..];
+        let engine = &mut self.engine;
+        let transition = &mut self.transition;
+        let live = &self.live;
+        let lanes = &mut self.lanes;
+        let scratch = &mut self.objects;
+        let jit_ring = &mut self.jit_ring;
+        let policy = live.hptf_compensation_policy.load(Ordering::Acquire);
+        let mut gate_start = transition.last_hptf_gate();
+        let mut gate_end = gate_start;
+        let mut handoff = FnSubblockHandoff(on_subblock);
+        let render = |input: &SceneIngest, block: DecodedBlock<'_>| {
+            Self::render_decoded_block(
+                seq,
+                low_latency_mode,
+                frames,
+                policy,
+                last,
+                planar,
+                engine,
+                transition,
+                live,
+                lanes,
+                scratch,
+                jit_ring,
+                &mut gate_start,
+                &mut gate_end,
+                &mut handoff,
+                input,
+                block,
+            )?;
+            Ok(planar)
+        };
+        let pcm = self
+            .ingest
+            .decode_sources(seq, sources, Some(tap), unified, upmix, render)?;
+        if frames == JIT_SUBBLOCK_FRAMES && low_latency_mode != 1 {
+            jit_ring.sync_planar(seq, pcm);
+        }
+        for (i, row) in out.chunks_exact_mut(2).enumerate() {
+            row.copy_from_slice(&[pcm[i], pcm[480 + i]]);
+        }
+        self.finalize_process(seq, low_latency_mode, frames, gate_start, gate_end, out)
+    }
+    #[inline(always)]
+    fn prepare_process(&self, out: &[f32]) -> Result<(u32, usize), String> {
         if out.len() != 960 {
             return err("Expected 480 stereo frames");
         }
@@ -672,132 +779,143 @@ impl Stage {
         } else {
             block_size(self.live.tracking)
         };
-        let last = &mut self.last;
-        let planar = &mut self.planar[..];
-        let engine = &mut self.engine;
-        let transition = &mut self.transition;
-        let live = &self.live;
-        let lanes = &mut self.lanes;
-        let scratch = &mut self.objects;
-        let jit_ring = &mut self.jit_ring;
-        let policy = live.hptf_compensation_policy.load(Ordering::Acquire);
-        let mut gate_start = transition.last_hptf_gate();
-        let mut gate_end = gate_start;
-        let render = |input: &SceneIngest, block: DecodedBlock<'_>| {
-            let discontinuity = lanes.should_reset(
-                block.discontinuity,
-                480,
-                transition.tail(engine.tail_frames()),
-            );
-            // Decode first. A malformed packet must neither consume a pending
-            // asset nor advance the requested direct-object limit.
-            let old_bank = last[BANK_ID];
-            transition.poll(&live.profiles, engine, last, discontinuity);
-            let bank_changed = old_bank != last[BANK_ID];
-            let w = live
-                .settings
-                .read()
-                .filter(|w| w[BANK_ID] == last[BANK_ID])
-                .unwrap_or(*last);
-            // K-step throttling is owned by nsp-binaural::Routes and is shared
-            // by tracking and untimed paths. A second stage-local budget would
-            // double-throttle profile edits and desynchronise a crossfade.
-            if w != *last || bank_changed {
-                let mut cfg = config(w);
-                cfg.block_frames = frames;
-                if engine.update(&cfg) {
-                    if w[0] != last[0] {
-                        transition.retarget_cold(&live.profiles, engine);
-                    }
-                    *last = w;
+        Ok((low_latency_mode, frames))
+    }
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn render_decoded_block<H: SubblockHandoff>(
+        seq: u64,
+        low_latency_mode: u32,
+        frames: usize,
+        policy: u32,
+        last: &mut BinauralSettings,
+        planar: &mut [f32],
+        engine: &mut Box<b::BinauralEngine>,
+        transition: &mut Transition,
+        live: &Arc<BinauralLiveControl>,
+        lanes: &mut StageLaneState,
+        scratch: &mut ObjectScratch,
+        jit_ring: &mut JitSubblockRing,
+        gate_start: &mut [f32; 2],
+        gate_end: &mut [f32; 2],
+        handoff: &mut H,
+        input: &SceneIngest,
+        block: DecodedBlock<'_>,
+    ) -> Result<(), String> {
+        let discontinuity = lanes.should_reset(
+            block.discontinuity,
+            480,
+            transition.tail(engine.tail_frames()),
+        );
+        // Decode first. A malformed packet must neither consume a pending
+        // asset nor advance the requested direct-object limit.
+        let old_bank = last[BANK_ID];
+        transition.poll(&live.profiles, engine, last, discontinuity);
+        let bank_changed = old_bank != last[BANK_ID];
+        let w = live
+            .settings
+            .read()
+            .filter(|w| w[BANK_ID] == last[BANK_ID])
+            .unwrap_or(*last);
+        // K-step throttling is owned by nsp-binaural::Routes and is shared
+        // by tracking and untimed paths. A second stage-local budget would
+        // double-throttle profile edits and desynchronise a crossfade.
+        if w != *last || bank_changed {
+            let mut cfg = config(w);
+            cfg.block_frames = frames;
+            if engine.update(&cfg) {
+                if w[0] != last[0] {
+                    transition.retarget_cold(&live.profiles, engine);
+                }
+                *last = w;
+            }
+        }
+        let (left, right) = planar.split_at_mut(480);
+        let deadline = live.tracking.map(|ns| qpc_ns().saturating_add(ns));
+        for start in (0..480).step_by(frames) {
+            let end = start + frames;
+            let objects = scratch.gather(input, block.dynamic, start..end)?;
+            let mut beds = [b::BedSlice {
+                channel: b::BedChannel::FrontLeft,
+                pcm: &[],
+            }; b::MAX_BED_CHANNELS - 1];
+            let mut count = 0;
+            let mut lfe = None;
+            for (i, channel) in b::BedChannel::ALL.into_iter().enumerate() {
+                if !block.seen_bed[i] {
+                    continue;
+                }
+                let pcm = &input.bed_samples()[i * 480 + start..i * 480 + end];
+                if channel == b::BedChannel::LowFrequency {
+                    lfe = Some(pcm);
+                } else {
+                    beds[count] = b::BedSlice { channel, pcm };
+                    count += 1;
                 }
             }
-            let (left, right) = planar.split_at_mut(480);
-            let deadline = live.tracking.map(|ns| qpc_ns().saturating_add(ns));
-            for start in (0..480).step_by(frames) {
-                let end = start + frames;
-                let objects = scratch.gather(input, block.dynamic, start..end)?;
-                let mut beds = [b::BedSlice {
-                    channel: b::BedChannel::FrontLeft,
-                    pcm: &[],
-                }; b::MAX_BED_CHANNELS - 1];
-                let mut count = 0;
-                let mut lfe = None;
-                for (i, channel) in b::BedChannel::ALL.into_iter().enumerate() {
-                    if !block.seen_bed[i] {
-                        continue;
-                    }
-                    let pcm = &input.bed_samples()[i * 480 + start..i * 480 + end];
-                    if channel == b::BedChannel::LowFrequency {
-                        lfe = Some(pcm);
-                    } else {
-                        beds[count] = b::BedSlice { channel, pcm };
-                        count += 1;
-                    }
-                }
-                let frame = b::SceneFrame {
+            let frame = b::SceneFrame {
+                seq,
+                frames,
+                discontinuity: discontinuity && start == 0,
+                objects,
+                beds: &beds[..count],
+                lfe,
+            };
+            let timing = deadline.map(|base| {
+                let now = qpc_ns();
+                let offset = end as u64 * 1_000_000_000 / u64::from(b::SAMPLE_RATE_HZ);
+                (now, base.saturating_add(offset).saturating_sub(now))
+            });
+            transition
+                .render(
+                    &live.profiles,
+                    engine,
+                    &frame,
+                    (&mut left[start..end], &mut right[start..end]),
+                    timing,
+                    policy,
+                )
+                .map_err(|e| format!("Binaural render: {e:?}"))?;
+            let gate = transition.last_hptf_gate();
+            if frames == JIT_SUBBLOCK_FRAMES && low_latency_mode != 1 {
+                let subblock = start / JIT_SUBBLOCK_FRAMES;
+                jit_ring.push(
                     seq,
-                    frames,
-                    discontinuity: discontinuity && start == 0,
-                    objects,
-                    beds: &beds[..count],
-                    lfe,
-                };
-                let timing = deadline.map(|base| {
-                    let now = qpc_ns();
-                    let offset = end as u64 * 1_000_000_000 / u64::from(b::SAMPLE_RATE_HZ);
-                    (now, base.saturating_add(offset).saturating_sub(now))
-                });
-                transition
-                    .render(
-                        &live.profiles,
-                        engine,
-                        &frame,
-                        (&mut left[start..end], &mut right[start..end]),
-                        timing,
-                        policy,
-                    )
-                    .map_err(|e| format!("Binaural render: {e:?}"))?;
-                let gate = transition.last_hptf_gate();
-                if frames == JIT_SUBBLOCK_FRAMES && low_latency_mode != 1 {
-                    let subblock = start / JIT_SUBBLOCK_FRAMES;
-                    jit_ring.push(
-                        seq,
-                        subblock,
-                        qpc_ns(),
-                        gate,
-                        &left[start..end],
-                        &right[start..end],
-                    );
-                    if low_latency_mode == 2
-                        && let Some(handoff) = on_subblock.as_mut()
-                    {
-                        handoff(subblock, &jit_ring.payload[subblock], gate)?;
-                    }
+                    subblock,
+                    qpc_ns(),
+                    gate,
+                    &left[start..end],
+                    &right[start..end],
+                );
+                if H::ENABLED && low_latency_mode == 2 {
+                    handoff.publish(subblock, &jit_ring.payload[subblock], gate)?;
                 }
-                if start == 0 {
-                    gate_start = gate;
-                }
-                gate_end = gate;
-                #[cfg(test)]
-                phase2_profiles::observe_slice(live, start, frames, engine);
             }
-            Ok(planar)
-        };
-        let pcm = self
-            .ingest
-            .decode_sources(seq, sources, Some(tap), unified, upmix, render)?;
-        if frames == JIT_SUBBLOCK_FRAMES && low_latency_mode != 1 {
-            jit_ring.sync_planar(seq, pcm);
+            if start == 0 {
+                *gate_start = gate;
+            }
+            *gate_end = gate;
+            #[cfg(test)]
+            phase2_profiles::observe_slice(live, start, frames, engine);
         }
-        for (i, row) in out.chunks_exact_mut(2).enumerate() {
-            row.copy_from_slice(&[pcm[i], pcm[480 + i]]);
-        }
+        Ok(())
+    }
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_process<'a>(
+        &'a mut self,
+        seq: u64,
+        low_latency_mode: u32,
+        frames: usize,
+        gate_start: [f32; 2],
+        gate_end: [f32; 2],
+        out: &mut [f32],
+    ) -> Result<Option<&'a [f32]>, String> {
         let mut publish_timestamp_ns = self.engine.pose_timestamp_ns();
         if frames == JIT_SUBBLOCK_FRAMES && low_latency_mode != 1 {
             // Complete the four slices before publishing one transport packet
             // to recording and Binaspect.
-            if let Some((timestamp_ns, gate)) = jit_ring.assemble(seq, out) {
+            if let Some((timestamp_ns, gate)) = self.jit_ring.assemble(seq, out) {
                 publish_timestamp_ns = timestamp_ns;
                 self.last_hptf_gate = gate;
             }

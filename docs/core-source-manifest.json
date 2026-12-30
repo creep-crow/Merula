@@ -2565,8 +2565,8 @@
       "path": "modules/croksor/src/render/backend.rs",
       "sourcePath": "modules/croksor/src/render/backend.rs",
       "sourceSha256": "b3c4290b8f26681ea923cd5dc7a11eba37cce7499131979d1eafcaf8c36a7c73",
-      "sha256": "86bcf81af1ad2849ad0af542dc35e582b5ae870e8a9185118857e4937c89cd24",
-      "bytes": 13470
+      "sha256": "bb6bbffa35bfb095e523ad5b3cced463d2cee1095caa8055c1fa0b17eb616d91",
+      "bytes": 13440
     },
     {
       "path": "modules/croksor/src/render/binaspect.rs",
@@ -2580,8 +2580,8 @@
       "path": "modules/croksor/src/render/binaural.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "737229a1c25885e059c60c7fee52f80e48bb7263eafd2f67d31d358725b21405",
-      "bytes": 92442
+      "sha256": "8e658aef44b174f21386c68ad6a2da96bb7a1c7d9f48eff71341bb851e02d78a",
+      "bytes": 96012
     },
     {
       "path": "modules/croksor/src/render/layouts.rs",
