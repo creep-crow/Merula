@@ -209,7 +209,7 @@ fn formDefaults(ctx: Context, allocator: std.mem.Allocator) !FormDefaults {
     const stereo = try std.fs.path.join(allocator, &.{ ctx.root, "build/nsp-product/profiles/Merula-Stereo-48k.nbf" });
     // Offer an installed profile only. Never rewrite a user's calibration
     // when selecting a renderer, changing devices, or loading old presets.
-    const matrix = resolveConfinedFileNoReparse(allocator, ctx.root, stereo);
+    const matrix = module_guard.resolveConfinedFileNoReparse(allocator, ctx.root, stereo) catch null;
     return .{
         .stereoDownmixFilter = matrix,
         .pcmCapture = .{
@@ -1526,95 +1526,20 @@ fn queryBackendStatusRaw(ctx: Context) ?[]u8 {
     return backend.requestWeb(ctx.backend_runtime_dir, ctx.fallback_web_dir, ctx.allow_runtime_fallback, "status", .{}) catch null;
 }
 
-fn verifyNoReparseDir(alloc: std.mem.Allocator, path: []const u8) ?[]u8 {
-    const wide_path = std.unicode.utf8ToUtf16LeAllocZ(alloc, path) catch return null;
-    defer alloc.free(wide_path);
-    const share = u.c.FILE_SHARE_READ | u.c.FILE_SHARE_WRITE | u.c.FILE_SHARE_DELETE;
-    const dir_handle = u.c.CreateFileW(
-        wide_path.ptr,
-        module_guard.win.FILE_READ_ATTRIBUTES,
-        share,
-        null,
-        u.c.OPEN_EXISTING,
-        module_guard.win.FILE_FLAG_BACKUP_SEMANTICS | module_guard.win.FILE_FLAG_OPEN_REPARSE_POINT,
-        null,
-    );
-    if (dir_handle == null or dir_handle == u.c.INVALID_HANDLE_VALUE) return null;
-    defer _ = u.c.CloseHandle(dir_handle);
-    var info = std.mem.zeroes(u.c.BY_HANDLE_FILE_INFORMATION);
-    if (u.c.GetFileInformationByHandle(dir_handle, &info) == 0) return null;
-    if ((info.dwFileAttributes & module_guard.win.FILE_ATTRIBUTE_DIRECTORY) == 0) return null;
-    if ((info.dwFileAttributes & module_guard.win.FILE_ATTRIBUTE_REPARSE_POINT) != 0) return null;
-    return module_guard.finalPathFromHandle(alloc, dir_handle.?) catch null;
-}
-
-fn resolveConfinedFileNoReparse(alloc: std.mem.Allocator, root_dir: []const u8, candidate: []const u8) ?[]u8 {
-    if (root_dir.len == 0 or candidate.len == 0) return null;
-    const lex_root = module_guard.canonicalizeLexical(alloc, root_dir) catch return null;
-    defer alloc.free(lex_root);
-    const lex_cand = module_guard.canonicalizeLexical(alloc, candidate) catch return null;
-    defer alloc.free(lex_cand);
-    if (!module_guard.isWithinRootLexical(lex_root, lex_cand) or lex_cand.len == lex_root.len) return null;
-
-    const real_root = verifyNoReparseDir(alloc, lex_root) orelse return null;
-    defer alloc.free(real_root);
-
-    // Reject symlinks/junctions on every intermediate directory inside root_dir.
-    var cursor: []const u8 = lex_cand;
-    while (std.mem.lastIndexOfScalar(u8, cursor, '\\')) |sep_idx| {
-        if (sep_idx <= 2) break;
-        const parent = cursor[0..sep_idx];
-        if (std.ascii.eqlIgnoreCase(parent, lex_root)) break;
-        if (!module_guard.isWithinRootLexical(lex_root, parent)) return null;
-        const parent_real = verifyNoReparseDir(alloc, parent) orelse return null;
-        const inside = module_guard.isWithinRootLexical(real_root, parent_real) and parent_real.len > real_root.len;
-        alloc.free(parent_real);
-        if (!inside) return null;
-        cursor = parent;
-    }
-
-    const wide_cand = std.unicode.utf8ToUtf16LeAllocZ(alloc, lex_cand) catch return null;
-    defer alloc.free(wide_cand);
-    const share = u.c.FILE_SHARE_READ | u.c.FILE_SHARE_WRITE | u.c.FILE_SHARE_DELETE;
-    const file_handle = u.c.CreateFileW(
-        wide_cand.ptr,
-        u.c.GENERIC_READ,
-        share,
-        null,
-        u.c.OPEN_EXISTING,
-        module_guard.win.FILE_FLAG_OPEN_REPARSE_POINT,
-        null,
-    );
-    if (file_handle == null or file_handle == u.c.INVALID_HANDLE_VALUE) return null;
-    defer _ = u.c.CloseHandle(file_handle);
-
-    var info = std.mem.zeroes(u.c.BY_HANDLE_FILE_INFORMATION);
-    if (u.c.GetFileInformationByHandle(file_handle, &info) == 0) return null;
-    if ((info.dwFileAttributes & module_guard.win.FILE_ATTRIBUTE_DIRECTORY) != 0) return null;
-    if ((info.dwFileAttributes & module_guard.win.FILE_ATTRIBUTE_REPARSE_POINT) != 0) return null;
-
-    const real_cand = module_guard.finalPathFromHandle(alloc, file_handle.?) catch return null;
-    if (!module_guard.isWithinRootLexical(real_root, real_cand) or real_cand.len == real_root.len) {
-        alloc.free(real_cand);
-        return null;
-    }
-    return real_cand;
-}
-
 fn resolveBootstrapFault(alloc: std.mem.Allocator, ctx: Context) ?fault_mod.Fault {
     // Keep /api/web/bootstrap strictly local and non-blocking so a stalled
     // backend cannot delay bootstrap beyond the concurrency budget; live
     // elevated runtime faults are surfaced via read-only backend status IPC
     // in /api/web/status, /api/web/session/recover, and /api/web/session/open-log.
     const raw_session_path = std.fs.path.resolve(alloc, &.{ ctx.home, "session.json" }) catch return null;
-    const session_path = resolveConfinedFileNoReparse(alloc, ctx.home, raw_session_path) orelse return null;
+    const session_path = (module_guard.resolveConfinedFileNoReparse(alloc, ctx.home, raw_session_path) catch null) orelse return null;
     var parsed = u.load(session_path) catch return null;
     defer parsed.deinit();
     const state = u.string(u.field(parsed.value, "state")) catch "";
     if (!std.mem.eql(u8, state, "faulted") and !std.mem.eql(u8, state, "recovery-required")) return null;
     if (fault_mod.fromJsonValue(alloc, parsed.value, "session", session_path) catch null) |found| return found;
     const raw_last_error = std.fs.path.resolve(alloc, &.{ ctx.home, "last-error.json" }) catch return null;
-    if (resolveConfinedFileNoReparse(alloc, ctx.home, raw_last_error)) |last_error_path| {
+    if (module_guard.resolveConfinedFileNoReparse(alloc, ctx.home, raw_last_error) catch null) |last_error_path| {
         var last_parsed = u.load(last_error_path) catch null;
         if (last_parsed) |*lp| {
             defer lp.deinit();
@@ -1640,7 +1565,7 @@ fn resolveStatusFault(alloc: std.mem.Allocator, ctx: Context, observed: ?u.Value
         if (is_faulted) {
             const raw_last_error = std.fs.path.resolve(alloc, &.{ ctx.home, "last-error.json" }) catch "";
             if (raw_last_error.len > 0) {
-                if (resolveConfinedFileNoReparse(alloc, ctx.home, raw_last_error)) |last_error_path| {
+                if (module_guard.resolveConfinedFileNoReparse(alloc, ctx.home, raw_last_error) catch null) |last_error_path| {
                     var last_parsed = u.load(last_error_path) catch null;
                     if (last_parsed) |*lp| {
                         defer lp.deinit();
@@ -1660,7 +1585,7 @@ fn resolveStatusFault(alloc: std.mem.Allocator, ctx: Context, observed: ?u.Value
 fn resolveLogPath(alloc: std.mem.Allocator, ctx: Context, observed: ?u.Value, active_fault: ?fault_mod.Fault) ?[]const u8 {
     if (active_fault) |info| {
         if (info.logPath.len > 0) {
-            if (resolveConfinedFileNoReparse(alloc, ctx.home, info.logPath)) |verified| return verified;
+            if (module_guard.resolveConfinedFileNoReparse(alloc, ctx.home, info.logPath) catch null) |verified| return verified;
         }
     }
     if (observed) |value| {
@@ -1668,17 +1593,17 @@ fn resolveLogPath(alloc: std.mem.Allocator, ctx: Context, observed: ?u.Value, ac
         if (output_dir.len > 0) {
             const session_log = std.fmt.allocPrint(alloc, "{s}.log", .{output_dir}) catch "";
             if (session_log.len > 0) {
-                if (resolveConfinedFileNoReparse(alloc, ctx.home, session_log)) |verified| return verified;
+                if (module_guard.resolveConfinedFileNoReparse(alloc, ctx.home, session_log) catch null) |verified| return verified;
             }
         }
     }
     const last_error = std.fs.path.resolve(alloc, &.{ ctx.home, "last-error.json" }) catch "";
     if (last_error.len > 0) {
-        if (resolveConfinedFileNoReparse(alloc, ctx.home, last_error)) |verified| return verified;
+        if (module_guard.resolveConfinedFileNoReparse(alloc, ctx.home, last_error) catch null) |verified| return verified;
     }
     const backend_log = std.fs.path.resolve(alloc, &.{ ctx.home, "backend.log" }) catch "";
     if (backend_log.len > 0) {
-        if (resolveConfinedFileNoReparse(alloc, ctx.home, backend_log)) |verified| return verified;
+        if (module_guard.resolveConfinedFileNoReparse(alloc, ctx.home, backend_log) catch null) |verified| return verified;
     }
     return null;
 }
@@ -2121,13 +2046,7 @@ fn handleConnection(ctx: Context, stream: std.net.Stream, active_connections: *s
 }
 
 pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void {
-    var process_token: c.HANDLE = null;
-    if (c.OpenProcessToken(c.GetCurrentProcess(), c.TOKEN_QUERY, &process_token) == 0) return error.TokenUnavailable;
-    defer _ = c.CloseHandle(process_token);
-    var elevation = std.mem.zeroes(c.TOKEN_ELEVATION);
-    var token_size: u32 = 0;
-    if (c.GetTokenInformation(process_token, c.TokenElevation, &elevation, @sizeOf(c.TOKEN_ELEVATION), &token_size) == 0) return error.TokenUnavailable;
-    if (elevation.TokenIsElevated != 0) return error.WebHostRequiresUserToken;
+    if (try module_guard.queryProcessElevation()) return error.WebHostRequiresUserToken;
     const ini = u.option(args, "--fsa-config") orelse return error.FsaConfigRequired;
     const port = try std.fmt.parseInt(u16, u.option(args, "--port") orelse "8867", 10);
     const owner = try std.fmt.parseInt(u32, u.option(args, "--owner-pid") orelse "0", 10);
