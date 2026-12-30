@@ -10,37 +10,67 @@ import os
 from pathlib import Path
 import struct
 import tempfile
-import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+TAP_SCHEMA = "nsp-output-tap/0.2"
+TAP_CAPACITY = 16
+TAP_CHANNELS = 12
+TAP_FRAMES = 480
+TAP_SAMPLE_RATE = 48000
+TAP_HEADER_FORMAT = "<4sHHIIQQ"
+TAP_HEADER_BYTES = struct.calcsize(TAP_HEADER_FORMAT)
+TAP_UPMIX_METER_BYTES = 8 * 16
+TAP_WIRE_BYTES = TAP_HEADER_BYTES + TAP_CHANNELS * TAP_FRAMES * 4
+TAP_BLOCK_BYTES = TAP_WIRE_BYTES + TAP_UPMIX_METER_BYTES
+
 parser = argparse.ArgumentParser()
 parser.add_argument(
-    "--dll", type=Path, default=ROOT / "build/telemetry/release/nsp_croksor.dll"
+    "--dll",
+    type=Path,
+    default=ROOT / "build/nsp-product/runtime/release/nsp_croksor.dll",
 )
 parser.add_argument(
     "--report", type=Path, help="Save the measured on/off equivalence report (no PCM)"
 )
 args, remaining = parser.parse_known_args()
-DLL = C.CDLL(str(args.dll.resolve()))
-for name, types, result in (
-    ("nsp_pipeline_create", [C.c_uint32] * 4 + [C.c_char_p], C.c_void_p),
-    (
-        "nsp_pipeline_submit",
-        [C.c_void_p, C.c_uint64, C.c_uint32, C.c_void_p, C.c_size_t],
-        C.c_int32,
-    ),
-    ("nsp_pipeline_finish", [C.c_void_p, C.c_void_p, C.c_size_t], C.c_size_t),
-    ("nsp_pipeline_telemetry_enable", [C.c_void_p, C.c_uint32], C.c_int32),
-    ("nsp_pipeline_telemetry_read", [C.c_void_p, C.c_void_p, C.c_size_t], C.c_size_t),
-    ("nsp_pipeline_destroy", [C.c_void_p], None),
-):
-    fn = getattr(DLL, name)
-    fn.argtypes, fn.restype = types, result
+
+
+def bind_dll(dll):
+    for name, types, result in (
+        ("nsp_pipeline_create", [C.c_uint32] * 4 + [C.c_char_p], C.c_void_p),
+        (
+            "nsp_pipeline_submit",
+            [C.c_void_p, C.c_uint64, C.c_uint32, C.c_void_p, C.c_size_t],
+            C.c_int32,
+        ),
+        ("nsp_pipeline_finish", [C.c_void_p, C.c_void_p, C.c_size_t], C.c_size_t),
+        ("nsp_pipeline_telemetry_enable", [C.c_void_p, C.c_uint32], C.c_int32),
+        (
+            "nsp_pipeline_telemetry_read",
+            [C.c_void_p, C.c_void_p, C.c_size_t],
+            C.c_size_t,
+        ),
+        ("nsp_pipeline_tap_read", [C.c_void_p, C.c_void_p, C.c_size_t], C.c_size_t),
+        ("nsp_pipeline_destroy", [C.c_void_p], None),
+    ):
+        fn = getattr(dll, name)
+        fn.argtypes, fn.restype = types, result
+    return dll
+
+
+DLL = None
+
+
+def get_dll():
+    global DLL
+    if DLL is None:
+        DLL = bind_dll(C.CDLL(str(args.dll.resolve())))
+    return DLL
 
 
 def read_json(fn, handle):
-    # A live snapshot can grow between sizing and copying. Retry boundedly;
+    # A live status payload can grow between sizing and copying. Retry boundedly;
     # undersized reads return the new requirement and leave the buffer untouched.
     size = fn(handle, None, 0)
     for _ in range(8):
@@ -55,91 +85,183 @@ def read_json(fn, handle):
 
 
 def packet(frames, amplitude):
-    types = [2 << c for c in range(12)]
+    types = [2 << c for c in range(TAP_CHANNELS)]
     props = b"".join(
         struct.pack("<4I4f", c + 1, frames, typ, 4, 0.0, 0.0, -1.0, 1.0)
         for c, typ in enumerate(types)
     )
     pcm = b"".join(
-        struct.pack("<f", amplitude * (c + 1) / 12 * math.sin(i * math.tau / 48))
-        for c in range(12)
+        struct.pack(
+            "<f", amplitude * (c + 1) / TAP_CHANNELS * math.sin(i * math.tau / 48)
+        )
+        for c in range(TAP_CHANNELS)
         for i in range(frames)
     )
     return props + pcm
 
 
+def interleaved_block_to_planar_bytes(interleaved_bytes, seq):
+    block_bytes = TAP_FRAMES * TAP_CHANNELS * 4
+    base = seq * block_bytes
+    return b"".join(
+        interleaved_bytes[
+            base + (frame * TAP_CHANNELS + channel) * 4 : base
+            + (frame * TAP_CHANNELS + channel + 1) * 4
+        ]
+        for channel in range(TAP_CHANNELS)
+        for frame in range(TAP_FRAMES)
+    )
+
+
 class TelemetryTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(dir=ROOT / "build")
+        self.dll = get_dll()
+        self.temp = tempfile.TemporaryDirectory()
         self.handles = []
         self.previous = os.environ.pop("NSP_TELEMETRY", None)
 
     def tearDown(self):
         for handle in self.handles:
-            DLL.nsp_pipeline_destroy(handle)
+            self.dll.nsp_pipeline_destroy(handle)
         self.temp.cleanup()
         if self.previous is not None:
             os.environ["NSP_TELEMETRY"] = self.previous
 
-    def create(self, name, frames=480):
+    def create(self, name, frames=TAP_FRAMES):
         path = Path(self.temp.name) / f"{name}.f32"
-        handle = DLL.nsp_pipeline_create(frames, 64, 0, 1, str(path).encode())
+        handle = self.dll.nsp_pipeline_create(frames, 64, 0, 1, str(path).encode())
         self.assertTrue(handle)
         self.handles.append(handle)
         return handle, path
 
-    def submit(self, handle, seq, amplitude=1.0, frames=480):
+    def submit(self, handle, seq, amplitude=1.0, frames=TAP_FRAMES):
         data = packet(frames, amplitude)
-        self.assertEqual(DLL.nsp_pipeline_submit(handle, seq, 12, data, len(data)), 0)
-        time.sleep(0.003)
+        self.assertEqual(
+            self.dll.nsp_pipeline_submit(handle, seq, TAP_CHANNELS, data, len(data)), 0
+        )
 
-    def test_actual_roar_meter_and_audio_byte_equivalence(self):
+    def assert_tap_contract(
+        self,
+        tap,
+        *,
+        status,
+        pool_allocated,
+        published,
+        dropped,
+        consumed,
+        block_bytes=TAP_BLOCK_BYTES,
+    ):
+        self.assertEqual(tap["schemaVersion"], TAP_SCHEMA)
+        self.assertEqual(tap["status"], status)
+        self.assertIs(tap["poolAllocated"], pool_allocated)
+        self.assertEqual(tap["capacity"], TAP_CAPACITY)
+        self.assertEqual(tap["blockBytes"], block_bytes)
+        self.assertEqual(tap["publishedBlocks"], published)
+        self.assertEqual(tap["poolDroppedBlocks"], dropped)
+        self.assertEqual(tap["consumedBlocks"], consumed)
+
+    def read_tap_block(self, handle):
+        buf = C.create_string_buffer(TAP_WIRE_BYTES)
+        length = self.dll.nsp_pipeline_tap_read(handle, buf, len(buf))
+        if length == 0:
+            return None
+        self.assertEqual(length, TAP_WIRE_BYTES)
+        raw = buf.raw[:length]
+        header = struct.unpack_from(TAP_HEADER_FORMAT, raw, 0)
+        return header, raw[TAP_HEADER_BYTES:]
+
+    def test_raw_tap_and_audio_byte_equivalence(self):
         off, off_path = self.create("off")
         on, on_path = self.create("on")
-        self.assertEqual(
-            read_json(DLL.nsp_pipeline_telemetry_read, on)["status"], "disabled"
+        self.assert_tap_contract(
+            read_json(self.dll.nsp_pipeline_telemetry_read, on),
+            status="disabled",
+            pool_allocated=False,
+            published=0,
+            dropped=0,
+            consumed=0,
         )
-        self.assertEqual(DLL.nsp_pipeline_telemetry_enable(on, 1), 0)
-        for seq in range(40):
+        self.assertEqual(self.dll.nsp_pipeline_telemetry_enable(on, 1), 0)
+        self.assert_tap_contract(
+            read_json(self.dll.nsp_pipeline_telemetry_read, on),
+            status="enabled",
+            pool_allocated=True,
+            published=0,
+            dropped=0,
+            consumed=0,
+        )
+        for seq in range(TAP_CAPACITY):
             self.submit(off, seq)
             self.submit(on, seq)
-        off_report = read_json(DLL.nsp_pipeline_finish, off)
-        on_report = read_json(DLL.nsp_pipeline_finish, on)
+        off_report = read_json(self.dll.nsp_pipeline_finish, off)
+        on_report = read_json(self.dll.nsp_pipeline_finish, on)
         self.assertTrue(off_report["passed"])
         self.assertTrue(on_report["passed"])
-        self.assertEqual(off_path.read_bytes(), on_path.read_bytes())
-        tap = on_report["telemetry"]
-        self.assertEqual(tap["status"], "stopped")
-        self.assertEqual(tap["publishedBlocks"], 40)
-        self.assertEqual(tap["consumedBlocks"], 40)
-        self.assertEqual(tap["poolDroppedBlocks"], 0)
-        snapshot = tap["snapshot"]
-        self.assertEqual(snapshot["quality"], "live")
-        start, end = (
-            snapshot["sourceSequenceRange"][k] for k in ("start", "endExclusive")
+        off_bytes = off_path.read_bytes()
+        on_bytes = on_path.read_bytes()
+        self.assertEqual(off_bytes, on_bytes)
+        self.assert_tap_contract(
+            off_report["telemetry"],
+            status="stopped",
+            pool_allocated=False,
+            published=0,
+            dropped=0,
+            consumed=0,
         )
-        samples = struct.unpack(
-            "<" + "f" * (on_path.stat().st_size // 4), on_path.read_bytes()
+        self.assert_tap_contract(
+            on_report["telemetry"],
+            status="stopped",
+            pool_allocated=True,
+            published=TAP_CAPACITY,
+            dropped=0,
+            consumed=0,
         )
-        for c, channel in enumerate(snapshot["channels"]):
-            values = samples[start * 480 * 12 + c : end * 480 * 12 : 12]
-            meter = channel["meter"]
-            self.assertEqual(meter["sampleCount"], len(values))
-            self.assertAlmostEqual(
-                meter["sumSquares"], sum(x * x for x in values), places=8
-            )
-            self.assertEqual(meter["samplePeak"], max(map(abs, values)))
-        self.assertEqual(on_report["telemetryPublishMs"]["count"], 40)
+        self.assertEqual(on_report["telemetryPublishMs"]["count"], TAP_CAPACITY)
         self.assertEqual(off_report["telemetryPublishMs"]["count"], 0)
+        # Undersized tap_read queries return the required size without consuming or mutating.
+        self.assertEqual(self.dll.nsp_pipeline_tap_read(on, None, 0), TAP_WIRE_BYTES)
+        small = C.create_string_buffer(b"keep")
+        self.assertEqual(
+            self.dll.nsp_pipeline_tap_read(on, small, len(small)), TAP_WIRE_BYTES
+        )
+        self.assertEqual(small.value, b"keep")
+        self.assert_tap_contract(
+            read_json(self.dll.nsp_pipeline_telemetry_read, on),
+            status="stopped",
+            pool_allocated=True,
+            published=TAP_CAPACITY,
+            dropped=0,
+            consumed=0,
+        )
+        for seq in range(TAP_CAPACITY):
+            block = self.read_tap_block(on)
+            self.assertIsNotNone(block)
+            header, planar_pcm = block
+            self.assertEqual(
+                header,
+                (b"NSPT", 1, TAP_CHANNELS, TAP_FRAMES, TAP_SAMPLE_RATE, 1, seq),
+            )
+            self.assertEqual(
+                planar_pcm, interleaved_block_to_planar_bytes(on_bytes, seq)
+            )
+        self.assertIsNone(self.read_tap_block(on))
+        self.assert_tap_contract(
+            read_json(self.dll.nsp_pipeline_telemetry_read, on),
+            status="stopped",
+            pool_allocated=True,
+            published=TAP_CAPACITY,
+            dropped=0,
+            consumed=TAP_CAPACITY,
+        )
         if args.report:
             args.report.parent.mkdir(parents=True, exist_ok=True)
             args.report.write_text(
                 json.dumps(
                     {
-                        "scope": "Synthetic 12-static-object input through real ROAR; 40 blocks; no Hook/device or performance acceptance",
+                        "scope": "Synthetic 12-static-object input through real ROAR; 16 blocks; no Hook/device or performance acceptance",
                         "dll": str(args.dll.resolve()),
                         "audioByteEquivalent": True,
-                        "allChannelMetersMatchRenderedPcm": True,
+                        "allTapBlocksMatchRenderedPcm": True,
                         "off": off_report,
                         "on": on_report,
                     },
@@ -148,57 +270,113 @@ class TelemetryTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-    def test_runtime_toggle_stale_and_read_buffer_contract(self):
+    def test_runtime_toggle_pool_drop_and_read_buffer_contract(self):
         handle, _ = self.create("toggle")
-        self.assertEqual(DLL.nsp_pipeline_telemetry_enable(handle, 2), -1)
-        self.assertEqual(DLL.nsp_pipeline_telemetry_enable(handle, 1), 0)
-        self.assertEqual(DLL.nsp_pipeline_telemetry_enable(handle, 1), 0)
-        self.submit(handle, 0)
-        time.sleep(0.15)
-        first = read_json(DLL.nsp_pipeline_telemetry_read, handle)
-        self.assertEqual(first["snapshot"]["streamEpoch"], 1)
-        self.assertEqual(first["status"], "live")
-        time.sleep(0.3)
-        self.assertEqual(
-            read_json(DLL.nsp_pipeline_telemetry_read, handle)["status"], "stale"
+        self.assertEqual(self.dll.nsp_pipeline_telemetry_enable(handle, 2), -1)
+        self.assertEqual(self.dll.nsp_pipeline_telemetry_enable(handle, 1), 0)
+        self.assertEqual(self.dll.nsp_pipeline_telemetry_enable(handle, 1), 0)
+        self.assert_tap_contract(
+            read_json(self.dll.nsp_pipeline_telemetry_read, handle),
+            status="enabled",
+            pool_allocated=True,
+            published=0,
+            dropped=0,
+            consumed=0,
         )
         buf = C.create_string_buffer(b"keep")
         self.assertGreater(
-            DLL.nsp_pipeline_telemetry_read(handle, buf, len(buf)), len(buf)
+            self.dll.nsp_pipeline_telemetry_read(handle, buf, len(buf)), len(buf)
         )
         self.assertEqual(buf.value, b"keep")
-        self.assertEqual(DLL.nsp_pipeline_telemetry_enable(handle, 0), 0)
-        self.submit(handle, 1)
-        self.assertIsNone(
-            read_json(DLL.nsp_pipeline_telemetry_read, handle)["snapshot"]
+        self.assertEqual(self.dll.nsp_pipeline_telemetry_enable(handle, 0), 0)
+        self.assert_tap_contract(
+            read_json(self.dll.nsp_pipeline_telemetry_read, handle),
+            status="disabled",
+            pool_allocated=True,
+            published=0,
+            dropped=0,
+            consumed=0,
         )
-        self.assertEqual(DLL.nsp_pipeline_telemetry_enable(handle, 1), 0)
-        self.submit(handle, 2, amplitude=0.0)
-        report = read_json(DLL.nsp_pipeline_finish, handle)
+        self.assertEqual(self.dll.nsp_pipeline_tap_read(handle, None, 0), 0)
+        self.assertEqual(self.dll.nsp_pipeline_telemetry_enable(handle, 1), 0)
+        total_submitted = TAP_CAPACITY + 2
+        for seq in range(total_submitted):
+            self.submit(handle, seq, amplitude=0.0)
+        report = read_json(self.dll.nsp_pipeline_finish, handle)
         self.assertTrue(report["passed"])
-        snapshot = report["telemetry"]["snapshot"]
-        self.assertEqual(snapshot["streamEpoch"], 3)
-        self.assertEqual(snapshot["sourceSequenceRange"]["start"], 2)
-        self.assertTrue(all(c["meter"]["silent"] for c in snapshot["channels"]))
-        self.assertEqual(DLL.nsp_pipeline_telemetry_enable(handle, 1), -1)
+        self.assert_tap_contract(
+            report["telemetry"],
+            status="stopped",
+            pool_allocated=True,
+            published=TAP_CAPACITY,
+            dropped=2,
+            consumed=0,
+        )
+        self.assertEqual(report["telemetryPublishMs"]["count"], total_submitted)
+        sample_format = f"<{TAP_CHANNELS * TAP_FRAMES}f"
+        for seq in range(TAP_CAPACITY):
+            block = self.read_tap_block(handle)
+            self.assertIsNotNone(block)
+            header, planar_pcm = block
+            self.assertEqual(
+                header,
+                (b"NSPT", 1, TAP_CHANNELS, TAP_FRAMES, TAP_SAMPLE_RATE, 3, seq),
+            )
+            self.assertTrue(
+                all(
+                    sample == 0.0 for sample in struct.unpack(sample_format, planar_pcm)
+                )
+            )
+        self.assertIsNone(self.read_tap_block(handle))
+        self.assert_tap_contract(
+            read_json(self.dll.nsp_pipeline_telemetry_read, handle),
+            status="stopped",
+            pool_allocated=True,
+            published=TAP_CAPACITY,
+            dropped=2,
+            consumed=TAP_CAPACITY,
+        )
+        self.assertEqual(self.dll.nsp_pipeline_telemetry_enable(handle, 1), -1)
 
     def test_unsupported_frames_do_not_fail_audio(self):
         handle, _ = self.create("unsupported", frames=240)
-        self.assertEqual(DLL.nsp_pipeline_telemetry_enable(handle, 1), -1)
+        self.assert_tap_contract(
+            read_json(self.dll.nsp_pipeline_telemetry_read, handle),
+            status="unsupported",
+            pool_allocated=False,
+            published=0,
+            dropped=0,
+            consumed=0,
+        )
+        self.assertEqual(self.dll.nsp_pipeline_telemetry_enable(handle, 1), -1)
         self.submit(handle, 0, frames=240)
-        report = read_json(DLL.nsp_pipeline_finish, handle)
+        report = read_json(self.dll.nsp_pipeline_finish, handle)
         self.assertTrue(report["passed"])
-        self.assertEqual(report["telemetry"]["status"], "unsupported")
+        self.assert_tap_contract(
+            report["telemetry"],
+            status="unsupported",
+            pool_allocated=False,
+            published=0,
+            dropped=0,
+            consumed=0,
+        )
+        self.assertEqual(self.dll.nsp_pipeline_tap_read(handle, None, 0), 0)
 
     def test_over_full_scale_remains_unclipped(self):
         handle, _ = self.create("over")
-        self.assertEqual(DLL.nsp_pipeline_telemetry_enable(handle, 1), 0)
+        self.assertEqual(self.dll.nsp_pipeline_telemetry_enable(handle, 1), 0)
         self.submit(handle, 0, amplitude=2.0)
-        report = read_json(DLL.nsp_pipeline_finish, handle)
+        report = read_json(self.dll.nsp_pipeline_finish, handle)
         self.assertTrue(report["passed"])
-        meter = report["telemetry"]["snapshot"]["channels"][-1]["meter"]
-        self.assertEqual(meter["samplePeak"], 2.0)
-        self.assertTrue(meter["overFullScale"])
+        block = self.read_tap_block(handle)
+        self.assertIsNotNone(block)
+        header, planar_pcm = block
+        self.assertEqual(
+            header, (b"NSPT", 1, TAP_CHANNELS, TAP_FRAMES, TAP_SAMPLE_RATE, 1, 0)
+        )
+        channel_offset = (TAP_CHANNELS - 1) * TAP_FRAMES * 4
+        ch11 = struct.unpack_from(f"<{TAP_FRAMES}f", planar_pcm, channel_offset)
+        self.assertEqual(max(map(abs, ch11)), 2.0)
 
     def test_python_control_wrapper(self):
         spec = importlib.util.spec_from_file_location(
@@ -207,26 +385,34 @@ class TelemetryTests(unittest.TestCase):
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         pipeline = module.NativePipeline(Path(self.temp.name), args.dll.resolve())
-        pipeline.prepare(480)
+        pipeline.prepare(TAP_FRAMES)
         try:
             with self.assertRaises(TypeError):
                 pipeline.set_telemetry(1)
             pipeline.set_telemetry(True)
-            self.assertEqual(pipeline.telemetry()["status"], "warmup")
+            self.assert_tap_contract(
+                pipeline.telemetry(),
+                status="enabled",
+                pool_allocated=True,
+                published=0,
+                dropped=0,
+                consumed=0,
+            )
             record = {
                 "block": "telemetry-test",
                 "sequence": 0,
-                "count": 12,
-                "frames": [480] * 12,
+                "count": TAP_CHANNELS,
+                "frames": [TAP_FRAMES] * TAP_CHANNELS,
             }
-            pipeline.submit(record, packet(480, 1.0))
-            time.sleep(0.15)
-            self.assertEqual(pipeline.telemetry()["snapshot"]["validSamples"], 480)
+            pipeline.submit(record, packet(TAP_FRAMES, 1.0))
             pipeline.set_telemetry(False)
             self.assertEqual(pipeline.telemetry()["status"], "disabled")
         finally:
-            self.assertTrue(pipeline.finish()["passed"])
+            result = pipeline.finish()
+            self.assertTrue(result["passed"])
+            self.assertEqual(result["telemetry"]["status"], "stopped")
 
 
 if __name__ == "__main__":
+    get_dll()
     unittest.main(argv=[__file__, *remaining])
