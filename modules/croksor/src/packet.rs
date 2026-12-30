@@ -822,6 +822,7 @@ struct Stats {
     retired_ingress: Option<Box<crate::unified_input::Ingress>>,
     spatial_boundary_timing: Option<[Timing; 4]>,
     processed: u64,
+    output_packets: u64,
     tail_packets: u64,
     tail_frames: u64,
     error: Option<String>,
@@ -942,6 +943,7 @@ impl Stats {
             retired_ingress: None,
             spatial_boundary_timing: None,
             processed: 0,
+            output_packets: 0,
             tail_packets: 0,
             tail_frames: 0,
             error: None,
@@ -1065,6 +1067,126 @@ impl OutputBinding {
         }
     }
 }
+#[cold]
+#[inline(never)]
+fn writer_pool_stalled() -> String {
+    format!(
+        "Writer buffer pool stalled for 1500ms (leases released {}, recycle failures {})",
+        crate::output_pool::RELEASED.load(Ordering::Relaxed),
+        crate::output_pool::RECYCLE_FAILED.load(Ordering::Relaxed),
+    )
+}
+
+fn record_unified_upmix_stats(
+    worker_unified_stats: &UnifiedStats,
+    packets: &[Option<Packet>; crate::unified_input::LANES],
+    pcm: Option<&Packet>,
+    upmixed_bed: Option<&[f32]>,
+) {
+    if upmixed_bed.is_some() {
+        worker_unified_stats.upmixed.fetch_add(1, Ordering::Relaxed);
+        if packets[..crate::unified_input::PCM]
+            .iter()
+            .any(Option::is_some)
+        {
+            worker_unified_stats
+                .upmixed_with_spatial
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    } else if pcm.is_some_and(|packet| packet.upmix_eligible) {
+        worker_unified_stats
+            .upmix_fallback
+            .fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+type AfterJitCheckHook = Box<dyn FnMut(u64, bool) + Send>;
+
+#[cfg(test)]
+static AFTER_JIT_ACTIVE_CHECK_HOOK: std::sync::OnceLock<Mutex<Option<AfterJitCheckHook>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(test)]
+fn run_after_jit_active_check_hook(sequence: u64, jit_direct: bool) {
+    if let Some(slot) = AFTER_JIT_ACTIVE_CHECK_HOOK.get()
+        && let Some(hook) = slot.lock().unwrap().as_mut()
+    {
+        hook(sequence, jit_direct);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn render_binaural_jit_block<'a>(
+    engine: &'a mut Backend,
+    unified: bool,
+    sequence: u64,
+    capture_ns: u64,
+    packets: &[Option<Packet>; crate::unified_input::LANES],
+    first: &Packet,
+    has_ingress: bool,
+    upmixed_bed: Option<&[f32]>,
+    object_tap: &mut telemetry::Producer,
+    jit_assemble: &mut [f32],
+    out_free_rx: &Mutex<Receiver<Box<crate::output_pool::Block>>>,
+    out_tx: &SyncSender<OutputPacket>,
+    output_packets: &mut u64,
+    worker_unified_stats: &UnifiedStats,
+) -> Result<Option<&'a [f32]>, String> {
+    let handoff = |_: usize, pcm: &[f32], gate: [f32; 2]| -> Result<(), String> {
+        let sub_begin = unified.then(Instant::now);
+        let mut sub = out_free_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_millis(1500))
+            .map_err(|_| writer_pool_stalled())?;
+        if let Some(begin) = sub_begin {
+            worker_unified_stats.output_pool_acquire_max_ns.fetch_max(
+                begin.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                Ordering::Relaxed,
+            );
+        }
+        sub.data.resize(pcm.len(), 0.);
+        sub.data.copy_from_slice(pcm);
+        let sub_render_ns = if capture_ns != 0 { qpc_ns() } else { 0 };
+        out_tx
+            .try_send(OutputPacket {
+                data: sub,
+                sequence,
+                capture_ns,
+                render_ns: sub_render_ns,
+                hptf_gate: gate,
+                queued: Instant::now(),
+            })
+            .map_err(|_| "Writer queue full or failed".to_string())?;
+        *output_packets += 1;
+        Ok(())
+    };
+    if has_ingress {
+        let pcm = packets[crate::unified_input::PCM].as_ref();
+        let result = engine.process_binaural_jit_unified(
+            sequence,
+            packets,
+            object_tap,
+            jit_assemble,
+            upmixed_bed,
+            handoff,
+        )?;
+        record_unified_upmix_stats(worker_unified_stats, packets, pcm, upmixed_bed);
+        Ok(result)
+    } else {
+        engine.process_binaural_jit(
+            sequence,
+            first.count,
+            &first.data,
+            object_tap,
+            jit_assemble,
+            handoff,
+        )
+    }
+}
+
 impl Pipeline {
     fn lock_unbound_output(
         &self,
@@ -1214,9 +1336,14 @@ impl Pipeline {
                 .send(Vec::with_capacity(SLOTS * (32 + n as usize * 4)))
                 .unwrap();
         }
-        let (out_tx, out_rx) = mpsc::sync_channel::<OutputPacket>(capacity);
-        let (out_free_tx, out_free_rx) = mpsc::sync_channel(capacity + 1);
-        for _ in 0..capacity + 1 {
+        let out_capacity = if live_binaural.is_some() {
+            capacity.saturating_mul(4)
+        } else {
+            capacity
+        };
+        let (out_tx, out_rx) = mpsc::sync_channel::<OutputPacket>(out_capacity);
+        let (out_free_tx, out_free_rx) = mpsc::sync_channel(out_capacity + 1);
+        for _ in 0..out_capacity + 1 {
             out_free_tx
                 .send(Box::new(crate::output_pool::Block {
                     channels,
@@ -1273,6 +1400,7 @@ impl Pipeline {
         let mut engine = Box::new(engine);
         let mut ingress = unified.then(|| Box::new(crate::unified_input::Ingress::new(joint)));
         let mut packets = Box::new(std::array::from_fn(|_| None));
+        let mut jit_assemble = vec![0.0_f32; n as usize * channels].into_boxed_slice();
         let mut stats = Box::new(Stats::new());
         stats.spatial_boundary_timing = unified.then(|| std::array::from_fn(|_| Timing::new()));
         let writer_stats = WriterStats::new();
@@ -1493,46 +1621,71 @@ impl Pipeline {
                 stats.input_packets += packets.iter().flatten().count() as u64;
                 let result = (|| -> Result<(), String> {
                     let pool_begin = unified.then(Instant::now);
-                    let mut out = out_free_rx.lock().unwrap()
-                        // The independent writer may still be registering MMCSS
-                        // at preroll. A transient empty pool is backpressure,
-                        // not malformed PCM. Bound the wait on this renderer
-                        // worker; the capture callback never waits here.
-                        .recv_timeout(std::time::Duration::from_millis(1500))
-                        .map_err(|_| format!("Writer buffer pool stalled for 1500ms (leases released {}, recycle failures {})",crate::output_pool::RELEASED.load(Ordering::Relaxed),crate::output_pool::RECYCLE_FAILED.load(Ordering::Relaxed)))?;
-                    if let Some(begin) = pool_begin {
-                        worker_unified_stats.output_pool_acquire_max_ns.fetch_max(
-                            begin.elapsed().as_nanos().min(u64::MAX as u128) as u64,
-                            Ordering::Relaxed,
-                        );
-                    }
-                    out.data.resize(n as usize * channels, 0.);
+                    let jit_direct = engine.is_binaural_jit_active();
+                    #[cfg(test)]
+                    run_after_jit_active_check_hook(sequence, jit_direct);
+                    let mut out = if jit_direct {
+                        None
+                    } else {
+                        let mut block = out_free_rx
+                            .lock()
+                            .unwrap()
+                            // The independent writer may still be registering MMCSS
+                            // at preroll. A transient empty pool is backpressure,
+                            // not malformed PCM. Bound the wait on this renderer
+                            // worker; the capture callback never waits here.
+                            .recv_timeout(std::time::Duration::from_millis(1500))
+                            .map_err(|_| writer_pool_stalled())?;
+                        if let Some(begin) = pool_begin {
+                            worker_unified_stats.output_pool_acquire_max_ns.fetch_max(
+                                begin.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                                Ordering::Relaxed,
+                            );
+                        }
+                        block.data.resize(n as usize * channels, 0.);
+                        Some(block)
+                    };
                     let mut upmixed_bed = None;
-                    let planar = if let Some(ingress) = &mut ingress {
+                    let planar = if jit_direct {
+                        let has_ingress = if let Some(ingress) = &mut ingress {
+                            let pcm = packets[crate::unified_input::PCM].as_ref();
+                            upmixed_bed = pcm.and_then(|packet| ingress.upmixed_bed(packet));
+                            true
+                        } else {
+                            false
+                        };
+                        render_binaural_jit_block(
+                            &mut engine,
+                            unified,
+                            sequence,
+                            capture_ns,
+                            &packets,
+                            first,
+                            has_ingress,
+                            upmixed_bed,
+                            &mut object_tap,
+                            &mut jit_assemble,
+                            &out_free_rx,
+                            &out_tx,
+                            &mut stats.output_packets,
+                            &worker_unified_stats,
+                        )?
+                    } else if let Some(ingress) = &mut ingress {
                         let pcm = packets[crate::unified_input::PCM].as_ref();
                         upmixed_bed = pcm.and_then(|packet| ingress.upmixed_bed(packet));
                         let result = engine.process_unified(
                             sequence,
                             &packets,
                             &mut object_tap,
-                            &mut out.data,
+                            &mut out.as_mut().unwrap().data,
                             upmixed_bed,
                         )?;
-                        if upmixed_bed.is_some() {
-                            worker_unified_stats.upmixed.fetch_add(1, Ordering::Relaxed);
-                            if packets[..crate::unified_input::PCM]
-                                .iter()
-                                .any(Option::is_some)
-                            {
-                                worker_unified_stats
-                                    .upmixed_with_spatial
-                                    .fetch_add(1, Ordering::Relaxed);
-                            }
-                        } else if pcm.is_some_and(|packet| packet.upmix_eligible) {
-                            worker_unified_stats
-                                .upmix_fallback
-                                .fetch_add(1, Ordering::Relaxed);
-                        }
+                        record_unified_upmix_stats(
+                            &worker_unified_stats,
+                            &packets,
+                            pcm,
+                            upmixed_bed,
+                        );
                         result
                     } else {
                         engine.process_into(
@@ -1540,7 +1693,7 @@ impl Pipeline {
                             first.count,
                             &first.data,
                             &mut object_tap,
-                            &mut out.data,
+                            &mut out.as_mut().unwrap().data,
                         )?
                     };
                     stats
@@ -1555,9 +1708,12 @@ impl Pipeline {
                         );
                     }
                     let render_ns = if capture_ns != 0 { qpc_ns() } else { 0 };
+                    let rendered_samples = out
+                        .as_ref()
+                        .map_or(jit_assemble.len(), |block| block.data.len());
                     worker_progress
                         .render_bytes
-                        .fetch_add(out.data.len() as u64 * 4, Ordering::Release);
+                        .fetch_add(rendered_samples as u64 * 4, Ordering::Release);
                     if capture_ns != 0 {
                         stats
                             .capture_render
@@ -1569,8 +1725,8 @@ impl Pipeline {
                         let publish_begin = Instant::now();
                         if let Some(pcm) = planar {
                             tap.publish_with_upmix(sequence, pcm, upmixed_bed);
-                        } else {
-                            tap.publish_interleaved(sequence, &out.data);
+                        } else if let Some(block) = out.as_ref() {
+                            tap.publish_interleaved(sequence, &block.data);
                         }
                         stats
                             .telemetry_publish
@@ -1581,16 +1737,19 @@ impl Pipeline {
                                 .add(qpc_ns().saturating_sub(capture_ns));
                         }
                     }
-                    out_tx
-                        .try_send(OutputPacket {
-                            data: out,
-                            sequence,
-                            capture_ns,
-                            render_ns,
-                            hptf_gate: engine.last_hptf_gate(),
-                            queued: Instant::now(),
-                        })
-                        .map_err(|_| "Writer queue full or failed".to_string())?;
+                    if let Some(out) = out {
+                        out_tx
+                            .try_send(OutputPacket {
+                                data: out,
+                                sequence,
+                                capture_ns,
+                                render_ns,
+                                hptf_gate: engine.last_hptf_gate(),
+                                queued: Instant::now(),
+                            })
+                            .map_err(|_| "Writer queue full or failed".to_string())?;
+                        stats.output_packets += 1;
+                    }
                     Ok(())
                 })();
                 let (truncated_records, truncated_blocks) = engine.object_tap_truncation();
@@ -1686,7 +1845,7 @@ impl Pipeline {
                     let tail = engine.finish()?;
                     let pool = out_free_rx.lock().unwrap();
                     if !tail.is_empty() && matches!(engine.as_ref(), Backend::Binaural(_)) {
-                        crate::output_pool::limit_binaural_tail(&pool, capacity)?;
+                        crate::output_pool::limit_binaural_tail(&pool, out_capacity)?;
                     }
                     let tail_gate = engine.last_hptf_gate();
                     for chunk in tail.chunks(n as usize * channels) {
@@ -1820,7 +1979,8 @@ impl Pipeline {
         let backpressure_drops = self.backpressure_drops.load(Ordering::Acquire);
         let passed = enqueued > 0
             && enqueued == stats.input_packets + ingress_discarded
-            && stats.processed + stats.tail_packets == writer.written
+            && stats.output_packets >= stats.processed
+            && stats.output_packets + stats.tail_packets == writer.written
             && dropped == 0
             && stats.error.is_none();
         let error = stats
@@ -4942,6 +5102,230 @@ mod source_lease_tests {
             device.received - 480,
             device.received
         )));
+    }
+
+    #[test]
+    fn binaural_jit_live_mode_transition_between_check_and_prepare_never_drops_block() {
+        use crate::{output_pool::Release, output_processing::Config};
+        use binaural::{
+            NativeBinauralConfig, NativeBinauralTlvEntry, TAG_LOW_LATENCY_MODE,
+            nsp_pipeline_commit_binaural_ext_v1, nsp_pipeline_create_binaural_live,
+            nsp_pipeline_prepare_binaural_ext_v1,
+        };
+        use std::{ptr::null, time::Duration};
+
+        #[repr(C)]
+        struct BinauralConfigV2 {
+            base: NativeBinauralConfig,
+            decoder: u32,
+            near_field_dvf: u32,
+        }
+        #[repr(C)]
+        struct BinauralConfigV3 {
+            base: BinauralConfigV2,
+            flags: u32,
+            prediction_us: u32,
+        }
+
+        struct HookGuard;
+        impl Drop for HookGuard {
+            fn drop(&mut self) {
+                if let Some(slot) = AFTER_JIT_ACTIVE_CHECK_HOOK.get() {
+                    *slot.lock().unwrap() = None;
+                }
+            }
+        }
+
+        struct Recorder {
+            tx: mpsc::Sender<(u64, u32)>,
+            next_first: u64,
+            saw_tail: bool,
+        }
+        unsafe extern "C" fn publish(
+            context: *mut c_void,
+            first: u64,
+            _pcm: *const f32,
+            frames: u32,
+            channels: u32,
+            tail: u32,
+            token: *mut c_void,
+            release: Release,
+        ) -> i32 {
+            let rec = unsafe { &mut *context.cast::<Recorder>() };
+            unsafe { release(token) };
+            if first != rec.next_first || channels != 2 || !(1..=480).contains(&frames) || tail > 1
+            {
+                return -22;
+            }
+            rec.next_first += u64::from(frames);
+            if tail == 0 {
+                if rec.saw_tail {
+                    return -22;
+                }
+                let _ = rec.tx.send((first, frames));
+            } else {
+                rec.saw_tail = true;
+            }
+            0
+        }
+
+        let commit_mode = |raw_addr: usize, mode: u32| {
+            let entry = NativeBinauralTlvEntry {
+                tag: TAG_LOW_LATENCY_MODE,
+                len: size_of::<u32>() as u32,
+                payload: std::ptr::from_ref(&mode).cast(),
+            };
+            let mut prepared: *mut c_void = std::ptr::null_mut();
+            let prep_rc = unsafe {
+                nsp_pipeline_prepare_binaural_ext_v1(
+                    raw_addr as *mut c_void,
+                    &entry,
+                    1,
+                    &mut prepared,
+                )
+            };
+            assert_eq!(prep_rc, 0, "prepare low_latency_mode={mode} failed");
+            assert!(!prepared.is_null());
+            let commit_rc = unsafe { nsp_pipeline_commit_binaural_ext_v1(prepared) };
+            assert_eq!(commit_rc, 0, "commit low_latency_mode={mode} failed");
+        };
+
+        let cfg = BinauralConfigV3 {
+            base: BinauralConfigV2 {
+                base: NativeBinauralConfig {
+                    size: size_of::<BinauralConfigV3>() as u32,
+                    version: 3,
+                    mode: 1,
+                    match_loudness: 0,
+                    max_direct: 1,
+                    order: 3,
+                    radius_mm: 87.5,
+                    externalization: 1.,
+                    rt60: 0.8,
+                    dimensions: [4.2, 5., 2.8],
+                    front_db: 0.,
+                    lfe_db: 0.,
+                    angle: 30.,
+                    feed: -4.5,
+                    cutoff: 700.,
+                    delay_us: 220.,
+                    sofa: null(),
+                    brir: null(),
+                },
+                decoder: 1,
+                near_field_dvf: 1,
+            },
+            flags: 1, // TRACKING
+            prediction_us: 0,
+        };
+        let dsp = Config {
+            channels: 2,
+            ..Config::default()
+        };
+        let raw = unsafe {
+            nsp_pipeline_create_binaural_live(
+                16,
+                c"".as_ptr(),
+                0,
+                std::ptr::from_ref(&cfg).cast(),
+                0,
+                0,
+                null(),
+            )
+        };
+        assert!(!raw.is_null());
+        let raw_addr = raw as usize;
+        commit_mode(raw_addr, 2);
+
+        let (tx, rx) = mpsc::channel();
+        let mut recorder = Recorder {
+            tx,
+            next_first: 0,
+            saw_tail: false,
+        };
+        let bound = unsafe {
+            nsp_pipeline_set_native_pool_output(
+                raw,
+                &dsp,
+                Some(publish),
+                std::ptr::from_mut(&mut recorder).cast(),
+            )
+        };
+        assert_eq!(bound, 0);
+
+        let hook_events = Arc::new(Mutex::new(Vec::<(u64, bool, Option<u32>)>::new()));
+        let hook_events_cb = Arc::clone(&hook_events);
+        *AFTER_JIT_ACTIVE_CHECK_HOOK
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap() = Some(Box::new(move |seq, jit_direct| {
+            let switched_to = match seq {
+                1 => {
+                    commit_mode(raw_addr, 1);
+                    Some(1)
+                }
+                2 => {
+                    commit_mode(raw_addr, 0);
+                    Some(0)
+                }
+                _ => None,
+            };
+            hook_events_cb
+                .lock()
+                .unwrap()
+                .push((seq, jit_direct, switched_to));
+        }));
+        let hook_guard = HookGuard;
+
+        let data = make_bed_packet(0.125);
+        let recv_frames = |target_frames: u64| -> Vec<u32> {
+            let mut frames_list = Vec::new();
+            let mut total = 0_u64;
+            while total < target_frames {
+                let (_first, frames) = rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("timed out waiting for published binaural frames");
+                frames_list.push(frames);
+                total += u64::from(frames);
+            }
+            frames_list
+        };
+
+        // Packet 0: steady-state JIT mode 2 publishes four 120-frame sub-blocks.
+        assert_eq!(
+            unsafe { nsp_pipeline_submit(raw, 0, 1, data.as_ptr(), data.len()) },
+            0
+        );
+        assert_eq!(recv_frames(480), vec![120, 120, 120, 120]);
+
+        // Packet 1: hook flips 2 -> 1 between is_binaural_jit_active() and
+        // prepare_process(); the full 480-frame assembled block must be handed off.
+        assert_eq!(
+            unsafe { nsp_pipeline_submit(raw, 1, 1, data.as_ptr(), data.len()) },
+            0
+        );
+        assert_eq!(recv_frames(480), vec![480]);
+
+        // Re-enable JIT mode 2, then Packet 2 flips 2 -> 0 in that same window.
+        commit_mode(raw_addr, 2);
+        assert_eq!(
+            unsafe { nsp_pipeline_submit(raw, 2, 1, data.as_ptr(), data.len()) },
+            0
+        );
+        assert_eq!(recv_frames(480), vec![480]);
+
+        drop(hook_guard);
+        let mut pipeline = unsafe { Box::from_raw(raw.cast::<Pipeline>()) };
+        pipeline.finish();
+        assert!(
+            pipeline.report.contains(r#""passed":true"#),
+            "{}",
+            pipeline.report
+        );
+        assert_eq!(
+            *hook_events.lock().unwrap(),
+            vec![(0, true, None), (1, true, Some(1)), (2, true, Some(0))]
+        );
     }
 
     #[test]

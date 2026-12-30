@@ -711,8 +711,8 @@
     },
     {
       "path": "modules/audio-backends/src/asio_backend.cpp",
-      "bytes": 51046,
-      "sha256": "4f628ab30f3cead85091c0cb22dd6a53f76955dc77c99d5f6e1842ef2e121597"
+      "bytes": 52044,
+      "sha256": "353eab86645ee95788b388b5c6e0520842ddcae1e104628d5a190894fbcfe49d"
     },
     {
       "path": "modules/audio-backends/src/asio_backend.h",
@@ -966,9 +966,9 @@
       "path": "modules/audio-backends/src/wasapi_pool.cpp",
       "sourcePath": "modules/audio-backends/src/wasapi_pool.cpp",
       "sourceSha256": "8d1251cb50ddde40d9e634aab36d6f5d0a13833753ec2b008bc590abb060012b",
-      "sha256": "7637756874bae973ff8005e6c06e86e1c3dd40acc121cdb64ed2defe30514479",
+      "sha256": "51176cc43dd87715e42c6fe932643ba9b1347b30ff04d33136f683a23995c53d",
       "size": 50978,
-      "bytes": 74554
+      "bytes": 76380
     },
     {
       "path": "modules/audio-backends/src/wasapi_trace.h",
@@ -1016,8 +1016,8 @@
       "path": "modules/audio-backends/tests/asio_runtime_tests.cpp",
       "sourcePath": "modules/audio-backends/tests/asio_runtime_tests.cpp",
       "sourceSha256": "55961a7d424aa69943ace8613d6b2466511590f3f3de02eca11036b6449340e0",
-      "sha256": "9c66be2a27c2ac7a0a20eb56beb59dbac84ebcb6c2c13f31dabe529a2d8a6d0f",
-      "bytes": 106944
+      "sha256": "743050a16ece6d6441a564549c9b77451ada369f7027f4bef80f546bffeae6ea",
+      "bytes": 112825
     },
     {
       "path": "modules/audio-backends/tests/asio_test_driver.h",
@@ -1074,11 +1074,11 @@
     },
     {
       "path": "modules/audio-backends/tests/wasapi_pool_tests.cpp",
-      "sha256": "91b8fecda9a838f710fe003468e4abfdec58aad30dcfc030c1187585587c6257",
+      "sha256": "5edad29e4630d770a5c39b90e966572c84ad59f1d27245443949008793b8597d",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "size": 138493,
-      "bytes": 173315
+      "bytes": 179502
     },
     {
       "path": "modules/audio-backends/third_party/asio/LICENSE.txt",
@@ -2565,15 +2565,15 @@
       "path": "modules/croksor/src/packet.rs",
       "sourcePath": "modules/croksor/src/packet.rs",
       "sourceSha256": "4468f76c19224b6039b60787adb28e98a81d5e6ffd6b65879f8bb71c4d9ec59a",
-      "sha256": "a3e1c74cf45242588ca11bcba4c619dc93d8074e794f43ee742927124f97b720",
-      "bytes": 265116
+      "sha256": "40a2b153d511a1ff9abe80a044ac67bc3cf34c814735eeb8993d506f697407e4",
+      "bytes": 285252
     },
     {
       "path": "modules/croksor/src/render/backend.rs",
       "sourcePath": "modules/croksor/src/render/backend.rs",
       "sourceSha256": "b3c4290b8f26681ea923cd5dc7a11eba37cce7499131979d1eafcaf8c36a7c73",
-      "sha256": "c6f9488886bfff6e493b171c91302e542b856f8cd4458db2e98640417e4dd37c",
-      "bytes": 11643
+      "sha256": "bb6bbffa35bfb095e523ad5b3cced463d2cee1095caa8055c1fa0b17eb616d91",
+      "bytes": 13819
     },
     {
       "path": "modules/croksor/src/render/binaspect.rs",
@@ -2587,8 +2587,8 @@
       "path": "modules/croksor/src/render/binaural.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "8dfbfacf109b7f897ff5129309b2223bd3f7538bc228972e7221c088e11ef85f",
-      "bytes": 103327
+      "sha256": "9784ca6c7580bb351e2bdd07e1558d59d0631906ac2e480f2beb8a8fe032953a",
+      "bytes": 115228
     },
     {
       "path": "modules/croksor/src/render/layouts.rs",
@@ -2641,10 +2641,10 @@
     },
     {
       "path": "modules/croksor/test_abi_exports.py",
-      "sha256": "af4c4fe0592647bb50664423e337941547311b60fe333d87c7635c91f0def713",
+      "sha256": "f8d7bec8dcc97225e95a2faa29caac5d73102fcac0fa95e73956760d474b9a48",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 15031
+      "bytes": 15998
     },
     {
       "path": "modules/croksor/test_binaural_output.py",
@@ -7685,8 +7685,8 @@
       "path": "modules/zig-scheduler/host.zig",
       "sourcePath": "modules/zig-scheduler/host.zig",
       "sourceSha256": "fd40873bcdf6a509b686c3a6f9440c1ca3b6cfa0b296d4302d990a744fb1ea90",
-      "sha256": "2dcf0296e8318ee762cfeef15137ef44cbfc0e04e3ba5ba71a9e3aeeea2bad98",
-      "bytes": 140639
+      "sha256": "bf1f739db314c44fec58c3ef3937e088dcb3b6f7f91013c1ed89fdb1bba08e01",
+      "bytes": 143612
     },
     {
       "path": "modules/zig-scheduler/host_teardown.zig",
@@ -8057,8 +8057,8 @@
       "path": "modules/zig-scheduler/wasapi_control.zig",
       "sourcePath": "modules/zig-scheduler/wasapi_control.zig",
       "sourceSha256": "dd657524fda4498a0916c14eacf8a9b79e86398ddb21df31ef93854282ecb659",
-      "sha256": "914332abfb56262095f839f3f71dce51d10e229f3f89ed8e6829e4b4c67cb3ab",
-      "bytes": 29625
+      "sha256": "08bd59c4caa9584a3b0beb1634d159f82d6b421097bb56d641da366ca786856a",
+      "bytes": 33602
     },
     {
       "path": "modules/zig-scheduler/web_host.zig",
@@ -8334,8 +8334,8 @@
       "path": "tools/ci/Measure-Phase2Pipeline.py",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "2d0c58ecd0824753a3eea15d0b5eb1e7d9ee5fd3b41701524730bd04f7510f9a",
-      "bytes": 22342
+      "sha256": "825ffae9ddad9ff0b232581297cfd891cce032d8b88d4e30619ec318b478e570",
+      "bytes": 38098
     },
     {
       "path": "tools/ci/Package-Release.py",
@@ -8521,8 +8521,8 @@
       "path": "tools/ci/test_phase2_contracts.py",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "d1108ca40abc410275e4df8f169e7116b94c511372664517c3557417522182b4",
-      "bytes": 15732
+      "sha256": "0d10192093cff7adeb0579413a03f886e27910ecdf2c4cf0c0f0471e4b780147",
+      "bytes": 32522
     },
     {
       "path": "tools/ci/test_phase2_motion.py",
