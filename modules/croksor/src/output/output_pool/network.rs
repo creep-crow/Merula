@@ -1067,8 +1067,7 @@ impl Source {
     /// Clears and recycles all queued blocks without allocating a new VecDeque.
     pub fn reset_in_place(&mut self) {
         while let Some(stored) = self.blocks.pop_front() {
-            let recycle = stored.block.recycle.clone();
-            let _ = recycle.try_send(stored.block);
+            let _ = stored.block.recycle_rt();
         }
         self.id = NEXT_SOURCE.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         self.flows.fill(None);
@@ -1097,8 +1096,7 @@ impl Source {
     pub(super) fn evict_oldest_tracking(&mut self) -> Option<(u64, [u64; MAX_FLOWS])> {
         let stored = self.blocks.pop_front()?;
         self.save_reclaimed_tail(&stored);
-        let recycle = stored.block.recycle.clone();
-        let _ = recycle.try_send(stored.block);
+        let _ = stored.block.recycle_rt();
         self.recycled += 1;
         let oldest = self.blocks.front().map_or(self.next_frame, |b| b.first);
         let mut skipped = [0u64; MAX_FLOWS];
@@ -1980,10 +1978,8 @@ impl Source {
         while self.blocks.front().is_some_and(|b| b.end <= until) {
             let stored = self.blocks.pop_front().unwrap();
             self.save_reclaimed_tail(&stored);
-            let block = stored.block;
-            let recycle = block.recycle.clone();
-            // A stopped pipeline has no free-pool receiver; dropping is correct.
-            let _ = recycle.try_send(block);
+            // A stopped pipeline has no free-pool consumer; dropping is correct.
+            let _ = stored.block.recycle_rt();
             self.recycled += 1;
         }
     }
@@ -1997,17 +1993,18 @@ impl Drop for Source {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{FreePool, FreePoolConsumer};
     use super::*;
-    use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-    fn block(channels: usize, data: Vec<f32>, tx: &SyncSender<Box<Block>>) -> Box<Block> {
+    use std::sync::Arc;
+    fn block(channels: usize, data: Vec<f32>, tx: &Arc<FreePool>) -> Box<Block> {
         Box::new(Block {
             channels,
             data,
             recycle: tx.clone(),
         })
     }
-    fn pool() -> (SyncSender<Box<Block>>, Receiver<Box<Block>>) {
-        sync_channel(16)
+    fn pool() -> (Arc<FreePool>, FreePoolConsumer) {
+        FreePool::new(16)
     }
     fn push(s: &mut Source, first: u64, frames: usize, b: Box<Block>) {
         assert!(s.push(first, frames, false, b).is_ok());
@@ -2031,15 +2028,15 @@ mod tests {
             ]
         );
         assert_eq!(p.payload_bytes, 18);
-        assert!(rx.try_recv().is_err());
+        assert!(rx.try_pop().is_err());
         let mut retry = [0; 18];
         s.prepare_s24(f, 2, &[Some(1), None, Some(0)], &mut retry)
             .unwrap();
         assert_eq!(retry, out);
         s.commit(p).unwrap();
         assert_eq!(s.counts(), (2, 2, 0));
-        assert!(rx.try_recv().is_ok());
-        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_pop().is_ok());
+        assert!(rx.try_pop().is_ok());
         assert_eq!(s.commit(p), Err(Error::StalePacket));
     }
     #[test]
@@ -2051,9 +2048,9 @@ mod tests {
         push(&mut s, 0, 4, block(1, vec![0.; 4], &tx));
         let p = s.prepare_s24(fast, 4, &[Some(0)], &mut [0; 12]).unwrap();
         s.commit(p).unwrap();
-        assert!(rx.try_recv().is_err());
+        assert!(rx.try_pop().is_err());
         s.remove_flow(slow).unwrap();
-        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_pop().is_ok());
         assert_eq!(s.counts(), (1, 1, 0));
     }
     #[test]
@@ -2077,7 +2074,7 @@ mod tests {
         let b = block(1, vec![0.; 4], &tx);
         let ptr = b.data.as_ptr();
         push(&mut s, 0, 4, b);
-        assert_eq!(rx.try_recv().unwrap().data.as_ptr(), ptr);
+        assert_eq!(rx.try_pop().unwrap().data.as_ptr(), ptr);
         assert_eq!(s.add_flow(0), Err(Error::SourceUnavailable));
         assert!(s.add_flow(4).is_ok());
     }
@@ -2111,7 +2108,7 @@ mod tests {
         assert_eq!(s.add_flow(0).unwrap(), a);
         assert_eq!(s.commit(p), Err(Error::StalePacket));
         s.abort();
-        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_pop().is_ok());
         assert_eq!(s.remove_flow(b), Err(Error::InvalidFlow));
         assert_eq!(s.counts(), (1, 1, 0));
     }
@@ -2131,9 +2128,9 @@ mod tests {
                 Error::Discontinuity
             );
         }
-        assert!(rx.try_recv().is_ok());
-        assert!(rx.try_recv().is_ok());
-        assert!(rx.try_recv().is_err());
+        assert!(rx.try_pop().is_ok());
+        assert!(rx.try_pop().is_ok());
+        assert!(rx.try_pop().is_err());
     }
     #[test]
     fn twelve_channels_two_flows_split_one_480_frame_pool_block() {
@@ -2154,7 +2151,7 @@ mod tests {
             let p = s.prepare_s24(a, 32, &map_a, &mut [0; 768]).unwrap();
             s.commit(p).unwrap();
         }
-        assert!(rx.try_recv().is_err());
+        assert!(rx.try_pop().is_err());
         for _ in 0..15 {
             let mut payload = [0; 384];
             let p = s.prepare_s24(b, 32, &map_b, &mut payload).unwrap();
@@ -2162,7 +2159,7 @@ mod tests {
             s.commit(p).unwrap();
         }
         assert!(s.drained());
-        assert_eq!(rx.try_recv().unwrap().data.as_ptr(), original);
+        assert_eq!(rx.try_pop().unwrap().data.as_ptr(), original);
         assert!(s.push(480, 2, true, block(12, vec![0.; 24], &tx)).is_err());
     }
     #[test]
@@ -2188,7 +2185,7 @@ mod tests {
             .prepare_s24(f, 4, &[Some(0), Some(1)], &mut [0; 24])
             .unwrap();
         s.reset_in_place();
-        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_pop().is_ok());
         assert_eq!(s.counts(), (0, 0, 0));
         assert_eq!(s.next_frame(), 0);
         assert_eq!(s.commit(p), Err(Error::StalePacket));
@@ -2198,7 +2195,7 @@ mod tests {
         let p2 = s.prepare_s24(f2, 4, &[Some(0), Some(1)], &mut out).unwrap();
         assert_eq!(&out[..3], &[0x40, 0, 0]);
         s.commit(p2).unwrap();
-        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_pop().is_ok());
     }
     #[test]
     fn evict_oldest_recycles_and_advances_lagging_flows() {
@@ -2208,14 +2205,14 @@ mod tests {
         push(&mut s, 0, 4, block(1, vec![0.25; 4], &tx));
         push(&mut s, 4, 4, block(1, vec![0.5; 4], &tx));
         assert_eq!(s.evict_oldest(), Some(4));
-        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_pop().is_ok());
         assert_eq!(s.cursor(f).unwrap(), 4);
         push(&mut s, 8, 4, block(1, vec![0.75; 4], &tx));
         let mut out = [0u8; 12];
         let p = s.prepare_s24(f, 4, &[Some(0)], &mut out).unwrap();
         assert_eq!(&out[..3], &[0x40, 0, 0]);
         s.commit(p).unwrap();
-        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_pop().is_ok());
     }
     fn decode_s24(b: &[u8]) -> f64 {
         let v = ((b[0] as i32) << 24 | (b[1] as i32) << 16 | (b[2] as i32) << 8) >> 8;
@@ -2239,7 +2236,7 @@ mod tests {
             .prepare_s24_resampled(f, 50.5, 1.0, 4, &[Some(0)], &mut out2, false)
             .unwrap();
         assert_eq!(out1, out2);
-        assert!(rx.try_recv().is_err());
+        assert!(rx.try_pop().is_err());
         assert!((decode_s24(&out1[0..3]) - 50.5 / (total as f64)).abs() < 1e-5);
         assert!((decode_s24(&out1[3..6]) - 51.5 / (total as f64)).abs() < 1e-5);
         assert!((decode_s24(&out1[6..9]) - 52.5 / (total as f64)).abs() < 1e-5);
@@ -2288,7 +2285,7 @@ mod tests {
         push(&mut s, 64, 128, block(1, vec![0.1; 128], &tx));
         // Advance cursor to 64 via seek so blk0 is reclaimed into the H-frame history ring.
         s.seek(f, 64).unwrap();
-        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_pop().is_ok());
         let mut out = [0xcd; 12];
         assert!(matches!(
             s.prepare_s24_resampled(f, 64.25, 1.0, 4, &[Some(0)], &mut out, false),
@@ -2351,7 +2348,7 @@ mod tests {
         }
         s.seek(f, 96).unwrap();
         for _ in 0..3 {
-            assert!(rx.try_recv().is_ok());
+            assert!(rx.try_pop().is_ok());
         }
         let mut chunk_out = [0u8; 32 * 3];
         s.prepare_s24_resampled(
@@ -2428,12 +2425,12 @@ mod tests {
             ((TOTAL_OUT as f64) * STEP) as usize + SINC_HALF_WIDTH + BLOCK_FRAMES * 2;
 
         let run_stream = |gen_sample: &dyn Fn(f64) -> f64| -> Vec<(f64, f64)> {
-            let (tx, rx) = sync_channel(64);
+            let (tx, rx) = FreePool::new(64);
             let mut s = Source::new(1, 32).unwrap();
             let f = s.add_flow(0).unwrap();
             let mut pushed = 0usize;
             let push_next = |s: &mut Source, pushed: &mut usize| {
-                while rx.try_recv().is_ok() {}
+                while rx.try_pop().is_ok() {}
                 let data: Vec<f32> = (0..BLOCK_FRAMES)
                     .map(|k| gen_sample((*pushed + k) as f64) as f32)
                     .collect();
@@ -2594,7 +2591,7 @@ mod tests {
 
     #[test]
     fn resampled_spans_match_per_span_calls_across_slope_and_unity_transitions() {
-        let (tx, _rx) = sync_channel(8);
+        let (tx, _rx) = FreePool::new(8);
         let mut s = Source::new(2, 4).unwrap();
         let f_multi = s.add_flow(0).unwrap();
         let f_single = s.add_flow(0).unwrap();
@@ -2711,7 +2708,7 @@ mod tests {
 
     #[test]
     fn non_finite_parity_mapped_unmapped_partial_block_and_history() {
-        let (tx, rx) = sync_channel(16);
+        let (tx, rx) = FreePool::new(16);
         let mut s = Source::new(4, 8).unwrap();
         let f = s.add_flow(0).unwrap();
 
@@ -2735,7 +2732,7 @@ mod tests {
 
         // Reclaim block 0 into reclaimed_history by seeking to 64.
         s.seek(f, 64).unwrap();
-        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_pop().is_ok());
 
         // 1. Mapped channel 1 has NaN in reclaimed_history at frame 50 (in window 17..=115) -> NonFinite.
         let mut out = [0xaa; 4 * 2 * 3];
@@ -2883,7 +2880,7 @@ mod tests {
         ];
 
         for &(channels, mapping) in cases {
-            let (tx, rx) = sync_channel(64);
+            let (tx, rx) = FreePool::new(64);
             let mut s = Source::new(channels, 32).unwrap();
             let f = s.add_flow(0).unwrap();
 
@@ -2904,7 +2901,7 @@ mod tests {
             }
             // Seek to 128 so first 2 blocks are reclaimed into history ring.
             s.seek(f, 128).unwrap();
-            while rx.try_recv().is_ok() {}
+            while rx.try_pop().is_ok() {}
 
             let frames = 48usize;
             let bytes = frames * mapping.len() * 3;
@@ -2970,7 +2967,7 @@ mod tests {
         // Exact reviewer regression case: 8-channel identity map, uncommitted packet retried
         // after another flow advances and reclaims blocks into the 48-frame history ring.
         {
-            let (tx, rx) = sync_channel(16);
+            let (tx, rx) = FreePool::new(16);
             let mut s = Source::new(8, 8).unwrap();
             let flow_a = s.add_flow(0).unwrap();
             let flow_b = s.add_flow(0).unwrap();
@@ -3003,7 +3000,7 @@ mod tests {
                 Some(7),
             ];
             s.seek(flow_a, 256).unwrap();
-            assert!(rx.try_recv().is_err());
+            assert!(rx.try_pop().is_err());
 
             let mut payload_before = [0u8; 48 * 8 * 3];
             let p1 = s
@@ -3020,9 +3017,9 @@ mod tests {
 
             // Advance flow B to 256 to reclaim blocks 0..256 into reclaimed_history.
             s.seek(flow_b, 256).unwrap();
-            assert!(rx.try_recv().is_ok());
-            assert!(rx.try_recv().is_ok());
-            assert!(rx.try_recv().is_err());
+            assert!(rx.try_pop().is_ok());
+            assert!(rx.try_pop().is_ok());
+            assert!(rx.try_pop().is_err());
 
             let mut payload_after = [0u8; 48 * 8 * 3];
             let p2 = s
@@ -3081,7 +3078,7 @@ mod tests {
             (16, &[Some(15), None, Some(8), Some(1), Some(12), Some(3)]),
         ];
         for &(channels, mapping) in cases {
-            let (tx, rx) = sync_channel(16);
+            let (tx, rx) = FreePool::new(16);
             let mut s = Source::new(channels, 8).unwrap();
             let flow_a = s.add_flow(0).unwrap();
             let flow_b = s.add_flow(0).unwrap();
@@ -3121,7 +3118,7 @@ mod tests {
                 )
                 .unwrap();
             s.seek(flow_b, 256).unwrap();
-            while rx.try_recv().is_ok() {}
+            while rx.try_pop().is_ok() {}
             let mut after = vec![0u8; bytes];
             let p2 = s
                 .prepare_s24_resampled(flow_a, 256.37, 1.0 + 100e-6, 48, mapping, &mut after, false)
@@ -3184,7 +3181,7 @@ mod tests {
         ];
 
         for &flow_count in &[2usize, 4usize] {
-            let (tx, _rx) = sync_channel(64);
+            let (tx, _rx) = FreePool::new(64);
             let mut s = Source::new(CHANNELS, 32).unwrap();
             let mut flows = Vec::new();
             for _ in 0..flow_count {
@@ -3266,7 +3263,7 @@ mod tests {
         }
 
         for &depth in &[8usize, 16usize, 32usize] {
-            let (tx, _rx) = sync_channel(64);
+            let (tx, _rx) = FreePool::new(64);
             let mut s = Source::new(CHANNELS, 64).unwrap();
             let _lagging = s.add_flow(0).unwrap();
             let f0 = s.add_flow(0).unwrap();
@@ -3399,7 +3396,7 @@ mod tests {
         assert_eq!(skipped[slow], 48);
         assert_eq!(s.cursor(fast).unwrap(), 48);
         assert_eq!(s.cursor(slow).unwrap(), 48);
-        assert!(rx.try_recv().is_ok()); // block 0 reclaimed
+        assert!(rx.try_pop().is_ok()); // block 0 reclaimed
 
         // Now test evict_oldest_tracking when both flows lag behind oldest_end.
         s.seek(slow, 32).unwrap();
@@ -3407,6 +3404,6 @@ mod tests {
         assert_eq!(new_oldest, 64);
         assert_eq!(evict_skipped[fast], 16);
         assert_eq!(evict_skipped[slow], 32);
-        assert!(rx.try_recv().is_ok()); // block 1 recycled
+        assert!(rx.try_pop().is_ok()); // block 1 recycled
     }
 }

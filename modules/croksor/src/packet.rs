@@ -1165,18 +1165,19 @@ impl Pipeline {
                 .unwrap();
         }
         let (out_tx, out_rx) = mpsc::sync_channel::<OutputPacket>(capacity);
-        let (out_free_tx, out_free_rx) = mpsc::sync_channel(capacity + 1);
+        let (out_free_pool, out_free_rx) = crate::output_pool::FreePool::new(capacity + 1);
         for _ in 0..capacity + 1 {
-            out_free_tx
-                .send(Box::new(crate::output_pool::Block {
+            out_free_pool
+                .try_push(Box::new(crate::output_pool::Block {
                     channels,
                     data: vec![0f32; n as usize * channels],
-                    recycle: out_free_tx.clone(),
+                    recycle: Arc::clone(&out_free_pool),
                 }))
-                .unwrap();
+                .expect("preallocated output pool must accept initial blocks");
         }
-        let out_free_rx = Arc::new(Mutex::new(out_free_rx));
-        let writer_free_rx = Arc::clone(&out_free_rx);
+        drop(out_free_pool);
+        let (handoff_tx, handoff_rx) =
+            mpsc::sync_channel::<crate::output_pool::FreePoolConsumer>(1);
         let enqueued = Arc::new(AtomicU64::new(0));
         let dropped = Arc::new(AtomicU64::new(0));
         let backpressure_drops = Arc::new(AtomicU64::new(0));
@@ -1242,6 +1243,7 @@ impl Pipeline {
             let mut levels =
                 writer_progress.meter(pool_sink.as_ref().is_some_and(|sink| sink.native.is_some()));
             let mut last_hptf_gate = [1.0_f32, 1.0_f32];
+            let mut loop_publish_error: Option<crate::output_pool::PublishError> = None;
             for packet in first.into_iter().chain(out_rx) {
                 let begin = Instant::now();
                 if let Some(trace) = writer_trace.get() {
@@ -1313,29 +1315,54 @@ impl Pipeline {
                     if let Some(trace) = writer_trace.get() {
                         trace.mark(TraceEvent::DspEnd, packet.sequence, frames as u64, 0);
                     }
-                    sink.publish(block, stats.frames - frames as u64, frames, false)?;
+                    if let Err(err) =
+                        sink.publish(block, stats.frames - frames as u64, frames, false)
+                    {
+                        loop_publish_error = Some(err);
+                        break;
+                    }
                 } else {
-                    let _ = out_free_tx.send(block);
+                    let _ = block.recycle_rt();
                 }
+            }
+            if let Some(err) = loop_publish_error {
+                if !task.handle.is_null() {
+                    let _ = unsafe { AvRevertMmThreadCharacteristics(task.handle) };
+                    task.handle = std::ptr::null_mut();
+                }
+                return Err(err.into_message());
             }
             if let Some(sink) = pool_sink.as_mut() {
                 let mut first = stats.frames;
+                let Ok(writer_free_rx) = handoff_rx.recv() else {
+                    if !task.handle.is_null() {
+                        let _ = unsafe { AvRevertMmThreadCharacteristics(task.handle) };
+                        task.handle = std::ptr::null_mut();
+                    }
+                    return Err("Output pool closed before tail drain".into());
+                };
                 loop {
                     // EOF only: bounded pool, no new tail allocation. A failed
                     // output consumer returns outstanding leases before joining.
                     let mut block = crate::output_pool::receive_tail_block(
-                        &writer_free_rx.lock().unwrap(),
+                        &writer_free_rx,
                         crate::output_pool::TAIL_STALL_TIMEOUT,
                     )?;
                     block.data.resize(n as usize * channels, 0.);
                     sink.set_hptf_gate([last_hptf_gate[1], last_hptf_gate[1]]);
                     let frames = sink.process(&mut block, true)?;
                     if frames == 0 {
-                        let _ = out_free_tx.send(block);
+                        let _ = block.recycle_rt();
                         break;
                     }
                     levels.observe(&block.data[..frames * channels], channels);
-                    sink.publish(block, first, frames, true)?;
+                    if let Err(err) = sink.publish(block, first, frames, true) {
+                        if !task.handle.is_null() {
+                            let _ = unsafe { AvRevertMmThreadCharacteristics(task.handle) };
+                            task.handle = std::ptr::null_mut();
+                        }
+                        return Err(err.into_message());
+                    }
                     first += frames as u64;
                 }
                 levels.flush();
@@ -1370,8 +1397,13 @@ impl Pipeline {
                     worker_failed.store(1, Ordering::Release);
                 }
             }
+            enum RenderBlockError {
+                Acquire(crate::output_pool::AcquireError),
+                Message(String),
+            }
             let mut reported_scheduling = false;
-            while stats.error.is_none() {
+            let mut deferred_acquire_error: Option<crate::output_pool::AcquireError> = None;
+            while stats.error.is_none() && deferred_acquire_error.is_none() {
                 if let Some(ingress) = &mut ingress {
                     match ingress.next_with_primary_control(
                         &rx,
@@ -1441,15 +1473,15 @@ impl Pipeline {
                         .add(begin.saturating_duration_since(gate.max(sealed)).as_nanos() as u64);
                 }
                 stats.input_packets += packets.iter().flatten().count() as u64;
-                let result = (|| -> Result<(), String> {
+                let result = (|| -> Result<(), RenderBlockError> {
                     let pool_begin = unified.then(Instant::now);
-                    let mut out = out_free_rx.lock().unwrap()
-                        // The independent writer may still be registering MMCSS
-                        // at preroll. A transient empty pool is backpressure,
-                        // not malformed PCM. Bound the wait on this renderer
-                        // worker; the capture callback never waits here.
-                        .recv_timeout(std::time::Duration::from_millis(1500))
-                        .map_err(|_| format!("Writer buffer pool stalled for 1500ms (leases released {}, recycle failures {})",crate::output_pool::RELEASED.load(Ordering::Relaxed),crate::output_pool::RECYCLE_FAILED.load(Ordering::Relaxed)))?;
+                    // The independent writer may still be registering MMCSS
+                    // at preroll. A transient empty pool is backpressure,
+                    // not malformed PCM. Bound the wait on this renderer
+                    // worker; the capture callback never waits here.
+                    let mut out = out_free_rx
+                        .acquire_rt(std::time::Duration::from_millis(1500))
+                        .map_err(RenderBlockError::Acquire)?;
                     if let Some(begin) = pool_begin {
                         worker_unified_stats.output_pool_acquire_max_ns.fetch_max(
                             begin.elapsed().as_nanos().min(u64::MAX as u128) as u64,
@@ -1461,13 +1493,15 @@ impl Pipeline {
                     let planar = if let Some(ingress) = &mut ingress {
                         let pcm = packets[crate::unified_input::PCM].as_ref();
                         upmixed_bed = pcm.and_then(|packet| ingress.upmixed_bed(packet));
-                        let result = engine.process_unified(
-                            sequence,
-                            &packets,
-                            &mut object_tap,
-                            &mut out.data,
-                            upmixed_bed,
-                        )?;
+                        let result = engine
+                            .process_unified(
+                                sequence,
+                                &packets,
+                                &mut object_tap,
+                                &mut out.data,
+                                upmixed_bed,
+                            )
+                            .map_err(RenderBlockError::Message)?;
                         if upmixed_bed.is_some() {
                             worker_unified_stats.upmixed.fetch_add(1, Ordering::Relaxed);
                             if packets[..crate::unified_input::PCM]
@@ -1485,13 +1519,15 @@ impl Pipeline {
                         }
                         result
                     } else {
-                        engine.process_into(
-                            sequence,
-                            first.count,
-                            &first.data,
-                            &mut object_tap,
-                            &mut out.data,
-                        )?
+                        engine
+                            .process_into(
+                                sequence,
+                                first.count,
+                                &first.data,
+                                &mut object_tap,
+                                &mut out.data,
+                            )
+                            .map_err(RenderBlockError::Message)?
                     };
                     stats
                         .render_execution
@@ -1540,7 +1576,9 @@ impl Pipeline {
                             hptf_gate: engine.last_hptf_gate(),
                             queued: Instant::now(),
                         })
-                        .map_err(|_| "Writer queue full or failed".to_string())?;
+                        .map_err(|_| {
+                            RenderBlockError::Message("Writer queue full or failed".to_string())
+                        })?;
                     Ok(())
                 })();
                 let (truncated_records, truncated_blocks) = engine.object_tap_truncation();
@@ -1619,10 +1657,18 @@ impl Pipeline {
                 for packet in packets.iter_mut().filter_map(Option::take) {
                     packet.recycle(&worker_free);
                 }
-                if let Err(error) = result {
-                    stats.error = Some(error);
-                    worker_failed.store(1, Ordering::Release);
-                    break;
+                match result {
+                    Ok(()) => {}
+                    Err(RenderBlockError::Acquire(err)) => {
+                        deferred_acquire_error = Some(err);
+                        worker_failed.store(1, Ordering::Release);
+                        break;
+                    }
+                    Err(RenderBlockError::Message(error)) => {
+                        stats.error = Some(error);
+                        worker_failed.store(1, Ordering::Release);
+                        break;
+                    }
                 }
                 stats.processed += 1;
                 stats.work.add(begin.elapsed().as_nanos() as u64);
@@ -1631,17 +1677,16 @@ impl Pipeline {
                 stats.metadata.add(metadata);
                 stats.dsp.add(dsp);
             }
-            if stats.error.is_none() {
+            if stats.error.is_none() && deferred_acquire_error.is_none() {
                 let result = (|| -> Result<(), String> {
                     let tail = engine.finish()?;
-                    let pool = out_free_rx.lock().unwrap();
                     if !tail.is_empty() && matches!(engine.as_ref(), Backend::Binaural(_)) {
-                        crate::output_pool::limit_binaural_tail(&pool, capacity)?;
+                        crate::output_pool::limit_binaural_tail(&out_free_rx, capacity)?;
                     }
                     let tail_gate = engine.last_hptf_gate();
                     for chunk in tail.chunks(n as usize * channels) {
                         let mut out = crate::output_pool::receive_tail_block(
-                            &pool,
+                            &out_free_rx,
                             crate::output_pool::TAIL_STALL_TIMEOUT,
                         )?;
                         out.data.resize(chunk.len(), 0.);
@@ -1676,13 +1721,21 @@ impl Pipeline {
                     worker_failed.store(1, Ordering::Release);
                 }
             }
+            if let Some(err) = deferred_acquire_error {
+                stats.error.get_or_insert_with(|| err.into_message());
+            }
+            // Hand exclusive consumer ownership to the writer before closing
+            // `out_tx` so EOF DSP tail drain never blocks; if the writer
+            // already exited on error, dropping the returned consumer closes
+            // the ring safely.
+            let _ = handoff_tx.send(out_free_rx);
+            drop(handoff_tx);
             drop(out_tx);
             match writer.join() {
                 Ok(Ok(w)) => stats.writer = Some(w),
                 Ok(Err(e)) => stats.error = Some(e),
                 Err(_) => stats.error = Some("Writer panic".to_string()),
             }
-            drop(out_free_rx);
             if let Some(ingress) = &ingress {
                 for (counter, count) in worker_unified_stats
                     .primary_dropped
