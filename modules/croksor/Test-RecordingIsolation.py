@@ -9,7 +9,12 @@ from pathlib import Path
 import struct
 import tempfile
 
-from _test_harness import Process, Publish, load_croksor_library
+from _test_harness import (
+    Process,
+    Publish,
+    finish_pipeline_report,
+    load_croksor_library,
+)
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--bridge", required=True, type=Path)
@@ -82,11 +87,7 @@ with tempfile.TemporaryDirectory(
                             dll.nsp_pipeline_submit(handle, seq, 1, packet, len(packet))
                             == 0
                         )
-                    size = dll.nsp_pipeline_finish(handle, None, 0)
-                    assert size
-                    report = C.create_string_buffer(size)
-                    dll.nsp_pipeline_finish(handle, report, size)
-                    result = json.loads(report.value)
+                    result = finish_pipeline_report(dll, handle)
                     assert result["passed"], result
                     assert dll.nsp_pipeline_progress(handle) == 8 * 480 * count * 4
                     tap = C.create_string_buffer(32 + 16 * 480 * 4)
