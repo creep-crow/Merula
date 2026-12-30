@@ -2375,14 +2375,18 @@ fn testPlaybackJson(master: []const u8, brir_file: ?[]const u8) ![]u8 {
     );
 }
 
-fn testRunningStatusJson(active_rev: []const u8, playback_json: []const u8, pending_rev: ?[]const u8, dsp_err: ?[]const u8) ![]u8 {
+fn testRunningStatusJson(root: []const u8, active_rev: []const u8, playback_json: []const u8, pending_rev: ?[]const u8, dsp_err: ?[]const u8) ![]u8 {
+    var confined = try playback.parseConfined(a, playback_json, root);
+    defer confined.deinit();
+    const active_playback_json = try u.json(confined.value);
+    defer a.free(active_playback_json);
     const pending_json = if (pending_rev) |rev| try u.fmt("\"{s}\"", .{rev}) else try a.dupe(u8, "null");
     defer a.free(pending_json);
     const err_json = if (dsp_err) |msg| try u.fmt("\"{s}\"", .{msg}) else try a.dupe(u8, "null");
     defer a.free(err_json);
     return u.fmt(
         "{{\"sessionState\":\"running\",\"session\":{{\"id\":\"test-session\",\"playback\":{s},\"activeConfigurationRevision\":\"{s}\",\"pendingConfigurationRevision\":{s},\"dspReloadError\":{s}}}}}",
-        .{ playback_json, active_rev, pending_json, err_json },
+        .{ active_playback_json, active_rev, pending_json, err_json },
     );
 }
 
@@ -2449,7 +2453,7 @@ test "publishLive releases WriteLock before reload-dsp IPC and preserves optimis
     try u.write(path, initial_json);
 
     const initial_rev = revision(initial_json);
-    const status_json = try testRunningStatusJson(&initial_rev, initial_json, null, null);
+    const status_json = try testRunningStatusJson(root, &initial_rev, initial_json, null, null);
     defer a.free(status_json);
 
     const HookState = struct {
@@ -2485,6 +2489,7 @@ test "publishLive releases WriteLock before reload-dsp IPC and preserves optimis
     var baseline = BackendStatus.query(ctx);
     defer baseline.deinit();
     try std.testing.expect(baseline.running);
+    try std.testing.expect(baseline.active_playback != null);
     try std.testing.expect(!test_hooks.ipc_saw_lock_held.load(.acquire));
 
     var next_parsed = try playback.parseConfined(a, next_json, root);
@@ -2527,7 +2532,7 @@ test "publishLive rollback restores prior playback.json on failure and skips rol
     try u.write(path, initial_json);
 
     const initial_rev = revision(initial_json);
-    const status_json = try testRunningStatusJson(&initial_rev, initial_json, null, null);
+    const status_json = try testRunningStatusJson(root, &initial_rev, initial_json, null, null);
     defer a.free(status_json);
 
     const RollbackHook = struct {
@@ -2566,6 +2571,8 @@ test "publishLive rollback restores prior playback.json on failure and skips rol
 
     var baseline = BackendStatus.query(ctx);
     defer baseline.deinit();
+    try std.testing.expect(baseline.running);
+    try std.testing.expect(baseline.active_playback != null);
     var bad_parsed = try playback.parseConfined(a, bad_brir_json, root);
     defer bad_parsed.deinit();
 
@@ -2617,7 +2624,7 @@ test "applyDsp transient solo skips WriteLock and delayed reload-dsp allows conc
     try u.write(path, initial_json);
 
     const initial_rev = revision(initial_json);
-    const status_json = try testRunningStatusJson(&initial_rev, initial_json, null, null);
+    const status_json = try testRunningStatusJson(root, &initial_rev, initial_json, null, null);
     defer a.free(status_json);
 
     const SlowHook = struct {
@@ -2780,7 +2787,7 @@ test "activatePreset releases WriteLock before BackendStatus.query and publishLi
     try u.write(preset_file, preset_json);
 
     const initial_rev = revision(initial_json);
-    const status_json = try testRunningStatusJson(&initial_rev, initial_json, null, null);
+    const status_json = try testRunningStatusJson(root, &initial_rev, initial_json, null, null);
     defer a.free(status_json);
 
     const PresetHook = struct {
