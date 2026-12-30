@@ -2,6 +2,7 @@
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! HTTP configuration, status, and live DSP reload. Never starts/stops sessions.
 const std = @import("std");
+const builtin = @import("builtin");
 const Document = @import("config_document.zig");
 const config_file = @import("config_file.zig");
 const ProfileReload = @import("profile_reload.zig");
@@ -679,6 +680,50 @@ fn getConfig(ctx: Context, id: []const u8, stream: std.net.Stream) !void {
     // file. JSON.parse alone may round an inactive draft on an unrelated save.
     try send(stream, 200, .{ .id = id, .path = path, .exists = saved != null, .revision = &revision(saved), .config = parsed.value.root, .raw = saved, .validationError = validation_error, .validationErrorDetail = validation_detail, .formDefaults = suggestions, .apply = if (std.mem.eql(u8, id, "playback")) "fsa-restart-for-output" else "backend-restart" });
 }
+const TestHooks = struct {
+    active_write_locks: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    total_lock_acquires: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    ipc_saw_lock_held: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    status_fn: ?*const fn (Context) ?[]u8 = null,
+    reload_fn: ?*const fn (Context, playback.Config, []const u8, bool) anyerror![]u8 = null,
+
+    fn reset(self: *TestHooks) void {
+        self.active_write_locks.store(0, .release);
+        self.total_lock_acquires.store(0, .release);
+        self.ipc_saw_lock_held.store(false, .release);
+        self.status_fn = null;
+        self.reload_fn = null;
+    }
+
+    fn noteIpc(self: *TestHooks) void {
+        if (self.active_write_locks.load(.acquire) != 0) {
+            self.ipc_saw_lock_held.store(true, .release);
+        }
+    }
+};
+
+var test_hooks: if (builtin.is_test) TestHooks else void = if (builtin.is_test) .{} else {};
+
+const PlaybackLock = struct {
+    inner: config_file.WriteLock,
+
+    fn acquire(path: []const u8) !PlaybackLock {
+        const inner = try config_file.WriteLock.acquire(path);
+        if (builtin.is_test) {
+            _ = test_hooks.active_write_locks.fetchAdd(1, .acq_rel);
+            _ = test_hooks.total_lock_acquires.fetchAdd(1, .acq_rel);
+        }
+        return .{ .inner = inner };
+    }
+
+    fn release(self: PlaybackLock) void {
+        if (builtin.is_test) {
+            _ = test_hooks.active_write_locks.fetchSub(1, .acq_rel);
+        }
+        self.inner.release();
+    }
+};
+
 const PriorConfig = struct {
     bytes: ?[]u8,
     fn deinit(self: PriorConfig) void {
@@ -692,14 +737,21 @@ const PriorConfig = struct {
         }
     }
 };
-fn verifyRevision(path: []const u8, expected_revision: []const u8, stream: std.net.Stream) !?PriorConfig {
+fn checkRevision(path: []const u8, expected_revision: []const u8) !PriorConfig {
     const prior = u.read(path) catch |err| if (err == error.FileNotFound) null else return err;
     if (!std.mem.eql(u8, expected_revision, &revision(prior))) {
-        defer if (prior) |value| a.free(value);
-        try send(stream, 409, .{ .@"error" = "RevisionConflict" });
-        return null;
+        if (prior) |value| a.free(value);
+        return error.RevisionConflict;
     }
     return .{ .bytes = prior };
+}
+fn writeWithRevisionCheck(path: []const u8, expected_revision: []const u8, write_backup: bool, bytes: []const u8) !void {
+    const lock = try PlaybackLock.acquire(path);
+    defer lock.release();
+    const prior = try checkRevision(path, expected_revision);
+    defer prior.deinit();
+    if (write_backup) try prior.writeBackup(path);
+    try u.write(path, bytes);
 }
 const BackendStatus = struct {
     observed: ?std.json.Parsed(u.Value) = null,
@@ -707,7 +759,7 @@ const BackendStatus = struct {
     active_revision: ?[]const u8 = null,
     active_playback: ?std.json.Parsed(playback.Config) = null,
     fn query(ctx: Context) BackendStatus {
-        const reply = backend.requestWeb(ctx.backend_runtime_dir, ctx.fallback_web_dir, ctx.allow_runtime_fallback, "status", .{}) catch return .{};
+        const reply = queryBackendStatusRaw(ctx) orelse return .{};
         defer a.free(reply);
         var observed = u.parse(reply) catch return .{};
         if (!std.mem.eql(u8, u.string(u.field(observed.value, "sessionState")) catch "", "running")) {
@@ -734,6 +786,14 @@ const LiveReloadResult = struct {
     rolled_back: bool = false,
     apply_state: []const u8 = "next-session",
     fn request(ctx: Context, next_playback: playback.Config, new_rev: []const u8, preserve_convolution: bool) !LiveReloadResult {
+        if (builtin.is_test) {
+            test_hooks.noteIpc();
+            if (test_hooks.reload_fn) |hook| {
+                const mocked = try hook(ctx, next_playback, new_rev, preserve_convolution);
+                defer a.free(mocked);
+                return fromReply(mocked, new_rev);
+            }
+        }
         const reloaded = try backend.requestWeb(ctx.backend_runtime_dir, ctx.fallback_web_dir, ctx.allow_runtime_fallback, "reload-dsp", .{
             .playback = next_playback,
             .revision = new_rev,
@@ -761,24 +821,34 @@ const LiveReloadResult = struct {
 };
 
 /// Persistent updates share the write lock with ordinary saves and preset
-/// activation. Only a profile change begins a rollback chain. Other live DSP
+/// activation only for local disk operations; never hold the file lock across
+/// network I/O. Only a profile change begins a rollback chain. Other live DSP
 /// edits preserve their existing saved-draft semantics.
-fn publishLive(ctx: Context, path: []const u8, prior: PriorConfig, bytes: []const u8, next: playback.Config, baseline: BackendStatus) !LiveReloadResult {
+fn publishLive(ctx: Context, path: []const u8, expected_revision: []const u8, write_backup: bool, bytes: []const u8, next: playback.Config, baseline: BackendStatus) !LiveReloadResult {
     const active = baseline.active_playback.?.value;
     const digest = revision(bytes);
     const replacing = backend.binauralFilesChanged(active, next);
-    if (!replacing and ctx.profiles.pending.load(.acquire) == 0) {
-        try u.write(path, bytes);
+    var ticket: u64 = 0;
+    var session: []const u8 = "";
+    {
+        const lock = try PlaybackLock.acquire(path);
+        defer lock.release();
+        const prior = try checkRevision(path, expected_revision);
+        defer prior.deinit();
+        if (write_backup) try prior.writeBackup(path);
+        if (replacing or ctx.profiles.pending.load(.acquire) != 0) {
+            session = try u.string(u.field(u.field(baseline.observed.?.value, "session"), "id"));
+            ticket = try ctx.profiles.stage(path, session, prior.bytes, digest, baseline.active_revision, replacing);
+            errdefer ctx.profiles.unstage(ticket);
+            try u.write(path, bytes);
+        } else {
+            try u.write(path, bytes);
+        }
+    }
+    if (ticket == 0) {
         return LiveReloadResult.request(ctx, next, &digest, false) catch error.DspReloadFailed;
     }
-    const session = try u.string(u.field(u.field(baseline.observed.?.value, "session"), "id"));
-    const ticket = try ctx.profiles.stage(path, session, prior.bytes, digest, baseline.active_revision, replacing);
-    u.write(path, bytes) catch |err| {
-        ctx.profiles.unstage(ticket);
-        return err;
-    };
     var result = LiveReloadResult.request(ctx, next, &digest, false) catch recover: {
-        if (ticket == 0) return error.DspReloadFailed;
         // A lost HTTP reply is not proof that the controller rejected the
         // request. Check the revision without resubmitting the file import.
         if (queryBackendStatusRaw(ctx)) |raw| {
@@ -793,17 +863,25 @@ fn publishLive(ctx: Context, path: []const u8, prior: PriorConfig, bytes: []cons
         break :recover LiveReloadResult{};
     };
     ctx.profiles.submitted(ticket);
-    if (ticket != 0 and !result.pending_live) {
+    if (!result.pending_live) {
         if (!result.applied_live) {
             if (result.pending_rev != null) {
                 defer result.deinit();
                 // An earlier request is still in flight. Keep monitoring its
                 // outcome instead of discarding its rollback snapshots.
-                try ctx.profiles.rejectLatest(ticket, path);
+                if (ctx.profiles.targets(ticket, path, session)) {
+                    const lock = try PlaybackLock.acquire(path);
+                    defer lock.release();
+                    try ctx.profiles.rejectLatest(ticket, path);
+                }
                 return error.DspReloadBusy;
             }
             errdefer result.deinit();
-            try ctx.profiles.settle(ticket, path, session, result.active_rev orelse baseline.active_revision, true);
+            if (ctx.profiles.targets(ticket, path, session)) {
+                const lock = try PlaybackLock.acquire(path);
+                defer lock.release();
+                try ctx.profiles.settle(ticket, path, session, result.active_rev orelse baseline.active_revision, true);
+            }
             result.rolled_back = true;
             return result;
         }
@@ -826,7 +904,7 @@ fn settleProfiles(ctx: Context, ticket: u64, observed: u.Value) !void {
     const path = try configPath(ctx, "playback");
     defer a.free(path);
     if (!ctx.profiles.targets(ticket, path, id)) return;
-    const lock = try config_file.WriteLock.acquire(path);
+    const lock = try PlaybackLock.acquire(path);
     defer lock.release();
     try ctx.profiles.settle(ticket, path, id, active, failed);
 }
@@ -960,12 +1038,10 @@ fn putConfig(ctx: Context, id: []const u8, bytes: []const u8, stream: std.net.St
     const path = try configPath(ctx, id);
     defer a.free(path);
     // Serialize Web saves and require external editors to respect revisions.
-    const lock = try config_file.WriteLock.acquire(path);
-    defer lock.release();
-    const prior = (try verifyRevision(path, parsed.value.revision, stream)) orelse return;
-    defer prior.deinit();
-    try prior.writeBackup(path);
-    try u.write(path, encoded);
+    writeWithRevisionCheck(path, parsed.value.revision, true, encoded) catch |err| switch (err) {
+        error.RevisionConflict => return send(stream, 409, .{ .@"error" = "RevisionConflict" }),
+        else => return err,
+    };
     // FSA resolves the same user default; default saves do not require write
     // access to the installation INI. Explicit custom paths are already set.
     try getConfig(ctx, id, stream);
@@ -1010,10 +1086,6 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
     }
     const path = try configPath(ctx, "playback");
     defer a.free(path);
-    const lock = try config_file.WriteLock.acquire(path);
-    defer lock.release();
-    const prior = (try verifyRevision(path, parsed.value.revision, stream)) orelse return;
-    defer prior.deinit();
     var backend_status = BackendStatus.query(ctx);
     defer backend_status.deinit();
     var active_matches_live = false;
@@ -1040,6 +1112,11 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
     }
     const suggestions = try formDefaults(ctx, arena.allocator());
     if (!parsed.value.persist) {
+        const prior = checkRevision(path, parsed.value.revision) catch |err| switch (err) {
+            error.RevisionConflict => return send(stream, 409, .{ .@"error" = "RevisionConflict" }),
+            else => return err,
+        };
+        defer prior.deinit();
         if (active_matches_live) {
             // The solo mask is transient. A gain edit in the form may still
             // be unsaved, so keep the active input target on the wire.
@@ -1058,7 +1135,8 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
     }
     const new_rev = revision(encoded);
     if (active_matches_live) {
-        var reload = publishLive(ctx, path, prior, encoded, live_playback, backend_status) catch |err| switch (err) {
+        var reload = publishLive(ctx, path, parsed.value.revision, false, encoded, live_playback, backend_status) catch |err| switch (err) {
+            error.RevisionConflict => return send(stream, 409, .{ .@"error" = "RevisionConflict" }),
             error.DspReloadFailed, error.DspReloadBusy => return send(stream, 409, .{ .@"error" = @errorName(err) }),
             else => return err,
         };
@@ -1071,7 +1149,10 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
         }
         return send(stream, 200, buildDspApplyResponse(path, &new_rev, parsed.value.config.root, suggestions, reload, any_solo));
     }
-    try u.write(path, encoded);
+    writeWithRevisionCheck(path, parsed.value.revision, false, encoded) catch |err| switch (err) {
+        error.RevisionConflict => return send(stream, 409, .{ .@"error" = "RevisionConflict" }),
+        else => return err,
+    };
     try send(stream, 200, buildDspApplyResponse(path, &new_rev, parsed.value.config.root, suggestions, .{}, any_solo));
 }
 const RecenterError = struct {
@@ -1536,12 +1617,6 @@ fn activatePreset(ctx: Context, raw_name: []const u8, bytes: []const u8, stream:
 
     const path = try configPath(ctx, "playback");
     defer a.free(path);
-    const lock = try config_file.WriteLock.acquire(path);
-    defer lock.release();
-
-    const prior = (try verifyRevision(path, parsed_req.value.revision, stream)) orelse return;
-    defer prior.deinit();
-    try prior.writeBackup(path);
     const new_rev = revision(preset_bytes);
     const suggestions = try formDefaults(ctx, arena.allocator());
 
@@ -1550,7 +1625,9 @@ fn activatePreset(ctx: Context, raw_name: []const u8, bytes: []const u8, stream:
     if (backend_status.running) {
         const live_compatible = if (backend_status.active_playback) |active_parsed| try backend.onlyLiveDspChanged(active_parsed.value, next_playback.value) else false;
         if (live_compatible) {
-            var reload = publishLive(ctx, path, prior, preset_bytes, next_playback.value, backend_status) catch |err| {
+            var reload = publishLive(ctx, path, parsed_req.value.revision, true, preset_bytes, next_playback.value, backend_status) catch |err| {
+                if (err == error.RevisionConflict)
+                    return send(stream, 409, .{ .@"error" = "RevisionConflict" });
                 if (err == error.DspReloadBusy)
                     return send(stream, 409, .{ .@"error" = @errorName(err) });
                 if (err != error.DspReloadFailed) return err;
@@ -1566,11 +1643,17 @@ fn activatePreset(ctx: Context, raw_name: []const u8, bytes: []const u8, stream:
             }
             return send(stream, 200, buildPresetActivationResponse(name, path, &new_rev, preset_json.value.root, suggestions, reload, false, true));
         }
-        try u.write(path, preset_bytes);
+        writeWithRevisionCheck(path, parsed_req.value.revision, true, preset_bytes) catch |err| switch (err) {
+            error.RevisionConflict => return send(stream, 409, .{ .@"error" = "RevisionConflict" }),
+            else => return err,
+        };
         const restart_reload = LiveReloadResult{ .apply_state = "restart-required", .active_rev = backend_status.active_revision };
         return send(stream, 200, buildPresetActivationResponse(name, path, &new_rev, preset_json.value.root, suggestions, restart_reload, true, false));
     }
-    try u.write(path, preset_bytes);
+    writeWithRevisionCheck(path, parsed_req.value.revision, true, preset_bytes) catch |err| switch (err) {
+        error.RevisionConflict => return send(stream, 409, .{ .@"error" = "RevisionConflict" }),
+        else => return err,
+    };
     try send(stream, 200, buildPresetActivationResponse(name, path, &new_rev, preset_json.value.root, suggestions, .{}, false, null));
 }
 fn fsaSnapshot(ctx: Context) ?c.FSA_WebSnapshot {
@@ -1595,6 +1678,10 @@ fn fsaSnapshot(ctx: Context) ?c.FSA_WebSnapshot {
     return null;
 }
 fn queryBackendStatusRaw(ctx: Context) ?[]u8 {
+    if (builtin.is_test) {
+        test_hooks.noteIpc();
+        if (test_hooks.status_fn) |hook| return hook(ctx);
+    }
     return backend.requestWeb(ctx.backend_runtime_dir, ctx.fallback_web_dir, ctx.allow_runtime_fallback, "status", .{}) catch null;
 }
 
@@ -2269,4 +2356,460 @@ test "classifyRecenterFailure maps missing session, crossfeed, stale, faulted, a
     try std.testing.expectEqualStrings("TrackerFaulted", faulted_res.code);
     try std.testing.expectEqualStrings("socket", faulted_res.fault.?);
     try std.testing.expectEqualStrings("udpPortInUse", faulted_res.faultDetail.?);
+}
+
+fn testPlaybackJson(master: []const u8, brir_file: ?[]const u8) ![]u8 {
+    if (brir_file) |brir| {
+        return u.fmt(
+            "{{\"renderer\":\"binaural\",\"outputBackend\":\"wasapi\",\"wasapi\":{{\"endpointId\":\"{{0.0.0.00000000}}.{{77b2c5f3-cf42-4d93-8770-8528e102135e}}\"}},\"master\":{s},\"binaural\":{{\"mode\":\"brir\",\"brirFile\":\"{s}\"}}}}",
+            .{ master, brir },
+        );
+    }
+    return u.fmt(
+        "{{\"renderer\":\"binaural\",\"outputBackend\":\"wasapi\",\"wasapi\":{{\"endpointId\":\"{{0.0.0.00000000}}.{{77b2c5f3-cf42-4d93-8770-8528e102135e}}\"}},\"master\":{s},\"binaural\":{{\"mode\":\"hybrid\"}}}}",
+        .{master},
+    );
+}
+
+fn testRunningStatusJson(active_rev: []const u8, playback_json: []const u8, pending_rev: ?[]const u8, dsp_err: ?[]const u8) ![]u8 {
+    const pending_json = if (pending_rev) |rev| try u.fmt("\"{s}\"", .{rev}) else try a.dupe(u8, "null");
+    defer a.free(pending_json);
+    const err_json = if (dsp_err) |msg| try u.fmt("\"{s}\"", .{msg}) else try a.dupe(u8, "null");
+    defer a.free(err_json);
+    return u.fmt(
+        "{{\"sessionState\":\"running\",\"session\":{{\"id\":\"test-session\",\"playback\":{s},\"activeConfigurationRevision\":\"{s}\",\"pendingConfigurationRevision\":{s},\"dspReloadError\":{s}}}}}",
+        .{ playback_json, active_rev, pending_json, err_json },
+    );
+}
+
+fn makeTestContext(root: []const u8, home: []const u8, ini: []const u8, profiles: *ProfileReload) Context {
+    return .{
+        .root = root,
+        .home = home,
+        .backend_runtime_dir = home,
+        .ini = ini,
+        .port = 0,
+        .token = "test-token",
+        .owner = 0,
+        .isolated_preview = true,
+        .profiles = profiles,
+    };
+}
+
+fn testLoopbackPair() !struct { server_stream: std.net.Stream, client_stream: std.net.Stream } {
+    const addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var listener = try addr.listen(.{});
+    defer listener.deinit();
+    const port = listener.listen_address.getPort();
+    const connect_addr = try std.net.Address.parseIp4("127.0.0.1", port);
+    const client_stream = try std.net.tcpConnectToAddress(connect_addr);
+    errdefer client_stream.close();
+    const accepted = try listener.accept();
+    return .{ .server_stream = accepted.stream, .client_stream = client_stream };
+}
+
+fn readHttpResponseAlloc(stream: std.net.Stream) ![]u8 {
+    var out = std.ArrayList(u8).init(a);
+    errdefer out.deinit();
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = try stream.read(&buf);
+        if (n == 0) break;
+        try out.appendSlice(buf[0..n]);
+    }
+    return out.toOwnedSlice();
+}
+
+test "publishLive releases WriteLock before reload-dsp IPC and preserves optimistic concurrency" {
+    test_hooks.reset();
+    defer test_hooks.reset();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(root);
+    const home = try u.join(&.{ root, "home" });
+    defer a.free(home);
+    try std.fs.cwd().makePath(home);
+    const ini = try u.join(&.{ root, "fsa.ini" });
+    defer a.free(ini);
+    try u.write(ini, "[NSP]\nScheduler=Zig\n");
+    const path = try u.join(&.{ home, "playback.json" });
+    defer a.free(path);
+
+    const initial_json = try testPlaybackJson("1.0", null);
+    defer a.free(initial_json);
+    const next_json = try testPlaybackJson("0.8", null);
+    defer a.free(next_json);
+    try u.write(path, initial_json);
+
+    const initial_rev = revision(initial_json);
+    const status_json = try testRunningStatusJson(&initial_rev, initial_json, null, null);
+    defer a.free(status_json);
+
+    const HookState = struct {
+        var status_body: []const u8 = "";
+        var playback_path: []const u8 = "";
+        var lock_free_during_ipc: bool = false;
+
+        fn statusHook(_: Context) ?[]u8 {
+            return a.dupe(u8, status_body) catch null;
+        }
+
+        fn reloadHook(_: Context, _: playback.Config, new_rev: []const u8, _: bool) anyerror![]u8 {
+            // Proves the OS file lock is actually released during reload-dsp IPC.
+            const probe_lock = try config_file.WriteLock.acquire(playback_path);
+            probe_lock.release();
+            lock_free_during_ipc = true;
+            return u.fmt(
+                "{{\"sessionState\":\"running\",\"session\":{{\"id\":\"test-session\",\"activeConfigurationRevision\":\"{s}\",\"pendingConfigurationRevision\":null,\"dspReloadError\":null}}}}",
+                .{new_rev},
+            );
+        }
+    };
+    HookState.status_body = status_json;
+    HookState.playback_path = path;
+    HookState.lock_free_during_ipc = false;
+    test_hooks.status_fn = HookState.statusHook;
+    test_hooks.reload_fn = HookState.reloadHook;
+
+    var profiles = ProfileReload{};
+    defer profiles.deinit();
+    const ctx = makeTestContext(root, home, ini, &profiles);
+
+    var baseline = BackendStatus.query(ctx);
+    defer baseline.deinit();
+    try std.testing.expect(baseline.running);
+    try std.testing.expect(!test_hooks.ipc_saw_lock_held.load(.acquire));
+
+    var next_parsed = try playback.parseConfined(a, next_json, root);
+    defer next_parsed.deinit();
+
+    var reload = try publishLive(ctx, path, &initial_rev, false, next_json, next_parsed.value, baseline);
+    defer reload.deinit();
+    try std.testing.expect(reload.applied_live);
+    try std.testing.expect(HookState.lock_free_during_ipc);
+    try std.testing.expect(!test_hooks.ipc_saw_lock_held.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), test_hooks.active_write_locks.load(.acquire));
+
+    // A racing save on the stale base revision must still fail with RevisionConflict.
+    try std.testing.expectError(error.RevisionConflict, publishLive(ctx, path, &initial_rev, false, next_json, next_parsed.value, baseline));
+}
+
+test "publishLive rollback restores prior playback.json on failure and skips rollback if newer revision replaced it" {
+    test_hooks.reset();
+    defer test_hooks.reset();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(root);
+    const home = try u.join(&.{ root, "home" });
+    defer a.free(home);
+    try std.fs.cwd().makePath(home);
+    const ini = try u.join(&.{ root, "fsa.ini" });
+    defer a.free(ini);
+    try u.write(ini, "[NSP]\nScheduler=Zig\n");
+    const path = try u.join(&.{ home, "playback.json" });
+    defer a.free(path);
+
+    const initial_json = try testPlaybackJson("1.0", null);
+    defer a.free(initial_json);
+    const bad_brir_json = try testPlaybackJson("1.0", "C:/draft.sofa");
+    defer a.free(bad_brir_json);
+    const newer_json = try testPlaybackJson("0.65", null);
+    defer a.free(newer_json);
+    try u.write(path, initial_json);
+
+    const initial_rev = revision(initial_json);
+    const status_json = try testRunningStatusJson(&initial_rev, initial_json, null, null);
+    defer a.free(status_json);
+
+    const RollbackHook = struct {
+        var status_body: []const u8 = "";
+        var active_rev: []const u8 = "";
+        var playback_path: []const u8 = "";
+        var intervening_bytes: ?[]const u8 = null;
+
+        fn statusHook(_: Context) ?[]u8 {
+            return a.dupe(u8, status_body) catch null;
+        }
+
+        fn reloadFailHook(_: Context, _: playback.Config, _: []const u8, _: bool) anyerror![]u8 {
+            // Simulate a concurrent persisted save arriving while reload-dsp is in flight.
+            if (intervening_bytes) |replacement| {
+                const lock = try config_file.WriteLock.acquire(playback_path);
+                defer lock.release();
+                try u.write(playback_path, replacement);
+            }
+            return u.fmt(
+                "{{\"sessionState\":\"running\",\"session\":{{\"id\":\"test-session\",\"activeConfigurationRevision\":\"{s}\",\"pendingConfigurationRevision\":null,\"dspReloadError\":\"NoDspPipelineAvailable\"}}}}",
+                .{active_rev},
+            );
+        }
+    };
+    RollbackHook.status_body = status_json;
+    RollbackHook.active_rev = &initial_rev;
+    RollbackHook.playback_path = path;
+    RollbackHook.intervening_bytes = null;
+    test_hooks.status_fn = RollbackHook.statusHook;
+    test_hooks.reload_fn = RollbackHook.reloadFailHook;
+
+    var profiles = ProfileReload{};
+    defer profiles.deinit();
+    const ctx = makeTestContext(root, home, ini, &profiles);
+
+    var baseline = BackendStatus.query(ctx);
+    defer baseline.deinit();
+    var bad_parsed = try playback.parseConfined(a, bad_brir_json, root);
+    defer bad_parsed.deinit();
+
+    // Case 1: No newer edit intervened -> rollback restores prior playback.json cleanly.
+    {
+        var reload = try publishLive(ctx, path, &initial_rev, false, bad_brir_json, bad_parsed.value, baseline);
+        defer reload.deinit();
+        try std.testing.expect(reload.rolled_back);
+        try std.testing.expect(!test_hooks.ipc_saw_lock_held.load(.acquire));
+        const on_disk = try u.read(path);
+        defer a.free(on_disk);
+        try std.testing.expectEqualStrings(initial_json, on_disk);
+    }
+
+    // Case 2: Newer persisted revision replaced playback.json while IPC was in flight -> skip rollback.
+    RollbackHook.intervening_bytes = newer_json;
+    {
+        var reload = try publishLive(ctx, path, &initial_rev, false, bad_brir_json, bad_parsed.value, baseline);
+        defer reload.deinit();
+        try std.testing.expect(reload.rolled_back);
+        try std.testing.expect(!test_hooks.ipc_saw_lock_held.load(.acquire));
+        const on_disk = try u.read(path);
+        defer a.free(on_disk);
+        try std.testing.expectEqualStrings(newer_json, on_disk);
+    }
+}
+
+test "applyDsp transient solo skips WriteLock and delayed reload-dsp allows concurrent writes" {
+    test_hooks.reset();
+    defer test_hooks.reset();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(root);
+    const home = try u.join(&.{ root, "home" });
+    defer a.free(home);
+    try std.fs.cwd().makePath(home);
+    const ini = try u.join(&.{ root, "fsa.ini" });
+    defer a.free(ini);
+    try u.write(ini, "[NSP]\nScheduler=Zig\n");
+    const path = try u.join(&.{ home, "playback.json" });
+    defer a.free(path);
+
+    const initial_json = try testPlaybackJson("1.0", null);
+    defer a.free(initial_json);
+    const next_json = try testPlaybackJson("0.75", null);
+    defer a.free(next_json);
+    try u.write(path, initial_json);
+
+    const initial_rev = revision(initial_json);
+    const status_json = try testRunningStatusJson(&initial_rev, initial_json, null, null);
+    defer a.free(status_json);
+
+    const SlowHook = struct {
+        var status_body: []const u8 = "";
+        var delay_ns: u64 = 0;
+        var entered = std.atomic.Value(bool).init(false);
+
+        fn statusHook(_: Context) ?[]u8 {
+            return a.dupe(u8, status_body) catch null;
+        }
+
+        fn reloadHook(_: Context, _: playback.Config, new_rev: []const u8, preserve_convolution: bool) anyerror![]u8 {
+            if (!preserve_convolution and delay_ns > 0) {
+                entered.store(true, .release);
+                std.time.sleep(delay_ns);
+            }
+            return u.fmt(
+                "{{\"sessionState\":\"running\",\"session\":{{\"id\":\"test-session\",\"activeConfigurationRevision\":\"{s}\",\"pendingConfigurationRevision\":null,\"dspReloadError\":null}}}}",
+                .{new_rev},
+            );
+        }
+    };
+    SlowHook.status_body = status_json;
+    SlowHook.delay_ns = 0;
+    SlowHook.entered.store(false, .release);
+    test_hooks.status_fn = SlowHook.statusHook;
+    test_hooks.reload_fn = SlowHook.reloadHook;
+
+    var profiles = ProfileReload{};
+    defer profiles.deinit();
+    const ctx = makeTestContext(root, home, ini, &profiles);
+
+    // 1. Transient solo toggle (persist == false) must acquire zero file locks.
+    {
+        const solo_req = try u.fmt(
+            "{{\"revision\":\"{s}\",\"config\":{s},\"solo\":[true,false],\"persist\":false}}",
+            .{ initial_rev, initial_json },
+        );
+        defer a.free(solo_req);
+        const pair = try testLoopbackPair();
+        defer pair.client_stream.close();
+        {
+            defer pair.server_stream.close();
+            try applyDsp(ctx, solo_req, pair.server_stream);
+        }
+        const resp = try readHttpResponseAlloc(pair.client_stream);
+        defer a.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "HTTP/1.1 200 OK") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"transient\":true") != null);
+        try std.testing.expectEqual(@as(usize, 0), test_hooks.total_lock_acquires.load(.acquire));
+        try std.testing.expect(!test_hooks.ipc_saw_lock_held.load(.acquire));
+    }
+
+    // 2. While a persisted applyDsp spends 500 ms inside reload-dsp IPC, a
+    // concurrent putConfig and transient solo toggle succeed without ConfigurationBusy.
+    SlowHook.delay_ns = 500 * std.time.ns_per_ms;
+    SlowHook.entered.store(false, .release);
+    const persist_req = try u.fmt(
+        "{{\"revision\":\"{s}\",\"config\":{s},\"persist\":true}}",
+        .{ initial_rev, next_json },
+    );
+    defer a.free(persist_req);
+
+    const Worker = struct {
+        ctx: Context,
+        req: []const u8,
+        ok: bool = false,
+        done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        fn run(self: *@This()) void {
+            defer self.done.store(true, .release);
+            const pair = testLoopbackPair() catch return;
+            defer pair.client_stream.close();
+            {
+                defer pair.server_stream.close();
+                applyDsp(self.ctx, self.req, pair.server_stream) catch return;
+            }
+            const resp = readHttpResponseAlloc(pair.client_stream) catch return;
+            defer a.free(resp);
+            self.ok = std.mem.indexOf(u8, resp, "HTTP/1.1 200 OK") != null;
+        }
+    };
+    var worker = Worker{ .ctx = ctx, .req = persist_req };
+    const thread = try std.Thread.spawn(.{}, Worker.run, .{&worker});
+    var joined = false;
+    defer if (!joined) thread.join();
+
+    while (!SlowHook.entered.load(.acquire) and !worker.done.load(.acquire)) {
+        std.time.sleep(5 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(SlowHook.entered.load(.acquire));
+
+    // Concurrent transient solo during 500 ms reload-dsp delay succeeds.
+    const staged_rev = revision(next_json);
+    {
+        const solo_req = try u.fmt(
+            "{{\"revision\":\"{s}\",\"config\":{s},\"solo\":[false,true],\"persist\":false}}",
+            .{ staged_rev, next_json },
+        );
+        defer a.free(solo_req);
+        const pair = try testLoopbackPair();
+        defer pair.client_stream.close();
+        {
+            defer pair.server_stream.close();
+            try applyDsp(ctx, solo_req, pair.server_stream);
+        }
+        const resp = try readHttpResponseAlloc(pair.client_stream);
+        defer a.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "HTTP/1.1 200 OK") != null);
+    }
+
+    // Concurrent putConfig during 500 ms reload-dsp delay succeeds without ConfigurationBusy.
+    {
+        const put_json = try testPlaybackJson("0.9", null);
+        defer a.free(put_json);
+        const put_req = try u.fmt("{{\"revision\":\"{s}\",\"config\":{s}}}", .{ staged_rev, put_json });
+        defer a.free(put_req);
+        const pair = try testLoopbackPair();
+        defer pair.client_stream.close();
+        {
+            defer pair.server_stream.close();
+            try putConfig(ctx, "playback", put_req, pair.server_stream);
+        }
+        const resp = try readHttpResponseAlloc(pair.client_stream);
+        defer a.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "HTTP/1.1 200 OK") != null);
+    }
+
+    joined = true;
+    thread.join();
+    try std.testing.expect(worker.ok);
+    try std.testing.expect(!test_hooks.ipc_saw_lock_held.load(.acquire));
+}
+
+test "activatePreset releases WriteLock before BackendStatus.query and publishLive IPC" {
+    test_hooks.reset();
+    defer test_hooks.reset();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(root);
+    const home = try u.join(&.{ root, "home" });
+    defer a.free(home);
+    const presets_dir = try u.join(&.{ home, "presets" });
+    defer a.free(presets_dir);
+    try std.fs.cwd().makePath(presets_dir);
+    const ini = try u.join(&.{ root, "fsa.ini" });
+    defer a.free(ini);
+    try u.write(ini, "[NSP]\nScheduler=Zig\n");
+    const path = try u.join(&.{ home, "playback.json" });
+    defer a.free(path);
+    const preset_file = try u.join(&.{ presets_dir, "LivePreset.json" });
+    defer a.free(preset_file);
+
+    const initial_json = try testPlaybackJson("1.0", null);
+    defer a.free(initial_json);
+    const preset_json = try testPlaybackJson("0.85", null);
+    defer a.free(preset_json);
+    try u.write(path, initial_json);
+    try u.write(preset_file, preset_json);
+
+    const initial_rev = revision(initial_json);
+    const status_json = try testRunningStatusJson(&initial_rev, initial_json, null, null);
+    defer a.free(status_json);
+
+    const PresetHook = struct {
+        var status_body: []const u8 = "";
+        fn statusHook(_: Context) ?[]u8 {
+            return a.dupe(u8, status_body) catch null;
+        }
+        fn reloadHook(_: Context, _: playback.Config, new_rev: []const u8, _: bool) anyerror![]u8 {
+            return u.fmt(
+                "{{\"sessionState\":\"running\",\"session\":{{\"id\":\"test-session\",\"activeConfigurationRevision\":\"{s}\",\"pendingConfigurationRevision\":null,\"dspReloadError\":null}}}}",
+                .{new_rev},
+            );
+        }
+    };
+    PresetHook.status_body = status_json;
+    test_hooks.status_fn = PresetHook.statusHook;
+    test_hooks.reload_fn = PresetHook.reloadHook;
+
+    var profiles = ProfileReload{};
+    defer profiles.deinit();
+    const ctx = makeTestContext(root, home, ini, &profiles);
+
+    const req = try u.fmt("{{\"revision\":\"{s}\"}}", .{initial_rev});
+    defer a.free(req);
+    const pair = try testLoopbackPair();
+    defer pair.client_stream.close();
+    {
+        defer pair.server_stream.close();
+        try activatePreset(ctx, "LivePreset", req, pair.server_stream);
+    }
+    const resp = try readHttpResponseAlloc(pair.client_stream);
+    defer a.free(resp);
+    try std.testing.expect(std.mem.indexOf(u8, resp, "HTTP/1.1 200 OK") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp, "\"appliedLive\":true") != null);
+    try std.testing.expect(!test_hooks.ipc_saw_lock_held.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), test_hooks.active_write_locks.load(.acquire));
 }

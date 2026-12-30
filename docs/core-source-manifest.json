@@ -7594,8 +7594,8 @@
       "path": "modules/zig-scheduler/Test-WebHost.py",
       "sourcePath": "modules/zig-scheduler/Test-WebHost.py",
       "sourceSha256": "2af6aabba4ccd5f87bdf88f4d6da7adda11c8518ae42d781be52ee496a3c96ff",
-      "sha256": "58eec2017ddd619bfd0b0c1645c27647e042000f779c9d2a25ce6f4621db958e",
-      "bytes": 161909
+      "sha256": "3fe197e38a7330cd7748c2663b4fa60f149e62f2e0196a82ac524c366d657e73",
+      "bytes": 169110
     },
     {
       "path": "modules/zig-scheduler/_scheduler_test_support.py",
@@ -8099,8 +8099,8 @@
       "path": "modules/zig-scheduler/web_host.zig",
       "sourcePath": "modules/zig-scheduler/web_host.zig",
       "sourceSha256": "a4881cb0ab9d5105bddf2605edca9073bc1615b0107f60fc3a0a3b8ca29b2dfb",
-      "sha256": "7e6b630a11791627a7a8eba450eaaa6781949abe7cc829ceeea028c2ff20a6c7",
-      "bytes": 123011
+      "sha256": "8fefd65e8aeedd1af0f3edb18103b37a879a94bde6dd4beb3fa6984ccdac3ee2",
+      "bytes": 148319
     },
     {
       "path": "ruff.toml",

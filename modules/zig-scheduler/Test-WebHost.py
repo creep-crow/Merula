@@ -587,6 +587,99 @@ def check_headphone_reload(request, headers, saved_path, mock_state, root):
     assert json.loads(saved_path.read_bytes()) == next_draft
     mock_state.update(mode="apply", dsp_error=None)
 
+    # Holding a 500 ms delay inside reload-dsp IPC must not block concurrent
+    # transient solo toggles or persisted PUT config saves with ConfigurationBusy.
+    entered = threading.Event()
+    cur_rev = recovered["revision"]
+    cur_cfg = next_draft
+    slow_cfg = {**cur_cfg, "master": 0.85}
+    concurrent_put_cfg = {**cur_cfg, "master": 0.82}
+
+    def slow_reload_hook(payload_obj):
+        if not payload_obj.get("preserveConvolution"):
+            entered.set()
+            time.sleep(0.5)
+
+    mock_state["on_reload"] = slow_reload_hook
+    slow_outcome = {}
+    try:
+
+        def run_slow_apply():
+            slow_outcome["res"] = apply(cur_rev, slow_cfg)
+
+        worker = threading.Thread(target=run_slow_apply)
+        worker.start()
+        assert entered.wait(timeout=5.0), "reload-dsp hook did not fire"
+
+        staged_bytes = saved_path.read_bytes()
+        staged_rev = hashlib.sha256(staged_bytes).hexdigest()
+
+        solo_status, solo_body, _ = request(
+            "POST",
+            "/api/web/dsp/apply",
+            json.dumps(
+                {
+                    "revision": staged_rev,
+                    "config": slow_cfg,
+                    "persist": False,
+                    "solo": [True, False],
+                }
+            ),
+            headers,
+        )
+        assert solo_status == 200 and json.loads(solo_body)["transient"], (
+            solo_status,
+            solo_body,
+        )
+
+        put_status, put_body, _ = request(
+            "PUT",
+            "/api/web/config/playback",
+            json.dumps({"revision": staged_rev, "config": concurrent_put_cfg}),
+            headers,
+        )
+        assert put_status == 200, (put_status, put_body)
+        put_result = json.loads(put_body)
+        worker.join(timeout=10.0)
+        assert not worker.is_alive()
+        assert slow_outcome["res"][0] == 200, slow_outcome
+    finally:
+        mock_state["on_reload"] = None
+
+    # A failed binaural profile reload must skip rollback if a newer persisted
+    # revision replaced playback.json while reload-dsp IPC was in flight.
+    intervening_cfg = {**concurrent_put_cfg, "master": 0.77}
+    intervening_result = {}
+    bad_brir_cfg = {
+        **concurrent_put_cfg,
+        "binaural": {
+            **concurrent_put_cfg["binaural"],
+            "mode": "brir",
+            "brirFile": "C:/intervened-fail.sofa",
+        },
+    }
+
+    def intervening_put_hook(payload_obj):
+        if not payload_obj.get("preserveConvolution"):
+            staged_rev_local = hashlib.sha256(saved_path.read_bytes()).hexdigest()
+            intervening_result["res"] = request(
+                "PUT",
+                "/api/web/config/playback",
+                json.dumps({"revision": staged_rev_local, "config": intervening_cfg}),
+                headers,
+            )
+
+    mock_state.update(mode="fail", dsp_error=None, on_reload=intervening_put_hook)
+    try:
+        fail_status, fail_detail = apply(put_result["revision"], bad_brir_cfg)
+        assert (
+            fail_status == 409 and fail_detail["error"] == "BinauralProfileReloadFailed"
+        ), (fail_status, fail_detail)
+        assert intervening_result["res"][0] == 200, intervening_result
+        assert json.loads(saved_path.read_bytes()) == intervening_cfg
+    finally:
+        mock_state.update(mode="apply", dsp_error=None, on_reload=None)
+
 
 def test_binaural_library_routes(host_executable, root):
     """Exercise guarded SOFA routes against a host and a JSONL CLI stub."""
@@ -2020,6 +2113,9 @@ def main():
                             }
                         elif self.path == "/api/backend/reload-dsp":
                             mock_state["reloads"].append(payload_obj)
+                            on_reload = mock_state.get("on_reload")
+                            if on_reload is not None:
+                                on_reload(payload_obj)
                             if mock_state["mode"] == "busy":
                                 self.send_response(409)
                                 self.send_header("Content-Length", "0")
@@ -2127,7 +2223,7 @@ def main():
                         self.end_headers()
                         self.wfile.write(encoded_reply)
 
-                mock_server = http.server.HTTPServer(
+                mock_server = http.server.ThreadingHTTPServer(
                     ("127.0.0.1", 0), MockBackendHandler
                 )
                 mock_thread = threading.Thread(
