@@ -563,6 +563,136 @@ def check_headphone_reload(request, headers, saved_path, mock_state, root):
     mock_state.update(mode="apply", dsp_error=None)
 
 
+def test_binaural_library_routes(host_executable, root):
+    """Exercise guarded SOFA routes against a host and a JSONL CLI stub."""
+    with tempfile.TemporaryDirectory(
+        prefix="binaural-web-", dir=root / "build"
+    ) as directory:
+        fixture = Path(directory)
+        home = fixture / "backend"
+        ini = fixture / "fsa.ini"
+        ini.write_text("[NSP]\nScheduler=Zig\n", encoding="utf-8")
+        inspector = fixture / "fake-inspect.cmd"
+        inspector.write_text(
+            "@echo off\r\n"
+            'if "%1"=="inspect-sofa" (\r\n'
+            '  echo {"type":"entry","id":"room","hash":"abc"}\r\n'
+            '  echo {"type":"summary","count":1}\r\n'
+            "  exit /b 0\r\n"
+            ")\r\n"
+            'if "%1"=="build-candidates" (echo {"plan":"stub","candidates":[]})\r\n',
+            encoding="utf-8",
+            newline="",
+        )
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        env = os.environ.copy()
+        env["MERULA_BINAURAL_INSPECT"] = str(inspector)
+        command = [
+            str(Path(host_executable).resolve()),
+            "web-host",
+            "--root",
+            str(root),
+            "--home",
+            str(home),
+            "--fsa-config",
+            str(ini),
+            "--port",
+            str(port),
+        ]
+
+        def request(method, path, body=None, headers=None):
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            connection.request(method, path, body=body, headers=headers or {})
+            response = connection.getresponse()
+            payload = response.read()
+            result = response.status, payload, dict(response.getheaders())
+            connection.close()
+            return result
+
+        with subprocess.Popen(
+            command, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
+        ) as host:
+            try:
+                bootstrap = None
+                for _ in range(100):
+                    if host.poll() is not None:
+                        raise RuntimeError(host.stderr.read().decode(errors="replace"))
+                    try:
+                        code, payload, _ = request("GET", "/api/web/bootstrap")
+                        if code == 200:
+                            bootstrap = json.loads(payload)
+                            break
+                    except OSError:
+                        time.sleep(0.05)
+                assert bootstrap is not None, "SOFA test host did not start"
+                token = bootstrap["token"]
+                headers = {
+                    "Content-Type": "application/json",
+                    "Origin": f"http://127.0.0.1:{port}",
+                    "X-NSP-Token": token,
+                }
+                code, _, _ = request("GET", "/api/web/binaural/libraries")
+                assert code == 403, code
+                code, payload, _ = request(
+                    "GET", "/api/web/binaural/libraries", headers=headers
+                )
+                assert code == 200, payload
+                scan_body = json.dumps({"mode": "files", "inputs": ["room.sofa"]})
+                code, payload, _ = request(
+                    "POST",
+                    "/api/web/binaural/libraries/scan",
+                    scan_body,
+                    headers,
+                )
+                assert code == 200, payload
+                scan = json.loads(payload)
+                assert scan["status"] == "complete", scan
+                code, payload, _ = request(
+                    "GET",
+                    f"/api/web/binaural/libraries/scan/{scan['scanId']}",
+                    headers=headers,
+                )
+                assert code == 200 and json.loads(payload)["scanId"] == scan["scanId"]
+                libraries = json.loads(
+                    request("GET", "/api/web/binaural/libraries", headers=headers)[1]
+                )
+                library_id = libraries["libraries"][0]["id"]
+                stale_patch = json.dumps({"expectedRevision": 0, "name": "stale"})
+                code, _, _ = request(
+                    "PATCH",
+                    f"/api/web/binaural/libraries/{library_id}",
+                    stale_patch,
+                    headers,
+                )
+                assert code == 409, code
+                code, _, _ = request(
+                    "POST",
+                    "/api/web/binaural/selection/summary",
+                    json.dumps({"path": "private.sofa", "choice": "room"}),
+                    headers,
+                )
+                assert code == 400, code
+                code, _, _ = request(
+                    "POST",
+                    "/api/web/binaural/selection/summary",
+                    json.dumps({"choice": "room", "rounds": 4}),
+                    headers,
+                )
+                assert code == 200, code
+                code, _, _ = request(
+                    "DELETE",
+                    f"/api/web/binaural/libraries/{library_id}",
+                    headers=headers,
+                )
+                assert code == 200, code
+            finally:
+                if host.poll() is None:
+                    host.terminate()
+                    host.wait(timeout=5)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", required=True)
@@ -3242,6 +3372,8 @@ def main():
             if owner.poll() is None:
                 owner.terminate()
                 owner.wait(timeout=5)
+    test_binaural_library_routes(args.host, root)
+    checks.append("binaural-library-routes")
     result = {
         "passed": True,
         "count": len(checks),

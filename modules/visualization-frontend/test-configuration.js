@@ -730,12 +730,12 @@ console.log('PASS measured decay trim preserves null and zero and rejects invali
   assert.deepEqual(binauralErrors(config),[]);
   assert.equal(hasStructuralChanges(defaults,config),restart,name);
  }
- for(const rate of [44100,48000,96000]){
+ for(const rate of [44100,48000,88200,96000,176400,192000]){
   const config={...defaults,sampleRate:rate};
   assert.deepEqual(binauralErrors(config),[]);
   assert.equal(hasStructuralChanges(defaults,config),rate!==48000);
  }
- for(const rate of [0,32000,88200,48000.5,192000,Infinity,NaN,'44100',null]){
+ for(const rate of [0,32000,48000.5,Infinity,NaN,'44100',null]){
   const error=binauralErrors({...defaults,sampleRate:rate})[0];
   assert.equal(error.code,'InvalidBinauralSampleRate');
   assert.equal(error.field,'sampleRate');
@@ -751,7 +751,7 @@ console.log('PASS measured decay trim preserves null and zero and rejects invali
  const drafts={};
  const speakers=prepare({...original,sampleRate:88200},'playback');
  const headphones=switchRenderer({...structuredClone(speakers),renderer:'binaural'},speakers,drafts);
- assert.equal(headphones.sampleRate,48000,'unsupported speaker rates do not become binaural requests');
+ assert.equal(headphones.sampleRate,88200,'supported speaker rates remain valid binaural requests');
  headphones.sampleRate=44100;
  const shared={...headphones,outputBackend:'wasapi',wasapi:{mode:'shared'}};
  switchDeviceRate(shared,headphones,drafts);

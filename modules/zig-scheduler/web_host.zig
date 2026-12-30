@@ -12,6 +12,7 @@ const playback = @import("desktop_playback.zig");
 const presets = @import("presets.zig");
 const http_request = @import("http_request.zig");
 const module_guard = @import("module_guard.zig");
+const sofa_library_web = @import("sofa_library_web.zig");
 const SocketIO = @import("socket_io.zig").SocketIO;
 const c = @cImport({
     @cDefine("_WIN32_WINNT", "0x0A00");
@@ -1974,6 +1975,21 @@ fn handle(ctx: Context, stream: std.net.Stream) !void {
     const size = validated.content_length;
     const is_get = std.mem.eql(u8, method, "GET");
     const is_head = std.mem.eql(u8, method, "HEAD");
+    // Binaural library routes are dispatched before the static-file fallback.
+    // They are always loopback and token protected, including reads, because
+    // library metadata can reveal user-selected paths.
+    const route_path = staticRoutePath(path);
+    if (std.mem.startsWith(u8, route_path, "/api/web/binaural/")) {
+        if (!authorized) return send(stream, 403, .{ .@"error" = "WriteAuthorizationRequired" });
+        if (is_head) return backend.sendHead(stream, 405, "application/json; charset=utf-8", 0);
+        if (!is_get and size != 0 and !json_type) return send(stream, 415, .{ .@"error" = "ContentTypeRequired" });
+        if (size > http_request.max_body_bytes) return send(stream, 413, .{ .@"error" = "BodyTooLarge" });
+        const body = if (size == 0) "" else try http_request.readBodyInto(&io, &buffer, head, size);
+        const routed = sofa_library_web.dispatch(.{ .home = ctx.home, .root = ctx.root }, stream, method, route_path, body) catch |err| {
+            return send(stream, 500, .{ .@"error" = @errorName(err), .domain = "binaural-library" });
+        };
+        if (routed) return;
+    }
     if (is_get or is_head) {
         if (std.mem.eql(u8, path, "/ui-language.js")) {
             const body = if (std.mem.eql(u8, ctx.language, "zh")) "document.documentElement.lang=\"zh-CN\";" else "document.documentElement.lang=\"en\";";

@@ -19,7 +19,8 @@ import {updateWeakField,selectWeakAnchors,buildWeakNetwork,weakNetworkBlocks,wea
 import {isVoiceCategory,visualLayer,voiceArcVisible,voiceArcRadius,voiceArcSegments} from './voice-visual.js';
 import {createVoiceOverlay} from './voice-labels.js';
 import {listenerLines,listenerFaces,listenerConeFaces,listenerCore} from './assets/toilet-wire.js';
-import {ListenerFollow,listenerBoundsCenter,listenerTransform} from './listener-follow.js';
+import {ListenerFollow,DirectPoseState,listenerBoundsCenter,listenerTransform} from './listener-follow.js';
+import {renderBinaspectView} from './binaspect-view.js';
 import {prepareListenerOccluders,coveredListenerLine} from './listener-occlusion.js';
 import {createViewProjector,namedView,dragView,keyboardOrbitView,keyboardZoomView} from './view-camera.js';
 import {scenarios,scenarioObjects,metricScenario} from './navigation-scenarios.js';
@@ -32,7 +33,7 @@ let diagnosticStorage=null;try{diagnosticStorage=localStorage;}catch{}
 const diagnostics=new FrontendDiagnostics({storage:diagnosticStorage});
 function diagnostic(kind,message,details={}){const event=diagnostics.record(kind,message,details);if(event)console.info('[Merula frontend]',JSON.stringify(event));}
 const baseline=new URLSearchParams(location.search).get('navigation')==='off';
-const navigation=new Navigation(),heading=new VisualHeading(),forecast=new NavigationForecast(),pattern=new SpatialPattern(),weakInertia=new WeakInertia(),listenerFollow=new ListenerFollow(),listenerCenter=listenerBoundsCenter(listenerLines);
+const navigation=new Navigation(),heading=new VisualHeading(),forecast=new NavigationForecast(),pattern=new SpatialPattern(),weakInertia=new WeakInertia(),listenerFollow=new ListenerFollow(),directPoseState=new DirectPoseState(),listenerCenter=listenerBoundsCenter(listenerLines);
 let demoTick=0,spaceScale=null;
 let scenario='turn',manualUntil=0,lastNavigation=0,gridOffset=[0,0,0],lastRollSeq=-1;
 let listenerHidden=[],lastListenerOcclusion=-Infinity;
@@ -186,7 +187,7 @@ const readDefaultView=()=>{try{const value=JSON.parse(localStorage.getItem('meru
 const readCanvasShortcuts=()=>{try{return localStorage.getItem('merula.canvasShortcuts')!=='false';}catch{return true;}};
 let defaultView=namedView('oblique',readDefaultView(),[],1);
 const state = {mode:'navigation', source:'socket', connectionState:'connecting', paused:false, reduced:matchMedia('(prefers-reduced-motion: reduce)').matches, canvasShortcuts:readCanvasShortcuts(),
-  snapshot:null, layout:null, selected:null, window:0, history:null, received:0, events:new Map(), objects:new Map(), weakEchoes:new Map(), transientUntil:new Map(), onsetHistory:new Map(), channelLatches:new Map(), scope:'', ...defaultView, error:''};
+  snapshot:null, layout:null, selected:null, window:0, history:null, received:0, directPose:null, events:new Map(), objects:new Map(), weakEchoes:new Map(), transientUntil:new Map(), onsetHistory:new Map(), channelLatches:new Map(), scope:'', ...defaultView, error:''};
 const objectKeyBySlot = new Map(), weakEchoKeyBySlot = new Map();
 function setObjectEntry(key,entry){
   const slot=entry.object.objectKey.slot,prev=objectKeyBySlot.get(slot);
@@ -302,6 +303,16 @@ function accept(m,{validated=false}={}){
     return;
   }
   if(m.messageType==='negotiated'){negotiated=true;setText(dom.frameLabel,'frameLabel',t('app.scene.frameRate',{rate:m.publishRateHz}));return;}
+  if(m.messageType==='binaspect'){
+    state.binaspect=m;
+    if(m.directPose) directPoseState.update(m.directPose);
+    state.directPose=directPoseState.snapshot();
+    const panel=$('binaspectPanel');
+    if(panel) panel.hidden=false;
+    const view=$('binaspectView');
+    if(view) renderBinaspectView(view,m);
+    return;
+  }
   if(m.messageType!=='snapshot')return;
   if(state.source==='socket')assert(negotiated,t('app.error.negotiatedFirst'));
   const scope=JSON.stringify([m.routeId,m.sessionId,m.streamEpoch]);
@@ -310,7 +321,7 @@ function accept(m,{validated=false}={}){
     setPaused(false);
     const historyIncompatible=state.history&&!(state.source==='socket'?historyMatchesSnapshot(state.history,m):historyMatchesScope(state.history,m));
     if(state.scope!==''||historyIncompatible||(state.window&&!state.history))invalidateHistory();
-    lastSpectrumSignature=null;state.events.clear();clearObjects();clearWeakEchoes();state.transientUntil.clear();state.onsetHistory.clear();state.channelLatches.clear();state.selected=null;state.scope=scope;spaceScale=null;navigation.reset();heading.reset();weakInertia.reset();listenerFollow.reset();lastRollSeq=-1;forecast.reset();pattern.reset();gridOffset=[0,0,0];
+    lastSpectrumSignature=null;state.events.clear();clearObjects();clearWeakEchoes();state.transientUntil.clear();state.onsetHistory.clear();state.channelLatches.clear();state.selected=null;state.directPose=null;state.scope=scope;spaceScale=null;navigation.reset();heading.reset();weakInertia.reset();listenerFollow.reset();directPoseState.reset();lastRollSeq=-1;forecast.reset();pattern.reset();gridOffset=[0,0,0];
   }else if(state.source==='socket'&&(state.window||state.history||pendingHistory)&&((state.snapshot&&(state.snapshot.meterRevision!==m.meterRevision||state.snapshot.layoutRevision!==m.layoutRevision))||(state.history&&!historyMatchesSnapshot(state.history,m)))){
     invalidateHistory();
   }
@@ -776,12 +787,26 @@ const projected=[0,0,0];
 // lower rim above the pivot, but should never change which edge is inked.
 const lowerRim=listenerLines.map(([a,b])=>a[1]<listenerCore[1]&&b[1]<listenerCore[1]);
 let listenerMesh;
+function measuredListenerTransform(pose,height){
+  if(pose?.status!=='measured'||!Array.isArray(pose.pose?.quat)||pose.pose.quat.length!==4)return null;
+  const [qx,qy,qz,qw]=pose.pose.quat;
+  const position=Array.isArray(pose.pose.position)&&pose.pose.position.length===3?pose.pose.position:[0,0,0];
+  return point=>{
+    const v=[point[0]-listenerCenter[0],point[1]-listenerCenter[1],point[2]-listenerCenter[2]];
+    const uv=[qy*v[2]-qz*v[1],qz*v[0]-qx*v[2],qx*v[1]-qy*v[0]];
+    const uuv=[qy*uv[2]-qz*uv[1],qz*uv[0]-qx*uv[2],qx*uv[1]-qy*uv[0]];
+    const rotated=[v[0]+2*(qw*uv[0]+uuv[0]),v[1]+2*(qw*uv[1]+uuv[1]),v[2]+2*(qw*uv[2]+uuv[2])];
+    return [listenerCenter[0]+position[0]+rotated[0],listenerCenter[1]+position[1]+rotated[1]+height,listenerCenter[2]+position[2]+rotated[2]];
+  };
+}
 function posedReference(){
   const {yaw,pitch,roll}=listenerFollow,height=state.listenerHeight;
+  const measured=measuredListenerTransform(state.directPose,height);
+  const pose=measured??listenerTransform(listenerCenter,listenerFollow,height);
+  const key=measured?JSON.stringify(state.directPose):'';
   if(listenerMesh&&listenerMesh.yaw===yaw&&listenerMesh.pitch===pitch
-      &&listenerMesh.roll===roll&&listenerMesh.height===height)return listenerMesh;
-  const pose=listenerTransform(listenerCenter,listenerFollow,height);
-  listenerMesh={yaw,pitch,roll,height,pose,lowerRim,core:pose(listenerCore),
+      &&listenerMesh.roll===roll&&listenerMesh.height===height&&listenerMesh.measuredKey===key)return listenerMesh;
+  listenerMesh={yaw,pitch,roll,height,measuredKey:key,pose,lowerRim,core:pose(listenerCore),
     lines:listenerLines.map(([a,b])=>[pose(a),pose(b)]),
     cone:listenerConeFaces.map(face=>face.map(pose))};
   return listenerMesh;
@@ -1252,7 +1277,7 @@ function viewFitPoints(now){
       :object.spatial.positionValid?positionAt(value,now):null;
     if(p?.every(Number.isFinite))points.push(p);
   }
-  const pose=listenerTransform(listenerCenter,listenerFollow,state.listenerHeight);
+  const pose=measuredListenerTransform(state.directPose,state.listenerHeight)??listenerTransform(listenerCenter,listenerFollow,state.listenerHeight);
   for(const [a,b] of listenerLines){points.push(pose(a),pose(b));}
   return points;
 }
@@ -1522,7 +1547,7 @@ document.addEventListener('keydown',e=>{
   if(!$('connection').hidden){e.preventDefault();showSources(false);return;}
   if(!isInteractiveTarget(e.target))$('clearSelection').click();
 });
-function disconnect(){socketGeneration++;clearInterval(signalPathTimer);outputLevel=null;showOutputLevel();$('signalPath').hidden=true;$('signalSpatialWarning').hidden=true;if($('signalPathDiagnostics'))$('signalPathDiagnostics').open=false;if(socket){socket.close();socket=null;}negotiated=false;syncConnectButton();}
+function disconnect(){socketGeneration++;clearInterval(signalPathTimer);outputLevel=null;showOutputLevel();$('signalPath').hidden=true;if($('binaspectPanel'))$('binaspectPanel').hidden=true;$('signalSpatialWarning').hidden=true;if($('signalPathDiagnostics'))$('signalPathDiagnostics').open=false;if(socket){socket.close();socket=null;}negotiated=false;syncConnectButton();}
 function updateHistoryControls(){
   for(const button of historyButtons){
     const seconds=Number(button.dataset.window);
@@ -1552,7 +1577,7 @@ function syncHistoryWindow(seconds){
   syncToggleGroup(historyButtons,b=>Number(b.dataset.window)===seconds,'active');
   updateHistoryControls();
 }
-function resetSource(source){setPaused(false);hoverKey=null;lastSpectrumSignature=null;disconnect();replayGeneration++;replay?.dispose();replay=null;replayManifest=null;$('replayBar').hidden=true;historyGeneration++;state.source=source;scenePanel?.toggleAttribute?.('data-darkroom',source==='replay');if(source!=='socket')state.connectionState='disconnected';navigation.reset();heading.reset();weakInertia.reset();listenerFollow.reset();lastRollSeq=-1;forecast.reset();pattern.reset();gridOffset=[0,0,0];$('navigationControls').hidden=source!=='demo'||state.mode!=='navigation';state.scope='';state.snapshot=null;state.history=null;state.window=0;state.events.clear();clearObjects();clearWeakEchoes();state.transientUntil.clear();state.onsetHistory.clear();state.channelLatches.clear();state.selected=null;state.error='';selectorSignature='reset';resetUiDomCache();lastInspectorSelection=undefined;lastInspectorRowCount=-1;syncHistoryWindow(0);updateLiveBar();}
+function resetSource(source){setPaused(false);hoverKey=null;lastSpectrumSignature=null;disconnect();replayGeneration++;replay?.dispose();replay=null;replayManifest=null;$('replayBar').hidden=true;historyGeneration++;state.source=source;scenePanel?.toggleAttribute?.('data-darkroom',source==='replay');if(source!=='socket')state.connectionState='disconnected';navigation.reset();heading.reset();weakInertia.reset();listenerFollow.reset();directPoseState.reset();lastRollSeq=-1;forecast.reset();pattern.reset();gridOffset=[0,0,0];$('navigationControls').hidden=source!=='demo'||state.mode!=='navigation';state.scope='';state.snapshot=null;state.directPose=null;state.binaspect=null;state.history=null;state.window=0;state.events.clear();clearObjects();clearWeakEchoes();state.transientUntil.clear();state.onsetHistory.clear();state.channelLatches.clear();state.selected=null;state.error='';selectorSignature='reset';resetUiDomCache();lastInspectorSelection=undefined;lastInspectorRowCount=-1;syncHistoryWindow(0);updateLiveBar();}
 if($('resetClip'))$('resetClip').onclick=()=>{state.channelLatches.clear();pausedFrame?.channelLatches.clear();updateUI();};
 for(const [value,label]of Object.entries(scenarios)){const option=document.createElement('option');option.value=value;option.textContent=label;$('scenario').append(option);}
 $('scenario').onchange=()=>{scenario=$('scenario').value;$('demo').click();};
@@ -1722,13 +1747,14 @@ function wasapiState(output){
   if(output?.state==='faulted')return t('app.signal.wasapiFaulted');
   return output?.state==='running'?t('app.signal.wasapiRunning'):t('app.signal.wasapiWaiting');
 }
-function binauralDiagnostics(metrics,settings,tracking){
+function binauralDiagnostics(metrics,settings,tracking,pathStatus=null){
   const missing=t('common.unavailable');
   // Tracker input can be visible before the renderer has consumed a block.
   const tracker=trackerRows(tracking);
   if(!metrics)return [[t('config.binaural.title'),t('common.waitingSample')],...tracker,[t('app.signal.poseAge'),missing]];
   const count=n=>Number.isSafeInteger(n)&&n>=0?String(n):'–';
   const {direct,overflow,beds,fading,age_us,ild_db,ic}=metrics;
+  const directPose=metrics.directPose ?? tracking?.directPose;
   const decoder=settings?.decoder==='bimagls'?'BiMagLS':settings?.decoder==='magls-pc'?'MagLS-PC':missing;
   const profile=settings?.profile==='sadie-h7'?t('config.binaural.sadie'):settings?.profile==='user-sofa'?t('config.binaural.userSofa'):missing;
   // A zero pose timestamp is the ABI sentinel for no head pose. ILD and IC
@@ -1742,9 +1768,13 @@ function binauralDiagnostics(metrics,settings,tracking){
     [t('app.signal.binauralCounts'),[direct,overflow,beds].map(count).join(' / ')],
     [t('app.signal.modeFade'),fading===1?t('common.active'):fading===0?t('common.idle'):missing],
     ...tracker,
-    [t('app.signal.poseAge'),Number.isSafeInteger(age_us)&&age_us>0?`${age_us} µs`:missing],
+    ...(directPose?.ageUs == null ? [[t('app.signal.poseAge'),Number.isSafeInteger(age_us)&&age_us>0?`${age_us} µs`:missing]] : []),
     [t('app.signal.interauralLevel'),Number.isFinite(ild_db)?`${displayNumber(ild_db,2)} dB`:missing],
     [t('app.signal.interauralCorrelation'),Number.isFinite(ic)&&Math.abs(ic)<=1?displayNumber(ic,3):missing],
+    ...(directPose ? [[t('app.binaspect.directPose'), directPose.stale ? t('app.signal.tracker.stale') : directPose.valid === false ? t('common.notReceived') : t('app.signal.tracker.live'), directPose.stale ? 'warn' : '']]:[]),
+    ...(Number.isSafeInteger(directPose?.ageUs) ? [[t('app.signal.poseAge'), `${directPose.ageUs} µs`]] : []),
+    ...(pathStatus?.hoaInput == null ? [] : [[t('app.binaspect.hoaInput'), pathStatus.hoaInput.state ?? String(pathStatus.hoaInput)]]),
+    ...(pathStatus?.iamfIngress == null ? [] : [[t('app.binaspect.iamfIngress'), pathStatus.iamfIngress.state ?? String(pathStatus.iamfIngress)]]),
   ];
 }
 function watchSignalPath(http, generation) {
@@ -1760,6 +1790,15 @@ function watchSignalPath(http, generation) {
       if (generation !== socketGeneration) return;
       const input = status?.input;
       $('signalPath').hidden = !status;
+      const binaspect = status?.binaspect;
+      const binaspectPanel = $('binaspectPanel');
+      if (binaspectPanel) {
+        binaspectPanel.hidden = !binaspect;
+        if (binaspect) {
+          const summary = renderBinaspectView($('binaspectView'), {...binaspect, hoaInput: status.hoaInput, iamfIngress: status.iamfIngress});
+          $('binaspectPreview').textContent = summary?.directPose?.status ?? '';
+        }
+      }
       const wasapi = status?.outputBackend === 'wasapi';
       const output = wasapi ? status.output?.stats : null;
       const spatial = Array.isArray(input?.spatialBlocks) ? input.spatialBlocks.reduce((total, value) => total + value, 0) : undefined;
@@ -1807,7 +1846,7 @@ function watchSignalPath(http, generation) {
         ...rates,
         ...(sourceFrames!==null?[[t('app.signal.sourceFrames'),sourceFrames]]:[]),
         ...(deviceFrames!==null?[[t('app.signal.deviceFrames'),deviceFrames]]:[]),
-        ...(binaural ? binauralDiagnostics(status.binauralMetrics,status.binauralSettings,status.headTracking) : []),
+        ...(binaural ? binauralDiagnostics(status.binauralMetrics,status.binauralSettings,status.headTracking,status) : []),
         ...(mft ? [['Media Foundation', mft.state ?? t('common.notReceived')]] : []),
         ...(pcmCapture ? [[t('app.signal.pcmCapture'), pcmCapture.state ?? t('common.loaded')]] : []),
         ...(pcmCapture?.activeSources == null ? [] : [
@@ -1877,6 +1916,7 @@ function watchSignalPath(http, generation) {
         outputLevel=null;
         showOutputLevel();
         $('signalPath').hidden = true;
+        if ($('binaspectPanel')) $('binaspectPanel').hidden = true;
         $('signalSpatialWarning').hidden = true;
         previous=undefined;upmixActivity='';updateUpmixPanel();
       }
@@ -1973,7 +2013,7 @@ async function connectLive({fromReconnect=false}={}){
     state.layout=loadedLayout;
     socket=new WebSocket(url);syncConnectButton();
     watchSignalPath(http, generation);
-    socket.onopen=()=>{if(generation!==socketGeneration)return;resetReconnectState();state.connectionState='connected';state.error='';socket.send(JSON.stringify({schemaVersion:caps.schemaVersion,messageType:'subscribe',routeId:route.routeId,mode:route.soundNavigation&&route.soundSpectrum?'both':route.soundNavigation?'sound-navigation':'sound-spectrum',publishRateHz:caps.publishRatesHz.includes(10)?10:caps.publishRatesHz[0],bands:['all']}));notice(t('app.notice.connectedWaiting'));updateUI();};
+    socket.onopen=()=>{if(generation!==socketGeneration)return;resetReconnectState();state.connectionState='connected';state.error='';socket.send(JSON.stringify({schemaVersion:caps.schemaVersion,messageType:'subscribe',routeId:route.routeId,mode:route.soundNavigation&&route.soundSpectrum?'both':route.soundNavigation?'sound-navigation':'sound-spectrum',publishRateHz:caps.publishRatesHz.includes(10)?10:caps.publishRatesHz[0],bands:['all'],binaspect:true}));notice(t('app.notice.connectedWaiting'));updateUI();};
     socket.onmessage=e=>{if(generation!==socketGeneration)return;try{assert(typeof e.data==='string'&&e.data.length<2*1024*1024,t('app.error.messageTooLarge'));accept(JSON.parse(e.data));}catch(err){state.error=t('app.error.dataRejected',{error:err.message});notice(state.error);}};
     socket.onclose=()=>{if(generation!==socketGeneration)return;disconnect();state.connectionState='disconnected';retryingInFlight=false;state.error=t('app.notice.serviceDisconnected');const outcome=scheduleReconnect();updateUI();if(outcome==='paused'){hasAnnouncedDisconnect=true;notice(t('app.liveBar.pausedDetail',{error:state.error,max:MAX_RECONNECT_ATTEMPTS}));}else if(!hasAnnouncedDisconnect){hasAnnouncedDisconnect=true;notice(outcome==='scheduled'?t('app.notice.disconnectedReconnecting'):t('app.notice.serviceDisconnected'));}};
     socket.onerror=()=>{if(generation!==socketGeneration)return;if(!hasAnnouncedDisconnect){hasAnnouncedDisconnect=true;notice(t('app.notice.connectError'));}};

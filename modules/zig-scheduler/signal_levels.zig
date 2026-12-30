@@ -35,29 +35,96 @@ pub const BinaspectSnapshot = extern struct {
 };
 pub const BinaspectQuery = *const fn (?*anyopaque, *BinaspectSnapshot) callconv(.C) c_int;
 
+/// Version two keeps the complete v1 prefix byte-for-byte and appends the
+/// extended correlation/entropy metrics after the three histograms.
+pub const BinaspectSnapshotV2 = extern struct {
+    size: u32,
+    version: u32,
+    sequence: u64,
+    mode: u32,
+    tap_point: u32,
+    flags: u32,
+    valid_ratio_q16: u32,
+    frames_analyzed: u64,
+    dropped_blocks: u64,
+    itd_hist: [400]u16,
+    ilr_hist: [400]u16,
+    itd_spect_diff_q8: [400]i16,
+    direct_pose_quat_xyzw: [4]f32,
+    direct_pose_pos_xyz_m: [3]f32,
+    reserved: u32,
+    pose_age_us: u64,
+    band_ic_low_q15: i16,
+    band_ic_high_q15: i16,
+    spectral_entropy_q16: u16,
+    zero_lag_ic_q15: i16,
+};
+pub const BinaspectQueryV2 = *const fn (?*anyopaque, *BinaspectSnapshotV2) callconv(.C) c_int;
+pub const FLAG_POSE_VALID: u32 = 0x01;
+pub const FLAG_POSE_STALE: u32 = 0x02;
+pub const FLAG_EXT_METRICS: u32 = 0x20;
+
 comptime {
     if (@sizeOf(BinaspectSnapshot) != 2488) @compileError("unexpected Binaspect snapshot size");
     if (@offsetOf(BinaspectSnapshot, "pose_age_us") != 2480) @compileError("unexpected pose age offset");
+    if (@sizeOf(BinaspectSnapshotV2) != 2496) @compileError("unexpected Binaspect v2 snapshot size");
+    if (@offsetOf(BinaspectSnapshotV2, "band_ic_low_q15") != 2488) @compileError("unexpected Binaspect v2 metrics offset");
 }
 
 pub const Binaspect = struct {
     query: ?BinaspectQuery = null,
+    query_v2: ?BinaspectQueryV2 = null,
     pipeline: ?*anyopaque = null,
     last_sequence: u64 = 0,
+    last_pose_state: u8 = 0,
 
     pub const wire_size = 2492;
-
+    pub const wire_size_v2 = 2500;
     pub fn read(self: *Binaspect, dest: []u8) ?[]const u8 {
+        if (self.query_v2) |query| {
+            if (dest.len < wire_size_v2) return null;
+            var sample: BinaspectSnapshotV2 = undefined;
+            if (query(self.pipeline, &sample) != 0 or sample.size != @sizeOf(BinaspectSnapshotV2) or
+                sample.version != 2 or (sample.flags & FLAG_EXT_METRICS) == 0 or !self.accept(sample.sequence, sample.flags, sample.frames_analyzed, sample.dropped_blocks, sample.pose_age_us, sample.reserved, sample.valid_ratio_q16, sample.mode, sample.tap_point, sample.direct_pose_quat_xyzw, sample.direct_pose_pos_xyz_m)) return null;
+            if ((sample.flags & FLAG_POSE_VALID) == 0 and !validPose(sample.direct_pose_quat_xyzw, sample.direct_pose_pos_xyz_m)) {
+                sample.direct_pose_quat_xyzw = .{ 0, 0, 0, 1 };
+                sample.direct_pose_pos_xyz_m = .{ 0, 0, 0 };
+            }
+            const packet = self.encodeV2(dest, sample) orelse return null;
+            self.commit(sample.sequence, sample.flags);
+            return packet;
+        }
         const query = self.query orelse return null;
         if (dest.len < wire_size) return null;
         var sample: BinaspectSnapshot = undefined;
         if (query(self.pipeline, &sample) != 0 or sample.size != @sizeOf(BinaspectSnapshot) or
-            sample.version != 1 or sample.sequence <= self.last_sequence or
-            sample.sequence >= (1 << 53) or sample.frames_analyzed >= (1 << 53) or
-            sample.dropped_blocks >= (1 << 53) or sample.pose_age_us >= (1 << 53) or
-            sample.reserved != 0 or
-            sample.valid_ratio_q16 > 65_535 or sample.mode > 2 or sample.tap_point > 8 or
-            !validPose(sample.direct_pose_quat_xyzw, sample.direct_pose_pos_xyz_m)) return null;
+            sample.version != 1 or !self.accept(sample.sequence, sample.flags, sample.frames_analyzed, sample.dropped_blocks, sample.pose_age_us, sample.reserved, sample.valid_ratio_q16, sample.mode, sample.tap_point, sample.direct_pose_quat_xyzw, sample.direct_pose_pos_xyz_m)) return null;
+        const packet = self.encodeV1(dest, sample) orelse return null;
+        self.commit(sample.sequence, sample.flags);
+        return packet;
+    }
+
+    fn accept(self: *const Binaspect, sequence: u64, flags: u32, frames_analyzed: u64, dropped_blocks: u64, pose_age_us: u64, reserved: u32, valid_ratio_q16: u32, mode: u32, tap_point: u32, quat: [4]f32, pos: [3]f32) bool {
+        if (sequence >= (1 << 53) or frames_analyzed >= (1 << 53) or
+            dropped_blocks >= (1 << 53) or pose_age_us >= (1 << 53) or reserved != 0 or
+            valid_ratio_q16 > 65_535 or mode > 2 or tap_point > 8) return false;
+        const pose_state: u8 = @truncate(flags & (FLAG_POSE_VALID | FLAG_POSE_STALE));
+        if (!(sequence > self.last_sequence or
+            (sequence == self.last_sequence and self.last_sequence > 0 and pose_state != self.last_pose_state))) return false;
+        // Invalid poses are intentionally retained when the producer cleared
+        // FLAG_POSE_VALID. This permits stale/invalid transitions to publish
+        // even while the audio sequence is paused.
+        if ((flags & FLAG_POSE_VALID) != 0 and !validPose(quat, pos)) return false;
+        return true;
+    }
+
+    fn commit(self: *Binaspect, sequence: u64, flags: u32) void {
+        self.last_sequence = sequence;
+        self.last_pose_state = @truncate(flags & (FLAG_POSE_VALID | FLAG_POSE_STALE));
+    }
+
+    fn encodeV1(self: *Binaspect, dest: []u8, sample: BinaspectSnapshot) ?[]const u8 {
+        _ = self;
         @memcpy(dest[0..4], "NSPB");
         std.mem.writeInt(u32, dest[4..][0..4], 1, .little);
         var at: usize = 8;
@@ -94,8 +161,61 @@ pub const Binaspect = struct {
             at += 2;
         }
         std.mem.writeInt(u64, dest[at..][0..8], 0, .little);
-        self.last_sequence = sample.sequence;
         return dest[0..wire_size];
+    }
+
+    fn encodeV2(self: *Binaspect, dest: []u8, sample: BinaspectSnapshotV2) ?[]const u8 {
+        _ = self;
+        @memcpy(dest[0..4], "NSPB");
+        std.mem.writeInt(u32, dest[4..][0..4], 2, .little);
+        var at: usize = 8;
+        std.mem.writeInt(u64, dest[at..][0..8], sample.sequence, .little);
+        at += 8;
+        std.mem.writeInt(u64, dest[at..][0..8], sample.frames_analyzed, .little);
+        at += 8;
+        std.mem.writeInt(u64, dest[at..][0..8], sample.dropped_blocks, .little);
+        at += 8;
+        for ([_]u32{ sample.mode, sample.tap_point, sample.flags, sample.valid_ratio_q16 }) |value| {
+            std.mem.writeInt(u32, dest[at..][0..4], value, .little);
+            at += 4;
+        }
+        std.mem.writeInt(u64, dest[at..][0..8], sample.pose_age_us, .little);
+        at += 8;
+        for (sample.direct_pose_quat_xyzw) |value| {
+            std.mem.writeInt(u32, dest[at..][0..4], @bitCast(value), .little);
+            at += 4;
+        }
+        for (sample.direct_pose_pos_xyz_m) |value| {
+            std.mem.writeInt(u32, dest[at..][0..4], @bitCast(value), .little);
+            at += 4;
+        }
+        for (sample.itd_hist) |value| {
+            std.mem.writeInt(u16, dest[at..][0..2], value, .little);
+            at += 2;
+        }
+        for (sample.ilr_hist) |value| {
+            std.mem.writeInt(u16, dest[at..][0..2], value, .little);
+            at += 2;
+        }
+        for (sample.itd_spect_diff_q8) |value| {
+            std.mem.writeInt(i16, dest[at..][0..2], value, .little);
+            at += 2;
+        }
+        // Preserve the strict v1 trailer at the same offset. Version two
+        // appends its eight metric bytes after the complete 2,492-byte v1
+        // projection so existing framing readers can still inspect the
+        // prefix safely.
+        std.mem.writeInt(u64, dest[at..][0..8], 0, .little);
+        at += 8;
+        std.mem.writeInt(i16, dest[at..][0..2], sample.band_ic_low_q15, .little);
+        at += 2;
+        std.mem.writeInt(i16, dest[at..][0..2], sample.band_ic_high_q15, .little);
+        at += 2;
+        std.mem.writeInt(u16, dest[at..][0..2], sample.spectral_entropy_q16, .little);
+        at += 2;
+        std.mem.writeInt(i16, dest[at..][0..2], sample.zero_lag_ic_q15, .little);
+        at += 2;
+        return dest[0..wire_size_v2];
     }
 
     fn validPose(quat: [4]f32, pos: [3]f32) bool {
@@ -301,6 +421,7 @@ test "binaspect wire framing validates pose and sequence watermark" {
     sample.version = 1;
     sample.sequence = 1;
     sample.mode = 2;
+    sample.flags = FLAG_POSE_VALID;
     sample.valid_ratio_q16 = 65_535;
     sample.direct_pose_quat_xyzw = .{ 0, 0, 0, 1 };
     var reader = Binaspect{ .query = Stub.query, .pipeline = &sample };
@@ -315,4 +436,39 @@ test "binaspect wire framing validates pose and sequence watermark" {
     sample.sequence = 3;
     sample.direct_pose_quat_xyzw = .{ 0, 0, 0, 1 };
     try std.testing.expect(reader.read(&wire) != null);
+}
+
+test "binaspect v2 carries metrics and publishes same-sequence pose transitions" {
+    const Stub = struct {
+        fn query(ctx: ?*anyopaque, out: *BinaspectSnapshotV2) callconv(.C) c_int {
+            const src: *const BinaspectSnapshotV2 = @ptrCast(@alignCast(ctx orelse return -1));
+            out.* = src.*;
+            return 0;
+        }
+    };
+    try std.testing.expectEqual(@as(usize, 2496), @sizeOf(BinaspectSnapshotV2));
+    try std.testing.expectEqual(@as(usize, 2488), @offsetOf(BinaspectSnapshotV2, "band_ic_low_q15"));
+    var sample: BinaspectSnapshotV2 = std.mem.zeroes(BinaspectSnapshotV2);
+    sample.size = @sizeOf(BinaspectSnapshotV2);
+    sample.version = 2;
+    sample.sequence = 7;
+    sample.flags = FLAG_POSE_VALID;
+    sample.direct_pose_quat_xyzw = .{ 0, 0, 0, 1 };
+    sample.band_ic_low_q15 = 123;
+    sample.band_ic_high_q15 = -45;
+    sample.spectral_entropy_q16 = 456;
+    sample.zero_lag_ic_q15 = 789;
+    var reader = Binaspect{ .query_v2 = Stub.query, .pipeline = &sample };
+    var wire: [2500]u8 = undefined;
+    sample.flags = FLAG_POSE_VALID;
+    try std.testing.expect(reader.read(&wire) == null);
+    sample.flags = FLAG_POSE_VALID | FLAG_EXT_METRICS;
+    const first = reader.read(&wire).?;
+    try std.testing.expectEqual(@as(usize, 2500), first.len);
+    try std.testing.expectEqual(@as(u32, 2), std.mem.readInt(u32, first[4..][0..4], .little));
+    try std.testing.expectEqual(@as(i16, 123), std.mem.readInt(i16, first[2492..][0..2], .little));
+    sample.flags = FLAG_POSE_STALE | FLAG_EXT_METRICS;
+    sample.direct_pose_quat_xyzw = .{ 0, 0, 0, 0 };
+    try std.testing.expect(reader.read(&wire) != null);
+    try std.testing.expect(reader.read(&wire) == null);
 }

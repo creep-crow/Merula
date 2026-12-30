@@ -92,6 +92,7 @@ class Engine:
                     truePeak=False,
                     devicePlayback=False,
                     control=False,
+                    binaspect=True,
                     maxObjects=160,
                     maxChannels=self.channel_count,
                 )

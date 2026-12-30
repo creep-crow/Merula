@@ -17,7 +17,8 @@ export const EQ_BOUNDS=Object.freeze({
  q:Object.freeze({min:0.1,max:30})
 });
 export const DSP_SAMPLE_RATE=48000;
-export const BINAURAL_DEVICE_RATES=Object.freeze([44100,48000,96000]);
+// Device rates are independent of the fixed 48 kHz renderer/source timeline.
+export const BINAURAL_DEVICE_RATES=Object.freeze([44100,48000,88200,96000,176400,192000]);
 export const HEAD_TRACKING_DEFAULTS=Object.freeze({
  enabled:false,source:'none',port:4242,invertAxes:0,serialPort:null,midiDevice:null,oscPath:'/SceneRotator/quaternions',
 });
@@ -394,6 +395,8 @@ export function binauralErrors(value){
     });
    }
   }
+  if(settings.lowLatencyMode!==undefined&&!['auto','standard','jit'].includes(settings.lowLatencyMode))
+   problem('binaural.lowLatencyMode','InvalidBinauralConfig','auto | standard | jit');
   if(settings.crossfeed!==undefined){
    if(!settings.crossfeed||typeof settings.crossfeed!=='object'||Array.isArray(settings.crossfeed)){
     problem('binaural.crossfeed','InvalidBinauralConfig','object');
@@ -666,7 +669,7 @@ function headphoneSettings(settings={}){
  return {enabled:true,mode:'hybrid',equalLoudnessMatch:true,headRadiusMm:87.5,maxDirectObjects:16,hoaOrder:3,
   decoder:'bimagls',nearFieldDvf:true,
   externalization:0.65,rt60MidS:0.28,roomDimsM:[4.2,5,2.8],drrFrontProtectDb:3,lfeGainDb:0,
-  sofaFile:null,brirFile:null,decayTrimS:null,...settings,
+  sofaFile:null,sofaLibrary:null,brirFile:null,decayTrimS:null,lowLatencyMode:'auto',...settings,
   crossfeed:{angleDeg:30,feedDb:-4.5,lowpassHz:700,itdUs:220,...settings?.crossfeed}};
 }
 
@@ -996,7 +999,7 @@ export function preserveStereoGainEdit(saved,next){
  return comparable(edited)===comparable(next)?edited:next;
 }
 
-function stripLiveDspFields(config){
+export function stripLiveDspFields(config){
  const copy=normalizedPlayback(config);
  delete copy.master;
  if(copy.pcmCapture){

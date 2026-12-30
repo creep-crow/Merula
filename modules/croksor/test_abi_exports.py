@@ -29,6 +29,7 @@ BINAURAL_EXPORTS = (
     "nsp_hptf_snapshot_discard",
     "nsp_hptf_snapshot_destroy",
     "nsp_pipeline_binaspect_read_v1",
+    "nsp_pipeline_binaspect_read_v2",
 )
 
 ZIG_TOKEN_PATTERN = re.compile(
@@ -48,6 +49,7 @@ OWNER_REQUIRED_LOOKUPS: dict[str, set[str]] = {
         "nsp_pipeline_post_dsp_levels_v1",
         "nsp_pipeline_request_primary_lane",
         "nsp_pipeline_binaspect_read_v1",
+        "nsp_pipeline_binaspect_read_v2",
     },
 }
 
@@ -144,7 +146,7 @@ class AbiExportsContractTests(unittest.TestCase):
             self.assertEqual(
                 problems,
                 [
-                    "Missing required lookups in host.zig: nsp_pipeline_binaspect_read_v1, nsp_pipeline_post_dsp_levels_v1"
+                    "Missing required lookups in host.zig: nsp_pipeline_binaspect_read_v1, nsp_pipeline_binaspect_read_v2, nsp_pipeline_post_dsp_levels_v1"
                 ],
             )
 
@@ -260,7 +262,7 @@ class AbiExportsContractTests(unittest.TestCase):
         self.assertEqual(result["problems"], [])
         self.assertEqual(result["crateVersion"], "0.2.0")
         self.assertEqual(result["abiVersion"], 2)
-        self.assertEqual(result["coreExports"], 57)
+        self.assertEqual(result["coreExports"], 58)
         self.assertEqual(result["featureExports"].get("aoip-output"), 13)
         self.assertEqual(result["removedExports"], 12)
         manifest = MOD.load_manifest(MODULE_DIR)
@@ -285,14 +287,14 @@ class AbiExportsContractTests(unittest.TestCase):
         self.assertIn("nsp_aoip_standby_first_error_v1", aoip_exports)
         self.assertIn("nsp_aoip_standby_slow_flows_v1", aoip_exports)
         expected = MOD.expected_exports(manifest, ["aoip-output"])
-        self.assertEqual(len(expected), 70)
+        self.assertEqual(len(expected), 71)
         readme = (MODULE_DIR / "README.md").read_text(encoding="utf-8")
         supported = readme.partition("### Supported exports")[2].partition("\n### ")[0]
         self.assertCountEqual(re.findall(r"`(nsp_\w+)`", supported), expected)
 
     def test_coff_export_table_exact_match_passes(self) -> None:
         manifest = MOD.load_manifest(MODULE_DIR)
-        for features, count in [([], 57), (["aoip-output"], 70)]:
+        for features, count in [([], 58), (["aoip-output"], 71)]:
             with self.subTest(features=features):
                 expected = sorted(MOD.expected_exports(manifest, features))
                 self.assertEqual(len(expected), count)

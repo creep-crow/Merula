@@ -105,6 +105,9 @@ fn execute() !void {
         try std.io.getStdOut().writer().print("{s}\n", .{result});
         return;
     }
+    if (std.mem.eql(u8, args[1], "validate-binaural")) {
+        return @import("validate_binaural.zig").run(args, root);
+    }
     if (std.mem.eql(u8, args[1], "host")) return host.run(args, runtime_root);
     // Capture-profile work requested by a UI action or an offline import. It
     // never needs the session home; the cached profile path is fixed.

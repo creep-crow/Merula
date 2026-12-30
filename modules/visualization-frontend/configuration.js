@@ -2267,6 +2267,7 @@ function field(container,path,label,type='number',options=null,note='',offset=0,
  const configured=getPath(working,path);
  const suggestion=getPath(loaded?.formDefaults,path);
  const value=(configured===undefined||(configured===null&&path!=='wasapiUpmix.cpuFallbackDll')||configured==='')?suggestion??configured:configured;
+ input._initialConfigured=configured;
  let unitBinding=null;
  if(unitKind){
   const rawVal=value==null||value===''?(unitKind==='gain'?1:0):Number(value);
@@ -2274,7 +2275,7 @@ function field(container,path,label,type='number',options=null,note='',offset=0,
   input._edited=false;
   setNumberText(input,Number.isFinite(rawVal)?formatUnitValue(unitKind,rawVal):'');
   input._renderedValue=input.value;
- }else if(type==='checkbox')input.checked=value??false;else input.value=value==null?'':offset?value+offset:value;
+ }else if(type==='checkbox')input.checked=value??false;else input.value=value==null?'':path==='binaural.sofaLibrary'&&Array.isArray(value)?JSON.stringify(value):offset?value+offset:value;
  if(offset)input.dataset.offset=String(offset);
  const spec=unitKind
   ?()=>unitKind==='gain'?gainNumber(gainUnit):delayNumber(delayUnit)
@@ -2286,6 +2287,7 @@ function field(container,path,label,type='number',options=null,note='',offset=0,
  };
  const fieldEdited=()=>{
   clearFieldError(input);
+  input._fieldEdited=true;
   if(path==='binaural.brirFile')input._roomEdited=true;
   if(path==='binaural.decayTrimS')input._decayEdited=true;
   if(path.startsWith('binaural.headTracking.')){
@@ -3685,6 +3687,12 @@ function render(){
    }
    field(geometryBody,'binaural.maxDirectObjects',t('config.binaural.objects'),'integer');
    field(geometryBody,'binaural.hoaOrder',t('config.binaural.order'),'integer',[3,4]);
+   for(const [index,key] of [[0,'config.binaural.roomLength'],[1,'config.binaural.roomWidth'],[2,'config.binaural.roomHeight']])
+    field(geometryBody,`binaural.roomDimsM.${index}`,t(key),'number');
+   field(geometryBody,'binaural.drrFrontProtectDb',t('config.binaural.drrFrontProtect'),'number');
+   field(geometryBody,'binaural.lowLatencyMode',t('config.binaural.lowLatencyMode'),'text',[
+    {value:'auto',label:t('config.binaural.lowLatencyAuto')},{value:'standard',label:t('config.binaural.lowLatencyStandard')},{value:'jit',label:t('config.binaural.lowLatencyJit')}
+   ]);
    // Head profiles and the decoder have different application times.
    body=group(t('config.binaural.profiles'),null,$('fields'),'profiles');
    const decoders=[{value:'bimagls',label:'BiMagLS'},{value:'magls-pc',label:'MagLS-PC'}];
@@ -3693,6 +3701,16 @@ function render(){
    }
    const decoder=field(body,'binaural.decoder',t('config.binaural.decoder'),'text',decoders,t('config.binaural.decoderNote'));
    decoder._titleEl.append(scopeLabel(false));
+   field(body,'binaural.sofaLibrary',t('config.binaural.sofaLibrary'),'text',null,t('config.binaural.sofaLibraryNote'));
+   field(body,'outputProcessing.headphoneCalibration.source',t('config.binaural.calibrationSource'),'text',[
+    {value:'bypass',label:t('config.binaural.calibrationBypass')},{value:'model-5128',label:t('config.binaural.calibrationModel')},{value:'personal',label:t('config.binaural.calibrationPersonal')}
+   ]);
+   field(body,'outputProcessing.headphoneCalibration.firFile',t('config.binaural.calibrationFirFile'),'text');
+   field(body,'outputProcessing.headphoneCalibration.digest',t('config.binaural.calibrationDigest'),'text');
+   field(body,'outputProcessing.headphoneCalibration.reference',t('config.binaural.calibrationReference'),'text');
+   field(body,'outputProcessing.headphoneCalibration.compensationPolicy',t('config.binaural.compensationPolicy'),'text',[
+    {value:'auto',label:t('config.binaural.compensationAuto')},{value:'bypass-on-brir',label:t('config.binaural.compensationBypass')},{value:'force-apply',label:t('config.binaural.compensationForce')}
+   ]);
    renderHeadProfile(body);
   }
   renderHeadTracking(headphonePanel);
@@ -5890,6 +5908,19 @@ function collect(options){
    value.binaural.sofaFile=null;
    continue;
   }
+  if(input.dataset.path==='binaural.sofaLibrary'){
+   if(!input._fieldEdited&&(input._initialConfigured===undefined||input._initialConfigured===null))continue;
+   try{
+    const text=String(input.value).trim();
+    const parsed=text===''?null:JSON.parse(text);
+    if(parsed!==null&&!Array.isArray(parsed))throw Error(t('config.error.invalidResponse'));
+    setPath(value,input.dataset.path,parsed);
+   }catch(error){
+    error.field=input.dataset.path;
+    errors.push(error);
+   }
+   continue;
+  }
   if(input.disabled)continue;
   const path=input.dataset.path;
   const kind=input.dataset.kind;
@@ -5922,6 +5953,13 @@ function collect(options){
   if(path==='wasapiUpmix.enabled'&&!input.checked&&!value.wasapiUpmix)continue;
   if(path==='mediaFoundation.enabled'&&!input.checked&&!value.mediaFoundation)continue;
   if(path==='pcmCapture.sourcePid'&&input.value==='0'&&value.pcmCapture?.sourcePid===undefined)continue;
+  // Track B headphone extensions are optional. Do not materialize an
+  // omitted/null extension merely because the editor rendered its default
+  // control value. An explicit user edit is still serialized, including a
+  // deliberate clear back to an empty value.
+  if((path==='binaural.sofaLibrary'||path.startsWith('outputProcessing.headphoneCalibration.'))
+    &&(input._initialConfigured===undefined||input._initialConfigured===null)
+    &&!input._fieldEdited)continue;
   if((path==='pcmCapture.captureDll'||path==='pcmCapture.ingressDll')&&working.pcmCapture?.enabled
     &&!getPath(working,path)&&input.value===getPath(loaded?.formDefaults,path))continue;
   if(path==='wasapi.mode'&&input.value==='shared'&&value.wasapi?.mode===undefined&&loaded?.config?.outputBackend==='wasapi')continue;

@@ -1949,7 +1949,7 @@ try{
   applyJson(speakerConfig);
   change('renderer','binaural');
   assert.equal(input('sampleRate').tag,'select');
-  assert.deepEqual(input('sampleRate').children.map(option=>option.value),['44100','48000','96000']);
+  assert.deepEqual(input('sampleRate').children.map(option=>option.value),['44100','48000','88200','96000','176400','192000']);
   assert.equal(input('sampleRate').value,'96000');
   assert.equal(profile().value,'sadie-h7');
   assert.equal(input('binaural.sofaFile').disabled,true);
@@ -2169,16 +2169,16 @@ try{
    assert.equal(focusedElement,input(field)??element('rawConfig'),code);
    assert.equal(input('bridgeDll').attrs['aria-invalid'],undefined);
   }
-  const raw={...playback,sampleRate:88200};
+  const raw={...playback,sampleRate:32000};
   applyJson(raw);
-  assert.equal(input('sampleRate').value,'88200');
+  assert.equal(input('sampleRate').value,'32000');
   assert.equal(input('sampleRate').children[0].disabled,true);
   assert.ok(!input('sampleRate').disabled,'an invalid imported rate remains repairable');
   const savesBeforeRate=saves;
   await submit();
   assert.equal(saves,savesBeforeRate);
   assert.equal(focusedElement,input('sampleRate'));
-  assert.match(element('result').textContent,/44\.1, 48 or 96/);
+  assert.match(element('result').textContent,/44\.1, 48, 88\.2/);
   change('sampleRate','48000');
   await submit();
   assert.equal(playback.sampleRate,48000);
@@ -2310,9 +2310,9 @@ try{
   for(const [backend,mode] of [['wasapi','shared'],['wasapi','exclusive'],['asio',null]]){
    if(mode)change('wasapi.mode',mode);else change('outputBackend',backend);
    const rates=input('sampleRate');
-   assert.deepEqual(rates.children.map(option=>option.value),['44100','48000','96000']);
+   assert.deepEqual(rates.children.map(option=>option.value),['44100','48000','88200','96000','176400','192000']);
    assert.equal(rates.children[1].textContent,mode==='shared'?'Follow Windows mix rate':'48 kHz');
-   for(const rate of [44100,48000,96000]){
+   for(const rate of [44100,48000,88200,96000,176400,192000]){
     const automatic=mode==='shared'&&rate===48000;
     const dvf=rate!==44100,decoder=rate===48000?'magls-pc':'bimagls';
     change('sampleRate',String(rate));
@@ -2347,10 +2347,10 @@ try{
   unitToggle('delay',priorDelayUnit).onclick();
   change('sampleRate','44100');
   change('outputBackend','wasapi');
-  assert.equal(input('sampleRate').value,'96000');
+  assert.equal(input('sampleRate').value,'192000');
   change('sampleRate','44100');
   change('wasapi.mode','shared');
-  assert.equal(input('sampleRate').value,'96000');
+  assert.equal(input('sampleRate').value,'192000');
   change('sampleRate','48000');
   change('wasapi.mode','exclusive');
   assert.equal(input('sampleRate').value,'44100');

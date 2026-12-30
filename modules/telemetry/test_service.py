@@ -41,18 +41,27 @@ def _level(frames=4800, over=0, peak=0.5, maximum=0.75, version=1):
 def _binaspect(
     sequence=1,
     *,
+    version=1,
     frames=4800,
     dropped=0,
     pose_age=0,
     reserved=0,
+    flags=1,
     pose=(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0),
+    metrics=(123, -45, 3210, 678),
 ):
-    packet = bytearray(telemetry_service._BINASPECT_SIZE)
-    struct.pack_into("<4sIQQQ", packet, 0, b"NSPB", 1, sequence, frames, dropped)
-    struct.pack_into("<IIIIQ", packet, 32, 1, 0, 1, 65535, pose_age)
+    packet = bytearray(
+        telemetry_service._BINASPECT_V2_SIZE
+        if version == 2
+        else telemetry_service._BINASPECT_SIZE
+    )
+    struct.pack_into("<4sIQQQ", packet, 0, b"NSPB", version, sequence, frames, dropped)
+    struct.pack_into("<IIIIQ", packet, 32, 1, 0, flags, 65535, pose_age)
     struct.pack_into("<7f", packet, 56, *pose)
     struct.pack_into("<400H", packet, 84, *([1] + [0] * 399))
     struct.pack_into("<Q", packet, 2484, reserved)
+    if version == 2:
+        struct.pack_into("<hhHh", packet, 2492, *metrics)
     return bytes(packet)
 
 
@@ -142,6 +151,28 @@ class SignalReportTests(unittest.TestCase):
         self.assertIsNotNone(reports.binaspect())
         now[0] = 12.5
         self.assertIsNone(reports.binaspect())
+
+    def test_binaspect_v2_metrics_peak_width_and_same_sequence_pose_flip(self):
+        reports = telemetry_service._SignalReports(lambda: 10.0)
+        reports.accept(_binaspect(1, version=2, flags=0x21))
+        sample = reports.binaspect()
+        self.assertEqual(sample["version"], 2)
+        self.assertEqual(sample["bandIcLowQ15"], 123)
+        self.assertEqual(sample["peakWidthUs"], 4.4)
+        self.assertEqual(sample["directPose"]["valid"], True)
+        reports.accept(_binaspect(1, version=2, flags=0x22, pose=(float("nan"),) * 7))
+        sample = reports.binaspect()
+        self.assertEqual(sample["directPose"]["stale"], True)
+        self.assertEqual(sample["directPose"]["quat"], [0.0, 0.0, 0.0, 1.0])
+        reports.accept(_binaspect(1, version=2, flags=0x22, pose=(float("nan"),) * 7))
+        self.assertEqual(reports.binaspect()["sequence"], 1)
+
+    def test_binaspect_v2_gated_peak_width_is_nullable(self):
+        reports = telemetry_service._SignalReports(lambda: 10.0)
+        packet = bytearray(_binaspect(2, version=2, flags=0x20))
+        struct.pack_into("<I", packet, 44, 0)
+        reports.accept(bytes(packet))
+        self.assertIsNone(reports.binaspect()["peakWidthUs"])
 
     def test_direct_udp_auth_fallback_without_disk_or_audio_and_snapshot_isolation(
         self,

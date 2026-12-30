@@ -76,6 +76,93 @@ class ContractTests(unittest.TestCase):
                 self._assert_export_equal(actual, expected, name)
                 validate(actual)
 
+    def test_binaspect_versions_pose_states_and_hoa(self):
+        def envelope(version, flags, valid, stale, peak=None, hoa=None):
+            message = dict(
+                schemaVersion="0.3.0",
+                messageType="binaspect",
+                dataOrigin="measured",
+                routeId="fixture-route",
+                sequence=1,
+                framesAnalyzed=4800,
+                droppedBlocks=0,
+                mode=0,
+                tapPoint=0,
+                flags=flags,
+                validRatioQ16=65535,
+                directPose=dict(
+                    quat=[0, 0, 0, 1],
+                    position=[0, 0, 0],
+                    ageUs=100,
+                    valid=valid,
+                    stale=stale,
+                ),
+                itdHist=[0] * 400,
+                ilrHist=[0] * 400,
+                itdSpectDiffQ8=[0] * 400,
+                peakWidthUs=peak,
+            )
+            if version is not None:
+                message["version"] = version
+            if version == 2:
+                message.update(
+                    bandIcLowQ15=1200,
+                    bandIcHighQ15=-800,
+                    spectralEntropyQ16=50000,
+                    zeroLagIcQ15=3000,
+                )
+            if hoa is not None:
+                message["hoaInput"] = hoa
+            return message
+
+        validate(
+            envelope(
+                1,
+                0,
+                False,
+                False,
+                None,
+                {
+                    "state": "unavailable",
+                    "order": None,
+                    "channelCount": 0,
+                    "channels": [],
+                },
+            )
+        )
+        validate(envelope(1, 0, True, False, 4.4))
+        validate(envelope(1, 0, False, True))
+        validate(
+            envelope(
+                2,
+                0x20,
+                True,
+                False,
+                8.8,
+                {
+                    "state": "live",
+                    "order": 1,
+                    "channelCount": 4,
+                    "channels": ["W", "Y", "Z", "X"],
+                },
+            )
+        )
+        invalid = envelope(2, 0, True, False)
+        self.reject(invalid)
+        invalid = envelope(
+            2,
+            0x20,
+            True,
+            False,
+            hoa={
+                "state": "live",
+                "order": 1,
+                "channelCount": 3,
+                "channels": ["W", "Y", "Z"],
+            },
+        )
+        self.reject(invalid)
+
     def test_rms_reference_and_weighted_gain(self):
         m = meter([math.sin(2 * math.pi * 1000 * i / 48000) for i in range(480)])
         check_meter(m)
