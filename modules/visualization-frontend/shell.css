@@ -154,6 +154,7 @@
     #shellMenu { display: inline-flex; border-color: transparent; }
     #shellMenu[aria-expanded="true"] { background: var(--bg-raised); }
     .shell-actions {
+      grid-column: auto;
       position: absolute;
       top: var(--topbar-h);
       right: 6px;

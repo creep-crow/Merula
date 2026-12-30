@@ -6770,3 +6770,130 @@ console.log('PASS context-aware save bar, inline structural guidance, Chinese re
  }
 }
 console.log('PASS plain-language validation errors, localized dropdowns, runtime summary, and locale-neutral frame unit key (en & zh)');
+
+// Mobile popover grid reset, 44px touch targets, and jump bar horizontal overflow edge fades.
+{
+ const {createConfigNavigator}=await import('./configuration-nav.js');
+ const previousLanguage=getLanguage();
+ const prior={document:globalThis.document,window:globalThis.window,matchMedia:globalThis.matchMedia,requestAnimationFrame:globalThis.requestAnimationFrame,innerHeight:globalThis.innerHeight};
+ try{
+  for(const locale of ['en','zh']){
+   setLanguage(locale);
+   const rail=new Element('aside');
+   rail.offsetHeight=52;
+   const map=new Element('figure');
+   const nav=new Element('nav');
+   nav.clientWidth=370;
+   nav.scrollWidth=locale==='en'?1227:884;
+   nav.scrollLeft=0;
+   rail.append(map,nav);
+   const fields=new Element('div');
+   const formWrap=new Element('form');
+   formWrap.append(fields);
+   const makeSection=(key,top,bottom)=>{
+    const sec=new Element('details');
+    sec.dataset.section=key;
+    sec.getBoundingClientRect=()=>({top,bottom});
+    sec.contains=()=>false;
+    const sum=new Element('summary');
+    sec.append(sum);
+    return sec;
+   };
+   const eqSec=makeSection('eq',96,420);
+   const calSec=makeSection('calibration',440,860);
+   const routeSec=makeSection('routing',880,1260);
+   const jsonSec=makeSection('json',1280,1520);
+   fields.append(eqSec,calSec,routeSec);
+   const winListeners=new Map();
+   const mqlListeners=[];
+   const desktopMql={matches:false,addEventListener(_type,fn){mqlListeners.push(fn);}};
+   globalThis.window={addEventListener(type,fn){winListeners.set(type,fn);}};
+   globalThis.matchMedia=query=>query==='(min-width: 1260px)'?desktopMql:{matches:false};
+   globalThis.requestAnimationFrame=fn=>{fn();return 1;};
+   globalThis.innerHeight=844;
+   let btnIdx=0;
+   const makeNavNode=tag=>{
+    const node=new Element(tag);
+    node.append=(...children)=>{
+     for(const child of children){
+      if(child&&typeof child==='object'){child.parentElement=node;node.children.push(child);}
+      else node.textContent=(node.textContent??'')+String(child);
+     }
+    };
+    return node;
+   };
+   globalThis.document={
+    createElement:tag=>{
+     const node=makeNavNode(tag);
+     if(tag==='button'){node.offsetLeft=btnIdx*140;node.offsetWidth=120;btnIdx++;}
+     return node;
+    },
+    createElementNS:(_ns,tag)=>makeNavNode(tag),
+    getElementById:id=>id==='fullJsonDetails'?jsonSec:null,
+    querySelector:sel=>sel==='.merula-topbar'?{getBoundingClientRect:()=>({bottom:44})}:null,
+   };
+
+   const updateNav=createConfigNavigator(rail,fields);
+   updateNav('7.1.4',['L','R','C','LFE','Ls','Rs','Lrs','Rrs','Ltf','Rtf','Ltr','Rtr']);
+   assert.equal(rail.attrs['data-overflow-start'],undefined,`[${locale}] start fade hidden at scrollLeft=0`);
+   assert.equal(rail.attrs['data-overflow-end'],'true',`[${locale}] end fade visible when jump bar overflows`);
+
+   nav.scrollLeft=120;
+   nav.listeners.scroll();
+   assert.equal(rail.attrs['data-overflow-start'],'true',`[${locale}] start fade visible after scrolling right`);
+   assert.equal(rail.attrs['data-overflow-end'],'true',`[${locale}] end fade stays visible in middle of scroll range`);
+
+   nav.scrollLeft=nav.scrollWidth-nav.clientWidth;
+   nav.listeners.scroll();
+   assert.equal(rail.attrs['data-overflow-start'],'true',`[${locale}] start fade stays visible at scroll end`);
+   assert.equal(rail.attrs['data-overflow-end'],undefined,`[${locale}] end fade clears at scroll end`);
+
+   nav.clientWidth=nav.scrollWidth+40;
+   winListeners.get('resize')?.();
+   assert.equal(rail.attrs['data-overflow-start'],undefined,`[${locale}] start fade clears when resized to fit`);
+   assert.equal(rail.attrs['data-overflow-end'],undefined,`[${locale}] end fade clears when resized to fit`);
+
+   nav.clientWidth=370;
+   nav.scrollLeft=0;
+   winListeners.get('resize')?.();
+   assert.equal(rail.attrs['data-overflow-start'],undefined,`[${locale}] start fade hidden after resize back to mobile at scrollLeft=0`);
+   assert.equal(rail.attrs['data-overflow-end'],'true',`[${locale}] end fade returns after resize back to mobile`);
+
+   desktopMql.matches=true;
+   for(const fn of mqlListeners)fn({matches:true});
+   assert.equal(rail.attrs['data-overflow-start'],undefined,`[${locale}] start fade cleared on desktop breakpoint`);
+   assert.equal(rail.attrs['data-overflow-end'],undefined,`[${locale}] end fade cleared on desktop breakpoint`);
+
+   desktopMql.matches=false;
+   nav.scrollLeft=0;
+   for(const fn of mqlListeners)fn({matches:false});
+   assert.equal(rail.attrs['data-overflow-end'],'true',`[${locale}] end fade restored when returning to mobile breakpoint`);
+
+   updateNav(null);
+   assert.equal(rail.hidden,true,`[${locale}] navigator hides when layout cleared`);
+   assert.equal(rail.attrs['data-overflow-start'],undefined,`[${locale}] start fade cleared when navigator hidden`);
+   assert.equal(rail.attrs['data-overflow-end'],undefined,`[${locale}] end fade cleared when navigator hidden`);
+  }
+
+  const shellCss=readFileSync(new URL('./shell.css',import.meta.url),'utf8');
+  assert.match(shellCss,/@media\s*\(max-width:\s*767px\)[\s\S]*?\.shell-actions\s*\{[^}]*grid-column:\s*auto;/,'shell.css resets mobile .shell-actions grid-column to auto');
+
+  const configCss=readFileSync(new URL('./configuration.css',import.meta.url),'utf8');
+  assert.match(configCss,/@media\s*\(max-width:\s*767px\)[\s\S]*?\.config-dock\s+\.config-actions-buttons\s+button\s*\{[^}]*min-height:\s*var\(--ctl-h\);/,'configuration.css uses var(--ctl-h) on mobile dock buttons');
+  assert.match(configCss,/@media\s*\(max-width:\s*767px\)[\s\S]*?\.config-dock\s+\.choose-output\s*\{[^}]*min-height:\s*var\(--ctl-h\);/,'configuration.css uses var(--ctl-h) on mobile .choose-output');
+  assert.match(configCss,/@media\s*\(max-width:\s*767px\)[\s\S]*?\.config-dock\s+\.result-undo-btn\s*\{[^}]*min-height:\s*var\(--ctl-h\);/,'configuration.css uses var(--ctl-h) on mobile .result-undo-btn');
+
+  const navCss=readFileSync(new URL('./configuration-nav.css',import.meta.url),'utf8');
+  assert.match(navCss,/--config-jump-h:\s*52px;/,'configuration-nav.css raises mobile --config-jump-h to 52px');
+  assert.match(navCss,/\.config-navigator\s+nav\s+button\s*\{[^}]*min-height:\s*max\(36px,\s*var\(--ctl-h\)\);/,'configuration-nav.css uses max(36px, var(--ctl-h)) on jump pills');
+  assert.match(navCss,/\.config-navigator\[data-overflow-start="true"\]::before,\s*\.config-navigator\[data-overflow-end="true"\]::after\s*\{[^}]*opacity:\s*1;/,'configuration-nav.css renders start/end overflow fade overlays');
+  assert.match(navCss,/@media\s*\(forced-colors:\s*active\)[\s\S]*?\.config-navigator::before,\s*\.config-navigator::after\s*\{\s*display:\s*none;\s*\}/,'configuration-nav.css disables translucent edge fades under forced-colors: active');
+ }finally{
+  setLanguage(previousLanguage);
+  for(const [key,value]of Object.entries(prior)){
+   if(value===undefined)delete globalThis[key];
+   else globalThis[key]=value;
+  }
+ }
+}
+console.log('PASS mobile popover grid reset, 44px touch targets, and jump bar overflow edge fades');

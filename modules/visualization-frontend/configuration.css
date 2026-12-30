@@ -235,7 +235,7 @@
   @media (max-width: 767px) {
     .configuration { --section-pad: 10px; --page-edge: 10px; }
     .configuration :where(button, input, summary, select, textarea, [tabindex]) {
-      scroll-margin-block-end: 78px;
+      scroll-margin-block-end: 96px;
     }
     .config-toolbar { grid-template-columns: minmax(0, 1fr); gap: 0; }
     .config-tabs { gap: 4px; grid-row: 1; }
@@ -267,8 +267,8 @@
     .config-dock .config-actions-buttons { display: grid; grid-template-columns: 1.4fr 1fr; gap: 6px; }
     .config-dock .config-actions-buttons:has([hidden]) { grid-template-columns: 1fr; }
     .config-dock .config-actions-buttons button {
-      min-height: 36px;
-      padding: 4px 8px;
+      min-height: var(--ctl-h);
+      padding: 6px 10px;
       font-size: var(--text-sm);
       white-space: nowrap;
       overflow: hidden;
@@ -782,13 +782,13 @@
     .config-disclosure > summary::after { grid-column: 3; }
     .apply-scope { margin-inline-start: 0; }
     .config-dock .choose-output {
-      min-height: 24px;
-      padding: 1px 6px;
+      min-height: var(--ctl-h);
+      padding: 6px 12px;
       font-size: var(--text-micro);
-      gap: 5px;
+      gap: 6px;
     }
     .config-dock .choose-output .icon { width: 14px; height: 14px; }
-    .config-dock .result-undo-btn { min-height: 24px; padding: 1px 8px; font-size: var(--text-micro); }
+    .config-dock .result-undo-btn { min-height: var(--ctl-h); padding: 6px 12px; font-size: var(--text-micro); }
   }
   @media (max-width: 480px) {
     .preset-bar-main { grid-template-columns: minmax(0, 1fr) auto; }

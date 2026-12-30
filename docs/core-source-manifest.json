@@ -6878,14 +6878,14 @@
     },
     {
       "path": "modules/visualization-frontend/configuration-nav.css",
-      "sha256": "6219f0381528cb6d37f51df7ad4649cc5a893e891a0726bac2432bbd5ee81f21",
+      "sha256": "d04236f6ae65ef44c7737fcc9d7e795b557cac909b0425df118bde4365c42434",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 8579
     },
     {
       "path": "modules/visualization-frontend/configuration-nav.js",
-      "sha256": "0fccacaa8566960e68e198393f5ad7300f1ab9c48463c4330bdbb6810356c95d",
+      "sha256": "521c7c5fbca6797408db5ec914ee28e13c03290e9c86e0bcc62317bd257b75e1",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 6043
@@ -6894,7 +6894,7 @@
       "path": "modules/visualization-frontend/configuration.css",
       "sourcePath": "modules/visualization-frontend/configuration.css",
       "sourceSha256": "eeca443b1f3b6cdebea74b469a4f0d83140e0ec7f2bacfc44c572b9486e4a579",
-      "sha256": "b88cc5f69b1ecd2b2942bf768020ae6e880b11a7c07604682b5d44bd46f41464",
+      "sha256": "d7028bbb222ddcd6bce22dbdb5ec25a6a401b630dafa42dfc5cd298386d49235",
       "bytes": 30291
     },
     {
@@ -7140,7 +7140,7 @@
     },
     {
       "path": "modules/visualization-frontend/shell.css",
-      "sha256": "cb40b4b70c59f26a1d2999ce31a181bd4f127a1a0c13eafd4535c84d02051458",
+      "sha256": "2626dea19800dd260936d32ab9ace8d68d058a870d7b661c02ec55628cceecad",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 7864
@@ -7240,7 +7240,7 @@
       "path": "modules/visualization-frontend/test-configuration-page.js",
       "sourcePath": "modules/visualization-frontend/test-configuration-page.js",
       "sourceSha256": "37b60370ecf58bfc3f9dfc5c7398ec3fdcfc925ec4ec272e1514cb19be83fdd6",
-      "sha256": "a5fd9ec892498b0fab850badffc67bed26200e3ccba4d3f67f1008add6879653",
+      "sha256": "895f091ff8c8571be3350ab68f9005c3d26077765275b8625a8ff3dcc135fd8e",
       "bytes": 450228
     },
     {
