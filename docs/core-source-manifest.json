@@ -4193,7 +4193,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-binaspect-view.js",
-      "sha256": "ca29b140b1d384ace280fb245fb4d6c5d2e28c6a1eb8ea95b06e5396b0de088b"
+      "sha256": "fe76f7eb37c66b6741197549ca4813d520dd45a32808e87e9f9882d046776c47"
     },
     {
       "path": "modules/visualization-frontend/test-calibration.js",

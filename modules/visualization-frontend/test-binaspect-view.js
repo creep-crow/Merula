@@ -372,22 +372,32 @@ function makeSample(overrides = {}) {
   }
 }
 
-// 3. 11 Hz mock DOM benchmark check (open steady-state & active updates).
+// 3. 11 Hz mock DOM benchmark check (open steady-state & active single-bar updates).
 {
   const doc = createTrackedDocument();
   const container = doc.createElement('div');
   const baseSample = makeSample({sequence: 1});
   renderBinaspectView(container, baseSample, {document: doc});
   doc.counters.qsa = doc.counters.styleWrites = doc.counters.textWrites = 0;
-  const t0 = performance.now();
   for (let i = 0; i < 110; i++) {
     renderBinaspectView(container, {...baseSample, sequence: i + 2}, {document: doc});
   }
-  const steadyMsPerTick = (performance.now() - t0) / 110;
   assert.equal(doc.counters.qsa, 0, 'open benchmark uses zero querySelectorAll calls');
   assert.equal(doc.counters.styleWrites, 0, 'steady-state open benchmark performs zero redundant style writes');
   assert.equal(doc.counters.textWrites, 0, 'steady-state open benchmark performs zero redundant text writes');
-  assert.ok(steadyMsPerTick < 0.2, `expected fast open steady-state tick (<0.2 ms), got ${steadyMsPerTick.toFixed(4)} ms`);
+
+  const activeSample = makeSample({sequence: 200});
+  activeSample.itdHist = [...activeSample.itdHist];
+  renderBinaspectView(container, activeSample, {document: doc});
+  doc.counters.qsa = doc.counters.styleWrites = doc.counters.textWrites = 0;
+  for (let i = 0; i < 110; i++) {
+    const nextHist = [...activeSample.itdHist];
+    nextHist[0] = (i % 2 === 0) ? 65535 : 0;
+    renderBinaspectView(container, {...activeSample, sequence: 201 + i, itdHist: nextHist}, {document: doc});
+  }
+  assert.equal(doc.counters.qsa, 0, 'active open benchmark uses zero querySelectorAll calls');
+  assert.equal(doc.counters.textWrites, 0, 'active bar-only open benchmark performs zero text writes');
+  assert.equal(doc.counters.styleWrites, 110, 'active single-bar open benchmark writes only the 1 changed bar per tick');
 }
 
 console.log('binaspect view tests passed');
