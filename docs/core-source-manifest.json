@@ -8751,10 +8751,10 @@
     },
     {
       "path": "modules/binaural-renderer/tests/p1_reference_ab.rs",
-      "sha256": "352eceacc5e9525b4d55d9929cc7d74e9557a2e61355ad3d30ca3fa7724da490",
+      "sha256": "f97daa16ee9678b8a5495f5b54b66521c85eeabe30f274c089617e2fc1b0d7b4",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 3649
+      "bytes": 3911
     },
     {
       "path": "modules/binaural-renderer/tests/support/rigid_sphere.rs",

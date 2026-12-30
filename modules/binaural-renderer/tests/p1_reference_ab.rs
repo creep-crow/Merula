@@ -17,7 +17,10 @@ use std::sync::Arc;
 #[test]
 fn p14_synthetic_median_head_matches_the_public_analytic_reference() {
     const FRAMES: usize = 256;
-    let mut config = BinauralConfig::reference();
+    let mut config = BinauralConfig {
+        equal_loudness_match: false,
+        ..BinauralConfig::reference()
+    };
     config.block_frames = FRAMES;
     config.hybrid.max_direct_objects = 1;
     config.hybrid.externalization = 0.;
@@ -33,7 +36,10 @@ fn p14_synthetic_median_head_matches_the_public_analytic_reference() {
 #[test]
 fn p14_offline_ab_fixture_runs_one_output_at_a_time() {
     const FRAMES: usize = 256;
-    let mut baseline = BinauralConfig::reference();
+    let mut baseline = BinauralConfig {
+        equal_loudness_match: false,
+        ..BinauralConfig::reference()
+    };
     baseline.block_frames = FRAMES;
     baseline.hybrid.max_direct_objects = 1;
     baseline.hybrid.externalization = 0.;
@@ -79,8 +85,10 @@ fn p14_mode2_domain_rejects_invalid_room_before_engine_preparation() {
 
 #[test]
 fn p14_mode2_update_rejects_domain_fault_without_mutating_the_engine() {
-    let mut valid = BinauralConfig::default();
-    valid.block_frames = 256;
+    let valid = BinauralConfig {
+        block_frames: 256,
+        ..Default::default()
+    };
     let preview = preview_drr_fr_comp(&valid.hybrid);
     let mut engine = BinauralEngine::new(valid.clone(), Arc::default()).unwrap();
     let control = valid.clone();
