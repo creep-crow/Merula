@@ -228,6 +228,9 @@ fresh and executes every suite—including the five cross-platform suites
 `.github/workflows/windows-release.yml` retain full default coverage. Passing
 `-SkipCrossPlatform` skips the five Linux-gated suites while keeping
 `modules/pipeline-init`, `modules/telemetry`,
+`tools/endpoint-probe/Test-NativeSend.py`,
+`tools/endpoint-probe/Test-NativeReceiver.py`,
+`tools/endpoint-probe/Test-Telemetry.py`,
 `modules/croksor/Test-RecordingIsolation.py`,
 `tools/spatial-renderer/Test-Load.py`,
 `tools/capture-profile/test_extract.py`,
@@ -370,6 +373,9 @@ python -m unittest discover -s modules/telemetry -p 'test_*.py' -v
 python -m unittest discover -s modules/croksor -p 'test_*.py' -v
 python -m unittest discover -s tools/edid-probe -p 'test_*.py' -v
 python -m unittest discover -s modules/visualization-contract -p 'test_*.py' -v
+python tools/endpoint-probe/Test-NativeSend.py
+python tools/endpoint-probe/Test-NativeReceiver.py --receiver-dll build/nsp-product/receiver/release/nsp_native_receiver.dll
+python tools/endpoint-probe/Test-Telemetry.py --dll build/nsp-product/runtime/release/nsp_croksor.dll
 python modules/croksor/Test-RecordingIsolation.py --bridge build/nsp-product/runtime/release/nsp_croksor.dll --lira build/backend-relocation-20261022/lira/NSP.SpatialRenderer.dll --report build/ci-logs/recording-isolation.json
 python tools/spatial-renderer/Test-Load.py build/backend-relocation-20261022/lira
 python tools/capture-profile/test_extract.py

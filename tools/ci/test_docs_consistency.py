@@ -296,6 +296,9 @@ class DocsConsistencyTests(unittest.TestCase):
             "tools/ci/Test-InstallLayoutStage.ps1",
             "modules/croksor/Test-GainReuse.py",
             "modules/croksor/Test-ZeroGain.py",
+            "tools/endpoint-probe/Test-NativeSend.py",
+            "tools/endpoint-probe/Test-NativeReceiver.py",
+            "tools/endpoint-probe/Test-Telemetry.py",
         ):
             self.assertIn(
                 required_ci_doc_script,
