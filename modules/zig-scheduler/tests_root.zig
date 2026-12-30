@@ -17,6 +17,7 @@ comptime {
     _ = @import("routing.zig");
     _ = @import("presets.zig");
     _ = @import("http_request.zig");
+    _ = @import("http_server.zig");
     _ = @import("host_teardown.zig");
     _ = @import("control.zig");
     _ = @import("backend.zig");

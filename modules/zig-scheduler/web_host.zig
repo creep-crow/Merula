@@ -11,6 +11,7 @@ const fault_mod = @import("fault.zig");
 const playback = @import("desktop_playback.zig");
 const presets = @import("presets.zig");
 const http_request = @import("http_request.zig");
+const http_server = @import("http_server.zig");
 const module_guard = @import("module_guard.zig");
 const sofa_library_web = @import("sofa_library_web.zig");
 const SocketIO = @import("socket_io.zig").SocketIO;
@@ -117,7 +118,7 @@ const Context = struct { root: []const u8, home: []const u8, backend_runtime_dir
 fn send(stream: std.net.Stream, code: u16, value: anytype) !void {
     const bytes = try u.json(value);
     defer a.free(bytes);
-    try backend.sendResponse(stream, code, "application/json; charset=utf-8", bytes);
+    try http_server.sendResponse(stream, code, "application/json; charset=utf-8", bytes);
 }
 const revision = ProfileReload.revision;
 fn iniPlayback(ctx: Context) ![]u8 {
@@ -1074,7 +1075,7 @@ fn recenterHead(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
     const reply = backend.requestWeb(ctx.backend_runtime_dir, ctx.fallback_web_dir, ctx.allow_runtime_fallback, "head-recenter", parsed.value) catch
         return send(stream, 409, .{ .@"error" = "TrackerUnavailable" });
     defer a.free(reply);
-    try backend.sendResponse(stream, 200, "application/json; charset=utf-8", reply);
+    try http_server.sendResponse(stream, 200, "application/json; charset=utf-8", reply);
 }
 
 fn testSignalStart(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
@@ -1139,7 +1140,7 @@ fn testSignalStart(ctx: Context, bytes: []const u8, stream: std.net.Stream) !voi
         .levelDbfs = parsed.value.levelDbfs,
     }) catch return send(stream, 409, .{ .@"error" = "TestSignalUnavailable" });
     defer a.free(reply);
-    try backend.sendResponse(stream, 200, "application/json; charset=utf-8", reply);
+    try http_server.sendResponse(stream, 200, "application/json; charset=utf-8", reply);
 }
 fn sendInactiveTestSignal(stream: std.net.Stream) !void {
     const op = @import("output_processing.zig");
@@ -1176,7 +1177,7 @@ fn testSignalStop(ctx: Context, stream: std.net.Stream) !void {
         return send(stream, 503, .{ .@"error" = "TestSignalStopFailed" });
     };
     defer a.free(reply);
-    try backend.sendResponse(stream, 200, "application/json; charset=utf-8", reply);
+    try http_server.sendResponse(stream, 200, "application/json; charset=utf-8", reply);
 }
 fn testSignalStatus(ctx: Context, stream: std.net.Stream) !void {
     const reply = backend.requestWeb(ctx.backend_runtime_dir, ctx.fallback_web_dir, ctx.allow_runtime_fallback, "test-signal-status", .{}) catch |err| {
@@ -1186,7 +1187,7 @@ fn testSignalStatus(ctx: Context, stream: std.net.Stream) !void {
         return send(stream, 503, .{ .@"error" = "TestSignalUnavailable" });
     };
     defer a.free(reply);
-    try backend.sendResponse(stream, 200, "application/json; charset=utf-8", reply);
+    try http_server.sendResponse(stream, 200, "application/json; charset=utf-8", reply);
 }
 fn presetsDir(ctx: Context) ![]u8 {
     return u.join(&.{ ctx.home, "presets" });
@@ -1992,7 +1993,7 @@ fn handle(ctx: Context, stream: std.net.Stream) !void {
     const route_path = staticRoutePath(path);
     if (std.mem.startsWith(u8, route_path, "/api/web/binaural/")) {
         if (!authorized) return send(stream, 403, .{ .@"error" = "WriteAuthorizationRequired" });
-        if (is_head) return backend.sendHead(stream, 405, "application/json; charset=utf-8", 0);
+        if (is_head) return http_server.sendHead(stream, 405, "application/json; charset=utf-8", 0);
         if (!is_get and size != 0 and !json_type) return send(stream, 415, .{ .@"error" = "ContentTypeRequired" });
         if (size > http_request.max_body_bytes) return send(stream, 413, .{ .@"error" = "BodyTooLarge" });
         const body = if (size == 0) "" else try http_request.readBodyInto(&io, &buffer, head, size);
@@ -2004,8 +2005,8 @@ fn handle(ctx: Context, stream: std.net.Stream) !void {
     if (is_get or is_head) {
         if (std.mem.eql(u8, path, "/ui-language.js")) {
             const body = if (std.mem.eql(u8, ctx.language, "zh")) "document.documentElement.lang=\"zh-CN\";" else "document.documentElement.lang=\"en\";";
-            if (is_head) return backend.sendHead(stream, 200, "text/javascript; charset=utf-8", body.len);
-            return backend.sendResponse(stream, 200, "text/javascript; charset=utf-8", body);
+            if (is_head) return http_server.sendHead(stream, 200, "text/javascript; charset=utf-8", body.len);
+            return http_server.sendResponse(stream, 200, "text/javascript; charset=utf-8", body);
         }
         if (is_get) {
             if (std.mem.eql(u8, path, "/api/web/bootstrap")) {
@@ -2023,7 +2024,7 @@ fn handle(ctx: Context, stream: std.net.Stream) !void {
                 const inputs = @import("tracker_midi.zig").listInputs(a) catch
                     return send(stream, 503, .{ .@"error" = "MidiInputsUnavailable" });
                 defer a.free(inputs);
-                return backend.sendResponse(stream, 200, "application/json; charset=utf-8", inputs);
+                return http_server.sendResponse(stream, 200, "application/json; charset=utf-8", inputs);
             }
             if (std.mem.eql(u8, path, "/api/web/test-signal/status")) {
                 if (!authorized) return send(stream, 403, .{ .@"error" = "WriteAuthorizationRequired" });
@@ -2039,16 +2040,16 @@ fn handle(ctx: Context, stream: std.net.Stream) !void {
             }
         }
         if (std.mem.startsWith(u8, path, "/api/")) {
-            if (is_head) return backend.sendHead(stream, 405, "application/json; charset=utf-8", 0);
+            if (is_head) return http_server.sendHead(stream, 405, "application/json; charset=utf-8", 0);
             return send(stream, 404, .{ .@"error" = "NotFound" });
         }
         const file = backend.staticFile(ctx.root, staticRoutePath(path)) catch {
-            if (is_head) return backend.sendHead(stream, 404, "application/json; charset=utf-8", 0);
+            if (is_head) return http_server.sendHead(stream, 404, "application/json; charset=utf-8", 0);
             return send(stream, 404, .{ .@"error" = "NotFound" });
         };
         defer a.free(file.body);
-        if (is_head) return backend.sendHead(stream, 200, file.mime, file.body.len);
-        return backend.sendResponse(stream, 200, file.mime, file.body);
+        if (is_head) return http_server.sendHead(stream, 200, file.mime, file.body.len);
+        return http_server.sendResponse(stream, 200, file.mime, file.body);
     }
     const preset_route = presets.parseRoute(path);
     const is_put_config = std.mem.eql(u8, method, "PUT") and std.mem.startsWith(u8, path, "/api/web/config/");
@@ -2088,17 +2089,6 @@ fn handle(ctx: Context, stream: std.net.Stream) !void {
         try putConfig(ctx, path[16..], body, stream);
     }
 }
-const web_worker_threads: u32 = 8;
-const web_max_active_connections: usize = 32;
-
-fn sendBusy(stream: std.net.Stream) void {
-    var io = SocketIO.init(stream, 50) catch return;
-    const body = "{\"error\":\"ServerBusy\"}";
-    io.writer().writeAll(
-        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 22\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n" ++ body,
-    ) catch {};
-}
-
 fn handleConnection(ctx: Context, stream: std.net.Stream, active_connections: *std.atomic.Value(usize)) void {
     defer _ = active_connections.fetchSub(1, .acq_rel);
     defer stream.close();
@@ -2109,15 +2099,7 @@ fn handleConnection(ctx: Context, stream: std.net.Stream, active_connections: *s
     };
     // An unread rejected body followed by closesocket can turn the reply
     // into a TCP reset on Windows. Half-close and drain within fixed bounds.
-    _ = u.c.shutdown(@intFromPtr(stream.handle), u.c.SD_SEND);
-    var drain = SocketIO.init(stream, 100) catch return;
-    var discarded: usize = 0;
-    var discard: [4096]u8 = undefined;
-    while (discarded < 131072) {
-        const count = drain.read(&discard) catch break;
-        if (count == 0) break;
-        discarded += count;
-    }
+    http_server.halfCloseAndDrain(stream, 131072, u.c.GetTickCount64() + 100);
 }
 
 pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void {
@@ -2167,7 +2149,7 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
     };
     var active_connections = std.atomic.Value(usize).init(0);
     var pool: std.Thread.Pool = undefined;
-    try pool.init(.{ .allocator = a, .n_jobs = web_worker_threads });
+    try pool.init(.{ .allocator = a, .n_jobs = http_server.default_worker_threads });
     defer pool.deinit();
     const address = try std.net.Address.parseIp4("127.0.0.1", port);
     const bind_deadline = c.GetTickCount64() + 3000;
@@ -2193,21 +2175,14 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
             next_profile_poll = c.GetTickCount64() + 250;
             pool.spawn(pollProfiles, .{ ctx, ticket }) catch profiles.polling.store(false, .release);
         }
-        const connection = server.accept() catch |err| {
-            if (err != error.WouldBlock) return err;
-            _ = try SocketIO.waitReadable(server.stream, 50);
-            continue;
-        };
-        if (active_connections.fetchAdd(1, .acq_rel) >= web_max_active_connections) {
-            _ = active_connections.fetchSub(1, .acq_rel);
-            sendBusy(connection.stream);
-            connection.stream.close();
-            continue;
-        }
-        pool.spawn(handleConnection, .{ ctx, connection.stream, &active_connections }) catch {
-            _ = active_connections.fetchSub(1, .acq_rel);
-            sendBusy(connection.stream);
-            connection.stream.close();
-        };
+        try http_server.acceptAndDispatch(
+            &server,
+            &pool,
+            &active_connections,
+            http_server.default_max_active_connections,
+            "application/json; charset=utf-8",
+            handleConnection,
+            ctx,
+        );
     }
 }

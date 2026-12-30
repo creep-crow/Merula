@@ -5,6 +5,7 @@ const Document = @import("config_document.zig");
 const config_file = @import("config_file.zig");
 const SocketIO = @import("socket_io.zig").SocketIO;
 const http_request = @import("http_request.zig");
+const http_server = @import("http_server.zig");
 const u = @import("common.zig");
 const module_guard = @import("module_guard.zig");
 const n = @import("native.zig");
@@ -3609,8 +3610,6 @@ pub const Controller = struct {
         return .{ .status_after_proof = sync_proof_generation };
     }
 };
-const backend_worker_threads: u32 = 8;
-const backend_max_active_connections: usize = 32;
 const telemetry_probe_interval_ms: u64 = 500;
 const hook_proof_active_interval_ms: u64 = 1000;
 const hook_proof_max_age_ms: u64 = 5000;
@@ -3713,13 +3712,6 @@ const HookProofProbe = struct {
     }
 };
 
-fn sendBusy(stream: std.net.Stream) void {
-    var io = SocketIO.init(stream, 50) catch return;
-    const body = "{\"error\":\"ServerBusy\"}";
-    io.writer().writeAll(
-        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 22\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n" ++ body,
-    ) catch {};
-}
 fn telemetryLive(port: u16) bool {
     const address = std.net.Address.parseIp4("127.0.0.1", port) catch return false;
     const stream = std.net.tcpConnectToAddress(address) catch return false;
@@ -3733,17 +3725,10 @@ fn telemetryLive(port: u16) bool {
     return std.mem.eql(u8, &prefix, "HTTP/1.1 200") or std.mem.eql(u8, &prefix, "HTTP/1.0 200");
 }
 pub fn sendResponse(stream: std.net.Stream, code: u16, mime: []const u8, body: []const u8) !void {
-    var io = try SocketIO.init(stream, 2000);
-    const headers = try u.fmt("HTTP/1.1 {d} Result\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n", .{ code, mime, body.len });
-    defer a.free(headers);
-    try io.writer().writeAll(headers);
-    try io.writer().writeAll(body);
+    return http_server.sendResponse(stream, code, mime, body);
 }
 pub fn sendHead(stream: std.net.Stream, code: u16, mime: []const u8, length: usize) !void {
-    var io = try SocketIO.init(stream, 2000);
-    const headers = try u.fmt("HTTP/1.1 {d} Result\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n", .{ code, mime, length });
-    defer a.free(headers);
-    try io.writer().writeAll(headers);
+    return http_server.sendHead(stream, code, mime, length);
 }
 pub fn staticFile(root: []const u8, target: []const u8) !struct { body: []u8, mime: []const u8 } {
     // Navigation and replay options are consumed in the browser. API routes
@@ -3837,17 +3822,7 @@ fn sendForbidden(io: *SocketIO, size: usize, prefetched: usize, message: []const
     // before the client sees the 403. Finish the reply first, then allow
     // in-flight body bytes one short deadline shared across all reads.
     // Never allocate, parse, or dispatch the rejected body.
-    _ = c.shutdown(@intFromPtr(io.stream.handle), c.SD_SEND);
-    var drain = io.*;
-    drain.deadline = @min(io.deadline, c.GetTickCount64() + 8);
-    var remaining = size - prefetched;
-    var scratch: [4096]u8 = undefined;
-    for (0..http_request.max_body_bytes / scratch.len) |_| {
-        const count = drain.read(scratch[0..@min(remaining, scratch.len)]) catch return;
-        if (count == 0) return;
-        remaining -= count;
-        if (remaining == 0) return;
-    }
+    http_server.halfCloseAndDrain(io.stream, size - prefetched, @min(io.deadline, c.GetTickCount64() + 8));
 }
 
 test "forbidden reply discards only the unread part of a split POST without dispatch" {
@@ -3932,10 +3907,16 @@ fn handle(controller: *Controller, stream: std.net.Stream, port: u16, token: []c
     try sendResponse(stream, outcome.status_code, "application/json", outcome.body);
     return outcome.should_exit;
 }
-fn handleConnection(controller: *Controller, stream: std.net.Stream, port: u16, token: []const u8, web_token: ?[]const u8, active_connections: *std.atomic.Value(usize)) void {
+const ConnectionContext = struct {
+    controller: *Controller,
+    port: u16,
+    token: []const u8,
+    web_token: ?[]const u8,
+};
+fn handleConnection(ctx: ConnectionContext, stream: std.net.Stream, active_connections: *std.atomic.Value(usize)) void {
     defer _ = active_connections.fetchSub(1, .acq_rel);
     defer stream.close();
-    _ = handle(controller, stream, port, token, web_token) catch |err| blk: {
+    _ = handle(ctx.controller, stream, ctx.port, ctx.token, ctx.web_token) catch |err| blk: {
         if (err == error.BadRequest) {
             sendResponse(stream, 400, "application/json", "{\"error\":\"bad-request\"}") catch {};
         }
@@ -4038,27 +4019,26 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
     defer hook_proof_probe.stop();
     var active_connections = std.atomic.Value(usize).init(0);
     var pool: std.Thread.Pool = undefined;
-    try pool.init(.{ .allocator = a, .n_jobs = backend_worker_threads });
+    try pool.init(.{ .allocator = a, .n_jobs = http_server.default_worker_threads });
     defer pool.deinit();
+    const connection_ctx = ConnectionContext{
+        .controller = &controller,
+        .port = controller.port,
+        .token = token,
+        .web_token = web_token,
+    };
     while (true) {
         try controller.tick();
         if (controller.shouldExit()) break;
-        const connection = server.accept() catch |err| {
-            if (err != error.WouldBlock) return err;
-            _ = try SocketIO.waitReadable(server.stream, 50);
-            continue;
-        };
-        if (active_connections.fetchAdd(1, .acq_rel) >= backend_max_active_connections) {
-            _ = active_connections.fetchSub(1, .acq_rel);
-            sendBusy(connection.stream);
-            connection.stream.close();
-            continue;
-        }
-        pool.spawn(handleConnection, .{ &controller, connection.stream, controller.port, token, web_token, &active_connections }) catch {
-            _ = active_connections.fetchSub(1, .acq_rel);
-            sendBusy(connection.stream);
-            connection.stream.close();
-        };
+        try http_server.acceptAndDispatch(
+            &server,
+            &pool,
+            &active_connections,
+            http_server.default_max_active_connections,
+            "application/json",
+            handleConnection,
+            connection_ctx,
+        );
     }
     server.deinit();
     server_open = false;
