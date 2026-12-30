@@ -1287,7 +1287,7 @@ pub const Pipeline = struct {
         global_file: ?[*:0]const u8,
         channel_files: ?[*]const ?[*:0]const u8,
     };
-    fn mapConvolutionError(rc: c_int) anyerror {
+    pub fn mapConvolutionError(rc: c_int) anyerror {
         return switch (rc) {
             -101 => error.ConvolutionFileReadFailed,
             -102 => error.InvalidConvolutionWav,
@@ -1298,6 +1298,14 @@ pub const Pipeline = struct {
             -107 => error.NonFiniteConvolutionSample,
             -108 => error.ExcessiveConvolutionGain,
             -109 => error.InvalidBinauralConfig,
+            -112 => error.BinauralSofaReadFailed,
+            -113 => error.BinauralSofaTooLarge,
+            -114 => error.BinauralSofaParseFailed,
+            -115 => error.BinauralBrirReadFailed,
+            -116 => error.BinauralBrirTooLarge,
+            -117 => error.BinauralBrirDecayTrimUnsupported,
+            -118 => error.BinauralBrirInvalidChannels,
+            -119 => error.BinauralBrirParseFailed,
             else => error.OutputConvolutionUpdate,
         };
     }
@@ -1601,6 +1609,25 @@ test "mixed reload ABI requires explicit support from the loaded bridge" {
     try std.testing.expectError(error.BinauralReloadUnavailable, Pipeline.binauralReloadConfig(&Fake.legacy, params, null));
     try std.testing.expectError(error.BinauralReloadUnavailable, Pipeline.binauralReloadConfig(&Fake.v2Only, params, null));
     _ = try Pipeline.binauralReloadConfig(&Fake.mixed, params, null);
+}
+
+test "mapConvolutionError maps binaural reload error codes to dedicated Zig errors" {
+    const cases = .{
+        .{ @as(c_int, -109), error.InvalidBinauralConfig, "InvalidBinauralConfig" },
+        .{ @as(c_int, -112), error.BinauralSofaReadFailed, "BinauralSofaReadFailed" },
+        .{ @as(c_int, -113), error.BinauralSofaTooLarge, "BinauralSofaTooLarge" },
+        .{ @as(c_int, -114), error.BinauralSofaParseFailed, "BinauralSofaParseFailed" },
+        .{ @as(c_int, -115), error.BinauralBrirReadFailed, "BinauralBrirReadFailed" },
+        .{ @as(c_int, -116), error.BinauralBrirTooLarge, "BinauralBrirTooLarge" },
+        .{ @as(c_int, -117), error.BinauralBrirDecayTrimUnsupported, "BinauralBrirDecayTrimUnsupported" },
+        .{ @as(c_int, -118), error.BinauralBrirInvalidChannels, "BinauralBrirInvalidChannels" },
+        .{ @as(c_int, -119), error.BinauralBrirParseFailed, "BinauralBrirParseFailed" },
+    };
+    inline for (cases) |entry| {
+        const mapped = Pipeline.mapConvolutionError(entry[0]);
+        try std.testing.expectEqual(@as(anyerror, entry[1]), mapped);
+        try std.testing.expectEqualStrings(entry[2], @errorName(mapped));
+    }
 }
 
 pub const Receiver = struct {

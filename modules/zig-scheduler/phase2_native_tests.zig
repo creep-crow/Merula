@@ -307,7 +307,7 @@ test "P2 native release bridge applies, clears and rolls back measured decay in 
     // Confirm the very same legacy matrix is accepted without trimming.
     var legacy = try pipe.prepareLiveReload(settings, null, params);
     legacy.discard();
-    try expectError(error.InvalidBinauralConfig, pipe.prepareLiveReloadWithDecay(settings, null, params, 0.2));
+    try expectError(error.BinauralBrirDecayTrimUnsupported, pipe.prepareLiveReloadWithDecay(settings, null, params, 0.2));
     try std.testing.expectApproxEqRel(full, try sink.lateEnergy(&pipe), 1e-5);
     params.brir = room.ptr;
     var restore = try pipe.prepareLiveReloadWithDecay(settings, null, params, 0.2);

@@ -92,7 +92,7 @@ globalThis.clearTimeout=id=>{activeTimers.delete(id);};
 let saves=0,liveApplies=0,presetActivations=0,sessionState=null,activeConfigurationRevision=null,pendingConfigurationRevision=null,dspReloadError=null,liveApplyMode='applied',presetActivateMode='applied',currentRevision='fixture-revision';
 let nextPlaybackExists=true;
 let profileRollback=null;
-let nextPutError=null,nextGetValidationDetail=null,holdNextActivation=null,holdNextLiveApply=null;
+let nextPutError=null,nextLiveApplyError=null,nextGetValidationDetail=null,holdNextActivation=null,holdNextLiveApply=null;
 let sessionRates={},backendError=null,inputHealth=null,dataState=null;
 let mockEndpoints=[
  {id:'{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}',name:'Speakers (Realtek High Definition Audio)',isDefault:true},
@@ -139,6 +139,7 @@ globalThis.fetch=async(url,options={})=>{
  else if(url.endsWith('/dsp/apply')){
   const request=JSON.parse(options.body);
   if(holdNextLiveApply){const gate=holdNextLiveApply;holdNextLiveApply=null;await gate;}
+  if(nextLiveApplyError){const err=nextLiveApplyError;nextLiveApplyError=null;return {ok:false,status:409,json:async()=>err};}
   if(request.revision!==currentRevision)return {ok:false,status:409,json:async()=>({error:'RevisionConflict'})};
   liveApplies++;
   playback=request.config;
@@ -2514,15 +2515,34 @@ try{
    assert.equal(liveApplies,before+1,'SOFA file changes are submitted live');
    profileRollback={failed:currentRevision,restored:'binaural-clock'};
    playback=structuredClone(confirmed);currentRevision=profileRollback.restored;
-   pendingConfigurationRevision=null;dspReloadError='InvalidBinauralConfig';
+   pendingConfigurationRevision=null;dspReloadError='BinauralSofaTooLarge';
    await nextPoll();
    assert.equal(profile().value,'sadie-h7');
    assert.equal(JSON.parse(element('rawConfig').value).binaural.sofaFile,null);
    assert.match(element('result').textContent,/restored the previous settings/);
+   assert.match(element('result').textContent,/128 MiB/);
+   assert.match(element('dirtyState').textContent,/128 MiB/);
+   assert.match(element('sessionRevision').textContent,/128 MiB/);
    chooseProfile('user-sofa');
-   change('binaural.sofaFile','D:/retry.sofa');
+   change('binaural.sofaFile','D:/unknown-err.sofa');
    await element('save').onclick();
    assert.equal(liveApplies,before+2,'retry uses the restored document revision');
+   profileRollback={failed:currentRevision,restored:'binaural-clock'};
+   playback=structuredClone(confirmed);currentRevision=profileRollback.restored;
+   pendingConfigurationRevision=null;dspReloadError='UnknownFutureReloadCode';
+   await nextPoll();
+   assert.match(element('result').textContent,/Check the head and room files before retrying/);
+   chooseProfile('user-sofa');
+   change('binaural.sofaFile','D:/sync-409.sofa');
+   nextLiveApplyError={error:'BinauralProfileReloadFailed',dspReloadError:'BinauralSofaReadFailed'};
+   await element('save').onclick();
+   assert.match(element('result').textContent,/restored the previous settings/);
+   assert.match(element('result').textContent,/Could not read the head profile \(SOFA\) file/);
+   assert.match(element('sessionRevision').textContent,/Could not read the head profile \(SOFA\) file/);
+   assert.equal(input('binaural.sofaFile').attrs['aria-invalid'],'true');
+   change('binaural.sofaFile','D:/retry.sofa');
+   await element('save').onclick();
+   assert.equal(liveApplies,before+3,'sync 409 retry uses the restored document revision');
    change('binaural.sofaFile','D:/newer-draft.sofa');
    profileRollback={failed:currentRevision,restored:'binaural-clock'};
    playback=structuredClone(confirmed);currentRevision=profileRollback.restored;
@@ -2531,7 +2551,7 @@ try{
    assert.equal(input('binaural.sofaFile').value,'D:/newer-draft.sofa');
    liveApplyMode='applied';
    await element('save').onclick();
-   assert.equal(liveApplies,before+3);
+   assert.equal(liveApplies,before+4);
    assert.equal(playback.binaural.sofaFile,'D:/newer-draft.sofa');
    profileRollback=null;
    playback=confirmed;sessionState=initialSession;

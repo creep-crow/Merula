@@ -506,7 +506,11 @@ def check_headphone_reload(request, headers, saved_path, mock_state, root):
     # Synchronous rejection restores the exact document under the edit lock.
     mock_state["mode"] = "fail"
     status, failed = apply(confirmed_revision, draft)
-    assert status == 409 and failed["error"] == "BinauralProfileReloadFailed", failed
+    assert (
+        status == 409
+        and failed["error"] == "BinauralProfileReloadFailed"
+        and failed["dspReloadError"] == "NoDspPipelineAvailable"
+    ), failed
     assert saved_path.read_bytes() == confirmed
     preset = "/api/web/presets/BadRoom"
     assert request("PUT", preset, json.dumps({"config": draft}), headers)[0] == 200
@@ -516,7 +520,12 @@ def check_headphone_reload(request, headers, saved_path, mock_state, root):
         json.dumps({"revision": confirmed_revision}),
         headers,
     )
-    assert status == 409 and json.loads(body)["error"] == "BinauralProfileReloadFailed"
+    failed_preset = json.loads(body)
+    assert (
+        status == 409
+        and failed_preset["error"] == "BinauralProfileReloadFailed"
+        and failed_preset["dspReloadError"] == "NoDspPipelineAvailable"
+    ), failed_preset
     assert saved_path.read_bytes() == confirmed
     assert request("DELETE", preset, "", headers)[0] == 200
 
