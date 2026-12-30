@@ -368,7 +368,9 @@ class SignalReportTests(unittest.TestCase):
             _tracking(fresh=False, fault="stale"),
             _tracking(fresh=False, fault="private"),
             _tracking(faultDetail="udpPortInUse"),
-            _tracking(fresh=False, fault="stale", ageUs=100_000, faultDetail="udpPortInUse"),
+            _tracking(
+                fresh=False, fault="stale", ageUs=100_000, faultDetail="udpPortInUse"
+            ),
             _tracking(fresh=False, fault="socket", faultDetail="private"),
             _tracking(ageUs=True),
             _tracking(ageUs=-1),
