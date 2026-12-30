@@ -43,9 +43,9 @@ try {
  if($LASTEXITCODE){throw 'Binaural inspection CLI build failed'}
  $inspectCli=Join-Path $inspectTarget 'x86_64-pc-windows-gnullvm/release/merula-binaural-inspect.exe'
  if(-not(Test-Path -LiteralPath $inspectCli -PathType Leaf)){throw "Binaural inspection CLI artifact is missing: $inspectCli"}
- $runtimeRelease=Join-Path $root 'build/nsp-product/runtime/release'
- New-Item -ItemType Directory -Force $runtimeRelease | Out-Null
- Copy-Item -LiteralPath $inspectCli -Destination (Join-Path $runtimeRelease 'merula-binaural-inspect.exe') -Force
+ $productRoot=Join-Path $root 'build/nsp-product'
+ New-Item -ItemType Directory -Force $productRoot | Out-Null
+ Copy-Item -LiteralPath $inspectCli -Destination (Join-Path $productRoot 'merula-binaural-inspect.exe') -Force
 } finally {
  $env:CARGO_HOME=$savedCargoHome; $env:RUSTUP_HOME=$savedRustupHome; $env:CARGO_TARGET_DIR=$savedTargetDir; $env:PATH=$savedPath
 }

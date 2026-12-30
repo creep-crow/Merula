@@ -17,37 +17,27 @@ fn validString(value: u.Value, values: []const []const u8) bool {
     return false;
 }
 
-fn removeField(value: *u.Value, name: []const u8) void {
-    if (value.* == .object) _ = value.object.swapRemove(name);
-}
-
-fn projectForPlayback(value: *u.Value, sample_rate: u64) ![]u8 {
-    // Track B extensions are validated below, then removed from the copy sent
-    // to the frozen desktop playback parser. This keeps its strict unknown-key
-    // checks authoritative without losing the newer contract fields.
-    if (value.* == .object) {
-        if (value.object.getPtr("outputProcessing")) |processing| removeField(processing, "headphoneCalibration");
-        if (value.object.getPtr("binaural")) |binaural| {
-            removeField(binaural, "lowLatencyMode");
-            removeField(binaural, "sofaLibrary");
-        }
-    }
-    if (value.* == .object) {
-        if (value.object.getPtr("sampleRate")) |rate| {
-            rate.* = .{ .integer = if (sample_rate == 88200 or sample_rate == 176400 or sample_rate == 192000) 48000 else @intCast(sample_rate) };
-        }
-    }
-    return u.json(value.*);
+pub fn resolveInspectExecutable(override: ?[]const u8, root: []const u8) ![]u8 {
+    if (override) |value| if (value.len != 0) return u.a.dupe(u8, value);
+    if (std.process.getEnvVarOwned(u.a, "MERULA_BINAURAL_INSPECT")) |value| {
+        if (value.len != 0) return value;
+        u.a.free(value);
+    } else |_| {}
+    if (std.fs.selfExeDirPathAlloc(u.a)) |directory| {
+        defer u.a.free(directory);
+        const candidate = try u.join(&.{ directory, "merula-binaural-inspect.exe" });
+        if (u.exists(candidate)) return candidate;
+        u.a.free(candidate);
+    } else |_| {}
+    const build_candidate = try u.join(&.{ root, "build", "nsp-product", "merula-binaural-inspect.exe" });
+    if (u.exists(build_candidate)) return build_candidate;
+    u.a.free(build_candidate);
+    return u.join(&.{ root, "merula-binaural-inspect.exe" });
 }
 
 fn checkAssets(args: []const []const u8, root: []const u8, config_path: []const u8) !void {
     if (!u.flag(args, "--check-assets")) return;
-    const executable = if (u.option(args, "--inspect-executable")) |override|
-        try u.a.dupe(u8, override)
-    else if (std.process.getEnvVarOwned(u.a, "MERULA_BINAURAL_INSPECT")) |override|
-        override
-    else |_|
-        try u.join(&.{ root, "merula-binaural-inspect.exe" });
+    const executable = try resolveInspectExecutable(u.option(args, "--inspect-executable"), root);
     defer u.a.free(executable);
     var argv = [_][]const u8{ executable, "validate-binaural", "--playback-config", config_path, "", "" };
     var argc: usize = 4;
@@ -109,12 +99,9 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
             if (source == .string and !std.mem.eql(u8, source.string, "bypass") and fir_file == .null) return error.InvalidBinauralConfig;
         }
     }
-    // Keep the host parser as the structural/confined-path authority. Older
-    // isolated branches reject the newer headphone rates, so the frozen
-    // six-rate set above remains authoritative for this offline command.
-    const projected = try projectForPlayback(&value, effective_rate);
-    defer u.a.free(projected);
-    var parsed = playback.parseConfined(u.a, projected, root) catch return error.InvalidBinauralConfig;
+    const raw_config = try u.json(value);
+    defer u.a.free(raw_config);
+    var parsed = playback.parseConfined(u.a, raw_config, root) catch return error.InvalidBinauralConfig;
     defer parsed.deinit();
     const check_assets = u.flag(args, "--check-assets");
     try checkAssets(args, root, path);
@@ -149,9 +136,9 @@ test "binaural extension validation accepts Track B values" {
     const sample_rate = u.field(parsed.value, "sampleRate");
     try std.testing.expect(sample_rate == .float);
     try std.testing.expectEqual(@as(u64, 48000), @as(u64, @intFromFloat(sample_rate.float)));
-    const projected = try projectForPlayback(&parsed.value, 48000);
-    defer u.a.free(projected);
-    try std.testing.expect(std.mem.indexOf(u8, projected, "headphoneCalibration") == null);
+    const raw = try u.json(parsed.value);
+    defer u.a.free(raw);
+    try std.testing.expect(std.mem.indexOf(u8, raw, "headphoneCalibration") != null);
 }
 
 test "binaural rate and extension helpers reject invalid values" {

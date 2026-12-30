@@ -12,7 +12,7 @@ use nsp_vector::Dispatch;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex, num_complex::Complex32};
 use std::sync::Arc;
 
-const HEAD: usize = 64;
+const MAX_HEAD: usize = 64;
 const MID: usize = 512;
 const TAIL: usize = 4096;
 
@@ -55,7 +55,6 @@ pub const MAX_CHANNELS: usize = 64;
 pub const MAX_TAPS: usize = 480_000;
 
 /// Prepared overlap-save geometry for both supported callback schedules.
-#[allow(dead_code)]
 enum Tiers {
     FiveSmooth {
         short: Option<Tier<60>>,
@@ -72,19 +71,16 @@ enum Tiers {
 /// Control-thread prepared room FIR. Each input plane feeds both ears.
 /// All working storage, including FFT scratch, belongs to this instance.
 pub struct Nupols {
-    head: Vec<[[f32; 2]; HEAD]>,
-    planes: Vec<[f32; HEAD]>,
+    head: Vec<[[f32; 2]; MAX_HEAD]>,
+    planes: Vec<[f32; MAX_HEAD]>,
     pending: Vec<[f32; 2]>,
+    head_len: usize,
     direct_pos: usize,
     remaining: usize,
     taps: usize,
     input_limit: u32,
     dispatch: Dispatch,
-    short: Option<Tier<HEAD>>,
-    middle: Option<Tier<MID>>,
-    late: Option<Tier<TAIL>>,
     schedule: Schedule,
-    #[allow(dead_code)]
     tiers: Tiers,
 }
 
@@ -127,7 +123,12 @@ impl Nupols {
         }
         let bound = f64::from(f32::MAX)
             / (MAX_CHANNELS as f64 * (TAIL * 2) as f64 * l1.max(1.) * f64::from(SCALE));
-        let mut head = vec![[[0.; 2]; HEAD]; impulses.len()];
+        let schedule = Schedule::for_block(block_frames);
+        let head_len = match schedule {
+            Schedule::FiveSmooth60 => 60,
+            Schedule::PowerOfTwo64 => MAX_HEAD,
+        };
+        let mut head = vec![[[0.; 2]; MAX_HEAD]; impulses.len()];
         for (dst, pair) in head.iter_mut().zip(impulses) {
             for (ear, h) in pair.iter().enumerate() {
                 for (sample, &tap) in dst.iter_mut().zip(h) {
@@ -135,7 +136,6 @@ impl Nupols {
                 }
             }
         }
-        let schedule = Schedule::for_block(block_frames);
         let tiers = match schedule {
             Schedule::FiveSmooth60 => Tiers::FiveSmooth {
                 short: Tier::<60>::new(impulses, 60, taps.min(960), 60)?,
@@ -150,16 +150,14 @@ impl Nupols {
         };
         Ok(Self {
             head,
-            planes: vec![[0.; HEAD]; impulses.len()],
-            pending: vec![[0.; 2]; HEAD * 2],
             direct_pos: 0,
             remaining: 0,
             taps,
             input_limit: (bound as f32).to_bits(),
             dispatch: Dispatch::default(),
-            short: Tier::new(impulses, HEAD, taps.min(2 * MID), HEAD)?,
-            middle: Tier::new(impulses, 2 * MID, taps.min(2 * TAIL), HEAD)?,
-            late: Tier::new(impulses, 2 * TAIL, taps, HEAD)?,
+            head_len,
+            planes: vec![[0.; MAX_HEAD]; impulses.len()],
+            pending: vec![[0.; 2]; head_len * 2],
             schedule,
             tiers,
         })
@@ -206,14 +204,37 @@ impl Nupols {
         self.pending.fill([0.; 2]);
         self.direct_pos = 0;
         self.remaining = 0;
-        if let Some(t) = &mut self.short {
-            t.reset();
-        }
-        if let Some(t) = &mut self.middle {
-            t.reset();
-        }
-        if let Some(t) = &mut self.late {
-            t.reset();
+        match &mut self.tiers {
+            Tiers::FiveSmooth {
+                short,
+                middle,
+                late,
+            } => {
+                if let Some(t) = short {
+                    t.reset();
+                }
+                if let Some(t) = middle {
+                    t.reset();
+                }
+                if let Some(t) = late {
+                    t.reset();
+                }
+            }
+            Tiers::PowerOfTwo {
+                short,
+                middle,
+                late,
+            } => {
+                if let Some(t) = short {
+                    t.reset();
+                }
+                if let Some(t) = middle {
+                    t.reset();
+                }
+                if let Some(t) = late {
+                    t.reset();
+                }
+            }
         }
     }
 
@@ -243,7 +264,7 @@ impl Nupols {
 
         let mut start = 0;
         while start < output.len() {
-            let n = (HEAD - self.direct_pos).min(output.len() - start);
+            let n = (self.head_len - self.direct_pos).min(output.len() - start);
             let block = &mut output[start..start + n];
             // Apply the spatial buses' working gain once. Track both the
             // active frames for exact drains and the active FFT planes.
@@ -264,11 +285,14 @@ impl Nupols {
                 // of the same host data must not change the rounding order.
                 for i in 0..n {
                     let pos = self.direct_pos + i;
-                    let target = self.pending[pos..pos + HEAD].as_flattened_mut();
+                    let target = self.pending[pos..pos + self.head_len].as_flattened_mut();
                     for (input, kernel) in self.planes.iter().zip(&self.head) {
                         let x = input[i];
                         if x != 0. {
-                            for (y, h) in target.iter_mut().zip(kernel.as_flattened()) {
+                            for (y, h) in target
+                                .iter_mut()
+                                .zip(kernel[..self.head_len].as_flattened())
+                            {
                                 *y += x * h;
                             }
                         }
@@ -277,23 +301,43 @@ impl Nupols {
             });
             block.copy_from_slice(&self.pending[self.direct_pos..self.direct_pos + n]);
             self.direct_pos += n;
-            if self.direct_pos == HEAD {
-                self.pending.copy_within(HEAD.., 0);
-                self.pending[HEAD..].fill([0.; 2]);
+            if self.direct_pos == self.head_len {
+                self.pending.copy_within(self.head_len.., 0);
+                self.pending[self.head_len..].fill([0.; 2]);
                 self.direct_pos = 0;
             }
-            let ok = self
-                .short
-                .as_mut()
-                .is_none_or(|t| t.add(&self.planes, live, block))
-                && self
-                    .middle
-                    .as_mut()
-                    .is_none_or(|t| t.add(&self.planes, live, block))
-                && self
-                    .late
-                    .as_mut()
-                    .is_none_or(|t| t.add(&self.planes, live, block));
+            let ok = match &mut self.tiers {
+                Tiers::FiveSmooth {
+                    short,
+                    middle,
+                    late,
+                } => {
+                    short
+                        .as_mut()
+                        .is_none_or(|t| t.add(&self.planes, live, block, self.head_len))
+                        && middle
+                            .as_mut()
+                            .is_none_or(|t| t.add(&self.planes, live, block, self.head_len))
+                        && late
+                            .as_mut()
+                            .is_none_or(|t| t.add(&self.planes, live, block, self.head_len))
+                }
+                Tiers::PowerOfTwo {
+                    short,
+                    middle,
+                    late,
+                } => {
+                    short
+                        .as_mut()
+                        .is_none_or(|t| t.add(&self.planes, live, block, self.head_len))
+                        && middle
+                            .as_mut()
+                            .is_none_or(|t| t.add(&self.planes, live, block, self.head_len))
+                        && late
+                            .as_mut()
+                            .is_none_or(|t| t.add(&self.planes, live, block, self.head_len))
+                }
+            };
             if !ok {
                 // A transform failure would invalidate all later spectra.
                 self.reset();
@@ -541,7 +585,13 @@ impl<const B: usize> Tier<B> {
         }
     }
 
-    fn add(&mut self, inputs: &[[f32; HEAD]], live: u64, out: &mut [[f32; 2]]) -> bool {
+    fn add(
+        &mut self,
+        inputs: &[[f32; MAX_HEAD]],
+        live: u64,
+        out: &mut [[f32; 2]],
+        head_len: usize,
+    ) -> bool {
         let end = self.pos + out.len();
         self.live[self.write] |= live;
         let offset = self.write * B + self.pos;
@@ -555,14 +605,14 @@ impl<const B: usize> Tier<B> {
             }
         }
         self.pos = end;
-        if !end.is_multiple_of(HEAD) {
+        if !end.is_multiple_of(head_len) {
             return true;
         }
-        if B == HEAD {
+        if B == head_len {
             self.close_capture();
         }
         if self.valid != 0 {
-            let slot = end / HEAD - 1;
+            let slot = end / head_len - 1;
             if !self.execute(slot) {
                 return false;
             }
@@ -572,7 +622,7 @@ impl<const B: usize> Tier<B> {
             }
         }
         if end == B {
-            if B != HEAD {
+            if B != head_len {
                 self.close_capture();
             }
             self.pos = 0;
@@ -720,10 +770,10 @@ mod schedule_tests {
     #[test]
     fn middle_inverse_is_not_in_last_slot_of_late_cycle() {
         let ir = vec![[vec![0.125; 8193], vec![0.0625; 8193]]; 16];
-        let tier = Tier::<MID>::new(&ir, 2 * MID, 2 * TAIL, HEAD)
+        let tier = Tier::<MID>::new(&ir, 2 * MID, 2 * TAIL, MAX_HEAD)
             .unwrap()
             .unwrap();
-        let last_slot = MID / HEAD - 1;
+        let last_slot = MID / MAX_HEAD - 1;
         let jobs = &tier.jobs[tier.offsets[last_slot]..tier.offsets[last_slot + 1]];
         assert!(
             jobs.is_empty(),

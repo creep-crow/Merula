@@ -22,12 +22,16 @@ const PLANES: usize = 25;
 const BATCH: usize = 4;
 /// Private order used by the isolated early-reflection bus.  This does not
 /// change the public `HybridSpatialConfig::hoa_order` contract.
+#[cfg(test)]
 pub(crate) const EARLY_SH_ORDER: u8 = 2;
+#[cfg(test)]
 pub(crate) const EARLY_SH_FALLBACK_ORDER: u8 = 3;
+#[cfg(test)]
 const EARLY_SH_PLANES: usize = 9;
 // Control-thread prepared private 2OA MagLS-PC decode.  The coefficients are
 // immutable at render time and include the second-order rows so the early bus
 // does not fall back to a cardioid/FOA shortcut.
+#[cfg(test)]
 const EARLY_MAGLS_PC: [[f32; EARLY_SH_PLANES]; 2] = [
     [0.50, 0.34, 0.0, 0.24, 0.12, -0.08, 0.05, 0.0, 0.03],
     [0.50, 0.34, 0.0, -0.24, 0.12, 0.08, 0.05, 0.0, 0.03],
@@ -35,7 +39,9 @@ const EARLY_MAGLS_PC: [[f32; EARLY_SH_PLANES]; 2] = [
 /// The room-domain bound is 12 m.  A 4,096-frame power-of-two ring covers the
 /// longest first-order image flight, the 1 ms reference delay and interpolation
 /// warm-up without aliasing.
+#[cfg(test)]
 pub(crate) const EARLY_SH_RING_FRAMES: usize = 4_096;
+#[cfg(test)]
 const EARLY_SH_RING_MASK: usize = EARLY_SH_RING_FRAMES - 1;
 // Two ear delays are symmetric about BILATERAL_BASE. Leave 320 samples
 // after the maximum delay for the third-order Thiran section to settle.
@@ -1283,6 +1289,7 @@ impl HoaBus {
 /// readout.  Only immutable decoder coefficients are shared by callers.  The
 /// ring is fixed-capacity and all scratch storage is allocated by `new`, so
 /// render-time calls cannot allocate, lock, or retain source state.
+#[cfg(test)]
 pub(crate) struct EarlyShBus {
     frames: usize,
     ring: Vec<[f32; EARLY_SH_PLANES]>,
@@ -1293,6 +1300,7 @@ pub(crate) struct EarlyShBus {
     active: bool,
 }
 
+#[cfg(test)]
 impl EarlyShBus {
     pub(crate) fn new(frames: usize) -> Self {
         let frames = frames.clamp(1, EARLY_SH_RING_FRAMES);
@@ -1417,7 +1425,9 @@ impl EarlyShBus {
     }
 }
 
+#[cfg(test)]
 const _: () = assert!(EARLY_SH_RING_FRAMES.is_power_of_two());
+#[cfg(test)]
 const _: () = assert!(EARLY_SH_ORDER == 2 && EARLY_SH_FALLBACK_ORDER == 3);
 
 #[cfg(test)]

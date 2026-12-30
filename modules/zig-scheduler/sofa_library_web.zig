@@ -7,6 +7,7 @@ const std = @import("std");
 const u = @import("common.zig");
 const config_file = @import("config_file.zig");
 const backend = @import("backend.zig");
+const validate_binaural = @import("validate_binaural.zig");
 
 pub const RequestContext = struct {
     home: []const u8,
@@ -170,11 +171,7 @@ fn patchLibrary(path: []const u8, id: []const u8, body: []const u8) !u64 {
 }
 
 fn inspectExecutable(ctx: RequestContext) ![]u8 {
-    if (std.process.getEnvVarOwned(u.a, "MERULA_BINAURAL_INSPECT")) |override| {
-        return override;
-    } else |_| {
-        return u.join(&.{ ctx.root, "merula-binaural-inspect.exe" });
-    }
+    return validate_binaural.resolveInspectExecutable(null, ctx.root);
 }
 
 fn inspect(ctx: RequestContext, command: []const u8, body: []const u8) !?[]u8 {

@@ -1217,6 +1217,7 @@ pub fn parseLivePreserveConvolution(root_val: std.json.Value) !bool {
 }
 
 const live_binaural = @import("binaural.zig");
+const hptf_loader = @import("hptf_loader.zig");
 
 fn sameProfile(a: ?[]const u8, b: ?[]const u8) bool {
     if (a == null or b == null) return a == null and b == null;
@@ -1352,9 +1353,24 @@ pub fn PreparedOutput(comptime Pipeline: type) type {
         config: processing.Config = undefined,
         entries: []Entry = &.{},
         count: usize = 0,
+        hptf_snapshot: ?*anyopaque = null,
+        hptf_pipelines: []?*Pipeline = &.{},
+        hptf_prepared: []?*anyopaque = &.{},
+        hptf_rollback_snapshot: ?*anyopaque = null,
+        hptf_rollback_prepared: []?*anyopaque = &.{},
 
         pub fn deinit(self: *Self) void {
             for (self.entries[0..self.count]) |*entry| entry.discard();
+            if (@hasDecl(Pipeline, "hptfSnapshotDiscard")) {
+                for (self.hptf_prepared, 0..) |prepared, index| {
+                    if (prepared) |handle| if (self.hptf_pipelines[index]) |pipeline| pipeline.hptfSnapshotDiscard(handle);
+                }
+                for (self.hptf_rollback_prepared, 0..) |prepared, index| {
+                    if (prepared) |handle| if (self.hptf_pipelines[index]) |pipeline| pipeline.hptfSnapshotDiscard(handle);
+                }
+                if (self.hptf_snapshot) |snapshot| if (self.hptf_pipelines.len != 0) if (self.hptf_pipelines[0]) |pipeline| pipeline.hptfSnapshotDestroy(snapshot);
+                if (self.hptf_rollback_snapshot) |snapshot| if (self.hptf_pipelines.len != 0) if (self.hptf_pipelines[0]) |pipeline| pipeline.hptfSnapshotDestroy(snapshot);
+            }
             self.arena.deinit();
         }
 
@@ -1383,6 +1399,57 @@ pub fn PreparedOutput(comptime Pipeline: type) type {
             var snapshot: ?Pipeline.ConvolutionSnapshot = null;
             defer if (snapshot) |*snap| snap.deinit();
             const preserve_convolution = try parseLivePreserveConvolution(request);
+            if (!preserve_convolution) {
+                if (@hasDecl(Pipeline, "hptfSnapshotCreate")) {
+                    var calibration: live_binaural.HeadphoneCalibration = .{};
+                    if (request.object.get("processing")) |processing_value| if (processing_value == .object) {
+                        if (processing_value.object.get("headphoneCalibration")) |calibration_value| {
+                            calibration = std.json.parseFromValueLeaky(live_binaural.HeadphoneCalibration, allocator, calibration_value, .{}) catch return error.InvalidBinauralConfig;
+                        }
+                    };
+                    var supports_hptf = true;
+                    for (pipelines) |maybe_pipeline| if (maybe_pipeline) |pipeline| {
+                        const capabilities = pipeline.binauralCapabilities() catch 0;
+                        if ((capabilities & (@as(u32, 1) << 8)) == 0) supports_hptf = false;
+                    };
+                    if (calibration.source != .bypass and !supports_hptf) return error.BinauralReloadUnavailable;
+                    if (supports_hptf and pipelines.len != 0) {
+                        var wave: ?hptf_loader.HptfWave = null;
+                        defer if (wave) |*loaded| loaded.deinit();
+                        if (calibration.source != .bypass) {
+                            const fir_path = calibration.firFile orelse return error.InvalidBinauralConfig;
+                            wave = try hptf_loader.loadWavSecure(allocator, fir_path, calibration.digest);
+                        }
+                        var snapshot: ?*anyopaque = null;
+                        if (wave) |loaded| {
+                            try loader.hptfSnapshotCreate(loaded.left.ptr, loaded.right.ptr, loaded.taps, &snapshot);
+                        } else {
+                            try loader.hptfSnapshotCreate(null, null, 0, &snapshot);
+                        }
+                        self.hptf_snapshot = snapshot;
+                        self.hptf_pipelines = try allocator.alloc(?*Pipeline, pipelines.len);
+                        self.hptf_prepared = try allocator.alloc(?*anyopaque, pipelines.len);
+                        @memset(self.hptf_pipelines, null);
+                        @memset(self.hptf_prepared, null);
+                        for (pipelines, 0..) |maybe_pipeline, index| if (maybe_pipeline) |pipeline| {
+                            self.hptf_pipelines[index] = pipeline;
+                            self.hptfSnapshotPrepareForPipeline(pipeline, snapshot orelse return error.BinauralReloadUnavailable, index) catch |err| {
+                                return err;
+                            };
+                        };
+                        if (pipelines.len > 1) {
+                            var rollback: ?*anyopaque = null;
+                            try loader.hptfSnapshotCreate(null, null, 0, &rollback);
+                            self.hptf_rollback_snapshot = rollback;
+                            self.hptf_rollback_prepared = try allocator.alloc(?*anyopaque, pipelines.len);
+                            @memset(self.hptf_rollback_prepared, null);
+                            for (pipelines, 0..) |maybe_pipeline, index| if (maybe_pipeline) |pipeline| {
+                                try pipeline.hptfSnapshotPrepare(rollback orelse return error.BinauralReloadUnavailable, &self.hptf_rollback_prepared[index]);
+                            };
+                        }
+                    }
+                }
+            }
             if (convolution_supported and !preserve_convolution) {
                 const parsed = try parseLiveConvolutionConfig(request);
                 const conv = if (parsed) |c|
@@ -1407,12 +1474,41 @@ pub fn PreparedOutput(comptime Pipeline: type) type {
             self.config = cfg;
         }
 
+        fn hptfSnapshotPrepareForPipeline(self: *Self, pipeline: *Pipeline, snapshot: *anyopaque, index: usize) !void {
+            try pipeline.hptfSnapshotPrepare(snapshot, &self.hptf_prepared[index]);
+        }
+
         pub fn commit(self: *Self, gain: ?PcmGainChange) !processing.Config {
             const prepared = self.entries[0..self.count];
             if (gain) |change| {
                 try change.session.commitWithGain(change.db, prepared);
             } else {
                 for (prepared) |*entry| try entry.commit();
+            }
+            if (@hasDecl(Pipeline, "hptfSnapshotCommit")) {
+                for (self.hptf_prepared, 0..) |*prepared_hptf, index| {
+                    if (prepared_hptf.*) |handle| if (self.hptf_pipelines[index]) |pipeline| {
+                        pipeline.hptfSnapshotCommit(handle) catch |err| {
+                            prepared_hptf.* = null;
+                            for (self.hptf_prepared[index + 1 ..], index + 1..) |*remaining, next_index| {
+                                if (remaining.*) |forward| {
+                                    remaining.* = null;
+                                    if (self.hptf_pipelines[next_index]) |next_pipeline| next_pipeline.hptfSnapshotDiscard(forward);
+                                }
+                            }
+                            for (self.hptf_rollback_prepared[0..index], 0..) |*rollback, previous| if (rollback.*) |value| if (self.hptf_pipelines[previous]) |previous_pipeline| {
+                                previous_pipeline.hptfSnapshotCommit(value) catch {};
+                                rollback.* = null;
+                            };
+                            return err;
+                        };
+                        prepared_hptf.* = null;
+                    };
+                }
+                for (self.hptf_rollback_prepared, 0..) |*rollback, index| if (rollback.*) |value| if (self.hptf_pipelines[index]) |pipeline| {
+                    rollback.* = null;
+                    pipeline.hptfSnapshotDiscard(value);
+                };
             }
             self.count = 0;
             return self.config;

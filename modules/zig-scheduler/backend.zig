@@ -1173,7 +1173,10 @@ pub fn onlyLiveDspChanged(a_cfg: Playback, b_cfg: Playback) !bool {
 pub fn binauralFilesChanged(active: Playback, next: Playback) bool {
     if (!active.binauralEnabled() or !next.binauralEnabled()) return false;
     const Binaural = @import("binaural.zig").Settings;
-    return !@import("desktop_playback.zig").sameBinauralFiles(active.binaural orelse Binaural{}, next.binaural orelse Binaural{});
+    const files_changed = !@import("desktop_playback.zig").sameBinauralFiles(active.binaural orelse Binaural{}, next.binaural orelse Binaural{});
+    const old_calibration = if (active.outputProcessing) |processing| processing.headphoneCalibration else null;
+    const new_calibration = if (next.outputProcessing) |processing| processing.headphoneCalibration else null;
+    return files_changed or !@import("desktop_playback.zig").sameHeadphoneCalibration(old_calibration, new_calibration);
 }
 
 fn unchangedExceptPcmGain(active: Playback, next: Playback) !bool {
@@ -3418,6 +3421,10 @@ pub const Controller = struct {
                             .channelBands = eq_channel_slices[0..dsp.channels],
                         },
                         .preserveConvolution = preserve_convolution,
+                        .headphoneCalibration = if (!preserve_convolution and !next_owner.?.value.lsacEnabled())
+                            (if (next_owner.?.value.outputProcessing) |op| op.headphoneCalibration else null)
+                        else
+                            null,
                         .convolution = if (!preserve_convolution and !next_owner.?.value.lsacEnabled())
                             (if (next_owner.?.value.outputProcessing) |op| op.convolution else null)
                         else

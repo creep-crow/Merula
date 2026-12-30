@@ -10,6 +10,7 @@ use crate::{
 use std::{
     cmp::Ordering,
     fs,
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -770,15 +771,14 @@ pub fn validate_binaural(
         });
     }
     if let Some(path) = hptf_fir {
-        let size_ok = fs::metadata(path)
-            .map(|metadata| metadata.len() <= 128 * 1024 * 1024)
-            .unwrap_or(false);
-        let bytes = fs::read(path).unwrap_or_default();
-        let ok = size_ok && valid_hptf_wave(&bytes);
+        let bytes = ProfileKind::HptfFir
+            .read(path.to_str().unwrap_or(""))
+            .unwrap_or_default();
+        let ok = parse_hptf_wave(&bytes).is_some();
         if let Some(expected) = digest {
             checks.push(ValidationCheck {
                 name: "hptf-digest".into(),
-                ok: ok && sha256_hex(&bytes) == expected.to_ascii_lowercase(),
+                ok: ok && sha256_hex(&bytes).eq_ignore_ascii_case(expected),
                 detail: "SHA-256".into(),
             });
         } else {
@@ -795,43 +795,103 @@ pub fn validate_binaural(
     }
 }
 
-fn valid_hptf_wave(bytes: &[u8]) -> bool {
-    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        return false;
+fn parse_hptf_wave(bytes: &[u8]) -> Option<(u16, usize)> {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
     }
     let mut pos = 12usize;
     let mut fmt = None;
     let mut data = None;
-    while pos + 8 <= bytes.len() {
+    while pos.checked_add(8)? <= bytes.len() {
         let id = &bytes[pos..pos + 4];
-        let len = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
-        let end = pos.saturating_add(8).saturating_add(len);
-        if end > bytes.len() {
-            return false;
+        let len =
+            usize::try_from(u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().ok()?)).ok()?;
+        let payload = pos.checked_add(8)?;
+        let end = payload.checked_add(len)?;
+        let next = end.checked_add(len & 1)?;
+        if next > bytes.len() {
+            return None;
         }
         if id == b"fmt " && len >= 16 {
-            fmt = Some(&bytes[pos + 8..end]);
+            fmt = Some(&bytes[payload..end]);
+        } else if id == b"data" {
+            data = Some(&bytes[payload..end]);
         }
-        if id == b"data" {
-            data = Some(&bytes[pos + 8..end]);
-        }
-        pos = end + (len & 1);
+        pos = next;
     }
-    let Some(f) = fmt else { return false };
-    let Some(d) = data else { return false };
-    let format = u16::from_le_bytes(f[0..2].try_into().unwrap());
-    let channels = u16::from_le_bytes(f[2..4].try_into().unwrap());
-    let rate = u32::from_le_bytes(f[4..8].try_into().unwrap());
-    let bits = u16::from_le_bytes(f[14..16].try_into().unwrap());
-    if rate != 48_000
-        || !(channels == 1 || channels == 2)
-        || !((format == 1 && (bits == 24 || bits == 32)) || (format == 3 && bits == 32))
-    {
-        return false;
+    let f = fmt?;
+    let d = data?;
+    let format = u16::from_le_bytes(f[0..2].try_into().ok()?);
+    let channels = u16::from_le_bytes(f[2..4].try_into().ok()?);
+    let rate = u32::from_le_bytes(f[4..8].try_into().ok()?);
+    let bits = u16::from_le_bytes(f[14..16].try_into().ok()?);
+    let (format, valid_bits) = if format == 0xfffe {
+        if f.len() < 40 {
+            return None;
+        }
+        let valid = u16::from_le_bytes(f[18..20].try_into().ok()?);
+        let subformat = &f[24..40];
+        let pcm = [
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38,
+            0x9b, 0x71,
+        ];
+        let float = [
+            0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38,
+            0x9b, 0x71,
+        ];
+        let subtype = if subformat == pcm {
+            1
+        } else if subformat == float {
+            3
+        } else {
+            return None;
+        };
+        (subtype, valid)
+    } else {
+        (format, bits)
+    };
+    if rate != 48_000 || !(channels == 1 || channels == 2) || valid_bits > bits {
+        return None;
+    }
+    if !((format == 1 && matches!(bits, 16 | 24 | 32)) || (format == 3 && bits == 32)) {
+        return None;
     }
     let bytes_per_sample = usize::from(bits / 8);
-    let frame_bytes = bytes_per_sample * usize::from(channels);
-    d.len().is_multiple_of(frame_bytes) && (2..=65_536).contains(&(d.len() / frame_bytes))
+    let frame_bytes = bytes_per_sample.checked_mul(usize::from(channels))?;
+    if frame_bytes == 0 || d.len() % frame_bytes != 0 {
+        return None;
+    }
+    let taps = d.len() / frame_bytes;
+    if !(2..=65_536).contains(&taps) {
+        return None;
+    }
+    for frame in d.chunks_exact(frame_bytes) {
+        for sample in frame.chunks_exact(bytes_per_sample) {
+            let value = match (format, bits) {
+                (1, 16) => i16::from_le_bytes(sample.try_into().ok()?) as f32,
+                (1, 24) => {
+                    let raw = i32::from_le_bytes([
+                        sample[0],
+                        sample[1],
+                        sample[2],
+                        if sample[2] & 0x80 != 0 { 0xff } else { 0 },
+                    ]);
+                    raw as f32
+                }
+                (1, 32) => i32::from_le_bytes(sample.try_into().ok()?) as f32,
+                (3, 32) => f32::from_le_bytes(sample.try_into().ok()?),
+                _ => return None,
+            };
+            if !value.is_finite() {
+                return None;
+            }
+        }
+    }
+    Some((channels, taps))
+}
+
+fn valid_hptf_wave(bytes: &[u8]) -> bool {
+    parse_hptf_wave(bytes).is_some()
 }
 
 /// Bounded, root-confined path collection used by the inspection CLI.
@@ -1056,6 +1116,226 @@ pub fn validate_binaural_json(
     ))
 }
 
+fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let size = file.metadata().map_err(|e| e.to_string())?.len();
+    if size > limit {
+        return Err("configuration exceeds byte limit".into());
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(size as usize)
+        .map_err(|e| e.to_string())?;
+    bytes.resize(size as usize, 0);
+    file.read_exact(&mut bytes).map_err(|e| e.to_string())?;
+    if file.read(&mut [0]).map_err(|e| e.to_string())? != 0 {
+        return Err("configuration grew while reading".into());
+    }
+    Ok(bytes)
+}
+
+fn json_string_field(bytes: &[u8], key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let text = std::str::from_utf8(bytes).ok()?;
+    let start = text.find(&needle)? + needle.len();
+    let rest = text[start..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut escaped = false;
+    for ch in rest.chars() {
+        if escaped {
+            out.push(match ch {
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                c => c,
+            });
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            return Some(out);
+        } else {
+            out.push(ch);
+        }
+    }
+    None
+}
+
+fn validate_libraries_bytes(bytes: &[u8]) -> Result<Vec<String>, String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "libraries are not UTF-8")?;
+    let revision = json_number_field(bytes, "revision").ok_or("revision must be a number")?;
+    if revision.is_empty() || !text.contains("\"libraries\"") {
+        return Err("invalid libraries structure".into());
+    }
+    let mut paths = Vec::new();
+    let mut cursor = 0;
+    while let Some(offset) = text[cursor..].find("\"id\"") {
+        let begin = cursor + offset;
+        let tail = &text[begin..];
+        let colon = tail.find(':').ok_or("invalid library id")?;
+        let value = tail[colon + 1..].trim_start();
+        if !value.starts_with('"') {
+            return Err("library id must be a string".into());
+        }
+        cursor = begin + colon + 1;
+        if let Some(path) = json_string_field(tail.as_bytes(), "path") {
+            paths.push(path);
+        }
+        if cursor >= text.len() {
+            break;
+        }
+    }
+    Ok(paths)
+}
+
+fn json_number_field(bytes: &[u8], key: &str) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let needle = format!("\"{key}\"");
+    let start = text.find(&needle)? + needle.len();
+    let rest = text[start..].trim_start().strip_prefix(':')?.trim_start();
+    let end = rest
+        .find(|ch: char| {
+            !ch.is_ascii_digit() && ch != '-' && ch != '+' && ch != '.' && ch != 'e' && ch != 'E'
+        })
+        .unwrap_or(rest.len());
+    let value = &rest[..end];
+    if value.parse::<f64>().ok()?.is_finite() {
+        Some(value.to_owned())
+    } else {
+        None
+    }
+}
+
+pub fn validate_playback_config(config: &Path, libraries: Option<&Path>) -> ValidationReport {
+    let mut checks = Vec::new();
+    let bytes = match read_limited(config, 16 * 1024 * 1024) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return ValidationReport {
+                ok: false,
+                checks: vec![ValidationCheck {
+                    name: "config".into(),
+                    ok: false,
+                    detail: error,
+                }],
+            };
+        }
+    };
+    let mut referenced = Vec::new();
+    for key in ["sofaFile", "brirFile"] {
+        if let Some(path) = json_string_field(&bytes, key) {
+            referenced.push((key, path));
+        }
+    }
+    for (name, path) in referenced {
+        let ok = if name == "sofaFile" {
+            inspect_file(Path::new(&path))
+                .map(|entry| entry.accepted)
+                .unwrap_or(false)
+        } else {
+            ProfileKind::Brir.read(&path).is_ok()
+        };
+        checks.push(ValidationCheck {
+            name: name.into(),
+            ok,
+            detail: if ok {
+                "readable asset".into()
+            } else {
+                "invalid asset".into()
+            },
+        });
+    }
+    let source = json_string_field(&bytes, "source").unwrap_or_else(|| "bypass".into());
+    if source == "model-5128" || source == "personal" {
+        let fir = json_string_field(&bytes, "firFile");
+        let digest = json_string_field(&bytes, "digest");
+        let (ok, detail) = if let Some(path) = fir {
+            match ProfileKind::HptfFir
+                .read(&path)
+                .ok()
+                .and_then(|data| parse_hptf_wave(&data).map(|_| data))
+            {
+                Some(data) => {
+                    let digest_ok = digest
+                        .as_deref()
+                        .is_none_or(|expected| sha256_hex(&data).eq_ignore_ascii_case(expected));
+                    (
+                        digest_ok,
+                        if digest_ok {
+                            "valid HpTF FIR"
+                        } else {
+                            "SHA-256 mismatch"
+                        },
+                    )
+                }
+                None => (false, "invalid HpTF FIR"),
+            }
+        } else {
+            (false, "FIR is required")
+        };
+        checks.push(ValidationCheck {
+            name: "hptf-fir".into(),
+            ok,
+            detail: detail.into(),
+        });
+    }
+    if let Some(path) = libraries {
+        match read_limited(path, 16 * 1024 * 1024).and_then(|data| validate_libraries_bytes(&data))
+        {
+            Ok(entries) => {
+                checks.push(ValidationCheck {
+                    name: "libraries".into(),
+                    ok: true,
+                    detail: "valid libraries".into(),
+                });
+                for entry in entries {
+                    let ok = ProfileKind::Sofa.read(&entry).is_ok();
+                    checks.push(ValidationCheck {
+                        name: "library-sofa".into(),
+                        ok,
+                        detail: entry,
+                    });
+                }
+            }
+            Err(error) => checks.push(ValidationCheck {
+                name: "libraries".into(),
+                ok: false,
+                detail: error,
+            }),
+        }
+    }
+    ValidationReport {
+        ok: checks.iter().all(|check| check.ok),
+        checks,
+    }
+}
+
+pub fn validate_playback_config_json(
+    config: &Path,
+    libraries: Option<&Path>,
+) -> Result<(bool, String), String> {
+    let report = validate_playback_config(config, libraries);
+    let checks = report
+        .checks
+        .iter()
+        .map(|c| {
+            format!(
+                "{{\"name\":\"{}\",\"ok\":{},\"detail\":\"{}\"}}",
+                json_escape(&c.name),
+                c.ok,
+                json_escape(&c.detail)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    Ok((
+        report.ok,
+        format!("{{\"ok\":{},\"checks\":[{}]}}", report.ok, checks),
+    ))
+}
+
 fn json_escape(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
@@ -1075,6 +1355,56 @@ fn json_escape(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hptf_wave(
+        format: u16,
+        bits: u16,
+        channels: u16,
+        samples: &[u8],
+        extensible: bool,
+    ) -> Vec<u8> {
+        let fmt_len = if extensible { 40usize } else { 16usize };
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&[0; 4]);
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&(fmt_len as u32).to_le_bytes());
+        if extensible {
+            bytes.extend_from_slice(&0xfffeu16.to_le_bytes());
+        } else {
+            bytes.extend_from_slice(&format.to_le_bytes());
+        }
+        bytes.extend_from_slice(&channels.to_le_bytes());
+        bytes.extend_from_slice(&48_000u32.to_le_bytes());
+        let block_align = channels * (bits / 8);
+        bytes.extend_from_slice(&(48_000u32 * u32::from(block_align)).to_le_bytes());
+        bytes.extend_from_slice(&block_align.to_le_bytes());
+        bytes.extend_from_slice(&bits.to_le_bytes());
+        if extensible {
+            bytes.extend_from_slice(&22u16.to_le_bytes());
+            bytes.extend_from_slice(&bits.to_le_bytes());
+            bytes.extend_from_slice(&[0; 4]);
+            let guid = if format == 1 {
+                [1, 0, 0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113]
+            } else {
+                [3, 0, 0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113]
+            };
+            bytes.extend_from_slice(&guid);
+        }
+        bytes.extend_from_slice(b"LIST");
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.push(0);
+        bytes.push(0);
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&(samples.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(samples);
+        if samples.len() & 1 != 0 {
+            bytes.push(0);
+        }
+        let riff_len = (bytes.len() - 8) as u32;
+        bytes[4..8].copy_from_slice(&riff_len.to_le_bytes());
+        bytes
+    }
     #[test]
     fn sha_vectors() {
         assert_eq!(
@@ -1137,5 +1467,80 @@ mod tests {
         let f = compute_features(&[[1., 0., 0.], [0., 1., 0.]], &[1., 1.], &[k, k], &[0., 0.]);
         assert_eq!(f.values.len(), 58);
         assert!(f.values.iter().all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn hptf_wave_contract_accepts_pcm_and_extensible_variants() {
+        let pcm16 = hptf_wave(1, 16, 1, &[0, 0, 1, 0], false);
+        let pcm24 = hptf_wave(1, 24, 1, &[0, 0, 0, 1, 0, 0], false);
+        let pcm32 = hptf_wave(1, 32, 1, &[0, 0, 0, 0, 1, 0, 0, 0], false);
+        let float32 = hptf_wave(3, 32, 1, &[0, 0, 128, 63, 0, 0, 0, 64], false);
+        let ext_pcm = hptf_wave(1, 24, 1, &[0, 0, 0, 1, 0, 0], true);
+        let ext_float = hptf_wave(3, 32, 1, &[0, 0, 128, 63, 0, 0, 0, 64], true);
+        for bytes in [pcm16, pcm24, pcm32, float32, ext_pcm, ext_float] {
+            assert_eq!(parse_hptf_wave(&bytes), Some((1, 2)));
+        }
+    }
+
+    #[test]
+    fn hptf_wave_contract_rejects_bad_shape_rate_and_nonfinite_float() {
+        let one_tap = hptf_wave(1, 16, 1, &[0, 0], false);
+        assert!(parse_hptf_wave(&one_tap).is_none());
+        let mut wrong_rate = hptf_wave(1, 16, 1, &[0, 0, 1, 0], false);
+        wrong_rate[24..28].copy_from_slice(&44_100u32.to_le_bytes());
+        assert!(parse_hptf_wave(&wrong_rate).is_none());
+        let nan = hptf_wave(3, 32, 1, &[0, 0, 192, 127, 0, 0, 0, 64], false);
+        assert!(parse_hptf_wave(&nan).is_none());
+    }
+
+    fn temp_config(name: &str, body: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("merula-{name}-{}.json", std::process::id()));
+        fs::write(&path, body).unwrap();
+        path
+    }
+
+    #[test]
+    fn playback_config_validation_covers_default_and_hptf_fail_closed_paths() {
+        let default = temp_config("binaural-default", "{}");
+        assert!(validate_playback_config(&default, None).ok);
+        let _ = fs::remove_file(default);
+
+        let fir = std::env::temp_dir().join(format!("merula-hptf-{}.wav", std::process::id()));
+        let bytes = hptf_wave(1, 16, 1, &[0, 0, 1, 0], false);
+        fs::write(&fir, &bytes).unwrap();
+        let escaped = fir.to_string_lossy().replace('\\', "\\\\");
+        let digest = sha256_hex(&bytes);
+        let valid = temp_config(
+            "binaural-hptf-valid",
+            &format!(
+                r#"{{"outputProcessing":{{"headphoneCalibration":{{"source":"personal","firFile":"{escaped}","digest":"{digest}"}}}}}}"#
+            ),
+        );
+        assert!(validate_playback_config(&valid, None).ok);
+        let _ = fs::remove_file(valid);
+
+        let missing = temp_config(
+            "binaural-hptf-missing",
+            "{\"outputProcessing\":{\"headphoneCalibration\":{\"source\":\"model-5128\"}}}",
+        );
+        assert!(!validate_playback_config(&missing, None).ok);
+        let _ = fs::remove_file(missing);
+
+        let bad_digest = temp_config(
+            "binaural-hptf-bad-digest",
+            &format!(
+                r#"{{"outputProcessing":{{"headphoneCalibration":{{"source":"personal","firFile":"{escaped}","digest":"00"}}}}}}"#
+            ),
+        );
+        assert!(!validate_playback_config(&bad_digest, None).ok);
+        let _ = fs::remove_file(bad_digest);
+
+        let bypass = temp_config(
+            "binaural-hptf-bypass",
+            "{\"outputProcessing\":{\"headphoneCalibration\":{\"source\":\"bypass\",\"firFile\":\"draft.wav\"}}}",
+        );
+        assert!(validate_playback_config(&bypass, None).ok);
+        let _ = fs::remove_file(bypass);
+        let _ = fs::remove_file(fir);
     }
 }

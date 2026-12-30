@@ -249,7 +249,7 @@ fn validAbsPath(path: []const u8) bool {
 fn describePlaybackError(allocator: std.mem.Allocator, err: anyerror, bytes: ?[]const u8) ValidationErrorDetail {
     const code = @errorName(err);
     if (err == error.DuplicateField) return .{ .code = code, .field = null, .expected = "Unique keys in every JSON object" };
-    if (err == error.InvalidBinauralSampleRate) return .{ .code = code, .field = "sampleRate", .expected = "44100 | 48000 | 96000" };
+    if (err == error.InvalidBinauralSampleRate) return .{ .code = code, .field = "sampleRate", .expected = "44100 | 48000 | 88200 | 96000 | 176400 | 192000" };
     var parsed_cfg: ?std.json.Parsed(playback.Config) = if (bytes) |raw| playback.parseProjected(allocator, raw) catch null else null;
     if (err == error.InvalidBinauralConfig and parsed_cfg == null and bytes != null) {
         var raw = u.parse(bytes.?) catch null;
@@ -257,12 +257,20 @@ fn describePlaybackError(allocator: std.mem.Allocator, err: anyerror, bytes: ?[]
         if (raw) |p| {
             if (@import("binaural.zig").Settings.jsonIssue(u.field(p.value, "binaural"))) |issue|
                 return .{ .code = code, .field = issue.field, .expected = issue.expected };
+            if (u.field(p.value, "outputProcessing") == .object) {
+                if (@import("binaural.zig").HeadphoneCalibration.jsonIssue(u.field(u.field(p.value, "outputProcessing"), "headphoneCalibration"))) |issue|
+                    return .{ .code = code, .field = issue.field, .expected = issue.expected };
+            }
         }
     }
     defer if (parsed_cfg) |*p| p.deinit();
 
     if (err == error.InvalidBinauralConfig or err == error.BinauralBrirRequired or err == error.ExternalTrackerUnavailable or err == error.InvalidDesktopPlaybackPath) {
         if (parsed_cfg) |p| {
+            if (p.value.outputProcessing) |processing| if (processing.headphoneCalibration) |calibration| {
+                if (calibration.validationIssue()) |issue| if (issue.err == err)
+                    return .{ .code = code, .field = issue.field, .expected = issue.expected };
+            };
             if (p.value.binaural) |params| {
                 if (params.validationIssue(p.value.binauralEnabled())) |issue| {
                     if (issue.err == err) return .{ .code = code, .field = issue.field, .expected = issue.expected };

@@ -1426,3 +1426,10 @@ class BinauralStackTests(unittest.TestCase):
         symbols, records, rdata = fixture(phase2=True, tier_hops=(60, 480, 4096))
         with self.assertRaisesRegex(ValueError, "missing call|tier|realfft"):
             self.run_gate(symbols, records, rdata)
+
+    def test_both_nupols_schedules_are_checked_when_reachable(self):
+        symbols, records, rdata = fixture(
+            phase2=True,
+            tier_hops=(60, 480, 3840, 64, 512, 4096),
+        )
+        self.assertLess(self.run_gate(symbols, records, rdata), stack.LIMIT)

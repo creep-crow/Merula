@@ -892,14 +892,24 @@ def check(symbols, records, rdata=None, *, require_phase2=False):
     # so compare the stable type prefix instead of looking for an exact
     # symbol-name match.  This keeps schedule selection deterministic for
     # both outlined and inlined codegen.
-    tier_sets = (
-        CANONICAL_TIERS
-        if any(
-            any(name.startswith(tier) for name in names.values())
-            for tier in CANONICAL_TIERS.values()
+    present_tiers = {
+        hop: tier
+        for hop, tier in ALL_TIERS.items()
+        if any(name.startswith(tier) for name in names.values())
+    }
+    canonical_present = any(hop in present_tiers for hop in CANONICAL_TIERS)
+    power_present = any(hop in present_tiers for hop in TIERS)
+    if canonical_present:
+        require(
+            all(hop in present_tiers for hop in CANONICAL_TIERS),
+            "missing call or tier in incomplete five-smooth NUPOLS schedule",
         )
-        else TIERS
-    )
+    if power_present:
+        require(
+            all(hop in present_tiers for hop in TIERS),
+            "missing call or tier in incomplete power-of-two NUPOLS schedule",
+        )
+    tier_sets = present_tiers or TIERS
     ingests = [
         i
         for i in symbols

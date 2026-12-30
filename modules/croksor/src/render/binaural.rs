@@ -845,10 +845,11 @@ impl Stage {
 /// reloads. Bit 2 identifies the P1 renderer and v2 headphone configuration.
 /// Bits 3, 4 and 5 enable timed tracking, multichannel rooms and v3 profile
 /// replacement respectively. Bit 6 adds the v4 measured-room decay trim.
-/// Bits 7, 8 and 9 advertise TLV extensions, HpTF snapshots and Binaspect.
+/// Bits 7 through 11 advertise TLV, HpTF, Binaspect v1, low-latency mode,
+/// and Binaspect v2 independently.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsp_pipeline_binaural_capabilities() -> u32 {
-    0x7ff
+    0xfff
 }
 
 #[unsafe(no_mangle)]
@@ -1207,7 +1208,7 @@ pub unsafe extern "C" fn nsp_hptf_snapshot_create(
             return crate::convolution::ERR_INVALID_ARG;
         }
         unsafe { *out_snapshot = std::ptr::null_mut() };
-        if sample_rate_hz != 48_000 || flags != 0 || taps > 65_536 {
+        if sample_rate_hz != 48_000 || flags != 0 || taps == 1 || taps > 65_536 {
             return crate::convolution::ERR_INVALID_ARG;
         }
         let bank = if taps == 0 {
@@ -1264,6 +1265,23 @@ pub unsafe extern "C" fn nsp_hptf_snapshot_prepare(
             .bank
             .as_ref()
             .map(|bank| Box::new(bank.clone_fresh()));
+        let existing = pipeline
+            .live_hptf
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let native_pool = pipeline
+            .pool_sink
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .and_then(|sink| sink.native.as_ref())
+            .is_some();
+        if let Some(live) = existing {
+            if !native_pool && live.validate_update(bank.as_deref()).is_err() {
+                return crate::convolution::ERR_CHANNEL_MISMATCH;
+            }
+        }
         unsafe {
             *out_prepared = Box::into_raw(Box::new(PreparedHptf {
                 output_updates: Arc::clone(&pipeline.output_updates),
@@ -1582,7 +1600,7 @@ mod tests {
     #[test]
     fn capabilities_and_native_layout_match_the_windows_abi() {
         let bits = nsp_pipeline_binaural_capabilities();
-        assert_eq!(bits, 0x7ff);
+        assert_eq!(bits, 0xfff);
         assert_eq!(bits & 1, 1, "extended static bed and PCM input");
         assert_eq!(bits & 2, 2, "coordinated v4 output reload");
         assert_eq!(bits & 4, 4, "P1 renderer and v2 headphone configuration");
@@ -1600,6 +1618,23 @@ mod tests {
         assert_eq!(std::mem::offset_of!(b::HeadPose, timestamp_ns), 32);
         assert_eq!(size_of::<NativeBinauralMetrics>(), 40);
         assert_eq!(std::mem::offset_of!(NativeBinauralMetrics, mode), 32);
+    }
+
+    #[test]
+    fn hptf_one_tap_is_rejected() {
+        let mut snapshot = std::ptr::null_mut();
+        let code = unsafe {
+            nsp_hptf_snapshot_create(
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+                48_000,
+                0,
+                &mut snapshot,
+            )
+        };
+        assert_eq!(code, crate::convolution::ERR_INVALID_ARG);
+        assert!(snapshot.is_null());
     }
 
     #[test]

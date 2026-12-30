@@ -65,7 +65,7 @@ Return value 0 indicates success. Missing exports on older DLLs, unavailable sna
 
 ### Binaural controls
 
-`nsp_pipeline_binaural_capabilities()` returns a 32-bit mask. Bits 0 through 6 retain their existing meanings. Bit 7 advertises the bounded TLV extension v1, bit 8 advertises the opaque stereo HpTF snapshot v1, and bit 9 advertises the 10 Hz Binaspect v1 channel. Require the corresponding bit before requesting an extension. Treat a missing symbol as zero and ignore unknown bits.
+`nsp_pipeline_binaural_capabilities()` returns a 32-bit mask. Bits 0 through 6 retain their existing meanings. Bits 7 through 11 advertise bounded TLV transport, opaque stereo HpTF snapshot v1, 10 Hz Binaspect v1, low-latency mode, and 10 Hz Binaspect v2 independently. Require the corresponding bit before requesting an extension. Treat a missing symbol as zero and ignore unknown bits. `lowLatencyMode = "jit"` currently performs four 120-frame internal pose-resampled slices within each 480-frame transport packet. It does not perform four DAC-paced sink handoffs.
 
 `nsp_pipeline_create_binaural_live` creates a stereo renderer and returns a null handle on failure. Creation prepares the selected decoder and profiles on the control thread. The first call can take longer while preparing the default measured SADIE II H7 profile. A supplied local HRIR SOFA replaces H7. An invalid profile fails creation. Directional rooms accept `SingleRoomMIMOSRIR` SOFA and 32-bit Impulcifer (16 tracks) or HeSuVi (14 tracks) WAV. Four-channel 48 kHz WAV in LL, LR, RL, RR order retains the stereo matrix path. A pipeline closed before its first rendered block produces no renderer tail.
 

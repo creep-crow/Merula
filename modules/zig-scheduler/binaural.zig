@@ -358,6 +358,8 @@ pub const Settings = struct {
             if (!std.math.isFinite(seconds) or seconds < 0) return .{ .field = "binaural.decayTrimS", .expected = "Finite nonnegative seconds or null" };
             if (self.brirFile == null) return .{ .field = "binaural.decayTrimS", .expected = "A multichannel BRIR WAV or room SOFA file" };
         }
+        if (self.lowLatencyMode == .jit and !self.headTracking.enabled)
+            return .{ .field = "binaural.lowLatencyMode", .expected = "auto | standard when headTracking.enabled is false" };
         if (self.headTracking.validationIssue()) |issue| return issue;
         if (self.sofaLibrary.len > 256) return .{ .field = "binaural.sofaLibrary", .expected = "at most 256 entries" };
         for (self.sofaLibrary, 0..) |entry, index| {
@@ -465,12 +467,31 @@ pub const TlvTags = struct {
 
 /// Build optional extension entries without changing the frozen Native ABI.
 pub fn buildExtensionEntries(settings: Settings, calibration: ?HeadphoneCalibration, values: []u32, entries: []TlvEntry) !usize {
-    if (values.len < 2 or entries.len < 2) return error.BufferTooSmall;
-    values[0] = @intFromEnum(settings.lowLatencyMode);
-    values[1] = @intFromEnum(if (calibration) |value| value.compensationPolicy else HptfCompensationPolicy.auto);
-    entries[0] = .{ .tag = TlvTags.low_latency_mode, .len = @sizeOf(u32), .payload = std.mem.asBytes(&values[0]).ptr };
-    entries[1] = .{ .tag = TlvTags.hptf_compensation_policy, .len = @sizeOf(u32), .payload = std.mem.asBytes(&values[1]).ptr };
-    return 2;
+    return buildStartupExtensionEntries(settings, calibration, 0xfff, values, entries);
+}
+
+pub fn buildStartupExtensionEntries(settings: Settings, calibration: ?HeadphoneCalibration, capabilities: u32, values: []u32, entries: []TlvEntry) !usize {
+    if ((capabilities & (1 << 7)) == 0) return 0;
+    var count: usize = 0;
+    if ((capabilities & (1 << 10)) != 0) {
+        if (values.len <= count or entries.len <= count) return error.BufferTooSmall;
+        values[count] = @intFromEnum(settings.lowLatencyMode);
+        entries[count] = .{ .tag = TlvTags.low_latency_mode, .len = @sizeOf(u32), .payload = std.mem.asBytes(&values[count]).ptr };
+        count += 1;
+    }
+    if ((capabilities & (1 << 8)) != 0) {
+        if (values.len <= count or entries.len <= count) return error.BufferTooSmall;
+        values[count] = @intFromEnum(if (calibration) |value| value.compensationPolicy else HptfCompensationPolicy.auto);
+        entries[count] = .{ .tag = TlvTags.hptf_compensation_policy, .len = @sizeOf(u32), .payload = std.mem.asBytes(&values[count]).ptr };
+        count += 1;
+    }
+    if ((capabilities & ((1 << 9) | (1 << 11))) != 0) {
+        if (values.len <= count or entries.len <= count) return error.BufferTooSmall;
+        values[count] = 1;
+        entries[count] = .{ .tag = TlvTags.binaspect_enabled, .len = @sizeOf(u32), .payload = std.mem.asBytes(&values[count]).ptr };
+        count += 1;
+    }
+    return count;
 }
 /// timestamp_ns uses QueryPerformanceCounter ticks converted to nanoseconds,
 /// in the same monotonic clock domain as Croksor's qpc_ns().
@@ -508,4 +529,11 @@ test "phase 3 calibration and SOFA library contracts preserve legacy defaults" {
         .sofaLibrary = valid_entries[0..],
     };
     try valid.validate();
+}
+
+test "jit low latency requires head tracking" {
+    const invalid = Settings{ .lowLatencyMode = .jit };
+    try std.testing.expectEqualStrings("binaural.lowLatencyMode", invalid.validationIssue(true).?.field);
+    const valid = Settings{ .lowLatencyMode = .jit, .headTracking = .{ .enabled = true } };
+    try std.testing.expect(valid.validationIssue(true) == null);
 }

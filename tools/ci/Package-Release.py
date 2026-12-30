@@ -21,6 +21,7 @@ VERSION_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
 ROAR_VERSION = "1.2.1"
 
 EXPECTED_BINARIES = (
+    "build/nsp-product/merula-binaural-inspect.exe",
     "build/native-hook-managed-v2/nsp_managed_hook_v2.dll",
     "build/native-hook-managed-v2/nsp_hook_control.exe",
     "build/native-capture/nsp_native_capture.dll",

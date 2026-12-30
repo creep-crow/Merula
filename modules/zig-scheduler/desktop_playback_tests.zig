@@ -4,6 +4,7 @@ const std = @import("std");
 const Config = @import("desktop_playback.zig").Config;
 comptime {
     std.testing.refAllDecls(@import("binaural.zig"));
+    std.testing.refAllDecls(@import("hptf_loader.zig"));
 }
 fn valid() Config {
     return .{ .bridgeDll = "C:\\fixture\\bridge.dll", .asioDll = "C:\\fixture\\asio.dll", .driver = "asio:test" };
@@ -22,11 +23,14 @@ test "phase3 output calibration and low latency parity" {
     try std.testing.expectError(error.InvalidDesktopPlaybackPath, value.validate());
     try std.testing.expect(@import("desktop_playback.zig").sameHeadphoneCalibration(.{}, .{}));
     var a: @import("binaural.zig").Settings = .{ .lowLatencyMode = .jit };
-    var values: [2]u32 = undefined;
-    var entries: [2]@import("binaural.zig").TlvEntry = undefined;
-    try std.testing.expectEqual(@as(usize, 2), try @import("binaural.zig").buildExtensionEntries(a, .{ .compensationPolicy = .@"force-apply" }, &values, &entries));
+    var values: [3]u32 = undefined;
+    var entries: [3]@import("binaural.zig").TlvEntry = undefined;
+    try std.testing.expectEqual(@as(usize, 3), try @import("binaural.zig").buildExtensionEntries(a, .{ .compensationPolicy = .@"force-apply" }, &values, &entries));
     try std.testing.expectEqual(@as(u32, 2), values[0]);
     try std.testing.expectEqual(@as(u32, 2), values[1]);
+    try std.testing.expectEqual(@as(u32, 1), values[2]);
+    try std.testing.expectEqual(@as(usize, 0), try @import("binaural.zig").buildStartupExtensionEntries(a, null, 0, &values, &entries));
+    try std.testing.expectEqual(@as(usize, 1), try @import("binaural.zig").buildStartupExtensionEntries(a, null, (1 << 7) | (1 << 10), &values, &entries));
     a.lowLatencyMode = .standard;
     try std.testing.expectEqual(@as(u32, 1), @intFromEnum(a.lowLatencyMode));
 }

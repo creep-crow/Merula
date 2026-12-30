@@ -152,6 +152,12 @@ def create_synthetic_workspace(
 
 
 class PackageReleaseTests(unittest.TestCase):
+    def test_binaural_inspect_is_a_canonical_product_binary(self) -> None:
+        self.assertIn(
+            "build/nsp-product/merula-binaural-inspect.exe",
+            PKG.EXPECTED_BINARIES,
+        )
+
     def test_bundled_downmix_preserves_channel_order_and_headroom(self) -> None:
         source = SCRIPT_PATH.parents[2] / "modules/lsac-adapter/build_stereo_filter.py"
         preset = runpy.run_path(str(source))

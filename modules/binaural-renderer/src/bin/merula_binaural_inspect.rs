@@ -155,6 +155,23 @@ fn build_candidates(args: &[String]) -> i32 {
 }
 
 fn validate_binaural(args: &[String]) -> i32 {
+    if let Some(config) = arg_value(args, "--playback-config") {
+        let libraries = arg_value(args, "--libraries");
+        let library_path = libraries.as_deref().map(PathBuf::from);
+        match sofa_library::validate_playback_config_json(
+            &PathBuf::from(config),
+            library_path.as_deref(),
+        ) {
+            Ok((ok, json)) => {
+                println!("{json}");
+                return if ok { 0 } else { 20 };
+            }
+            Err(error) => {
+                emit_error(error);
+                return 20;
+            }
+        }
+    }
     let sofa = match arg_value(args, "--sofa") {
         Some(value) => PathBuf::from(value),
         None => {

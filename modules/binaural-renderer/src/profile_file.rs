@@ -13,6 +13,7 @@ pub const MAX_PROFILE_BYTES: u64 = 128 * 1024 * 1024;
 pub enum ProfileKind {
     Sofa,
     Brir,
+    HptfFir,
 }
 
 fn unsafe_path() -> io::Error {
@@ -52,15 +53,21 @@ impl ProfileKind {
         let mut components = relative.split(['/', '\\']);
         let name = components.next_back().ok_or_else(unsafe_path)?;
         if !name.rsplit_once('.').is_some_and(|(stem, ext)| {
-            !stem.trim_matches([' ', '.']).is_empty()
-                && (ext.eq_ignore_ascii_case("sofa")
-                    || (matches!(self, Self::Brir) && ext.eq_ignore_ascii_case("wav")))
+            if stem.trim_matches([' ', '.']).is_empty() {
+                return false;
+            }
+            match self {
+                Self::Sofa => ext.eq_ignore_ascii_case("sofa"),
+                Self::Brir => ext.eq_ignore_ascii_case("sofa") || ext.eq_ignore_ascii_case("wav"),
+                Self::HptfFir => ext.eq_ignore_ascii_case("wav"),
+            }
         }) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 match self {
                     Self::Sofa => "Expected a .sofa file",
                     Self::Brir => "Expected a .wav or .sofa room file",
+                    Self::HptfFir => "Expected a .wav file",
                 },
             ));
         }

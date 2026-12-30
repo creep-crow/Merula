@@ -15,6 +15,7 @@ const asio = @import("asio_control.zig");
 const output_stream = @import("output_stream.zig");
 const wasapi_control = @import("wasapi_control.zig");
 const teardown = @import("host_teardown.zig");
+const hptf_loader = @import("hptf_loader.zig");
 const fault_mod = @import("fault.zig");
 const PcmSession = @import("pcm_capture.zig").Session;
 const SocketIO = @import("socket_io.zig").SocketIO;
@@ -210,6 +211,10 @@ const Bridge = struct {
     lsac_enabled: bool,
     tracking: tracker.Session = .{},
     startup_binaural: ?binaural.Settings = null,
+    startup_headphone_calibration: binaural.HeadphoneCalibration = .{},
+    committed_hptf_calibration: binaural.HeadphoneCalibration = .{},
+    committed_hptf_snapshot: ?*anyopaque = null,
+    committed_low_latency_mode: ?binaural.LowLatencyMode = null,
     committed_sofa: CommittedProfile = .{},
     committed_brir: CommittedProfile = .{},
     // Outer null means no edit yet. An explicit inner null restores the room's decay.
@@ -288,14 +293,16 @@ const Bridge = struct {
         // is stable for the lifetime of this bridge. Old DLLs have no meter.
         var levels = signal_levels.Meter{};
         var binaspect = signal_levels.Binaspect{};
-        if (self.dspPipelineCount == 1) {
+        if (self.dspPipelineCount >= 1) {
             if (self.dspPipelines[0]) |sink| {
                 levels.query = sink.lib.lookup(signal_levels.Query, "nsp_pipeline_post_dsp_levels_v1");
                 levels.pipeline = sink.handle;
                 // Prefer the extended v2 snapshot while retaining a clean v1
                 // fallback for older render bridges.
-                binaspect.query_v2 = sink.lib.lookup(signal_levels.BinaspectQueryV2, "nsp_pipeline_binaspect_read_v2");
-                if (binaspect.query_v2 == null) {
+                const capabilities = sink.binauralCapabilities() catch 0;
+                if ((capabilities & (@as(u32, 1) << 11)) != 0)
+                    binaspect.query_v2 = sink.lib.lookup(signal_levels.BinaspectQueryV2, "nsp_pipeline_binaspect_read_v2");
+                if (binaspect.query_v2 == null and (capabilities & (@as(u32, 1) << 9)) != 0) {
                     binaspect.query = sink.lib.lookup(signal_levels.BinaspectQuery, "nsp_pipeline_binaspect_read_v1");
                 }
                 binaspect.pipeline = sink.handle;
@@ -981,11 +988,16 @@ fn bindAsioSession(pipeline: anytype, session: anytype, processing: ?@import("de
 /// Both must join before native finish, even if the second spawn fails.
 fn stopBridgeAndPcm(bridge: anytype, thread: *?std.Thread, pcm: anytype) void {
     bridge.tracking.stop();
-    const worker = thread.* orelse return;
-    bridge.stop.store(true, .release);
-    worker.join();
-    thread.* = null;
+    if (thread.*) |worker| {
+        bridge.stop.store(true, .release);
+        worker.join();
+        thread.* = null;
+    }
     if (pcm.*) |*session| session.stopAndFinish();
+    if (bridge.committed_hptf_snapshot) |snapshot| {
+        if (bridge.dspPipelines[0]) |pipeline| pipeline.hptfSnapshotDestroy(snapshot);
+        bridge.committed_hptf_snapshot = null;
+    }
 }
 
 pub fn run(args: []const []const u8, root: []const u8) !void {
@@ -1340,7 +1352,7 @@ fn runSession(args: []const []const u8, root: []const u8, starting: *?[]const u8
     const marker = try u.join(&.{ out, "hook-session.json" });
     defer a.free(marker);
     try u.writeJson(marker, .{ .pid = pid, .created = created, .ownerPid = owner, .hostPid = host_pid, .hostCreated = host_created, .hookGeneration = 2, .scheduler = "zig" });
-    var bridge = Bridge{ .pipelines = pipelines, .receiver = &receiver, .telemetry = &telemetry, .out = out, .unified = unified, .unified_slot_profile = if (unified) @tagName(desktop.?.value.unifiedSlotProfile) else null, .unified_primary_policy = if (unified) (if (auto_primary) "objectCount" else "legacy") else null, .renderer_layout = output_layout, .device_layout = device_layout, .lsac_enabled = notebook_file != null, .startup_binaural = if (headphones) desktop.?.value.binaural orelse binaural.Settings{} else null, .audioRoute = if (outputRoute) |*route| route else null, .audioAutomatic = aoip_automatic, .audioSelected = aoip_selected, .dspBypassed = if (desktop) |settings| settings.value.processingConfig().bypass else false };
+    var bridge = Bridge{ .pipelines = pipelines, .receiver = &receiver, .telemetry = &telemetry, .out = out, .unified = unified, .unified_slot_profile = if (unified) @tagName(desktop.?.value.unifiedSlotProfile) else null, .unified_primary_policy = if (unified) (if (auto_primary) "objectCount" else "legacy") else null, .renderer_layout = output_layout, .device_layout = device_layout, .lsac_enabled = notebook_file != null, .startup_binaural = if (headphones) desktop.?.value.binaural orelse binaural.Settings{} else null, .startup_headphone_calibration = if (desktop) |settings| if (settings.value.outputProcessing) |processing| processing.headphoneCalibration orelse .{} else .{} else .{}, .audioRoute = if (outputRoute) |*route| route else null, .audioAutomatic = aoip_automatic, .audioSelected = aoip_selected, .dspBypassed = if (desktop) |settings| settings.value.processingConfig().bypass else false };
     if (desktop) |settings| {
         const dsp_target = try settings.value.liveDspTarget();
         bridge.dspLabels = dsp_target.labels;
@@ -1375,29 +1387,67 @@ fn runSession(args: []const []const u8, root: []const u8, starting: *?[]const u8
     var thread: ?std.Thread = null;
     defer stopBridgeAndPcm(&bridge, &thread, &pcm);
     if (bridge.startup_binaural) |params| {
-        // Binaspect is negotiated through the existing extension handshake.
-        // Require both capability bits before committing the opt-in tag, and
-        // keep the operation best-effort for pre-v3 render bridges.
-        const binaspect_payload = [_]u8{ 1, 0, 0, 0 };
-        const binaspect_entry = binaural.TlvEntry{
-            .tag = binaural.TlvTags.binaspect_enabled,
-            .len = binaspect_payload.len,
-            .payload = binaspect_payload[0..].ptr,
-        };
-        const binaspect_entries = [_]binaural.TlvEntry{binaspect_entry};
-        for (bridge.dspPipelines[0..bridge.dspPipelineCount]) |maybe_pipeline| {
-            if (maybe_pipeline) |pipeline| {
+        var startup_wave: ?hptf_loader.HptfWave = null;
+        defer if (startup_wave) |*wave| wave.deinit();
+        if (bridge.startup_headphone_calibration.source != .bypass) {
+            const calibration = bridge.startup_headphone_calibration;
+            const fir_path = calibration.firFile orelse return error.HptfFirRequired;
+            for (bridge.dspPipelines[0..bridge.dspPipelineCount]) |maybe_pipeline| {
+                const pipeline = maybe_pipeline orelse return error.BinauralPipelineMissing;
                 const capabilities = pipeline.binauralCapabilities() catch 0;
-                if ((capabilities & ((@as(u32, 1) << 7) | (@as(u32, 1) << 9))) ==
-                    ((@as(u32, 1) << 7) | (@as(u32, 1) << 9)))
-                {
-                    if (pipeline.prepareBinauralExtension(&binaspect_entries)) |prepared| {
-                        pipeline.commitBinauralExtension(prepared) catch |err| {
-                            if (err == error.MissingNativeExport) pipeline.discardBinauralExtension(prepared);
-                        };
-                    } else |_| {}
-                }
+                if ((capabilities & (@as(u32, 1) << 8)) == 0) return error.HptfUnsupported;
             }
+            startup_wave = try hptf_loader.loadWavSecure(a, fir_path, calibration.digest);
+        }
+        var extension_values: [4][3]u32 = undefined;
+        var extension_entries: [4][3]binaural.TlvEntry = undefined;
+        var extension_counts: [4]usize = [_]usize{0} ** 4;
+        var extension_prepared: [4]?*anyopaque = [_]?*anyopaque{null} ** 4;
+        for (bridge.dspPipelines[0..bridge.dspPipelineCount], 0..) |maybe_pipeline, index| {
+            const pipeline = maybe_pipeline orelse return error.BinauralPipelineMissing;
+            const capabilities = pipeline.binauralCapabilities() catch 0;
+            extension_counts[index] = try binaural.buildStartupExtensionEntries(params, bridge.startup_headphone_calibration, capabilities, extension_values[index][0..], extension_entries[index][0..]);
+            if (extension_counts[index] != 0) {
+                extension_prepared[index] = pipeline.prepareBinauralExtension(extension_entries[index][0..extension_counts[index]]) catch |err| {
+                    for (extension_prepared[0..index], 0..) |prepared, previous| if (prepared) |value| bridge.dspPipelines[previous].?.discardBinauralExtension(value);
+                    return err;
+                };
+            }
+        }
+        for (bridge.dspPipelines[0..bridge.dspPipelineCount], 0..) |maybe_pipeline, index| {
+            if (extension_prepared[index]) |prepared| {
+                const pipeline = maybe_pipeline.?;
+                pipeline.commitBinauralExtension(prepared) catch |err| {
+                    for (extension_prepared[index + 1 .. bridge.dspPipelineCount], index + 1..) |remaining, next| if (remaining) |value| bridge.dspPipelines[next].?.discardBinauralExtension(value);
+                    return err;
+                };
+                extension_prepared[index] = null;
+            }
+        }
+        bridge.committed_low_latency_mode = params.lowLatencyMode;
+        if (bridge.startup_headphone_calibration.source != .bypass) {
+            const calibration = bridge.startup_headphone_calibration;
+            const wave = startup_wave orelse return error.HptfFirRequired;
+            var snapshot: ?*anyopaque = null;
+            try bridge.dspPipelines[0].?.hptfSnapshotCreate(wave.left.ptr, wave.right.ptr, wave.taps, &snapshot);
+            errdefer if (snapshot) |value| bridge.dspPipelines[0].?.hptfSnapshotDestroy(value);
+            var prepared: [4]?*anyopaque = [_]?*anyopaque{null} ** 4;
+            for (bridge.dspPipelines[0..bridge.dspPipelineCount], 0..) |maybe_pipeline, index| {
+                const pipeline = maybe_pipeline.?;
+                pipeline.hptfSnapshotPrepare(snapshot.?, &prepared[index]) catch |err| {
+                    for (prepared[0..index], 0..) |handle, previous| if (handle) |value| bridge.dspPipelines[previous].?.hptfSnapshotDiscard(value);
+                    return err;
+                };
+            }
+            for (bridge.dspPipelines[0..bridge.dspPipelineCount], 0..) |maybe_pipeline, index| {
+                maybe_pipeline.?.hptfSnapshotCommit(prepared[index].?) catch |err| {
+                    for (prepared[index + 1 .. bridge.dspPipelineCount], index + 1..) |handle, next| if (handle) |value| bridge.dspPipelines[next].?.hptfSnapshotDiscard(value);
+                    return err;
+                };
+                prepared[index] = null;
+            }
+            bridge.committed_hptf_snapshot = snapshot;
+            bridge.committed_hptf_calibration = calibration;
         }
         if (params.headTracking.enabled) {
             for (pipelines) |*pipeline| try bridge.tracking.attach(&pipeline.lib, pipeline.handle);

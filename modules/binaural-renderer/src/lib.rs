@@ -351,11 +351,6 @@ pub struct BinauralEngine {
     head: assets::SpatialHead,
     bus: hoa_bus::HoaBus,
     /// Private early-reflection bus.  It is kept separate from Path B so a
-    /// dry session remains sample-for-sample identical.  The room currently
-    /// owns the final late/early mix, so this bus is drained each block while
-    /// its isolated staging contract is adopted by the room profile.
-    early_sh: hoa_bus::EarlyShBus,
-    early_sh_scratch: Vec<[f32; 2]>,
     // Only an opt-in bilateral session needs a separate single-bus decoder.
     native_bus: Option<Box<hoa_bus::HoaBus>>,
     front_itd_us_per_m: f32,
@@ -461,8 +456,6 @@ impl BinauralEngine {
         Ok(Self {
             head,
             bus,
-            early_sh: hoa_bus::EarlyShBus::new(n),
-            early_sh_scratch: vec![[0.; 2]; n],
             native_bus: None,
             front_itd_us_per_m,
             mixer,
@@ -489,7 +482,6 @@ impl BinauralEngine {
     pub fn reset(&mut self) {
         self.routes.reset();
         self.bus.reset();
-        self.early_sh.reset();
         if let Some(native) = &mut self.native_bus {
             native.reset();
         }
@@ -939,7 +931,6 @@ impl BinauralEngine {
                 self.config.hybrid.head_radius_m,
                 &self.pose,
             );
-            self.early_sh.begin(&self.pose);
             self.routes.commit(
                 scene,
                 direct_limit,
@@ -997,18 +988,12 @@ impl BinauralEngine {
                 // then decoded after Path B has returned to output scale.
                 // This keeps dry sessions bit-identical and avoids a second
                 // SPATIAL_SCALE division.
-                self.early_sh.finish(&mut self.early_sh_scratch);
-                for (dst, early) in self.spatial.iter_mut().zip(&self.early_sh_scratch) {
-                    dst[0] += early[0];
-                    dst[1] += early[1];
-                }
                 for x in self.send.iter_mut().flatten() {
                     *x =
                         flush_pcm(*x, (PCM_FLOOR * SPATIAL_SCALE).to_bits()) * (1. / SPATIAL_SCALE);
                 }
                 self.room.add(&self.send, &mut self.spatial, &self.pose);
             } else {
-                self.early_sh.reset();
             }
         }
         self.protect.advance(scene.frames);
@@ -1088,7 +1073,6 @@ impl BinauralEngine {
             self.room.reset();
             self.routes.reset();
             self.bus.reset();
-            self.early_sh.reset();
             if let Some(native) = &mut self.native_bus {
                 native.reset();
             }
