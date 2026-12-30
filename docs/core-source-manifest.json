@@ -6325,7 +6325,7 @@
       "path": "modules/pipeline-init/edid_menu.py",
       "sourcePath": "modules/pipeline-init/edid_menu.py",
       "sourceSha256": "9cbd999cfc26ae9aca070c79cab2cd4c501dbb347eb56fc06a7923f216ee8487",
-      "sha256": "44c055e1297b4024415e7197599a7d61417b13cc4689777180a8b91c704cd056",
+      "sha256": "3c5bf2bfa2988bf7f2092c65df48fb620a63bc27d9a9db6d13cae6d91b24de62",
       "bytes": 7227
     },
     {
@@ -6712,7 +6712,7 @@
       "path": "modules/visualization-frontend/app.js",
       "sourcePath": "modules/visualization-frontend/app.js",
       "sourceSha256": "2f22ff5906e4be5f2fc2f93c811aed6cc9337278901456ed196aed15f573ed2a",
-      "sha256": "e13ecba92dccd4df04a79bc3f115cc693953d91b18f1cb64f175e2904a45768c",
+      "sha256": "763e8cf7c208af3e865796897854820132b4d3f8d4993d2549655c88f643f279",
       "bytes": 140723
     },
     {
@@ -6843,7 +6843,7 @@
     },
     {
       "path": "modules/visualization-frontend/binaspect-view.js",
-      "sha256": "3dee4f4e70e830d4f9a9e9f81fa2ba41daf9c2f0cc9f95561abb5e47ffd772c3",
+      "sha256": "318bceb54a659e6e08b728343b35d5694894588fcb693268cb343259835c9030",
       "bytes": 7634,
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
@@ -7012,7 +7012,7 @@
     {
       "path": "modules/visualization-frontend/listener-follow.js",
       "origin": "public-maintained",
-      "sha256": "8e2cedabb565ac530c5c2f6cf2538e0202dc55078691f4eca074d938d2dc0e80",
+      "sha256": "aa561457dbef545cd137278db4067b946e77d01be4621d01b48fa84919d3a160",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 5251
     },
@@ -7224,7 +7224,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-binaspect-view.js",
-      "sha256": "896a02d81252297f111426767732e0e9e6c033bc05e2b1b8cea950f05691b8ad",
+      "sha256": "167c1895ef4f20dc0f8830f6b3c3c7fe8d8c0b342ad4598462223e748d154288",
       "bytes": 2188,
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"

@@ -73,7 +73,8 @@ export class DirectPoseState {
   update(pose, {now = this.now()} = {}) {
     const transformed = directPoseTransform(pose);
     const timestampUs = Number.isFinite(pose?.timestampUs) ? pose.timestampUs :
-      Number.isFinite(pose?.timestamp_ns) ? pose.timestamp_ns / 1000 : now;
+      Number.isFinite(pose?.timestamp_ns) ? pose.timestamp_ns / 1000 :
+        Number.isFinite(pose?.ageUs) ? now - Math.max(0, pose.ageUs) : now;
     this.poseAgeUs = Math.max(0, now - timestampUs);
     this._acceptedAt = now;
     this._timestampUs = timestampUs;

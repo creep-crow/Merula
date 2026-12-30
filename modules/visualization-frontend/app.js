@@ -312,7 +312,8 @@ function accept(m,{validated=false}={}){
     const view=$('binaspectView');
     if(view){
       const summary=renderBinaspectView(view,{...m,...cachedBinaspectMeta});
-      $('binaspectPreview').textContent=summary?.directPose?.status??'';
+      const preview=$('binaspectPreview');
+      if(preview) preview.textContent=summary?.directPose?.status??'';
     }
     return;
   }
@@ -811,7 +812,7 @@ function posedReference(){
   const directPose=currentDirectPose();
   const measured=measuredListenerTransform(directPose,height);
   const pose=measured??listenerTransform(listenerCenter,listenerFollow,height);
-  const key=measured?JSON.stringify(directPose):'';
+  const key=measured?JSON.stringify({quat:directPose.pose.quat,position:directPose.pose.position}):'';
   if(listenerMesh&&listenerMesh.yaw===yaw&&listenerMesh.pitch===pitch
       &&listenerMesh.roll===roll&&listenerMesh.height===height&&listenerMesh.measuredKey===key)return listenerMesh;
   listenerMesh={yaw,pitch,roll,height,measuredKey:key,pose,lowerRim,core:pose(listenerCore),
@@ -1934,7 +1935,8 @@ function watchSignalPath(http, generation) {
         binaspectPanel.hidden = !binaspect;
         if (binaspect) {
           const summary = renderBinaspectView($('binaspectView'), {...binaspect,...cachedBinaspectMeta});
-          $('binaspectPreview').textContent = summary?.directPose?.status ?? '';
+          const preview = $('binaspectPreview');
+          if (preview) preview.textContent = summary?.directPose?.status ?? '';
         }
       }
       const wasapi = status?.outputBackend === 'wasapi';

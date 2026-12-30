@@ -62,11 +62,10 @@ export function binaspectSummary(sample = {}) {
   const flags = Number(sample.flags) || 0;
   const stale = pose.stale === true || (flags & 0x02) !== 0;
   const valid = pose.valid === true || (flags & 0x01) !== 0;
-  const reportedCalibration = sample.calibration ?? sample.calibrationSource;
   return {
     sequence: Number.isSafeInteger(sample.sequence) ? sample.sequence : null,
     tap: sample.tapName ?? sample.tap ?? (TAP_LABELS[sample.tapPoint] ?? sample.tapPoint) ?? missing(),
-    calibration: formatCalibration(reportedCalibration) ?? formatCalibration(sample.headphoneCalibration) ?? missing(),
+    calibration: formatCalibration(sample.calibration) ?? formatCalibration(sample.headphoneCalibration) ?? formatCalibration(sample.calibrationSource) ?? missing(),
     gate: sample.gate ?? (sample.validRatioQ16 == null ? missing() : percent(Number(sample.validRatioQ16) / 65535)),
     interauralCorrelationLow: finite(sample.bandIcLowQ15) ? sample.bandIcLowQ15 / 32767 : null,
     interauralCorrelationHigh: finite(sample.bandIcHighQ15) ? sample.bandIcHighQ15 / 32767 : null,

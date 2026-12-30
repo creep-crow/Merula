@@ -190,7 +190,9 @@ def enable(endpoint, output):
                 result["lastQueryError"] = str(exc)
             if time.monotonic() >= deadline:
                 raise RuntimeError(
-                    "EDID was written but HT capability did not become available; see retained transaction"
+                    "EDID override was already present and display was reloaded, but HT capability did not become available; see retained transaction"
+                    if existing_override
+                    else "EDID was written but HT capability did not become available; see retained transaction"
                 )
             time.sleep(1)
         return result

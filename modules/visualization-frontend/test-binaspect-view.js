@@ -25,7 +25,22 @@ assert.equal(
   binaspectSummary({headphoneCalibration:{source:'model-5128', compensationPolicy:'auto', active:true}}).calibration,
   'model-5128 / auto',
 );
+assert.equal(
+  binaspectSummary({
+    calibrationSource: 'model-5128',
+    headphoneCalibration: {source: 'model-5128', compensationPolicy: 'bypass-on-brir', active: false},
+  }).calibration,
+  'model-5128 / bypass-on-brir / inactive',
+);
 assert.equal(binaspectSummary({calibrationSource:'personal'}).calibration, 'personal');
+const ageState = new DirectPoseState({now: () => 1000000});
+ageState.update({right:[1,0,0], front:[0,1,0], up:[0,0,1], ageUs:60000});
+assert.equal(ageState.snapshot().poseAgeUs, 60000);
+assert.equal(ageState.snapshot().status, 'measured');
+assert.equal(ageState.snapshot({now: 1050000}).status, 'stale');
+const immediatelyStale = new DirectPoseState({now: () => 1000000});
+immediatelyStale.update({right:[1,0,0], front:[0,1,0], up:[0,0,1], ageUs:120000});
+assert.equal(immediatelyStale.snapshot().status, 'stale');
 const summary = binaspectSummary({flags:2, bandIcLowQ15:16384, spectralEntropyQ16:32768, validRatioQ16:65535});
 assert.equal(summary.directPose.status, 'stale');
 assert.equal(summary.itdHist.length, 400);
