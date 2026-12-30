@@ -7515,16 +7515,7 @@ impl EqBank {
         }
         bank.has_history = true;
         self.has_history = true;
-        if bank.preamp_ramp_left > 0 {
-            bank.preamp_ramp_left -= 1;
-            if bank.preamp_ramp_left == 0 {
-                bank.preamp_linear = bank.preamp_target;
-                bank.preamp_step = 0.0;
-            } else {
-                bank.preamp_linear += bank.preamp_step;
-            }
-        }
-        let mut y = x * bank.preamp_linear;
+        let mut y = bank.apply_preamp_sample(x);
         let count = bank.stage_count;
         let stride = self.channels;
         let has_stage_ramp = bank.stage_ramp_left > 0;
@@ -7730,6 +7721,20 @@ impl ChannelBankMeta {
             0
         }
     }
+
+    #[inline(always)]
+    fn apply_preamp_sample(&mut self, x: f64) -> f64 {
+        if self.preamp_ramp_left > 0 {
+            self.preamp_ramp_left -= 1;
+            if self.preamp_ramp_left == 0 {
+                self.preamp_linear = self.preamp_target;
+                self.preamp_step = 0.0;
+            } else {
+                self.preamp_linear += self.preamp_step;
+            }
+        }
+        x * self.preamp_linear
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -7815,16 +7820,7 @@ fn process_outgoing_channel(
         return x;
     }
     bank.has_history = true;
-    if bank.preamp_ramp_left > 0 {
-        bank.preamp_ramp_left -= 1;
-        if bank.preamp_ramp_left == 0 {
-            bank.preamp_linear = bank.preamp_target;
-            bank.preamp_step = 0.0;
-        } else {
-            bank.preamp_linear += bank.preamp_step;
-        }
-    }
-    let mut y = x * bank.preamp_linear;
+    let mut y = bank.apply_preamp_sample(x);
     let count = bank.stage_count;
     for stage in &mut stages[..count] {
         y = stage.process(y, sample_rate);
@@ -9391,6 +9387,26 @@ struct PreDelayFrameState {
     conv_xfade_t: f64,
     boost: f64,
 }
+#[derive(Clone, Copy)]
+struct BlockRingSetup {
+    target_boost: f64,
+    use_delay_ring: bool,
+    delay_len: usize,
+    delay_write: usize,
+    use_pending_ring: bool,
+    pending_len: usize,
+    pending_write: usize,
+}
+#[derive(Clone, Copy)]
+struct LookaheadCrossfadeParams {
+    new_env: f64,
+    pending_write: usize,
+    pending_len: usize,
+    check_pending_ring: bool,
+    envelope_ref: f64,
+    ceiling: f64,
+    la_t: f64,
+}
 
 impl Processor {
     pub fn new(config: Config) -> Result<Self, String> {
@@ -10412,43 +10428,20 @@ impl Processor {
         if self.config.bypass != 0 && self.bypass_mix == 1.0 && !test_signal_running {
             self.clear_convolution_for_full_bypass();
             if self.live.is_some() && frames > 0 {
-                let requested = if self.meter.is_some() {
-                    crate::limiter_control::gain()
-                } else {
-                    0.
-                };
-                let target_boost = if self.master_is_ceiling {
-                    requested.min(0.)
-                } else {
-                    requested
-                };
-                let use_delay_ring = !self.delay.is_empty();
-                let delay_len = if use_delay_ring {
-                    self.delay.len() / channels
-                } else {
-                    1
-                };
-                let mut delay_write = if use_delay_ring {
-                    (self.frame % delay_len as u64) as usize
-                } else {
-                    0
-                };
+                let BlockRingSetup {
+                    target_boost,
+                    use_delay_ring,
+                    delay_len,
+                    mut delay_write,
+                    use_pending_ring,
+                    pending_len,
+                    mut pending_write,
+                } = self.prepare_block_rings(channels);
                 let bypass_max_delay = self.config.delay_frames[..channels]
                     .iter()
                     .copied()
                     .max()
                     .unwrap_or(0);
-                let use_pending_ring = !self.pending.is_empty();
-                let pending_len = if use_pending_ring {
-                    self.pending.len() / channels
-                } else {
-                    1
-                };
-                let mut pending_write = if use_pending_ring {
-                    (self.frame % pending_len as u64) as usize
-                } else {
-                    0
-                };
                 for frame in samples.chunks_exact(channels) {
                     self.ramp_frame_gains(target_boost);
                     let boost = self.boost_linear;
@@ -10568,6 +10561,95 @@ impl Processor {
         *cursor += 1;
         if *cursor == len {
             *cursor = 0;
+        }
+    }
+    #[inline]
+    fn prepare_block_rings(&self, channels: usize) -> BlockRingSetup {
+        let requested = if self.meter.is_some() {
+            crate::limiter_control::gain()
+        } else {
+            0.
+        };
+        let target_boost = if self.master_is_ceiling {
+            requested.min(0.)
+        } else {
+            requested
+        };
+        let use_delay_ring = !self.delay.is_empty();
+        let delay_len = if use_delay_ring {
+            self.delay.len() / channels
+        } else {
+            1
+        };
+        let delay_write = if use_delay_ring {
+            (self.frame % delay_len as u64) as usize
+        } else {
+            0
+        };
+        let use_pending_ring = !self.pending.is_empty();
+        let pending_len = if use_pending_ring {
+            self.pending.len() / channels
+        } else {
+            1
+        };
+        let pending_write = if use_pending_ring {
+            (self.frame % pending_len as u64) as usize
+        } else {
+            0
+        };
+        BlockRingSetup {
+            target_boost,
+            use_delay_ring,
+            delay_len,
+            delay_write,
+            use_pending_ring,
+            pending_len,
+            pending_write,
+        }
+    }
+    #[inline(always)]
+    fn write_lookahead_crossfade(
+        &self,
+        output: &mut [f32],
+        new_samples: &[f32],
+        aligned: &[f32],
+        params: LookaheadCrossfadeParams,
+    ) {
+        let channels = output.len();
+        let old_tap = {
+            let slice = if self.prev_lookahead == 0 {
+                Some(&aligned[..channels])
+            } else if params.check_pending_ring
+                && self.pending_valid_frames >= self.prev_lookahead as u64
+            {
+                let old_read = Self::ring_sub(
+                    params.pending_write,
+                    self.prev_lookahead as usize,
+                    params.pending_len,
+                ) * channels;
+                Some(&self.pending[old_read..old_read + channels])
+            } else {
+                None
+            };
+            slice.map(|s| {
+                let old_env = if self.prev_limiter_active {
+                    let old_peak = s.iter().map(|x| (*x as f64).abs()).fold(0f64, f64::max);
+                    params
+                        .envelope_ref
+                        .min(params.ceiling / old_peak.max(params.ceiling))
+                } else {
+                    1.0
+                };
+                (s, old_env)
+            })
+        };
+        for ch in 0..channels {
+            let new_s = new_samples[ch] as f64 * params.new_env;
+            let old_s = match old_tap {
+                Some((slice, old_env)) => slice[ch] as f64 * old_env,
+                None => 0.0,
+            };
+            output[ch] = (old_s * (1.0 - params.la_t) + new_s * params.la_t) as f32;
         }
     }
     #[inline(always)]
@@ -10828,38 +10910,15 @@ impl Processor {
     }
     fn process_unchecked(&mut self, samples: &mut [f32]) {
         let channels = self.channels();
-        let requested = if self.meter.is_some() {
-            crate::limiter_control::gain()
-        } else {
-            0.
-        };
-        let target_boost = if self.master_is_ceiling {
-            requested.min(0.)
-        } else {
-            requested
-        };
-        let use_delay_ring = !self.delay.is_empty();
-        let delay_len = if use_delay_ring {
-            self.delay.len() / channels
-        } else {
-            1
-        };
-        let mut delay_write = if !use_delay_ring {
-            0
-        } else {
-            (self.frame % delay_len as u64) as usize
-        };
-        let use_pending_ring = !self.pending.is_empty();
-        let pending_len = if use_pending_ring {
-            self.pending.len() / channels
-        } else {
-            1
-        };
-        let mut pending_write = if use_pending_ring {
-            (self.frame % pending_len as u64) as usize
-        } else {
-            0
-        };
+        let BlockRingSetup {
+            target_boost,
+            use_delay_ring,
+            delay_len,
+            mut delay_write,
+            use_pending_ring,
+            pending_len,
+            mut pending_write,
+        } = self.prepare_block_rings(channels);
         let active_max_delay = if self.max_delay > 0 {
             self.max_delay
         } else {
@@ -11223,43 +11282,20 @@ impl Processor {
                 };
                 if self.config.limiter == 0 {
                     if la_xfade_active {
-                        let old_tap = {
-                            let slice = if self.prev_lookahead == 0 {
-                                Some(&aligned[..channels])
-                            } else if use_pending_ring
-                                && self.pending_valid_frames >= self.prev_lookahead as u64
-                            {
-                                let old_read = Self::ring_sub(
-                                    pending_write,
-                                    self.prev_lookahead as usize,
-                                    pending_len,
-                                ) * channels;
-                                Some(&self.pending[old_read..old_read + channels])
-                            } else {
-                                None
-                            };
-                            slice.map(|s| {
-                                let old_env = if self.prev_limiter_active {
-                                    let old_peak =
-                                        s.iter().map(|x| (*x as f64).abs()).fold(0f64, f64::max);
-                                    self.prev_limiter_envelope.min(
-                                        self.prev_limiter_ceiling
-                                            / old_peak.max(self.prev_limiter_ceiling),
-                                    )
-                                } else {
-                                    1.0
-                                };
-                                (s, old_env)
-                            })
-                        };
-                        for ch in 0..channels {
-                            let new_s = aligned[ch] as f64;
-                            let old_s = match old_tap {
-                                Some((slice, old_env)) => slice[ch] as f64 * old_env,
-                                None => 0.0,
-                            };
-                            output[ch] = (old_s * (1.0 - la_t) + new_s * la_t) as f32;
-                        }
+                        self.write_lookahead_crossfade(
+                            output,
+                            &aligned[..channels],
+                            &aligned[..channels],
+                            LookaheadCrossfadeParams {
+                                new_env: 1.0,
+                                pending_write,
+                                pending_len,
+                                check_pending_ring: use_pending_ring,
+                                envelope_ref: self.prev_limiter_envelope,
+                                ceiling: self.prev_limiter_ceiling,
+                                la_t,
+                            },
+                        );
                     } else {
                         output.copy_from_slice(&aligned[..channels]);
                     }
@@ -11403,95 +11439,47 @@ impl Processor {
                             self.envelope = self
                                 .envelope
                                 .min(self.config.ceiling / delayed_peak.max(self.config.ceiling));
-                            let old_tap = if la_xfade_active {
-                                let slice = if self.prev_lookahead == 0 {
-                                    Some(&aligned[..channels])
-                                } else if self.pending_valid_frames >= self.prev_lookahead as u64 {
-                                    let old_read = Self::ring_sub(
+                            if la_xfade_active {
+                                self.write_lookahead_crossfade(
+                                    output,
+                                    &self.pending[read..read + channels],
+                                    &aligned[..channels],
+                                    LookaheadCrossfadeParams {
+                                        new_env: self.envelope,
                                         pending_write,
-                                        self.prev_lookahead as usize,
                                         pending_len,
-                                    ) * channels;
-                                    Some(&self.pending[old_read..old_read + channels])
-                                } else {
-                                    None
-                                };
-                                slice.map(|s| {
-                                    let old_env = if self.prev_limiter_active {
-                                        let old_peak = s
-                                            .iter()
-                                            .map(|x| (*x as f64).abs())
-                                            .fold(0f64, f64::max);
-                                        outgoing_envelope.unwrap_or(self.envelope).min(
-                                            self.config.ceiling / old_peak.max(self.config.ceiling),
-                                        )
-                                    } else {
-                                        1.0
-                                    };
-                                    (s, old_env)
-                                })
+                                        check_pending_ring: true,
+                                        envelope_ref: outgoing_envelope.unwrap_or(self.envelope),
+                                        ceiling: self.config.ceiling,
+                                        la_t,
+                                    },
+                                );
                             } else {
-                                None
-                            };
-                            for (ch, (out, &pending_sample)) in output
-                                .iter_mut()
-                                .zip(&self.pending[read..read + channels])
-                                .enumerate()
-                            {
-                                let new_s = pending_sample as f64 * self.envelope;
-                                if la_xfade_active {
-                                    let old_s = match old_tap {
-                                        Some((slice, old_env)) => slice[ch] as f64 * old_env,
-                                        None => 0.0,
-                                    };
-                                    *out = (old_s * (1.0 - la_t) + new_s * la_t) as f32;
-                                } else {
-                                    *out = new_s as f32;
+                                for (out, &pending_sample) in
+                                    output.iter_mut().zip(&self.pending[read..read + channels])
+                                {
+                                    *out = (pending_sample as f64 * self.envelope) as f32;
                                 }
                             }
                         }
+                    } else if la_xfade_active {
+                        self.write_lookahead_crossfade(
+                            output,
+                            &aligned[..channels],
+                            &aligned[..channels],
+                            LookaheadCrossfadeParams {
+                                new_env: self.envelope,
+                                pending_write,
+                                pending_len,
+                                check_pending_ring: use_pending_ring,
+                                envelope_ref: self.envelope,
+                                ceiling: self.config.ceiling,
+                                la_t,
+                            },
+                        );
                     } else {
-                        let old_tap = if la_xfade_active {
-                            let slice = if self.prev_lookahead == 0 {
-                                Some(&aligned[..channels])
-                            } else if use_pending_ring
-                                && self.pending_valid_frames >= self.prev_lookahead as u64
-                            {
-                                let old_read = Self::ring_sub(
-                                    pending_write,
-                                    self.prev_lookahead as usize,
-                                    pending_len,
-                                ) * channels;
-                                Some(&self.pending[old_read..old_read + channels])
-                            } else {
-                                None
-                            };
-                            slice.map(|s| {
-                                let old_env = if self.prev_limiter_active {
-                                    let old_peak =
-                                        s.iter().map(|x| (*x as f64).abs()).fold(0f64, f64::max);
-                                    self.envelope.min(
-                                        self.config.ceiling / old_peak.max(self.config.ceiling),
-                                    )
-                                } else {
-                                    1.0
-                                };
-                                (s, old_env)
-                            })
-                        } else {
-                            None
-                        };
                         for ch in 0..channels {
-                            let new_s = aligned[ch] as f64 * self.envelope;
-                            if la_xfade_active {
-                                let old_s = match old_tap {
-                                    Some((slice, old_env)) => slice[ch] as f64 * old_env,
-                                    None => 0.0,
-                                };
-                                output[ch] = (old_s * (1.0 - la_t) + new_s * la_t) as f32;
-                            } else {
-                                output[ch] = new_s as f32;
-                            }
+                            output[ch] = (aligned[ch] as f64 * self.envelope) as f32;
                         }
                     }
                 }

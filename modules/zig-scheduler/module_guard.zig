@@ -150,18 +150,26 @@ pub fn installRoot(allocator: std.mem.Allocator) ![]u8 {
     return allocator.dupe(u8, d3);
 }
 
-/// Returns true if the current process runs with an elevated Windows token.
-pub fn isProcessElevated() bool {
+/// Queries whether the current process runs with an elevated Windows token.
+/// Returns `error.TokenUnavailable` if the process token or elevation state
+/// cannot be queried.
+pub fn queryProcessElevation() error{TokenUnavailable}!bool {
     if (builtin.os.tag != .windows) return false;
     var token: ?win.HANDLE = null;
     if (win.OpenProcessToken(win.GetCurrentProcess(), win.TOKEN_QUERY, &token) == 0 or token == null)
-        return true; // Fail closed when elevation state cannot be determined.
+        return error.TokenUnavailable;
     defer _ = win.CloseHandle(token.?);
     var elevation: win.TOKEN_ELEVATION = .{ .TokenIsElevated = 0 };
     var size: u32 = 0;
     if (win.GetTokenInformation(token.?, win.TokenElevation, &elevation, @sizeOf(win.TOKEN_ELEVATION), &size) == 0)
-        return true;
+        return error.TokenUnavailable;
     return elevation.TokenIsElevated != 0;
+}
+
+/// Returns true if the current process runs with an elevated Windows token.
+/// Fails closed when elevation state cannot be determined.
+pub fn isProcessElevated() bool {
+    return queryProcessElevation() catch true;
 }
 
 /// Runtime guard called before `LoadLibraryExW` and helper process spawn.
@@ -1129,6 +1137,73 @@ pub fn openFileNoReparse(
     return handle;
 }
 
+fn resolveNonReparseDirectoryFinalPath(allocator: std.mem.Allocator, lexical_dir: []const u8) ![]u8 {
+    const handle = openNonReparseDirectoryHandle(
+        allocator,
+        lexical_dir,
+        win.FILE_READ_ATTRIBUTES,
+    ) catch |err| switch (err) {
+        error.OpenFailed, error.InfoQueryFailed => return error.UntrustedRuntimePath,
+        error.ReparsePoint => return error.ReparsePointRejected,
+        error.NotDirectory => return error.NotDir,
+        else => |e| return e,
+    };
+    defer _ = win.CloseHandle(handle);
+    return finalPathFromHandle(allocator, handle);
+}
+
+/// Resolves `candidate` to its canonical final path while verifying that it is
+/// a regular file strictly confined inside `root_dir` with no reparse points on
+/// `root_dir`, any intermediate directory inside `root_dir`, or `candidate`.
+/// Opens directories with `FILE_READ_ATTRIBUTES` and files with `GENERIC_READ`
+/// so unprivileged user tokens succeed without requiring `READ_CONTROL` or
+/// rejecting hard links.
+pub fn resolveConfinedFileNoReparse(allocator: std.mem.Allocator, root_dir: []const u8, candidate: []const u8) ![]u8 {
+    const lex_root = try canonicalizeLexical(allocator, root_dir);
+    defer allocator.free(lex_root);
+    const lex_cand = try canonicalizeLexical(allocator, candidate);
+    defer allocator.free(lex_cand);
+    if (!isWithinRootLexical(lex_root, lex_cand) or lex_cand.len == lex_root.len) {
+        return error.UntrustedRuntimePath;
+    }
+    if (builtin.os.tag != .windows) return error.UnsupportedPlatform;
+
+    const real_root = try resolveNonReparseDirectoryFinalPath(allocator, lex_root);
+    defer allocator.free(real_root);
+
+    // Reject symlinks/junctions on every intermediate directory inside root_dir.
+    var cursor: []const u8 = lex_cand;
+    while (parentDirWindows(cursor)) |parent| {
+        if (std.ascii.eqlIgnoreCase(parent, lex_root)) break;
+        if (!isWithinRootLexical(lex_root, parent)) return error.UntrustedRuntimePath;
+        const parent_real = try resolveNonReparseDirectoryFinalPath(allocator, parent);
+        defer allocator.free(parent_real);
+        if (!isWithinRootLexical(real_root, parent_real) or parent_real.len == real_root.len) {
+            return error.UntrustedRuntimePath;
+        }
+        cursor = parent;
+    }
+
+    const file_handle = try openFileNoReparse(
+        allocator,
+        lex_cand,
+        win.GENERIC_READ,
+        win.FILE_SHARE_READ | win.FILE_SHARE_WRITE | win.FILE_SHARE_DELETE,
+        null,
+        win.OPEN_EXISTING,
+        win.FILE_ATTRIBUTE_NORMAL | win.FILE_FLAG_BACKUP_SEMANTICS,
+        lex_root,
+    );
+    defer _ = win.CloseHandle(file_handle);
+
+    const real_cand = try finalPathFromHandle(allocator, file_handle);
+    errdefer allocator.free(real_cand);
+    if (!isWithinRootLexical(real_root, real_cand) or real_cand.len == real_root.len) {
+        return error.UntrustedRuntimePath;
+    }
+    return real_cand;
+}
+
 /// Reads a regular file safely without following symlinks or junctions.
 pub fn readFileNoReparse(allocator: std.mem.Allocator, path: []const u8, max_bytes: usize) ![]u8 {
     if (builtin.os.tag != .windows) {
@@ -1836,4 +1911,88 @@ test "module_guard enforces lexical root confinement across runtime guard helper
         error.UntrustedRuntimePath,
         ensureWithinRequiredRootLexical(alloc, "C:\\Merula\\Runtime-other", "C:\\Merula\\Runtime"),
     );
+
+    try std.testing.expectError(
+        error.InvalidDesktopPlaybackPath,
+        resolveConfinedFileNoReparse(alloc, "", "C:\\Merula\\session.json"),
+    );
+    try std.testing.expectError(
+        error.InvalidDesktopPlaybackPath,
+        resolveConfinedFileNoReparse(alloc, "C:\\Merula", ""),
+    );
+    try std.testing.expectError(
+        error.InvalidDesktopPlaybackPath,
+        resolveConfinedFileNoReparse(alloc, "C:\\Merula", "C:\\Merula\\..\\escape.json"),
+    );
+    try std.testing.expectError(
+        error.UntrustedRuntimePath,
+        resolveConfinedFileNoReparse(alloc, "C:\\Merula", "C:\\Merula"),
+    );
+    try std.testing.expectError(
+        error.UntrustedRuntimePath,
+        resolveConfinedFileNoReparse(alloc, "C:\\Merula", "C:\\Merula-evil\\session.json"),
+    );
+    try std.testing.expectError(
+        error.UntrustedRuntimePath,
+        resolveConfinedFileNoReparse(alloc, "C:\\Merula", "D:\\Other\\session.json"),
+    );
+    if (builtin.os.tag != .windows) {
+        try std.testing.expectError(
+            error.UnsupportedPlatform,
+            resolveConfinedFileNoReparse(alloc, "C:\\Merula", "C:\\Merula\\session.json"),
+        );
+    }
+}
+
+test "queryProcessElevation matches isProcessElevated contract" {
+    if (builtin.os.tag != .windows) {
+        try std.testing.expectEqual(false, try queryProcessElevation());
+        try std.testing.expectEqual(false, isProcessElevated());
+        return;
+    }
+    const queried = try queryProcessElevation();
+    try std.testing.expectEqual(queried, isProcessElevated());
+}
+
+test "resolveConfinedFileNoReparse resolves confined regular files and rejects directories and junctions" {
+    if (builtin.os.tag != .windows) return;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.makePath("root/sub");
+    try tmp.dir.writeFile(.{ .sub_path = "root/sub/session.json", .data = "{}" });
+    try tmp.dir.makePath("outside");
+    try tmp.dir.writeFile(.{ .sub_path = "outside/escape.json", .data = "{}" });
+
+    const root_path = try tmp.dir.realpathAlloc(alloc, "root");
+    defer alloc.free(root_path);
+    const sub_path = try tmp.dir.realpathAlloc(alloc, "root/sub");
+    defer alloc.free(sub_path);
+    const session_path = try tmp.dir.realpathAlloc(alloc, "root/sub/session.json");
+    defer alloc.free(session_path);
+    const outside_dir = try tmp.dir.realpathAlloc(alloc, "outside");
+    defer alloc.free(outside_dir);
+    const outside_file = try tmp.dir.realpathAlloc(alloc, "outside/escape.json");
+    defer alloc.free(outside_file);
+
+    const resolved = try resolveConfinedFileNoReparse(alloc, root_path, session_path);
+    defer alloc.free(resolved);
+    const expected = try canonicalizeLexical(alloc, session_path);
+    defer alloc.free(expected);
+    try std.testing.expect(std.ascii.eqlIgnoreCase(expected, resolved));
+
+    try std.testing.expectError(error.IsDir, resolveConfinedFileNoReparse(alloc, root_path, sub_path));
+    try std.testing.expectError(error.UntrustedRuntimePath, resolveConfinedFileNoReparse(alloc, root_path, outside_file));
+
+    const missing = try std.fmt.allocPrint(alloc, "{s}\\missing.json", .{root_path});
+    defer alloc.free(missing);
+    try std.testing.expectError(error.FileNotFound, resolveConfinedFileNoReparse(alloc, root_path, missing));
+
+    const junction_dir = try std.fmt.allocPrint(alloc, "{s}\\junction", .{root_path});
+    defer alloc.free(junction_dir);
+    try runIcaclsForTest(alloc, &.{ "cmd.exe", "/c", "mklink", "/J", junction_dir, outside_dir });
+    const through_junction = try std.fmt.allocPrint(alloc, "{s}\\escape.json", .{junction_dir});
+    defer alloc.free(through_junction);
+    try std.testing.expectError(error.ReparsePointRejected, resolveConfinedFileNoReparse(alloc, root_path, through_junction));
 }

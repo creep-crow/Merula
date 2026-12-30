@@ -121,12 +121,21 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.actual, [])
         self.assertFalse(self.rx.finish()["passed"])
 
-    def test_duplicate_sequence_fails_closed(self):
+    def test_duplicate_sequence_recovers_as_discontinuity(self):
         self.assertEqual(self.send(0), 0)
         self.until(lambda: self.rx.received == 1)
         self.assertEqual(self.send(0), 0)
-        self.until(lambda: bool(self.rx.errors))
-        self.assertEqual(len(self.actual), 1)
+        self.until(lambda: self.rx.received == 2)
+        self.assertEqual(self.send(1), 0)
+        self.until(lambda: self.rx.received == 3)
+        self.assertEqual(self.rx.errors, [])
+        self.assertEqual([seq for seq, _, _ in self.actual], [0, 0, 1])
+        result = self.rx.finish()
+        self.assertTrue(result["passed"], result["errors"])
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(result["discontinuities"], 1)
+        self.assertEqual(result["resyncCount"], 1)
+        self.assertEqual(result["received"], 3)
 
     def test_second_stream_fails_closed(self):
         self.assertEqual(self.send(0), 0)
