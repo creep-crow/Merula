@@ -11,10 +11,39 @@ const backend = @import("backend.zig");
 const validate_binaural = @import("validate_binaural.zig");
 
 const child_timeout_ms: u32 = 30_000;
+const max_scan_workers: u32 = 2;
+const max_sync_subprocesses: usize = 2;
+const max_scan_states: usize = 16;
 
 pub const RequestContext = struct {
     home: []const u8,
     root: []const u8,
+};
+
+const SubprocessLimiter = struct {
+    mutex: std.Thread.Mutex = .{},
+    active: usize = 0,
+    max_concurrent: usize = max_sync_subprocesses,
+
+    fn tryAcquire(self: *SubprocessLimiter) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.active >= self.max_concurrent) return false;
+        self.active += 1;
+        return true;
+    }
+
+    fn release(self: *SubprocessLimiter) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.active > 0) self.active -= 1;
+    }
+
+    fn currentActive(self: *SubprocessLimiter) usize {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.active;
+    }
 };
 
 const ScanState = struct {
@@ -22,6 +51,10 @@ const ScanState = struct {
     status: []const u8,
     results: []const u8,
     summary: []const u8,
+    library_id: ?[]const u8 = null,
+    library_revision: ?u64 = null,
+    changed: bool = false,
+    error_code: ?[]const u8 = null,
     owned: bool = true,
 
     fn deinit(self: *ScanState) void {
@@ -29,23 +62,112 @@ const ScanState = struct {
             u.a.free(self.status);
             u.a.free(self.results);
             u.a.free(self.summary);
+            if (self.library_id) |lib_id| u.a.free(lib_id);
+            if (self.error_code) |err_code| u.a.free(err_code);
         }
         self.* = undefined;
     }
 };
+
+const ScanRecord = struct {
+    id: u64,
+    status: []u8,
+    results: []u8,
+    summary: []u8,
+    library_id: ?[]u8 = null,
+    library_revision: ?u64 = null,
+    changed: bool = false,
+    error_code: ?[]u8 = null,
+    cancel_requested: bool = false,
+    active_child: ?std.process.Child.Id = null,
+    created_seq: u64 = 0,
+
+    fn deinit(self: *ScanRecord) void {
+        u.a.free(self.status);
+        u.a.free(self.results);
+        u.a.free(self.summary);
+        if (self.library_id) |lib_id| u.a.free(lib_id);
+        if (self.error_code) |err_code| u.a.free(err_code);
+        self.* = undefined;
+    }
+
+    fn isRunning(self: *const ScanRecord) bool {
+        return std.mem.eql(u8, self.status, "running");
+    }
+};
+
 var scan_counter = std.atomic.Value(u64).init(0);
+var scan_seq_counter = std.atomic.Value(u64).init(0);
 var compile_request_counter = std.atomic.Value(u64).init(0);
-var scan_states: [16]?ScanState = [_]?ScanState{null} ** 16;
+var scan_states: [max_scan_states]?ScanRecord = [_]?ScanRecord{null} ** max_scan_states;
 var scan_mutex: std.Thread.Mutex = .{};
+var posix_write_mutex: std.Thread.Mutex = .{};
+var sync_subprocess_limiter: SubprocessLimiter = .{};
+var scan_pool_mutex: std.Thread.Mutex = .{};
+var scan_pool: std.Thread.Pool = undefined;
+var scan_pool_initialized: bool = false;
+
+fn ensureScanPool() !*std.Thread.Pool {
+    scan_pool_mutex.lock();
+    defer scan_pool_mutex.unlock();
+    if (!scan_pool_initialized) {
+        try scan_pool.init(.{ .allocator = u.a, .n_jobs = max_scan_workers });
+        scan_pool_initialized = true;
+    }
+    return &scan_pool;
+}
+
+/// Cancels any active background SOFA scans and cleanly drains the dedicated
+/// scan worker pool. Safe to call even if no scan was ever started.
+pub fn shutdown() void {
+    {
+        scan_mutex.lock();
+        defer scan_mutex.unlock();
+        for (&scan_states) |*slot| {
+            if (slot.*) |*record| {
+                if (record.isRunning()) {
+                    record.cancel_requested = true;
+                    if (u.a.dupe(u8, "cancelled")) |cancelled_status| {
+                        u.a.free(record.status);
+                        record.status = cancelled_status;
+                    } else |_| {}
+                    if (record.active_child) |child_id| {
+                        terminateChildProcess(child_id);
+                    }
+                }
+            }
+        }
+    }
+    scan_pool_mutex.lock();
+    defer scan_pool_mutex.unlock();
+    if (scan_pool_initialized) {
+        scan_pool.deinit();
+        scan_pool_initialized = false;
+    }
+}
 
 fn jsonPath(ctx: RequestContext, name: []const u8) ![]u8 {
     return u.join(&.{ ctx.home, name });
 }
 
+fn sendRawJson(stream: std.net.Stream, code: u16, bytes: []const u8) !void {
+    if (builtin.os.tag == .windows) {
+        try backend.sendResponse(stream, code, "application/json; charset=utf-8", bytes);
+    } else {
+        const headers = try u.fmt(
+            "HTTP/1.1 {d} Result\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {d}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n",
+            .{ code, bytes.len },
+        );
+        defer u.a.free(headers);
+        try stream.writer().writeAll(headers);
+        try stream.writer().writeAll(bytes);
+    }
+}
+
 fn send(stream: std.net.Stream, code: u16, value: anytype) !void {
     const bytes = try u.json(value);
     defer u.a.free(bytes);
-    try backend.sendResponse(stream, code, "application/json; charset=utf-8", bytes);
+    try sendRawJson(stream, code, bytes);
 }
 
 fn readOrEmpty(path: []const u8, field_name: []const u8) ![]u8 {
@@ -56,10 +178,42 @@ fn readOrEmpty(path: []const u8, field_name: []const u8) ![]u8 {
     return bytes;
 }
 
+fn writeAtomicPosix(path: []const u8, bytes: []const u8) !void {
+    if (std.fs.path.dirname(path)) |parent| {
+        try std.fs.cwd().makePath(parent);
+    }
+    var nonce: [8]u8 = undefined;
+    std.crypto.random.bytes(&nonce);
+    const tmp = try u.fmt("{s}.{s}.tmp", .{ path, std.fmt.fmtSliceHexLower(&nonce) });
+    defer u.a.free(tmp);
+    const file = try std.fs.cwd().createFile(tmp, .{});
+    {
+        errdefer file.close();
+        try file.writeAll(bytes);
+    }
+    file.close();
+    errdefer std.fs.cwd().deleteFile(tmp) catch {};
+    try std.fs.cwd().rename(tmp, path);
+}
+
 fn writeLocked(path: []const u8, bytes: []const u8) !void {
-    var lock = try config_file.WriteLock.acquire(path);
-    defer lock.release();
-    try u.write(path, bytes);
+    if (builtin.os.tag == .windows) {
+        var lock = try config_file.WriteLock.acquire(path);
+        defer lock.release();
+        try u.write(path, bytes);
+    } else {
+        posix_write_mutex.lock();
+        defer posix_write_mutex.unlock();
+        try writeAtomicPosix(path, bytes);
+    }
+}
+
+fn writeTempRequestFile(path: []const u8, bytes: []const u8) !void {
+    if (builtin.os.tag == .windows) {
+        try u.writeAtomicNoSync(path, bytes);
+    } else {
+        try writeAtomicPosix(path, bytes);
+    }
 }
 
 fn writeJsonLocked(path: []const u8, value: anytype) !void {
@@ -74,8 +228,57 @@ fn scanId() u64 {
     return now * 1000 + serial % 1000;
 }
 
+fn findScanSlotLocked(id: u64) ?usize {
+    for (scan_states, 0..) |entry, idx| {
+        if (entry) |state| {
+            if (state.id == id) return idx;
+        }
+    }
+    return null;
+}
+
+fn allocateScanSlotLocked() ?usize {
+    for (scan_states, 0..) |entry, idx| {
+        if (entry == null) return idx;
+    }
+    var oldest_idx: ?usize = null;
+    var oldest_seq: u64 = std.math.maxInt(u64);
+    for (scan_states, 0..) |entry, idx| {
+        if (entry) |state| {
+            if (!state.isRunning() and state.created_seq < oldest_seq) {
+                oldest_seq = state.created_seq;
+                oldest_idx = idx;
+            }
+        }
+    }
+    return oldest_idx;
+}
+
+fn registerRunningScan(id: u64, rescan_library_id: ?[]const u8) !void {
+    const owned_status = try u.a.dupe(u8, "running");
+    errdefer u.a.free(owned_status);
+    const owned_results = try u.a.dupe(u8, "[]");
+    errdefer u.a.free(owned_results);
+    const owned_summary = try u.a.dupe(u8, "{}");
+    errdefer u.a.free(owned_summary);
+    const owned_lib_id: ?[]u8 = if (rescan_library_id) |lib_id| try u.a.dupe(u8, lib_id) else null;
+    errdefer if (owned_lib_id) |lib_id| u.a.free(lib_id);
+
+    scan_mutex.lock();
+    defer scan_mutex.unlock();
+    const slot = allocateScanSlotLocked() orelse return error.ScanQueueFull;
+    if (scan_states[slot]) |*old| old.deinit();
+    scan_states[slot] = .{
+        .id = id,
+        .status = owned_status,
+        .results = owned_results,
+        .summary = owned_summary,
+        .library_id = owned_lib_id,
+        .created_seq = scan_seq_counter.fetchAdd(1, .monotonic) + 1,
+    };
+}
+
 fn rememberScan(id: u64, status: []const u8, results: []const u8, summary: []const u8) !void {
-    const slot = @as(usize, @intCast(id % scan_states.len));
     const owned_status = try u.a.dupe(u8, status);
     errdefer u.a.free(owned_status);
     const owned_results = try u.a.dupe(u8, results);
@@ -84,27 +287,188 @@ fn rememberScan(id: u64, status: []const u8, results: []const u8, summary: []con
     errdefer u.a.free(owned_summary);
     scan_mutex.lock();
     defer scan_mutex.unlock();
+    const slot = findScanSlotLocked(id) orelse allocateScanSlotLocked() orelse @as(usize, @intCast(id % scan_states.len));
     if (scan_states[slot]) |*old| old.deinit();
-    scan_states[slot] = .{ .id = id, .status = owned_status, .results = owned_results, .summary = owned_summary };
+    scan_states[slot] = .{
+        .id = id,
+        .status = owned_status,
+        .results = owned_results,
+        .summary = owned_summary,
+        .created_seq = scan_seq_counter.fetchAdd(1, .monotonic) + 1,
+    };
+}
+
+fn completeScan(
+    id: u64,
+    results: []const u8,
+    summary: []const u8,
+    library_id: ?[]const u8,
+    library_revision: u64,
+    changed: bool,
+) !void {
+    const owned_status = try u.a.dupe(u8, "complete");
+    errdefer u.a.free(owned_status);
+    const owned_results = try u.a.dupe(u8, results);
+    errdefer u.a.free(owned_results);
+    const owned_summary = try u.a.dupe(u8, summary);
+    errdefer u.a.free(owned_summary);
+    const owned_lib_id: ?[]u8 = if (library_id) |lib_id| try u.a.dupe(u8, lib_id) else null;
+    errdefer if (owned_lib_id) |lib_id| u.a.free(lib_id);
+
+    scan_mutex.lock();
+    defer scan_mutex.unlock();
+    const slot = findScanSlotLocked(id) orelse {
+        u.a.free(owned_status);
+        u.a.free(owned_results);
+        u.a.free(owned_summary);
+        if (owned_lib_id) |lib_id| u.a.free(lib_id);
+        return;
+    };
+    const record = &scan_states[slot].?;
+    if (record.cancel_requested) {
+        u.a.free(owned_status);
+        u.a.free(owned_results);
+        u.a.free(owned_summary);
+        if (owned_lib_id) |lib_id| u.a.free(lib_id);
+        return;
+    }
+    u.a.free(record.status);
+    u.a.free(record.results);
+    u.a.free(record.summary);
+    if (record.library_id) |old_id| u.a.free(old_id);
+    if (record.error_code) |old_err| u.a.free(old_err);
+    record.status = owned_status;
+    record.results = owned_results;
+    record.summary = owned_summary;
+    record.library_id = owned_lib_id;
+    record.library_revision = library_revision;
+    record.changed = changed;
+    record.error_code = null;
+}
+
+fn failScan(id: u64, error_code: []const u8) void {
+    const owned_status = u.a.dupe(u8, "failed") catch return;
+    const owned_error = u.a.dupe(u8, error_code) catch {
+        u.a.free(owned_status);
+        return;
+    };
+    scan_mutex.lock();
+    defer scan_mutex.unlock();
+    const slot = findScanSlotLocked(id) orelse {
+        u.a.free(owned_status);
+        u.a.free(owned_error);
+        return;
+    };
+    const record = &scan_states[slot].?;
+    if (record.cancel_requested) {
+        u.a.free(owned_status);
+        u.a.free(owned_error);
+        return;
+    }
+    u.a.free(record.status);
+    if (record.error_code) |old_err| u.a.free(old_err);
+    record.status = owned_status;
+    record.error_code = owned_error;
+}
+
+fn isScanCancelled(id: u64) bool {
+    scan_mutex.lock();
+    defer scan_mutex.unlock();
+    const slot = findScanSlotLocked(id) orelse return true;
+    return scan_states[slot].?.cancel_requested;
+}
+
+fn terminateChildProcess(child_id: std.process.Child.Id) void {
+    if (builtin.os.tag == .windows) {
+        _ = u.c.TerminateProcess(@ptrCast(child_id), 1);
+    } else {
+        std.posix.kill(child_id, std.posix.SIG.KILL) catch {};
+    }
+}
+
+fn cancelScan(id_text: []const u8) !?[]u8 {
+    const id = std.fmt.parseInt(u64, id_text, 10) catch return null;
+    scan_mutex.lock();
+    defer scan_mutex.unlock();
+    const slot = findScanSlotLocked(id) orelse return null;
+    const record = &scan_states[slot].?;
+    if (record.isRunning()) {
+        record.cancel_requested = true;
+        const cancelled_status = try u.a.dupe(u8, "cancelled");
+        u.a.free(record.status);
+        record.status = cancelled_status;
+        if (record.active_child) |child_id| {
+            terminateChildProcess(child_id);
+        }
+    }
+    return try u.a.dupe(u8, record.status);
 }
 
 fn knownScan(id_text: []const u8) !?ScanState {
     const id = std.fmt.parseInt(u64, id_text, 10) catch return null;
     scan_mutex.lock();
     defer scan_mutex.unlock();
-    for (scan_states) |entry| {
-        if (entry) |state| {
-            if (state.id == id) {
-                const status = try u.a.dupe(u8, state.status);
-                errdefer u.a.free(status);
-                const results = try u.a.dupe(u8, state.results);
-                errdefer u.a.free(results);
-                const summary = try u.a.dupe(u8, state.summary);
-                return .{ .id = state.id, .status = status, .results = results, .summary = summary };
-            }
+    const slot = findScanSlotLocked(id) orelse return null;
+    const state = scan_states[slot].?;
+    const status = try u.a.dupe(u8, state.status);
+    errdefer u.a.free(status);
+    const results = try u.a.dupe(u8, state.results);
+    errdefer u.a.free(results);
+    const summary = try u.a.dupe(u8, state.summary);
+    errdefer u.a.free(summary);
+    const library_id: ?[]const u8 = if (state.library_id) |lib_id| try u.a.dupe(u8, lib_id) else null;
+    errdefer if (library_id) |lib_id| u.a.free(lib_id);
+    const error_code: ?[]const u8 = if (state.error_code) |err_code| try u.a.dupe(u8, err_code) else null;
+    return .{
+        .id = state.id,
+        .status = status,
+        .results = results,
+        .summary = summary,
+        .library_id = library_id,
+        .library_revision = state.library_revision,
+        .changed = state.changed,
+        .error_code = error_code,
+    };
+}
+
+fn serializeScanState(state: *const ScanState) ![]u8 {
+    var out = std.ArrayList(u8).init(u.a);
+    errdefer out.deinit();
+    const status_json = try u.json(state.status);
+    defer u.a.free(status_json);
+    try out.writer().print("{{\"scanId\":{d},\"status\":{s},\"results\":{s},\"summary\":{s}", .{
+        state.id,
+        status_json,
+        state.results,
+        state.summary,
+    });
+    if (state.library_revision != null or state.library_id != null) {
+        try out.appendSlice(",\"library\":{");
+        var wrote_field = false;
+        if (state.library_id) |lib_id| {
+            const lib_id_json = try u.json(lib_id);
+            defer u.a.free(lib_id_json);
+            try out.appendSlice("\"id\":");
+            try out.appendSlice(lib_id_json);
+            wrote_field = true;
         }
+        if (state.library_revision) |rev| {
+            if (wrote_field) try out.append(',');
+            try out.writer().print("\"revision\":{d}", .{rev});
+        }
+        try out.append('}');
     }
-    return null;
+    if (state.changed) {
+        try out.appendSlice(",\"changed\":true");
+    }
+    if (state.error_code) |err_code| {
+        const err_json = try u.json(err_code);
+        defer u.a.free(err_json);
+        try out.appendSlice(",\"error\":");
+        try out.appendSlice(err_json);
+    }
+    try out.append('}');
+    return try out.toOwnedSlice();
 }
 
 fn decodePathComponent(encoded: []const u8) ![]u8 {
@@ -195,7 +559,12 @@ fn patchLibrary(path: []const u8, id: []const u8, body: []const u8) !u64 {
     return revision;
 }
 
+var test_inspect_executable_override: ?[]const u8 = null;
+
 fn inspectExecutable(ctx: RequestContext) ![]u8 {
+    if (test_inspect_executable_override) |override| {
+        return u.a.dupe(u8, override);
+    }
     return validate_binaural.resolveInspectExecutable(null, ctx.root);
 }
 
@@ -258,17 +627,91 @@ const PipeCollector = struct {
     }
 };
 
+fn attachScanChild(scan_id: u64, child_id: std.process.Child.Id) bool {
+    scan_mutex.lock();
+    defer scan_mutex.unlock();
+    const slot = findScanSlotLocked(scan_id) orelse return false;
+    const record = &scan_states[slot].?;
+    if (record.cancel_requested) return false;
+    record.active_child = child_id;
+    return true;
+}
+
+fn clearScanChildAndCheckCancelled(scan_id: u64) bool {
+    scan_mutex.lock();
+    defer scan_mutex.unlock();
+    const slot = findScanSlotLocked(scan_id) orelse return true;
+    const record = &scan_states[slot].?;
+    record.active_child = null;
+    return record.cancel_requested;
+}
+
+fn statusToPosixTerm(status: u32) std.process.Child.Term {
+    if (builtin.os.tag == .windows) unreachable;
+    if (std.posix.W.IFEXITED(status)) return .{ .Exited = std.posix.W.EXITSTATUS(status) };
+    if (std.posix.W.IFSIGNALED(status)) return .{ .Signal = std.posix.W.TERMSIG(status) };
+    if (std.posix.W.IFSTOPPED(status)) return .{ .Stopped = std.posix.W.STOPSIG(status) };
+    return .{ .Unknown = status };
+}
+
+fn closePosixChildHandles(child: *std.process.Child) void {
+    if (builtin.os.tag == .windows) return;
+    if (child.stdin) |*stdin_file| {
+        stdin_file.close();
+        child.stdin = null;
+    }
+    if (child.stdout) |*stdout_file| {
+        stdout_file.close();
+        child.stdout = null;
+    }
+    if (child.stderr) |*stderr_file| {
+        stderr_file.close();
+        child.stderr = null;
+    }
+    if (child.err_pipe) |err_pipe| {
+        if (builtin.os.tag == .linux) {
+            std.posix.close(err_pipe[0]);
+        } else {
+            std.posix.close(err_pipe[0]);
+            std.posix.close(err_pipe[1]);
+        }
+        child.err_pipe = null;
+    }
+}
+
 fn runChildBounded(
     allocator: std.mem.Allocator,
     argv: []const []const u8,
     max_output_bytes: usize,
     timeout_ms: u32,
 ) !BoundedChildResult {
+    return runChildBoundedWithCancel(allocator, argv, max_output_bytes, timeout_ms, null);
+}
+
+fn runChildBoundedWithCancel(
+    allocator: std.mem.Allocator,
+    argv: []const []const u8,
+    max_output_bytes: usize,
+    timeout_ms: u32,
+    cancel_scan_id: ?u64,
+) !BoundedChildResult {
+    if (cancel_scan_id) |scan_id_val| {
+        if (isScanCancelled(scan_id_val)) return error.ChildCancelled;
+    }
+
     var child = std.process.Child.init(argv, allocator);
     child.stdin_behavior = .Ignore;
     child.stdout_behavior = .Pipe;
     child.stderr_behavior = .Pipe;
     try child.spawn();
+
+    if (cancel_scan_id) |scan_id_val| {
+        if (!attachScanChild(scan_id_val, child.id)) {
+            terminateChildProcess(child.id);
+            _ = child.wait() catch {};
+            return error.ChildCancelled;
+        }
+    }
 
     var stdout_collector = PipeCollector{
         .file = child.stdout.?,
@@ -281,22 +724,94 @@ fn runChildBounded(
         .max_bytes = max_output_bytes,
     };
     const stdout_thread = std.Thread.spawn(.{}, PipeCollector.run, .{&stdout_collector}) catch |err| {
-        _ = child.kill() catch {};
+        if (cancel_scan_id) |scan_id_val| _ = clearScanChildAndCheckCancelled(scan_id_val);
+        terminateChildProcess(child.id);
+        _ = child.wait() catch {};
         return err;
     };
     const stderr_thread = std.Thread.spawn(.{}, PipeCollector.run, .{&stderr_collector}) catch |err| {
-        _ = child.kill() catch {};
+        if (cancel_scan_id) |scan_id_val| _ = clearScanChildAndCheckCancelled(scan_id_val);
+        terminateChildProcess(child.id);
         stdout_thread.join();
+        _ = child.wait() catch {};
         if (stdout_collector.output.len != 0) allocator.free(stdout_collector.output);
         return err;
     };
 
     var timed_out = false;
+    var cancelled = false;
+    var posix_reaped_term: ?std.process.Child.Term = null;
+
     if (builtin.os.tag == .windows) {
         const wait_res = u.c.WaitForSingleObject(@ptrCast(child.id), timeout_ms);
-        if (wait_res == u.c.WAIT_TIMEOUT) {
+        if (cancel_scan_id) |scan_id_val| {
+            scan_mutex.lock();
+            defer scan_mutex.unlock();
+            if (findScanSlotLocked(scan_id_val)) |slot| {
+                const record = &scan_states[slot].?;
+                record.active_child = null;
+                cancelled = record.cancel_requested;
+            } else {
+                cancelled = true;
+            }
+            if (wait_res == u.c.WAIT_TIMEOUT and !cancelled) {
+                timed_out = true;
+                _ = u.c.TerminateProcess(@ptrCast(child.id), 1);
+            }
+        } else if (wait_res == u.c.WAIT_TIMEOUT) {
             timed_out = true;
             _ = u.c.TerminateProcess(@ptrCast(child.id), 1);
+        }
+    } else {
+        const deadline_ns: i128 = std.time.nanoTimestamp() + @as(i128, timeout_ms) * std.time.ns_per_ms;
+        while (true) {
+            if (cancel_scan_id) |scan_id_val| {
+                scan_mutex.lock();
+                const res = std.posix.waitpid(child.id, std.posix.W.NOHANG);
+                if (res.pid == child.id) {
+                    if (findScanSlotLocked(scan_id_val)) |slot| {
+                        const record = &scan_states[slot].?;
+                        record.active_child = null;
+                        cancelled = record.cancel_requested;
+                    } else {
+                        cancelled = true;
+                    }
+                    scan_mutex.unlock();
+                    posix_reaped_term = statusToPosixTerm(res.status);
+                    break;
+                }
+                const now_ns = std.time.nanoTimestamp();
+                if (now_ns >= deadline_ns) {
+                    if (findScanSlotLocked(scan_id_val)) |slot| {
+                        const record = &scan_states[slot].?;
+                        cancelled = record.cancel_requested;
+                        record.active_child = null;
+                    }
+                    if (!cancelled) timed_out = true;
+                    std.posix.kill(child.id, std.posix.SIG.KILL) catch {};
+                    scan_mutex.unlock();
+                    break;
+                }
+                scan_mutex.unlock();
+                const remaining_ns = deadline_ns - now_ns;
+                const sleep_ns: u64 = @intCast(@min(remaining_ns, 5 * std.time.ns_per_ms));
+                if (sleep_ns > 0) std.time.sleep(sleep_ns);
+            } else {
+                const res = std.posix.waitpid(child.id, std.posix.W.NOHANG);
+                if (res.pid == child.id) {
+                    posix_reaped_term = statusToPosixTerm(res.status);
+                    break;
+                }
+                const now_ns = std.time.nanoTimestamp();
+                if (now_ns >= deadline_ns) {
+                    timed_out = true;
+                    std.posix.kill(child.id, std.posix.SIG.KILL) catch {};
+                    break;
+                }
+                const remaining_ns = deadline_ns - now_ns;
+                const sleep_ns: u64 = @intCast(@min(remaining_ns, 5 * std.time.ns_per_ms));
+                if (sleep_ns > 0) std.time.sleep(sleep_ns);
+            }
         }
     }
 
@@ -304,17 +819,36 @@ fn runChildBounded(
     stderr_thread.join();
 
     if (timed_out) {
-        _ = child.wait() catch {};
+        if (posix_reaped_term != null) {
+            closePosixChildHandles(&child);
+        } else {
+            _ = child.wait() catch {};
+        }
         if (stdout_collector.output.len != 0) allocator.free(stdout_collector.output);
         if (stderr_collector.output.len != 0) allocator.free(stderr_collector.output);
         return error.ChildTimedOut;
     }
 
-    const term = child.wait() catch |err| {
+    if (cancelled) {
+        if (posix_reaped_term != null) {
+            closePosixChildHandles(&child);
+        } else {
+            _ = child.wait() catch {};
+        }
+        if (stdout_collector.output.len != 0) allocator.free(stdout_collector.output);
+        if (stderr_collector.output.len != 0) allocator.free(stderr_collector.output);
+        return error.ChildCancelled;
+    }
+
+    const term: std.process.Child.Term = if (posix_reaped_term) |reaped| blk: {
+        closePosixChildHandles(&child);
+        break :blk reaped;
+    } else child.wait() catch |err| {
         if (stdout_collector.output.len != 0) allocator.free(stdout_collector.output);
         if (stderr_collector.output.len != 0) allocator.free(stderr_collector.output);
         return err;
     };
+
     if (stdout_collector.failed or stderr_collector.failed) {
         if (stdout_collector.output.len != 0) allocator.free(stdout_collector.output);
         if (stderr_collector.output.len != 0) allocator.free(stderr_collector.output);
@@ -399,6 +933,12 @@ fn compileFr(ctx: RequestContext, stream: std.net.Stream, method: []const u8, bo
         return;
     }
 
+    if (!sync_subprocess_limiter.tryAcquire()) {
+        try send(stream, 503, .{ .ok = false, .@"error" = "ServerBusy", .detail = "Calibration compiler concurrency limit reached" });
+        return;
+    }
+    defer sync_subprocess_limiter.release();
+
     const output_dir = try compileOutputDir(ctx);
     defer u.a.free(output_dir);
     std.fs.cwd().makePath(output_dir) catch |err| switch (err) {
@@ -409,7 +949,7 @@ fn compileFr(ctx: RequestContext, stream: std.net.Stream, method: []const u8, bo
     const req_path = try compileRequestPath(output_dir);
     defer u.a.free(req_path);
     defer std.fs.cwd().deleteFile(req_path) catch {};
-    try u.writeAtomicNoSync(req_path, body);
+    try writeTempRequestFile(req_path, body);
 
     const executable = inspectExecutable(ctx) catch {
         try send(stream, 502, .{ .ok = false, .@"error" = "CalibrationCompilerUnavailable", .detail = "Failed to execute calibration compiler" });
@@ -452,15 +992,34 @@ fn compileFr(ctx: RequestContext, stream: std.net.Stream, method: []const u8, bo
         else => classifyCompileResponse(null, trimmed),
     };
     switch (response_class) {
-        .success => try backend.sendResponse(stream, 200, "application/json; charset=utf-8", trimmed),
-        .rejected_json => try backend.sendResponse(stream, 400, "application/json; charset=utf-8", trimmed),
+        .success => try sendRawJson(stream, 200, trimmed),
+        .rejected_json => try sendRawJson(stream, 400, trimmed),
         .rejected_fallback => try send(stream, 400, .{ .ok = false, .@"error" = "CalibrationCompileFailed", .detail = "FR curve compilation rejected" }),
         .protocol_error => try send(stream, 502, .{ .ok = false, .@"error" = "CalibrationCompilerProtocolError", .detail = "Compiler returned unexpected payload" }),
         .unavailable => try send(stream, 502, .{ .ok = false, .@"error" = "CalibrationCompilerUnavailable", .detail = "Failed to execute calibration compiler" }),
     }
 }
 
-fn inspect(ctx: RequestContext, command: []const u8, body: []const u8) !?[]u8 {
+const InspectedLibrary = struct {
+    arena: std.heap.ArenaAllocator,
+    library_value: u.Value,
+    results_json: []u8,
+    summary_json: []u8,
+    id: []const u8,
+
+    fn deinit(self: *InspectedLibrary) void {
+        u.a.free(self.results_json);
+        u.a.free(self.summary_json);
+        self.arena.deinit();
+    }
+};
+
+fn runInspectSubprocess(
+    ctx: RequestContext,
+    command: []const u8,
+    body: []const u8,
+    cancel_scan_id: ?u64,
+) !?[]u8 {
     const executable = inspectExecutable(ctx) catch return null;
     defer u.a.free(executable);
     var argv = std.ArrayList([]const u8).init(u.a);
@@ -521,7 +1080,10 @@ fn inspect(ctx: RequestContext, command: []const u8, body: []const u8) !?[]u8 {
             if (hasShellMetacharacters(arg)) return null;
         }
     }
-    const result = runChildBounded(u.a, argv.items, 4 * 1024 * 1024, child_timeout_ms) catch return null;
+    const result = runChildBoundedWithCancel(u.a, argv.items, 4 * 1024 * 1024, child_timeout_ms, cancel_scan_id) catch |err| switch (err) {
+        error.ChildCancelled => return error.ChildCancelled,
+        else => return null,
+    };
     defer if (result.stderr.len != 0) u.a.free(result.stderr);
     const success = switch (result.term) {
         .Exited => |code| code == 0,
@@ -531,92 +1093,222 @@ fn inspect(ctx: RequestContext, command: []const u8, body: []const u8) !?[]u8 {
         if (result.stdout.len != 0) u.a.free(result.stdout);
         return null;
     }
-    if (!std.mem.eql(u8, command, "inspect-sofa")) return result.stdout;
-    var entries = std.ArrayList([]u8).init(u.a);
-    defer for (entries.items) |entry| u.a.free(entry);
-    var summary: []const u8 = "{}";
-    var lines = std.mem.splitScalar(u8, result.stdout, '\n');
+    return result.stdout;
+}
+
+/// Parses each NDJSON line from `inspect-sofa` exactly once into an arena-owned
+/// structured `std.json.Value` object plus serialized `results`/`summary` JSON
+/// strings for scan status polling, avoiding double JSON parsing in `upsertLibrary`.
+fn parseInspectedLibrary(
+    ndjson_stdout: []const u8,
+    body: []const u8,
+    fallback_library_id: ?[]const u8,
+) !?InspectedLibrary {
+    var arena = std.heap.ArenaAllocator.init(u.a);
+    errdefer arena.deinit();
+    const alloc = arena.allocator();
+
+    var body_document: ?std.json.Parsed(u.Value) = null;
+    defer if (body_document) |*document| document.deinit();
+    if (body.len != 0) {
+        body_document = u.parse(body) catch null;
+    }
+
+    var entries_arr = std.json.Array.init(alloc);
+    var summary_val: u.Value = .{ .object = std.json.ObjectMap.init(alloc) };
+    var results_buf = std.ArrayList(u8).init(u.a);
+    errdefer results_buf.deinit();
+    try results_buf.append('[');
+    var summary_slice: []const u8 = "{}";
+    var entry_count: usize = 0;
+
+    var lines = std.mem.splitScalar(u8, ndjson_stdout, '\n');
     while (lines.next()) |line| {
         const trimmed = std.mem.trim(u8, line, " \r\t");
         if (trimmed.len == 0) continue;
-        var parsed = u.parse(trimmed) catch {
-            u.a.free(result.stdout);
+        const parsed_val = std.json.parseFromSliceLeaky(u.Value, alloc, trimmed, .{ .allocate = .alloc_always }) catch {
+            results_buf.deinit();
+            arena.deinit();
             return null;
         };
-        defer parsed.deinit();
-        const record = u.string(u.field(parsed.value, "type")) catch u.string(u.field(parsed.value, "record")) catch "";
+        const record = u.string(u.field(parsed_val, "type")) catch u.string(u.field(parsed_val, "record")) catch "";
         if (std.mem.eql(u8, record, "summary")) {
-            const next_summary = try u.a.dupe(u8, trimmed);
-            if (!std.mem.eql(u8, summary, "{}")) u.a.free(@constCast(summary));
-            summary = next_summary;
+            summary_val = parsed_val;
+            summary_slice = trimmed;
         } else {
-            try entries.append(try u.a.dupe(u8, trimmed));
+            try entries_arr.append(parsed_val);
+            if (entry_count != 0) try results_buf.append(',');
+            try results_buf.appendSlice(trimmed);
+            entry_count += 1;
         }
     }
-    defer if (!std.mem.eql(u8, summary, "{}")) u.a.free(@constCast(summary));
+    try results_buf.append(']');
+
+    const default_name = fallback_library_id orelse "sofa-library";
     const input_name = if (body_document) |*document|
         u.string(u.field(document.value, "name")) catch
-            u.string(u.field(document.value, "id")) catch "sofa-library"
+            u.string(u.field(document.value, "id")) catch default_name
     else
-        "sofa-library";
-    const id_json = try u.json(input_name);
-    defer u.a.free(id_json);
-    const mode = if (body_document) |*document| u.string(u.field(document.value, "mode")) catch "files" else "files";
-    const mode_json = try u.json(mode);
-    defer u.a.free(mode_json);
-    const root = if (body_document) |*document| u.string(u.field(document.value, "root")) catch "" else "";
-    const root_json = try u.json(root);
-    defer u.a.free(root_json);
-    const now = std.time.milliTimestamp();
-    var output = std.ArrayList(u8).init(u.a);
-    errdefer output.deinit();
-    try output.appendSlice("{\"id\":");
-    try output.appendSlice(id_json);
-    try output.appendSlice(",\"name\":");
-    try output.appendSlice(id_json);
-    try output.appendSlice(",\"mode\":");
-    try output.appendSlice(mode_json);
-    try output.appendSlice(",\"root\":");
-    try output.appendSlice(root_json);
-    try output.appendSlice(",\"revision\":1,\"entries\":[");
-    for (entries.items, 0..) |entry, index| {
-        if (index != 0) try output.append(',');
-        try output.appendSlice(entry);
-    }
-    try output.appendSlice("],\"summary\":");
-    try output.appendSlice(summary);
-    try output.writer().print(",\"updatedAt\":{d}}}", .{now});
-    u.a.free(result.stdout);
-    return try output.toOwnedSlice();
+        default_name;
+    const owned_name = try alloc.dupe(u8, input_name);
+    const mode_str = if (body_document) |*document| u.string(u.field(document.value, "mode")) catch "files" else "files";
+    const owned_mode = try alloc.dupe(u8, mode_str);
+    const root_str = if (body_document) |*document| u.string(u.field(document.value, "root")) catch "" else "";
+    const owned_root = try alloc.dupe(u8, root_str);
+
+    var lib_obj = std.json.ObjectMap.init(alloc);
+    try lib_obj.put("id", .{ .string = owned_name });
+    try lib_obj.put("name", .{ .string = owned_name });
+    try lib_obj.put("mode", .{ .string = owned_mode });
+    try lib_obj.put("root", .{ .string = owned_root });
+    try lib_obj.put("revision", .{ .integer = 1 });
+    try lib_obj.put("entries", .{ .array = entries_arr });
+    try lib_obj.put("summary", summary_val);
+    try lib_obj.put("updatedAt", .{ .integer = std.time.milliTimestamp() });
+
+    const summary_json = try u.a.dupe(u8, summary_slice);
+    errdefer u.a.free(summary_json);
+    const results_json = try results_buf.toOwnedSlice();
+
+    return .{
+        .arena = arena,
+        .library_value = .{ .object = lib_obj },
+        .results_json = results_json,
+        .summary_json = summary_json,
+        .id = owned_name,
+    };
 }
 
-fn upsertLibrary(path: []const u8, metadata: []const u8) !u64 {
+fn upsertLibrary(path: []const u8, library_value: u.Value) !u64 {
     const bytes = try readOrEmpty(path, "libraries");
     defer u.a.free(bytes);
     var existing = try u.parse(bytes);
     defer existing.deinit();
-    var library = try u.parse(metadata);
-    defer library.deinit();
     const old_revision = u.number(u.field(existing.value, "revision")) catch 0;
     var libraries = std.ArrayList(u.Value).init(u.a);
     defer libraries.deinit();
     const old = u.field(existing.value, "libraries");
     if (old == .array) for (old.array.items) |entry| try libraries.append(entry);
-    const incoming_id = u.string(u.field(library.value, "id")) catch return error.InvalidLibraryPatch;
+    const incoming_id = u.string(u.field(library_value, "id")) catch return error.InvalidLibraryPatch;
     var replaced = false;
     for (libraries.items) |*entry| {
         if (std.mem.eql(u8, u.string(u.field(entry.*, "id")) catch "", incoming_id)) {
-            entry.* = library.value;
+            entry.* = library_value;
             replaced = true;
             break;
         }
     }
-    if (!replaced) try libraries.append(library.value);
+    if (!replaced) try libraries.append(library_value);
     const revision = old_revision + 1;
     const output = try u.json(.{ .revision = revision, .libraries = libraries.items });
     defer u.a.free(output);
     try writeLocked(path, output);
     return revision;
+}
+
+const AsyncScanJob = struct {
+    scan_id: u64,
+    home: []u8,
+    root: []u8,
+    body: []u8,
+    libraries_path: []u8,
+    rescan_library_id: ?[]u8,
+
+    fn deinit(self: *AsyncScanJob) void {
+        u.a.free(self.home);
+        u.a.free(self.root);
+        u.a.free(self.body);
+        u.a.free(self.libraries_path);
+        if (self.rescan_library_id) |lib_id| u.a.free(lib_id);
+        u.a.destroy(self);
+    }
+};
+
+fn runAsyncScanJob(job: *AsyncScanJob) void {
+    defer job.deinit();
+    if (isScanCancelled(job.scan_id)) return;
+
+    const ctx = RequestContext{ .home = job.home, .root = job.root };
+    const raw_stdout = runInspectSubprocess(ctx, "inspect-sofa", job.body, job.scan_id) catch |err| switch (err) {
+        error.ChildCancelled => return,
+        else => {
+            failScan(job.scan_id, "BinauralInspectFailed");
+            return;
+        },
+    } orelse {
+        failScan(job.scan_id, "BinauralInspectFailed");
+        return;
+    };
+    defer u.a.free(raw_stdout);
+
+    if (isScanCancelled(job.scan_id)) return;
+
+    var inspected = (parseInspectedLibrary(raw_stdout, job.body, job.rescan_library_id) catch {
+        failScan(job.scan_id, "BinauralInspectFailed");
+        return;
+    }) orelse {
+        failScan(job.scan_id, "BinauralInspectFailed");
+        return;
+    };
+    defer inspected.deinit();
+
+    // Check cancellation right before mutating sofa-libraries.json so a cancelled
+    // scan never writes stale library entries.
+    if (isScanCancelled(job.scan_id)) return;
+
+    const revision = upsertLibrary(job.libraries_path, inspected.library_value) catch {
+        failScan(job.scan_id, "LibraryWriteFailed");
+        return;
+    };
+
+    const reported_lib_id = job.rescan_library_id orelse inspected.id;
+    completeScan(
+        job.scan_id,
+        inspected.results_json,
+        inspected.summary_json,
+        reported_lib_id,
+        revision,
+        job.rescan_library_id != null,
+    ) catch {
+        failScan(job.scan_id, "ScanStateUpdateFailed");
+    };
+}
+
+fn enqueueAsyncScan(
+    ctx: RequestContext,
+    libraries_path: []const u8,
+    body: []const u8,
+    rescan_library_id: ?[]const u8,
+) !u64 {
+    const id = scanId();
+    try registerRunningScan(id, rescan_library_id);
+    errdefer failScan(id, "ScanDispatchFailed");
+
+    const job = try u.a.create(AsyncScanJob);
+    errdefer u.a.destroy(job);
+    const home_copy = try u.a.dupe(u8, ctx.home);
+    errdefer u.a.free(home_copy);
+    const root_copy = try u.a.dupe(u8, ctx.root);
+    errdefer u.a.free(root_copy);
+    const body_copy = try u.a.dupe(u8, body);
+    errdefer u.a.free(body_copy);
+    const libs_copy = try u.a.dupe(u8, libraries_path);
+    errdefer u.a.free(libs_copy);
+    const rescan_copy: ?[]u8 = if (rescan_library_id) |lib_id| try u.a.dupe(u8, lib_id) else null;
+    errdefer if (rescan_copy) |lib_id| u.a.free(lib_id);
+
+    job.* = .{
+        .scan_id = id,
+        .home = home_copy,
+        .root = root_copy,
+        .body = body_copy,
+        .libraries_path = libs_copy,
+        .rescan_library_id = rescan_copy,
+    };
+
+    const pool = try ensureScanPool();
+    try pool.spawn(runAsyncScanJob, .{job});
+    return id;
 }
 
 fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8, path: []const u8, body: []const u8) !bool {
@@ -637,31 +1329,33 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
         if (std.mem.eql(u8, method, "GET")) {
             const bytes = try readOrEmpty(libraries_path, "libraries");
             defer u.a.free(bytes);
-            try backend.sendResponse(stream, 200, "application/json; charset=utf-8", bytes);
+            try sendRawJson(stream, 200, bytes);
             return true;
         }
     }
     if (std.mem.eql(u8, tail, "libraries/scan")) {
         if (std.mem.eql(u8, method, "POST")) {
-            const id = scanId();
-            const inspected = try inspect(ctx, "inspect-sofa", body);
-            if (inspected) |metadata| {
-                defer u.a.free(metadata);
-                const revision = try upsertLibrary(libraries_path, metadata);
-                try rememberScan(id, "complete", "[]", "{}");
-                try send(stream, 200, .{ .scanId = id, .status = "complete", .results = [_]u.Value{}, .summary = .{}, .library = .{ .revision = revision } });
-            } else {
-                try rememberScan(id, "failed", "[]", "{}");
-                try send(stream, 502, .{ .@"error" = "BinauralInspectFailed", .scanId = id, .status = "failed" });
-            }
+            const id = enqueueAsyncScan(ctx, libraries_path, body, null) catch |err| switch (err) {
+                error.ScanQueueFull => {
+                    try send(stream, 503, .{ .@"error" = "ServerBusy" });
+                    return true;
+                },
+                else => return err,
+            };
+            try send(stream, 200, .{ .scanId = id, .status = "running", .results = [_]u.Value{}, .summary = .{} });
             return true;
         }
     }
     if (std.mem.eql(u8, tail, "libraries/candidates") and std.mem.eql(u8, method, "POST")) {
-        const result = try inspect(ctx, "build-candidates", body);
+        if (!sync_subprocess_limiter.tryAcquire()) {
+            try send(stream, 503, .{ .@"error" = "ServerBusy" });
+            return true;
+        }
+        defer sync_subprocess_limiter.release();
+        const result = try runInspectSubprocess(ctx, "build-candidates", body, null);
         if (result) |metadata| {
             defer u.a.free(metadata);
-            try backend.sendResponse(stream, 200, "application/json; charset=utf-8", metadata);
+            try sendRawJson(stream, 200, metadata);
         } else {
             try send(stream, 502, .{ .@"error" = "BinauralInspectFailed" });
         }
@@ -672,13 +1366,12 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
         if (std.mem.endsWith(u8, rest, "/cancel")) {
             if (std.mem.eql(u8, method, "POST")) {
                 const id_text = rest[0 .. rest.len - "/cancel".len];
-                var state = (knownScan(id_text) catch null) orelse {
+                const final_status = (cancelScan(id_text) catch null) orelse {
                     try send(stream, 404, .{ .@"error" = "NotFound" });
                     return true;
                 };
-                defer state.deinit();
-                try rememberScan(state.id, "cancelled", state.results, state.summary);
-                try send(stream, 200, .{ .scanId = id_text, .status = "cancelled" });
+                defer u.a.free(final_status);
+                try send(stream, 200, .{ .scanId = id_text, .status = final_status });
                 return true;
             }
         } else if (std.mem.eql(u8, method, "GET")) {
@@ -687,7 +1380,9 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
                 return true;
             };
             defer state.deinit();
-            try send(stream, 200, .{ .scanId = state.id, .status = state.status, .results = [_]u.Value{}, .summary = .{} });
+            const payload = try serializeScanState(&state);
+            defer u.a.free(payload);
+            try sendRawJson(stream, 200, payload);
             return true;
         }
     }
@@ -701,15 +1396,14 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
                     try send(stream, 404, .{ .@"error" = "NotFound" });
                     return true;
                 }
-                const scan_id = scanId();
-                const inspected = try inspect(ctx, "inspect-sofa", body) orelse {
-                    try send(stream, 502, .{ .@"error" = "BinauralInspectFailed", .scanId = scan_id, .status = "failed" });
-                    return true;
+                const scan_id = enqueueAsyncScan(ctx, libraries_path, body, id) catch |err| switch (err) {
+                    error.ScanQueueFull => {
+                        try send(stream, 503, .{ .@"error" = "ServerBusy" });
+                        return true;
+                    },
+                    else => return err,
                 };
-                defer u.a.free(inspected);
-                try rememberScan(scan_id, "complete", "[]", "{}");
-                const revision = try upsertLibrary(libraries_path, inspected);
-                try send(stream, 200, .{ .scanId = scan_id, .status = "complete", .library = .{ .id = id, .revision = revision }, .changed = true, .results = [_]u.Value{} });
+                try send(stream, 200, .{ .scanId = scan_id, .status = "running", .library = .{ .id = id }, .results = [_]u.Value{}, .summary = .{} });
                 return true;
             }
         } else if (std.mem.indexOfScalar(u8, rest, '/') == null) {
@@ -841,4 +1535,450 @@ test "compile FR response classification maps compiler contracts" {
     try std.testing.expectEqual(.unavailable, classifyCompileResponse(null, "{\"ok\":true}"));
     try std.testing.expect(hasShellMetacharacters("x\" & whoami & \""));
     try std.testing.expect(!hasShellMetacharacters("D:\\merula\\build\\headphone-calibrations\\req.json"));
+}
+
+const TestHttpReply = struct {
+    status: u16,
+    body: []u8,
+
+    fn deinit(self: *TestHttpReply) void {
+        u.a.free(self.body);
+    }
+};
+
+fn dispatchForTest(ctx: RequestContext, method: []const u8, path: []const u8, body: []const u8) !TestHttpReply {
+    const addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var server = try addr.listen(.{ .reuse_address = true });
+    defer server.deinit();
+
+    const ClientState = struct {
+        listen_addr: std.net.Address,
+        raw: []u8 = &.{},
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            const client = std.net.tcpConnectToAddress(self.listen_addr) catch |e| {
+                self.err = e;
+                return;
+            };
+            defer client.close();
+            self.raw = client.reader().readAllAlloc(u.a, 1024 * 1024) catch |e| {
+                self.err = e;
+                return;
+            };
+        }
+    };
+
+    var client_state = ClientState{ .listen_addr = server.listen_address };
+    const client_thread = try std.Thread.spawn(.{}, ClientState.run, .{&client_state});
+    const conn = try server.accept();
+    const dispatch_err: ?anyerror = blk: {
+        _ = dispatch(ctx, conn.stream, method, path, body) catch |e| break :blk e;
+        break :blk null;
+    };
+    conn.stream.close();
+    client_thread.join();
+    if (dispatch_err) |e| {
+        if (client_state.raw.len != 0) u.a.free(client_state.raw);
+        return e;
+    }
+    if (client_state.err) |e| return e;
+    defer u.a.free(client_state.raw);
+
+    const header_end = std.mem.indexOf(u8, client_state.raw, "\r\n\r\n") orelse return error.InvalidHttpResponse;
+    const first_line_end = std.mem.indexOf(u8, client_state.raw[0..header_end], "\r\n") orelse header_end;
+    const first_line = client_state.raw[0..first_line_end];
+    var parts = std.mem.splitScalar(u8, first_line, ' ');
+    _ = parts.next() orelse return error.InvalidHttpResponse;
+    const status_str = parts.next() orelse return error.InvalidHttpResponse;
+    const status = try std.fmt.parseInt(u16, status_str, 10);
+    const resp_body = try u.a.dupe(u8, client_state.raw[header_end + 4 ..]);
+    return .{ .status = status, .body = resp_body };
+}
+
+fn writeMockScript(dir: std.fs.Dir, name: []const u8, content: []const u8) ![]u8 {
+    const file = try dir.createFile(name, .{});
+    defer file.close();
+    try file.writeAll(content);
+    if (builtin.os.tag != .windows) {
+        try file.chmod(0o755);
+    }
+    return try dir.realpathAlloc(u.a, name);
+}
+
+test "runChildBounded terminates stalled subprocess after timeout_ms" {
+    const start_ms = std.time.milliTimestamp();
+    const argv: []const []const u8 = if (builtin.os.tag == .windows)
+        &.{ "cmd.exe", "/c", "ping", "-n", "15", "127.0.0.1" }
+    else
+        &.{ "/bin/sleep", "15" };
+    const result = runChildBounded(u.a, argv, 64 * 1024, 150);
+    const elapsed_ms = std.time.milliTimestamp() - start_ms;
+    try std.testing.expectError(error.ChildTimedOut, result);
+    try std.testing.expect(elapsed_ms >= 100 and elapsed_ms < 5000);
+}
+
+test "parseInspectedLibrary parses NDJSON once and upserts structured library" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realpathAlloc(u.a, ".");
+    defer u.a.free(home);
+    const libraries_path = try u.join(&.{ home, "sofa-libraries.json" });
+    defer u.a.free(libraries_path);
+
+    const ndjson =
+        \\{"type":"entry","path":"room-a.sofa","status":"ok"}
+        \\{"type":"entry","path":"room-b.sofa","status":"ok"}
+        \\{"type":"summary","total":2,"valid":2}
+        \\
+    ;
+    var inspected = (try parseInspectedLibrary(ndjson, "{\"name\":\"studio-lib\",\"mode\":\"directory\",\"root\":\"/sofa\"}", null)) orelse unreachable;
+    defer inspected.deinit();
+
+    try std.testing.expectEqualStrings("studio-lib", inspected.id);
+    try std.testing.expect(inspected.library_value == .object);
+    const entries = u.field(inspected.library_value, "entries");
+    try std.testing.expect(entries == .array and entries.array.items.len == 2);
+    try std.testing.expect(std.mem.indexOf(u8, inspected.results_json, "room-a.sofa") != null);
+    try std.testing.expect(std.mem.indexOf(u8, inspected.summary_json, "\"valid\":2") != null);
+
+    const rev1 = try upsertLibrary(libraries_path, inspected.library_value);
+    try std.testing.expectEqual(@as(u64, 1), rev1);
+    const rev2 = try upsertLibrary(libraries_path, inspected.library_value);
+    try std.testing.expectEqual(@as(u64, 2), rev2);
+
+    const saved_bytes = try u.read(libraries_path);
+    defer u.a.free(saved_bytes);
+    var saved = try u.parse(saved_bytes);
+    defer saved.deinit();
+    try std.testing.expectEqual(@as(u64, 2), try u.number(u.field(saved.value, "revision")));
+    const saved_libs = u.field(saved.value, "libraries");
+    try std.testing.expect(saved_libs == .array and saved_libs.array.items.len == 1);
+}
+
+test "sync subprocess admission cap returns HTTP 503 when saturated" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realpathAlloc(u.a, ".");
+    defer u.a.free(home);
+    const ctx = RequestContext{ .home = home, .root = home };
+
+    try std.testing.expect(sync_subprocess_limiter.tryAcquire());
+    defer sync_subprocess_limiter.release();
+    try std.testing.expect(sync_subprocess_limiter.tryAcquire());
+    defer sync_subprocess_limiter.release();
+    try std.testing.expect(!sync_subprocess_limiter.tryAcquire());
+
+    var compile_reply = try dispatchForTest(ctx, "POST", "/api/web/binaural/calibration/compile-fr", "{\"format\":\"rew\",\"curve\":\"100,0\"}");
+    defer compile_reply.deinit();
+    try std.testing.expectEqual(@as(u16, 503), compile_reply.status);
+    try std.testing.expect(std.mem.indexOf(u8, compile_reply.body, "ServerBusy") != null);
+
+    var cand_reply = try dispatchForTest(ctx, "POST", "/api/web/binaural/libraries/candidates", "{\"manifest\":\"m.json\"}");
+    defer cand_reply.deinit();
+    try std.testing.expectEqual(@as(u16, 503), cand_reply.status);
+    try std.testing.expect(std.mem.indexOf(u8, cand_reply.body, "ServerBusy") != null);
+}
+
+test "async scan returns scanId immediately and cancel terminates running child without modifying sofa-libraries.json" {
+    if (builtin.os.tag == .windows) return;
+    defer shutdown();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realpathAlloc(u.a, ".");
+    defer u.a.free(home);
+    const started_marker = try u.join(&.{ home, "child-started.txt" });
+    defer u.a.free(started_marker);
+    const libraries_path = try u.join(&.{ home, "sofa-libraries.json" });
+    defer u.a.free(libraries_path);
+
+    const script_body = try u.fmt(
+        "#!/bin/sh\necho $$ > \"{s}\"\nexec /bin/sleep 30\n",
+        .{started_marker},
+    );
+    defer u.a.free(script_body);
+    const script_path = try writeMockScript(tmp.dir, "mock-slow-inspect.sh", script_body);
+    defer u.a.free(script_path);
+
+    test_inspect_executable_override = script_path;
+    defer test_inspect_executable_override = null;
+
+    const ctx = RequestContext{ .home = home, .root = home };
+    const t0 = std.time.milliTimestamp();
+    var start_reply = try dispatchForTest(ctx, "POST", "/api/web/binaural/libraries/scan", "{\"mode\":\"files\",\"inputs\":[\"slow.sofa\"]}");
+    defer start_reply.deinit();
+    const post_ms = std.time.milliTimestamp() - t0;
+
+    try std.testing.expectEqual(@as(u16, 200), start_reply.status);
+    try std.testing.expect(post_ms < 500);
+    var start_doc = try u.parse(start_reply.body);
+    defer start_doc.deinit();
+    try std.testing.expectEqualStrings("running", try u.string(u.field(start_doc.value, "status")));
+    const id = try u.number(u.field(start_doc.value, "scanId"));
+
+    // Wait until the child subprocess is actually running.
+    var started = false;
+    var wait_iter: usize = 0;
+    while (wait_iter < 100) : (wait_iter += 1) {
+        if (u.exists(started_marker)) {
+            started = true;
+            break;
+        }
+        std.time.sleep(10 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(started);
+
+    const cancel_path = try u.fmt("/api/web/binaural/libraries/scan/{d}/cancel", .{id});
+    defer u.a.free(cancel_path);
+    const cancel_t0 = std.time.milliTimestamp();
+    var cancel_reply = try dispatchForTest(ctx, "POST", cancel_path, "");
+    defer cancel_reply.deinit();
+    try std.testing.expectEqual(@as(u16, 200), cancel_reply.status);
+    try std.testing.expect(std.mem.indexOf(u8, cancel_reply.body, "\"cancelled\"") != null);
+
+    // Wait for child handle to clear (proving child exited and was reaped).
+    var child_exited = false;
+    var reap_iter: usize = 0;
+    while (reap_iter < 100) : (reap_iter += 1) {
+        scan_mutex.lock();
+        const active = if (findScanSlotLocked(id)) |slot| scan_states[slot].?.active_child != null else false;
+        scan_mutex.unlock();
+        if (!active) {
+            child_exited = true;
+            break;
+        }
+        std.time.sleep(5 * std.time.ns_per_ms);
+    }
+    const cancel_elapsed_ms = std.time.milliTimestamp() - cancel_t0;
+    try std.testing.expect(child_exited);
+    try std.testing.expect(cancel_elapsed_ms < 500);
+
+    // Status remains cancelled and sofa-libraries.json was never written.
+    const status_path = try u.fmt("/api/web/binaural/libraries/scan/{d}", .{id});
+    defer u.a.free(status_path);
+    var status_reply = try dispatchForTest(ctx, "GET", status_path, "");
+    defer status_reply.deinit();
+    try std.testing.expectEqual(@as(u16, 200), status_reply.status);
+    try std.testing.expect(std.mem.indexOf(u8, status_reply.body, "\"cancelled\"") != null);
+    try std.testing.expect(!u.exists(libraries_path));
+}
+
+test "8 concurrent scans leave HTTP worker pool responsive with low status-poll latency" {
+    if (builtin.os.tag == .windows) return;
+    defer shutdown();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realpathAlloc(u.a, ".");
+    defer u.a.free(home);
+
+    const script_body =
+        "#!/bin/sh\n" ++
+        "/bin/sleep 0.2\n" ++
+        "printf '{\"type\":\"entry\",\"path\":\"room.sofa\",\"status\":\"ok\"}\\n'\n" ++
+        "printf '{\"type\":\"summary\",\"total\":1,\"valid\":1}\\n'\n";
+    const script_path = try writeMockScript(tmp.dir, "mock-200ms-inspect.sh", script_body);
+    defer u.a.free(script_path);
+
+    test_inspect_executable_override = script_path;
+    defer test_inspect_executable_override = null;
+
+    const ctx = RequestContext{ .home = home, .root = home };
+    var http_pool: std.Thread.Pool = undefined;
+    try http_pool.init(.{ .allocator = u.a, .n_jobs = 8 });
+    defer http_pool.deinit();
+
+    var wg = std.Thread.WaitGroup{};
+    var scan_latencies: [8]i64 = [_]i64{0} ** 8;
+    var scan_statuses: [8]u16 = [_]u16{0} ** 8;
+    var scan_ids: [8]u64 = [_]u64{0} ** 8;
+    var poll_latencies: [8]i64 = [_]i64{0} ** 8;
+    var poll_statuses: [8]u16 = [_]u16{0} ** 8;
+
+    const ScanTask = struct {
+        fn run(c: RequestContext, lat_out: *i64, status_out: *u16, id_out: *u64) void {
+            const t0 = std.time.milliTimestamp();
+            var reply = dispatchForTest(c, "POST", "/api/web/binaural/libraries/scan", "{\"mode\":\"files\",\"inputs\":[\"room.sofa\"]}") catch return;
+            defer reply.deinit();
+            lat_out.* = std.time.milliTimestamp() - t0;
+            status_out.* = reply.status;
+            if (u.parse(reply.body)) |parsed| {
+                var doc = parsed;
+                defer doc.deinit();
+                id_out.* = u.number(u.field(doc.value, "scanId")) catch 0;
+            } else |_| {}
+        }
+    };
+    const PollTask = struct {
+        fn run(c: RequestContext, lat_out: *i64, status_out: *u16) void {
+            const t0 = std.time.milliTimestamp();
+            var reply = dispatchForTest(c, "GET", "/api/web/binaural/libraries", "") catch return;
+            defer reply.deinit();
+            lat_out.* = std.time.milliTimestamp() - t0;
+            status_out.* = reply.status;
+        }
+    };
+
+    for (0..8) |i| {
+        http_pool.spawnWg(&wg, ScanTask.run, .{ ctx, &scan_latencies[i], &scan_statuses[i], &scan_ids[i] });
+    }
+    for (0..8) |i| {
+        http_pool.spawnWg(&wg, PollTask.run, .{ ctx, &poll_latencies[i], &poll_statuses[i] });
+    }
+    wg.wait();
+
+    for (0..8) |i| {
+        try std.testing.expectEqual(@as(u16, 200), scan_statuses[i]);
+        try std.testing.expect(scan_ids[i] != 0);
+        // Must return asynchronously well before the 200ms mock subprocess exits.
+        try std.testing.expect(scan_latencies[i] < 100);
+        try std.testing.expectEqual(@as(u16, 200), poll_statuses[i]);
+        try std.testing.expect(poll_latencies[i] < 100);
+    }
+
+    // Wait for the first scan to reach "complete" and verify populated schema.
+    const status_path = try u.fmt("/api/web/binaural/libraries/scan/{d}", .{scan_ids[0]});
+    defer u.a.free(status_path);
+    var completed = false;
+    var iter: usize = 0;
+    while (iter < 100) : (iter += 1) {
+        var reply = try dispatchForTest(ctx, "GET", status_path, "");
+        defer reply.deinit();
+        if (std.mem.indexOf(u8, reply.body, "\"complete\"") != null) {
+            try std.testing.expect(std.mem.indexOf(u8, reply.body, "room.sofa") != null);
+            try std.testing.expect(std.mem.indexOf(u8, reply.body, "\"revision\":") != null);
+            completed = true;
+            break;
+        }
+        std.time.sleep(25 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(completed);
+}
+
+test "async rescan returns scanId immediately and completes with changed=true" {
+    if (builtin.os.tag == .windows) return;
+    defer shutdown();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realpathAlloc(u.a, ".");
+    defer u.a.free(home);
+    const libraries_path = try u.join(&.{ home, "sofa-libraries.json" });
+    defer u.a.free(libraries_path);
+
+    // Seed an existing library entry so rescan finds it.
+    try writeLocked(libraries_path, "{\"revision\":1,\"libraries\":[{\"id\":\"my-lib\",\"name\":\"my-lib\",\"mode\":\"files\",\"root\":\"\",\"revision\":1,\"entries\":[],\"summary\":{}}]}");
+
+    const script_body =
+        "#!/bin/sh\n" ++
+        "/bin/sleep 0.1\n" ++
+        "printf '{\"type\":\"entry\",\"path\":\"updated.sofa\",\"status\":\"ok\"}\\n'\n" ++
+        "printf '{\"type\":\"summary\",\"total\":1,\"valid\":1}\\n'\n";
+    const script_path = try writeMockScript(tmp.dir, "mock-rescan.sh", script_body);
+    defer u.a.free(script_path);
+
+    test_inspect_executable_override = script_path;
+    defer test_inspect_executable_override = null;
+
+    const ctx = RequestContext{ .home = home, .root = home };
+    const t0 = std.time.milliTimestamp();
+    var rescan_reply = try dispatchForTest(ctx, "POST", "/api/web/binaural/libraries/my-lib/rescan", "{}");
+    defer rescan_reply.deinit();
+    const elapsed_ms = std.time.milliTimestamp() - t0;
+
+    try std.testing.expectEqual(@as(u16, 200), rescan_reply.status);
+    try std.testing.expect(elapsed_ms < 50);
+    var rescan_doc = try u.parse(rescan_reply.body);
+    defer rescan_doc.deinit();
+    try std.testing.expectEqualStrings("running", try u.string(u.field(rescan_doc.value, "status")));
+    const id = try u.number(u.field(rescan_doc.value, "scanId"));
+
+    const status_path = try u.fmt("/api/web/binaural/libraries/scan/{d}", .{id});
+    defer u.a.free(status_path);
+    var completed = false;
+    var iter: usize = 0;
+    while (iter < 100) : (iter += 1) {
+        var reply = try dispatchForTest(ctx, "GET", status_path, "");
+        defer reply.deinit();
+        if (std.mem.indexOf(u8, reply.body, "\"complete\"") != null) {
+            try std.testing.expect(std.mem.indexOf(u8, reply.body, "\"changed\":true") != null);
+            try std.testing.expect(std.mem.indexOf(u8, reply.body, "\"revision\":2") != null);
+            try std.testing.expect(std.mem.indexOf(u8, reply.body, "updated.sofa") != null);
+            completed = true;
+            break;
+        }
+        std.time.sleep(20 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(completed);
+}
+
+test "8 concurrent compile-fr requests leave at least 6 HTTP workers free" {
+    if (builtin.os.tag == .windows) return;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realpathAlloc(u.a, ".");
+    defer u.a.free(home);
+
+    const script_body =
+        "#!/bin/sh\n" ++
+        "/bin/sleep 0.25\n" ++
+        "printf '{\"ok\":true,\"firFile\":\"out.wav\"}\\n'\n";
+    const script_path = try writeMockScript(tmp.dir, "mock-compile-250ms.sh", script_body);
+    defer u.a.free(script_path);
+
+    test_inspect_executable_override = script_path;
+    defer test_inspect_executable_override = null;
+
+    const ctx = RequestContext{ .home = home, .root = home };
+    var http_pool: std.Thread.Pool = undefined;
+    try http_pool.init(.{ .allocator = u.a, .n_jobs = 8 });
+    defer http_pool.deinit();
+
+    var wg = std.Thread.WaitGroup{};
+    var compile_statuses: [8]u16 = [_]u16{0} ** 8;
+    var poll_latencies: [8]i64 = [_]i64{0} ** 8;
+    var poll_statuses: [8]u16 = [_]u16{0} ** 8;
+
+    const CompileTask = struct {
+        fn run(c: RequestContext, status_out: *u16) void {
+            var reply = dispatchForTest(c, "POST", "/api/web/binaural/calibration/compile-fr", "{\"format\":\"rew\",\"curve\":\"100,0\"}") catch return;
+            defer reply.deinit();
+            status_out.* = reply.status;
+        }
+    };
+    const PollTask = struct {
+        fn run(c: RequestContext, lat_out: *i64, status_out: *u16) void {
+            const t0 = std.time.milliTimestamp();
+            var reply = dispatchForTest(c, "GET", "/api/web/binaural/libraries", "") catch return;
+            defer reply.deinit();
+            lat_out.* = std.time.milliTimestamp() - t0;
+            status_out.* = reply.status;
+        }
+    };
+
+    for (0..8) |i| {
+        http_pool.spawnWg(&wg, CompileTask.run, .{ ctx, &compile_statuses[i] });
+    }
+    // Brief stagger so the first 2 compiles enter the subprocess while excess 6 reject immediately.
+    std.time.sleep(20 * std.time.ns_per_ms);
+    for (0..8) |i| {
+        http_pool.spawnWg(&wg, PollTask.run, .{ ctx, &poll_latencies[i], &poll_statuses[i] });
+    }
+    wg.wait();
+
+    var ok_count: usize = 0;
+    var busy_count: usize = 0;
+    for (compile_statuses) |st| {
+        if (st == 200) ok_count += 1 else if (st == 503) busy_count += 1;
+    }
+    try std.testing.expect(ok_count <= max_sync_subprocesses);
+    try std.testing.expect(ok_count >= 1);
+    try std.testing.expectEqual(@as(usize, 8), ok_count + busy_count);
+
+    for (0..8) |i| {
+        try std.testing.expectEqual(@as(u16, 200), poll_statuses[i]);
+        try std.testing.expect(poll_latencies[i] < 100);
+    }
 }

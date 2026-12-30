@@ -823,13 +823,22 @@ def test_binaural_library_routes(host_executable, root):
                 )
                 assert code == 200, payload
                 scan = json.loads(payload)
-                assert scan["status"] == "complete", scan
-                code, payload, _ = request(
-                    "GET",
-                    f"/api/web/binaural/libraries/scan/{scan['scanId']}",
-                    headers=headers,
-                )
-                assert code == 200 and json.loads(payload)["scanId"] == scan["scanId"]
+                assert scan["status"] == "running", scan
+                polled = None
+                for _ in range(100):
+                    code, payload, _ = request(
+                        "GET",
+                        f"/api/web/binaural/libraries/scan/{scan['scanId']}",
+                        headers=headers,
+                    )
+                    assert code == 200, payload
+                    polled = json.loads(payload)
+                    assert polled["scanId"] == scan["scanId"], polled
+                    if polled["status"] != "running":
+                        break
+                    time.sleep(0.05)
+                assert polled is not None and polled["status"] == "complete", polled
+                assert polled.get("library", {}).get("revision", 0) >= 1, polled
                 libraries = json.loads(
                     request("GET", "/api/web/binaural/libraries", headers=headers)[1]
                 )
