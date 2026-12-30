@@ -2413,11 +2413,12 @@ fn testLoopbackPair() !struct { server_stream: std.net.Stream, client_stream: st
 }
 
 fn readHttpResponseAlloc(stream: std.net.Stream) ![]u8 {
+    var io = try SocketIO.init(stream, 5000);
     var out = std.ArrayList(u8).init(a);
     errdefer out.deinit();
     var buf: [4096]u8 = undefined;
     while (true) {
-        const n = try stream.read(&buf);
+        const n = try io.read(&buf);
         if (n == 0) break;
         try out.appendSlice(buf[0..n]);
     }
@@ -2664,7 +2665,7 @@ test "applyDsp transient solo skips WriteLock and delayed reload-dsp allows conc
         }
         const resp = try readHttpResponseAlloc(pair.client_stream);
         defer a.free(resp);
-        try std.testing.expect(std.mem.indexOf(u8, resp, "HTTP/1.1 200 OK") != null);
+        try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 "));
         try std.testing.expect(std.mem.indexOf(u8, resp, "\"transient\":true") != null);
         try std.testing.expectEqual(@as(usize, 0), test_hooks.total_lock_acquires.load(.acquire));
         try std.testing.expect(!test_hooks.ipc_saw_lock_held.load(.acquire));
@@ -2695,7 +2696,7 @@ test "applyDsp transient solo skips WriteLock and delayed reload-dsp allows conc
             }
             const resp = readHttpResponseAlloc(pair.client_stream) catch return;
             defer a.free(resp);
-            self.ok = std.mem.indexOf(u8, resp, "HTTP/1.1 200 OK") != null;
+            self.ok = std.mem.startsWith(u8, resp, "HTTP/1.1 200 ");
         }
     };
     var worker = Worker{ .ctx = ctx, .req = persist_req };
@@ -2724,7 +2725,7 @@ test "applyDsp transient solo skips WriteLock and delayed reload-dsp allows conc
         }
         const resp = try readHttpResponseAlloc(pair.client_stream);
         defer a.free(resp);
-        try std.testing.expect(std.mem.indexOf(u8, resp, "HTTP/1.1 200 OK") != null);
+        try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 "));
     }
 
     // Concurrent putConfig during 500 ms reload-dsp delay succeeds without ConfigurationBusy.
@@ -2741,7 +2742,7 @@ test "applyDsp transient solo skips WriteLock and delayed reload-dsp allows conc
         }
         const resp = try readHttpResponseAlloc(pair.client_stream);
         defer a.free(resp);
-        try std.testing.expect(std.mem.indexOf(u8, resp, "HTTP/1.1 200 OK") != null);
+        try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 "));
     }
 
     joined = true;
@@ -2812,7 +2813,7 @@ test "activatePreset releases WriteLock before BackendStatus.query and publishLi
     }
     const resp = try readHttpResponseAlloc(pair.client_stream);
     defer a.free(resp);
-    try std.testing.expect(std.mem.indexOf(u8, resp, "HTTP/1.1 200 OK") != null);
+    try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 "));
     try std.testing.expect(std.mem.indexOf(u8, resp, "\"appliedLive\":true") != null);
     try std.testing.expect(!test_hooks.ipc_saw_lock_held.load(.acquire));
     try std.testing.expectEqual(@as(usize, 0), test_hooks.active_write_locks.load(.acquire));
