@@ -20,7 +20,7 @@ import {isVoiceCategory,visualLayer,voiceArcVisible,voiceArcRadius,voiceArcSegme
 import {createVoiceOverlay} from './voice-labels.js';
 import {listenerLines,listenerFaces,listenerConeFaces,listenerCore} from './assets/toilet-wire.js';
 import {ListenerFollow,DirectPoseState,listenerBoundsCenter,listenerTransform} from './listener-follow.js';
-import {renderBinaspectView} from './binaspect-view.js';
+import {binaspectPoseStatus,renderBinaspectView} from './binaspect-view.js';
 import {prepareListenerOccluders,coveredListenerLine} from './listener-occlusion.js';
 import {createViewProjector,namedView,dragView,keyboardOrbitView,keyboardZoomView} from './view-camera.js';
 import {scenarios,scenarioObjects,metricScenario} from './navigation-scenarios.js';
@@ -107,11 +107,69 @@ let liveBarState = null;
 let connectButtonState = null;
 let cachedOriginEndpoint = null, cachedOriginValue = '';
 let lastInspectorSelection = undefined, lastInspectorRowCount = -1;
+let latestBinaspect = null;
+let binaspectMeta = {hoaInput: undefined, iamfIngress: undefined};
+let lastRenderedBinaspect = null;
+function binaspectMetaKey(value) {
+  if (value == null) return '';
+  return typeof value === 'object' ? JSON.stringify(value) : String(value);
+}
+function resetBinaspectState() {
+  latestBinaspect = null;
+  binaspectMeta = {hoaInput: undefined, iamfIngress: undefined};
+  lastRenderedBinaspect = null;
+}
+function flushBinaspectView() {
+  if (!latestBinaspect) return;
+  const panel = $('binaspectPanel');
+  if (!panel || !panel.open) return;
+  const view = $('binaspectView');
+  if (!view) return;
+  const {sample, hoaInput, iamfIngress, hoaKey, iamfKey} = latestBinaspect;
+  const sequence = Number.isSafeInteger(sample.sequence) ? sample.sequence : null;
+  const locale = getLanguage();
+  if (
+    sequence !== null &&
+    lastRenderedBinaspect !== null &&
+    lastRenderedBinaspect.sequence === sequence &&
+    lastRenderedBinaspect.hoaKey === hoaKey &&
+    lastRenderedBinaspect.iamfKey === iamfKey &&
+    lastRenderedBinaspect.locale === locale
+  ) {
+    return;
+  }
+  const payload =
+    hoaInput !== sample.hoaInput || iamfIngress !== sample.iamfIngress
+      ? {...sample, hoaInput, iamfIngress}
+      : sample;
+  renderBinaspectView(view, payload);
+  lastRenderedBinaspect = sequence !== null ? {sequence, hoaKey, iamfKey, locale} : null;
+}
+function updateBinaspect(sample, meta = null) {
+  if (meta) {
+    binaspectMeta = {hoaInput: meta.hoaInput, iamfIngress: meta.iamfIngress};
+  }
+  const hoaInput = meta ? meta.hoaInput : sample.hoaInput !== undefined ? sample.hoaInput : binaspectMeta.hoaInput;
+  const iamfIngress = meta ? meta.iamfIngress : sample.iamfIngress !== undefined ? sample.iamfIngress : binaspectMeta.iamfIngress;
+  latestBinaspect = {
+    sample,
+    hoaInput,
+    iamfIngress,
+    hoaKey: binaspectMetaKey(hoaInput),
+    iamfKey: binaspectMetaKey(iamfIngress),
+  };
+  const panel = $('binaspectPanel');
+  if (panel && panel.hidden) panel.hidden = false;
+  const preview = $('binaspectPreview');
+  if (preview) setText(preview, 'binaspectPreview', binaspectPoseStatus(sample));
+  flushBinaspectView();
+}
 function resetUiDomCache() {
   for (const key of Object.keys(uiDomCache)) delete uiDomCache[key];
   uiDomLocale = getLanguage();
   liveBarState = null;
   connectButtonState = null;
+  lastRenderedBinaspect = null;
 }
 function checkUiLocale() {
   if (getLanguage() !== uiDomLocale) resetUiDomCache();
@@ -311,10 +369,7 @@ function accept(m,{validated=false}={}){
     state.binaspect=m;
     if(m.directPose) directPoseState.update(m.directPose);
     state.directPose=directPoseState.snapshot();
-    const panel=$('binaspectPanel');
-    if(panel) panel.hidden=false;
-    const view=$('binaspectView');
-    if(view) renderBinaspectView(view,m);
+    updateBinaspect(m);
     return;
   }
   if(m.messageType!=='snapshot')return;
@@ -500,6 +555,7 @@ function updateUpmixPanel(){
   ]));
 }
 dom.pcmUpmixedBed.addEventListener('toggle',()=>{if(dom.pcmUpmixedBed.open)updateUpmixPanel();});
+$('binaspectPanel')?.addEventListener?.('toggle',()=>{if($('binaspectPanel')?.open)flushBinaspectView();});
 function updateLiveBar(){
   checkUiLocale();
   const bar=dom.liveBar;
@@ -1746,7 +1802,7 @@ window.addEventListener('keydown',e=>{
   if(!$('signalPath').open)$('signalPath').open=true;
   return recenterFromObservatory();
 });
-function disconnect(){socketGeneration++;clearInterval(signalPathTimer);clearObsRecenterPoll();obsRecenterRequest=null;renderSignalPathTracking(false,null,null);outputLevel=null;showOutputLevel();$('signalPath').hidden=true;if($('binaspectPanel'))$('binaspectPanel').hidden=true;$('signalSpatialWarning').hidden=true;if($('signalPathDiagnostics'))$('signalPathDiagnostics').open=false;if(socket){socket.close();socket=null;}negotiated=false;syncConnectButton();}
+function disconnect(){socketGeneration++;clearInterval(signalPathTimer);clearObsRecenterPoll();obsRecenterRequest=null;renderSignalPathTracking(false,null,null);outputLevel=null;showOutputLevel();$('signalPath').hidden=true;if($('binaspectPanel'))$('binaspectPanel').hidden=true;resetBinaspectState();$('signalSpatialWarning').hidden=true;if($('signalPathDiagnostics'))$('signalPathDiagnostics').open=false;if(socket){socket.close();socket=null;}negotiated=false;syncConnectButton();}
 function updateHistoryControls(){
   for(const button of historyButtons){
     const seconds=Number(button.dataset.window);
@@ -1992,10 +2048,10 @@ function watchSignalPath(http, generation) {
       const binaspect = status?.binaspect;
       const binaspectPanel = $('binaspectPanel');
       if (binaspectPanel) {
-        binaspectPanel.hidden = !binaspect;
         if (binaspect) {
-          const summary = renderBinaspectView($('binaspectView'), {...binaspect, hoaInput: status.hoaInput, iamfIngress: status.iamfIngress});
-          $('binaspectPreview').textContent = summary?.directPose?.status ?? '';
+          updateBinaspect(binaspect, {hoaInput: status.hoaInput, iamfIngress: status.iamfIngress});
+        } else if (!binaspectPanel.hidden) {
+          binaspectPanel.hidden = true;
         }
       }
       const wasapi = status?.outputBackend === 'wasapi';

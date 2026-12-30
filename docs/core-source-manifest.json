@@ -6747,7 +6747,7 @@
       "path": "modules/visualization-frontend/app.js",
       "sourcePath": "modules/visualization-frontend/app.js",
       "sourceSha256": "2f22ff5906e4be5f2fc2f93c811aed6cc9337278901456ed196aed15f573ed2a",
-      "sha256": "f034b036b20e8ddb7dfd4ebc6819f51917695ca1506d1eaf37d400f8023aff49",
+      "sha256": "456b1ef98d3af3adb6ce21779d8a5ae4489c8a351c7e3839a518cbf8824eb0d8",
       "bytes": 142424
     },
     {
@@ -6878,7 +6878,7 @@
     },
     {
       "path": "modules/visualization-frontend/binaspect-view.js",
-      "sha256": "0e87474c20bd605386bbd79c73e9e1d231a2eb3c5ce7f4b1a4d4c1e1c2fcdaa0",
+      "sha256": "411316494a3b9aae49f017b6a6ad60c434e51583d9025dcd6e889eec08a97ba5",
       "bytes": 6578,
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
@@ -7130,7 +7130,7 @@
     },
     {
       "path": "modules/visualization-frontend/observatory.css",
-      "sha256": "0b98fadcbf84f1d52178b5bbcb502d8bb3f68ce2fe0a9b602e25365bd8ba3ed8",
+      "sha256": "58e8fb4a50e03772421ee51499ed6efe11f379e60f02d4697a98089f977f3d6a",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 28609
@@ -7259,7 +7259,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-binaspect-view.js",
-      "sha256": "646c23a1115408809f6a3b1179db91b25152295148f3ae028977aea39f66d3d2",
+      "sha256": "48e79e9fc377791a8c3fc86b9e3d831ae419960cdeb2317fe2a686d3d4abf452",
       "bytes": 1569,
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
