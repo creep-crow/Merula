@@ -213,7 +213,7 @@ fn read_bounded_no_reparse(path: &Path, limit: usize) -> Result<Vec<u8>, String>
     }
     let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
-    file.by_ref()
+    std::io::Read::by_ref(&mut file)
         .take((limit as u64).saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
