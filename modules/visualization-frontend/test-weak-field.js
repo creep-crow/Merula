@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {updateWeakField,selectWeakAnchors,buildWeakNetwork,weakNetworkBlocks,weakBlockFlash,weakConnectionBrightness,weakFilamentBrightness,WeakInertia,growWeakFilaments,exploreWeakConnection,swimWeakPointsInPlace,createWeakEcho,sampleWeakEcho,emitWeakMembraneBetween,emitWeakMembraneFromFilaments} from './weak-field.js';
+import {updateWeakField,selectWeakAnchors,buildWeakNetwork,weakNetworkBlocks,weakBlockFlash,weakConnectionBrightness,weakFilamentBrightness,WeakInertia,WeakGeometryPool,WeakTopologyCache,growWeakFilaments,growWeakFilamentsInto,exploreWeakConnection,exploreWeakConnectionInto,swimWeakPointsInPlace,swimWeakPointsInPlaceFlat,createWeakEcho,sampleWeakEcho,sampleWeakEchoInto,emitWeakMembraneBetween,emitWeakMembraneBetweenFlat,emitWeakMembraneFromFilaments,emitWeakMembraneFromFilamentsFlat} from './weak-field.js';
 
 const object=(db,r=15,valid=true,crest=10)=>({spatial:{position:[r,0,0],positionValid:valid},meter:{rmsDbfs:db,peakDbfs:db===null?null:db+crest}});
 let prior=null;
@@ -175,5 +175,160 @@ assert.equal(createWeakEcho({p:[.5,0,0],from:[.4,0,0],intervalMs:100,weakField:{
   assert.deepEqual(growWeakFilaments(null,7,1),[],'null origin makes no filament');
   assert.deepEqual(growWeakFilaments([NaN,0,0],7,1),[],'non-finite origin makes no filament');
   assert.equal(exploreWeakConnection([1,0,0],[1,0,0],7,1).points.length,0,'coincident endpoints produce empty connection');
+}
+
+// Flat TypedArray pool numerical parity (<= 1e-5) and steady-state zero-reallocation contracts.
+{
+  const TOL=1e-5;
+  const nearEqual=(a,b,msg)=>assert(Math.abs(a-b)<=TOL,`${msg}: expected ${a} ~= ${b} (diff ${Math.abs(a-b)})`);
+  const pool=new WeakGeometryPool();
+  const lag=new WeakInertia();
+  for(let i=0;i<10;i++)lag.step([.7,-.35,.25],[.2,.35,-.12],.05);
+
+  // 1. growWeakFilamentsInto + swimWeakPointsInPlaceFlat + emitWeakMembraneFromFilamentsFlat
+  for(const [origin,seed,reach,phase,outer] of [
+    [[1,0,0],1,1,2.3,.9],
+    [[.8,.45,-.5],7,.85,5.1,.85],
+    [[.25,0,0],4,.5,1.2,.4],
+    [[0,1,0],12,1.1,3.7,.95],
+  ]){
+    const refPaths=growWeakFilaments(origin,seed,reach,phase);
+    pool.reset();
+    const added=growWeakFilamentsInto(pool,origin[0],origin[1],origin[2],seed,reach,phase);
+    assert.equal(added,refPaths.length,'growWeakFilamentsInto produces identical path count');
+    const rootCoords=new Float32Array([origin[0],origin[1],origin[2],0,0,0]);
+    for(let p=0;p<added;p++){
+      const refPts=swimWeakPointsInPlace(refPaths[p].points,[origin],phase,outer,1,lag);
+      const off=pool.pathOffsets[p],len=pool.pathLengths[p],flag=pool.pathFlags[p];
+      assert.equal(len,refPts.length,'flat filament path length matches reference');
+      assert.equal((flag&1)!==0,Boolean(refPaths[p].branch),'flat branch flag matches');
+      assert.equal((flag&2)!==0,Boolean(refPaths[p].outward),'flat outward flag matches');
+      assert.equal(pool.pathTrunks[p],refPaths[p].trunk,'flat trunk index matches');
+      swimWeakPointsInPlaceFlat(pool.coords,off,len,rootCoords,1,phase,outer,1,lag);
+      for(let i=0;i<len;i++){
+        const o=(off+i)*3;
+        nearEqual(pool.coords[o],refPts[i][0],`filament x[${p}][${i}]`);
+        nearEqual(pool.coords[o+1],refPts[i][1],`filament y[${p}][${i}]`);
+        nearEqual(pool.coords[o+2],refPts[i][2],`filament z[${p}][${i}]`);
+      }
+    }
+    const refTris=[],flatTris=[];
+    const refOk=emitWeakMembraneFromFilaments(refPaths,outer,1,(...v)=>refTris.push(v));
+    const flatOk=emitWeakMembraneFromFilamentsFlat(pool,0,added,outer,1,(...v)=>flatTris.push(v));
+    assert.equal(flatOk,refOk,'emitWeakMembraneFromFilamentsFlat return matches');
+    assert.equal(flatTris.length,refTris.length,'emitWeakMembraneFromFilamentsFlat triangle count matches');
+    for(let i=0;i<refTris.length;i++){
+      for(let k=0;k<12;k++)nearEqual(flatTris[i][k],refTris[i][k],`self-membrane tri[${i}][${k}]`);
+    }
+  }
+  assert.equal(growWeakFilamentsInto(pool,NaN,0,0,7,1,0),0,'growWeakFilamentsInto rejects non-finite origin');
+  assert.equal(growWeakFilamentsInto(pool,0,0,0,7,1,0),0,'growWeakFilamentsInto rejects zero origin');
+
+  // 2. exploreWeakConnectionInto + swimWeakPointsInPlaceFlat + emitWeakMembraneBetweenFlat (normal & reversed)
+  pool.reset();
+  const aPt=[1,0,0],bPt=[1.5,.1,.1],cPt=[1.6,0,0];
+  const refConn1=exploreWeakConnection(aPt,cPt,7,1,2.5);
+  const refConn2=exploreWeakConnection(aPt,bPt,12,1,2.5);
+  const refConn2Rev=exploreWeakConnection(bPt,aPt,12,1,2.5);
+  swimWeakPointsInPlace(refConn1.points,[aPt,cPt],2.5,.9,1,lag);
+  swimWeakPointsInPlace(refConn2.points,[aPt,bPt],2.5,.9,1,lag);
+  swimWeakPointsInPlace(refConn2Rev.points,[bPt,aPt],2.5,.9,1,lag);
+  const out1={offset:0,length:0,grown:0,connected:false};
+  const out2={offset:0,length:0,grown:0,connected:false};
+  const out2Rev={offset:0,length:0,grown:0,connected:false};
+  exploreWeakConnectionInto(pool,aPt[0],aPt[1],aPt[2],cPt[0],cPt[1],cPt[2],7,1,2.5,out1);
+  exploreWeakConnectionInto(pool,aPt[0],aPt[1],aPt[2],bPt[0],bPt[1],bPt[2],12,1,2.5,out2);
+  exploreWeakConnectionInto(pool,bPt[0],bPt[1],bPt[2],aPt[0],aPt[1],aPt[2],12,1,2.5,out2Rev);
+  assert.equal(out1.connected,refConn1.connected,'flat connection connected flag matches');
+  assert.equal(out1.grown+1,refConn1.left.length,'flat connection left length matches');
+  const rootsAC=new Float32Array([...aPt,...cPt]),rootsAB=new Float32Array([...aPt,...bPt]),rootsBA=new Float32Array([...bPt,...aPt]);
+  swimWeakPointsInPlaceFlat(pool.coords,out1.offset,out1.length,rootsAC,2,2.5,.9,1,lag);
+  swimWeakPointsInPlaceFlat(pool.coords,out2.offset,out2.length,rootsAB,2,2.5,.9,1,lag);
+  swimWeakPointsInPlaceFlat(pool.coords,out2Rev.offset,out2Rev.length,rootsBA,2,2.5,.9,1,lag);
+  for(let i=0;i<out1.length;i++){
+    const o=(out1.offset+i)*3;
+    nearEqual(pool.coords[o],refConn1.points[i][0],`conn1 x[${i}]`);
+    nearEqual(pool.coords[o+1],refConn1.points[i][1],`conn1 y[${i}]`);
+    nearEqual(pool.coords[o+2],refConn1.points[i][2],`conn1 z[${i}]`);
+  }
+  const refBetween=[],flatBetween=[];
+  const okRefB=emitWeakMembraneBetween(refConn1.points,refConn2.points,.9,(...v)=>refBetween.push(v));
+  const okFlatB=emitWeakMembraneBetweenFlat(pool.coords,out1.offset,out1.length,false,out2.offset,out2.length,false,.9,(...v)=>flatBetween.push(v));
+  assert.equal(okFlatB,okRefB,'emitWeakMembraneBetweenFlat return matches');
+  assert.equal(flatBetween.length,refBetween.length,'emitWeakMembraneBetweenFlat triangle count matches');
+  for(let i=0;i<refBetween.length;i++){
+    for(let k=0;k<12;k++)nearEqual(flatBetween[i][k],refBetween[i][k],`between tri[${i}][${k}]`);
+  }
+  // Reversed pathB must match [...points].reverse() without allocating a reversed array.
+  const refRev=[],flatRev=[];
+  const okRefRev=emitWeakMembraneBetween(refConn1.points,[...refConn2Rev.points].reverse(),.9,(...v)=>refRev.push(v));
+  const okFlatRev=emitWeakMembraneBetweenFlat(pool.coords,out1.offset,out1.length,false,out2Rev.offset,out2Rev.length,true,.9,(...v)=>flatRev.push(v));
+  assert.equal(okFlatRev,okRefRev,'reversed emitWeakMembraneBetweenFlat return matches');
+  assert.equal(flatRev.length,refRev.length,'reversed emitWeakMembraneBetweenFlat triangle count matches');
+  for(let i=0;i<refRev.length;i++){
+    for(let k=0;k<12;k++)nearEqual(flatRev[i][k],refRev[i][k],`reversed between tri[${i}][${k}]`);
+  }
+  const emptyConn={offset:9,length:9,grown:9,connected:true};
+  exploreWeakConnectionInto(pool,1,0,0,1,0,0,7,1,0,emptyConn);
+  assert.equal(emptyConn.length,0,'coincident flat connection is empty');
+
+  // 3. sampleWeakEchoInto parity
+  const echoOut={p:[0,0,0],mix:0,outer:0,dwell:0,slot:0,reach:1,echo:false};
+  const refEcho=sampleWeakEcho(echo,1500000);
+  assert.equal(sampleWeakEchoInto(echo,1500000,echoOut),true,'sampleWeakEchoInto returns true while active');
+  for(let k=0;k<3;k++)nearEqual(echoOut.p[k],refEcho.p[k],`echo p[${k}]`);
+  nearEqual(echoOut.mix,refEcho.mix,'echo mix');
+  nearEqual(echoOut.reach,refEcho.reach,'echo reach');
+  assert.equal(echoOut.slot,refEcho.slot,'echo slot');
+  assert.equal(sampleWeakEchoInto(echo,2000000,echoOut),false,'sampleWeakEchoInto returns false when expired');
+
+  // 4. WeakTopologyCache parity + steady-state zero-reallocation regression test
+  const denseCandidates=Array.from({length:40},(_,i)=>{
+    const angle=i*2.39996,r=.72+.35*((i%7)/6);
+    return {p:[Math.cos(angle)*r,((i%5)-2)*.14,Math.sin(angle)*r],mix:.4+.55*((i%11)/10),dwell:1850,outer:.85,slot:i+1};
+  });
+  const refAnchors=selectWeakAnchors(denseCandidates);
+  const refEdges=buildWeakNetwork(refAnchors);
+  const refBlocks=weakNetworkBlocks(refAnchors,refEdges);
+  const topo=new WeakTopologyCache();
+  topo.rebuild(denseCandidates,denseCandidates.length);
+  assert.equal(topo.anchors.length,refAnchors.length,'WeakTopologyCache anchor count matches');
+  for(let i=0;i<refAnchors.length;i++)assert.equal(topo.anchors[i].slot,refAnchors[i].slot,`anchor[${i}] slot matches`);
+  assert.equal(topo.edgeCount,refBlocks.length,'WeakTopologyCache edge count matches');
+  for(let e=0;e<refBlocks.length;e++){
+    assert.equal(topo.edgeI[e],refBlocks[e].i,`edge[${e}].i matches`);
+    assert.equal(topo.edgeJ[e],refBlocks[e].j,`edge[${e}].j matches`);
+    assert.equal(topo.edgeBlock[e],refBlocks[e].block,`edge[${e}].block matches`);
+    assert.equal(topo.edgeComponent[e],refBlocks[e].component,`edge[${e}].component matches`);
+  }
+  const steadyPool=new WeakGeometryPool();
+  const coordsRef=steadyPool.coords,offsetsRef=steadyPool.pathOffsets,lengthsRef=steadyPool.pathLengths;
+  const edgeIRef=topo.edgeI,edgeJRef=topo.edgeJ,anchorsRef=topo.anchors,proposalsRef=topo.proposals;
+  const connOut={offset:0,length:0,grown:0,connected:false},rootsBuf=new Float32Array(6);
+  for(let frame=0;frame<20;frame++){
+    topo.rebuild(denseCandidates,denseCandidates.length);
+    steadyPool.reset();
+    const t=frame/30;
+    for(let ai=0;ai<topo.anchors.length;ai++){
+      const a=topo.anchors[ai];
+      const sp=steadyPool.pathCount,pc=growWeakFilamentsInto(steadyPool,a.p[0],a.p[1],a.p[2],a.slot,1,t);
+      rootsBuf[0]=a.p[0];rootsBuf[1]=a.p[1];rootsBuf[2]=a.p[2];
+      for(let p=sp;p<sp+pc;p++)swimWeakPointsInPlaceFlat(steadyPool.coords,steadyPool.pathOffsets[p],steadyPool.pathLengths[p],rootsBuf,1,t,a.outer,1,lag);
+      emitWeakMembraneFromFilamentsFlat(steadyPool,sp,pc,a.outer,.5,()=>{});
+    }
+    for(let e=0;e<topo.edgeCount;e++){
+      const a=topo.anchors[topo.edgeI[e]],b=topo.anchors[topo.edgeJ[e]];
+      exploreWeakConnectionInto(steadyPool,a.p[0],a.p[1],a.p[2],b.p[0],b.p[1],b.p[2],a.slot*37+b.slot*19,1,t,connOut);
+      rootsBuf[0]=a.p[0];rootsBuf[1]=a.p[1];rootsBuf[2]=a.p[2];rootsBuf[3]=b.p[0];rootsBuf[4]=b.p[1];rootsBuf[5]=b.p[2];
+      swimWeakPointsInPlaceFlat(steadyPool.coords,connOut.offset,connOut.length,rootsBuf,2,t,.85,1,lag);
+    }
+  }
+  assert.equal(steadyPool.coords,coordsRef,'steady-state geometry pool does not reallocate coords');
+  assert.equal(steadyPool.pathOffsets,offsetsRef,'steady-state geometry pool does not reallocate pathOffsets');
+  assert.equal(steadyPool.pathLengths,lengthsRef,'steady-state geometry pool does not reallocate pathLengths');
+  assert.equal(topo.edgeI,edgeIRef,'steady-state topology cache does not reallocate edgeI');
+  assert.equal(topo.edgeJ,edgeJRef,'steady-state topology cache does not reallocate edgeJ');
+  assert.equal(topo.anchors,anchorsRef,'steady-state topology cache reuses anchors array');
+  assert.equal(topo.proposals,proposalsRef,'steady-state topology cache reuses proposals array');
 }
 console.log('weak-field tests passed');

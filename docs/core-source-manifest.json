@@ -6705,7 +6705,7 @@
       "path": "modules/visualization-frontend/app.js",
       "sourcePath": "modules/visualization-frontend/app.js",
       "sourceSha256": "2f22ff5906e4be5f2fc2f93c811aed6cc9337278901456ed196aed15f573ed2a",
-      "sha256": "5e5a79f72aaa7e9c3bee65ff91296248c388de38e3c1c476102df42a7f1efd39",
+      "sha256": "734140e2dbc4d4e32f4c6ad07a4687146511257cf70bcfacc129808e19f77c83",
       "bytes": 134279
     },
     {
@@ -7363,7 +7363,7 @@
     {
       "path": "modules/visualization-frontend/test-render-performance.js",
       "sourcePath": "modules/visualization-frontend/test-render-performance.js",
-      "sha256": "eb2bca3d34adfe9bc40fae819e2f8d8896f5e9c753dd35db85d06a1bf6233dfe",
+      "sha256": "8adca6f30f98aeee8fc8c89343a5e36a3d28fe22f3749c0f2594a651b6d2b443",
       "bytes": 30930
     },
     {
@@ -7454,7 +7454,7 @@
       "path": "modules/visualization-frontend/test-weak-field.js",
       "sourcePath": "modules/visualization-frontend/test-weak-field.js",
       "sourceSha256": "5cc3a0f683df8c80131bff249755d34bd6c8c4f1e82436dcbd44360284356119",
-      "sha256": "cac065bb52a59f4a7eaf2fc0e1f7b437ab1bf019eaa8efaa3b10e3e53e677581",
+      "sha256": "606af6b05866c45cc17b3947035850ec3980ef3eb957ad14e082a9b8a6902de8",
       "bytes": 16599
     },
     {
@@ -7503,7 +7503,7 @@
       "path": "modules/visualization-frontend/weak-field.js",
       "sourcePath": "modules/visualization-frontend/weak-field.js",
       "sourceSha256": "9cca6ff55d32af3a7a5d448c7eedd3385670f56a44901b2b600e120cf7450703",
-      "sha256": "535359dd1e9414452af413ccd0727c094f37e4f543498e9088ee86f9b463e968",
+      "sha256": "6c60dafeb92e7917a26ecdc03f7ee4c15cc45b4120910f177583d71aac0946b7",
       "bytes": 19686
     },
     {

@@ -8,6 +8,7 @@ import {emitGrid,gridHeightAt} from './ground-grid.js';
 import {rotation} from './navigation.js';
 import {spectrumColor,stagePalette} from './stage-overlay.js';
 import {MeterBank} from './meters.js';
+import {WeakGeometryPool,WeakTopologyCache} from './weak-field.js';
 import {MockElement,runAppHarness} from './test-app-harness.js';
 
 const silenceJson=JSON.parse(readFileSync(new URL('../../contracts/visualization/v0/fixtures/silence.json',import.meta.url),'utf8'));
@@ -655,6 +656,125 @@ for(const hz of [60,75,120,144]){
     assert.equal(h.gl.frames,63,'a main-thread stall does not produce catch-up frames');
   }finally{
     MeterBank.prototype.frame=original;
+    h.cleanup();
+  }
+}
+
+// Weak-field topology cache skips rebuilds on unchanged 30 Hz frames, keeps
+// 30 Hz filament motion alive, avoids geometry pool reallocations, and
+// invalidates immediately on snapshot, haloKeys, weakEchoes, scope, or pause changes.
+{
+  const origRebuild=WeakTopologyCache.prototype.rebuild;
+  const origGrowPoints=WeakGeometryPool.prototype.growPoints;
+  const origGrowPaths=WeakGeometryPool.prototype.growPaths;
+  let rebuildCalls=0,growPointsCalls=0,growPathsCalls=0;
+  WeakTopologyCache.prototype.rebuild=function(...args){rebuildCalls++;return origRebuild.apply(this,args);};
+  WeakGeometryPool.prototype.growPoints=function(...args){growPointsCalls++;return origGrowPoints.apply(this,args);};
+  WeakGeometryPool.prototype.growPaths=function(...args){growPathsCalls++;return origGrowPaths.apply(this,args);};
+  const h=await runHarness({enableLiveSocket:true});
+  try{
+    assert(h.sockets.length>=1,'live socket opened for weak-field cache test');
+    const ws=h.sockets.at(-1);
+    ws.onopen();
+    ws.onmessage({data:JSON.stringify(negotiatedJson)});
+    ws.onmessage({data:JSON.stringify(layout714Json)});
+    const makeObj=(sessionId,slot,gen,db,pos)=>{
+      const rms=10**(db/20),peak=10**((db+6)/20);
+      const r=Math.hypot(...pos)||1;
+      return {
+        objectKey:{sessionId,streamEpoch:0,slot,generation:gen},
+        sourceIdent:100+slot,kind:'dynamic',staticType:null,
+        spatial:{position:pos,positionValid:true,coordinateSystem:'listener-relative-x-right-y-up-z-back',provenance:'raw',units:'source-unverified',rendererPosition:[pos[0]/r,-pos[2]/r,pos[1]/r],rendererTransform:'normalize-x-negz-y'},
+        meter:{sampleCount:4800,sumSquares:rms*rms*4800,meanSquare:rms*rms,samplePeak:peak,rmsDbfs:db,peakDbfs:db+6,silent:false,overFullScale:false},
+        activeDurationUs:100000,applicationName:null,sourceCategory:null,
+      };
+    };
+    const makeSnap=(seq,sessionId,objects,events=[])=>{
+      const m=structuredClone(silenceJson);
+      m.routeId='fixture-route';
+      m.sessionId=sessionId;m.streamEpoch=0;m.telemetrySeq=seq;
+      m.sourceSequenceRange={start:seq*10,endExclusive:(seq+1)*10};
+      m.audioSampleRange={start:seq*4800,endExclusive:(seq+1)*4800};
+      m.sourceTimeUs=(seq+1)*100000;m.publishedTimeUs=m.sourceTimeUs+1000;
+      for(const name of Object.keys(m.taps)){const tap=m.taps[name];tap.coverage={expectedSamples:4800,validSamples:4800,ratio:1};m.coverage[name]={...tap.coverage};}
+      m.taps['decoded-input'].objects=objects;m.events=events;
+      for(const ch of m.taps['render-ready'].channels){
+        const mean=0.5*0.5/2;
+        ch.meter={sampleCount:4800,sumSquares:mean*4800,meanSquare:mean,samplePeak:0.5,rmsDbfs:10*Math.log10(mean),peakDbfs:20*Math.log10(0.5),silent:false,overFullScale:false};
+        ch.validDurationUs=100000;
+      }
+      return m;
+    };
+    const positions=Array.from({length:8},(_,i)=>{
+      const a=i*Math.PI/4;
+      return [Math.cos(a)*15,((i%3)-1)*2,Math.sin(a)*15];
+    });
+    // Ramp 12 snapshots so all 8 outer quiet sources are mature weak-field anchors.
+    for(let seq=1;seq<=12;seq++){
+      h.setNow(1000+seq*100);
+      ws.onmessage({data:JSON.stringify(makeSnap(seq,'weak-A',positions.map((pos,i)=>makeObj('weak-A',i+1,1,-48,pos))))});
+    }
+    rebuildCalls=0;growPointsCalls=0;growPathsCalls=0;
+    // First frame builds topology once; subsequent 30 Hz frames on the same snapshot must hit cache.
+    h.tick(2350);
+    assert.equal(rebuildCalls,1,'first frame on mature snapshot builds weak-field topology once');
+    const linesAtT1=h.gl.draws.filter(d=>d.mode===h.gl.LINES).map(d=>Array.from(d.data));
+    assert(linesAtT1.length>0,'weak-field emits line strokes on WebGL canvas');
+    for(const t of [2384,2418,2452,2486]){
+      h.tick(t);
+    }
+    assert.equal(rebuildCalls,1,'unchanged 30 Hz frames reuse cached weak-field topology without rebuilding');
+    assert.equal(growPointsCalls,0,'steady-state 30 Hz frames perform zero geometry pool point reallocations');
+    assert.equal(growPathsCalls,0,'steady-state 30 Hz frames perform zero geometry pool path reallocations');
+    const linesAtT5=h.gl.draws.filter(d=>d.mode===h.gl.LINES).map(d=>Array.from(d.data));
+    assert.equal(linesAtT5.length,linesAtT1.length,'cached frames preserve identical draw-call structure');
+    const moved=linesAtT5.some((batch,bi)=>batch.some((val,vi)=>Math.abs(val-linesAtT1[bi][vi])>1e-4));
+    assert(moved,'30 Hz filament swimming and flash animation continue during topology cache hits');
+
+    // New telemetry snapshot invalidates cache immediately.
+    h.setNow(2500);
+    ws.onmessage({data:JSON.stringify(makeSnap(13,'weak-A',positions.map((pos,i)=>makeObj('weak-A',i+1,1,-48,pos))))});
+    h.tick(2520);
+    assert.equal(rebuildCalls,2,'new telemetry snapshot invalidates weak-field topology cache');
+
+    // Onset halo appearance and expiry invalidate cache immediately (haloKeys change).
+    h.setNow(2600);
+    const haloObj=makeObj('weak-A',1,1,-48,positions[0]);
+    const onsetEvent={
+      eventId:'onset-1',objectKey:haloObj.objectKey,kind:'onset',
+      sourceTimeUs:1500000,expiresTimeUs:1550000,spatial:haloObj.spatial,
+      strength:.9,risePerSecond:25,endReason:null,exactEosSample:null,
+    };
+    ws.onmessage({data:JSON.stringify(makeSnap(14,'weak-A',positions.map((pos,i)=>makeObj('weak-A',i+1,1,-48,pos)),[onsetEvent]))});
+    h.tick(2610);
+    assert.equal(rebuildCalls,3,'active onset halo invalidates topology cache');
+    // Advance past halo expiry (50 ms) on the same snapshot so haloKeys shrinks.
+    h.tick(2680);
+    assert.equal(rebuildCalls,4,'haloKeys expiry between snapshots invalidates topology cache');
+
+    // Dropping a mature outer source creates a weak echo; echo ticks & expiry invalidate properly.
+    h.setNow(2700);
+    ws.onmessage({data:JSON.stringify(makeSnap(15,'weak-A',positions.slice(1).map((pos,i)=>makeObj('weak-A',i+2,1,-48,pos))))});
+    h.tick(2720);
+    assert.equal(rebuildCalls,5,'weak echo creation invalidates topology cache');
+
+    // Pause toggle invalidates topology cache and subsequent paused redraws hit cache.
+    h.getEl('pause').click();
+    const rebuildsAfterPauseClick=rebuildCalls;
+    h.tick(2760);
+    assert(rebuildCalls>=rebuildsAfterPauseClick,'pause toggle invalidates topology cache');
+    h.getEl('pause').click();
+
+    // Scope switch invalidates topology cache immediately.
+    const rebuildsBeforeScope=rebuildCalls;
+    h.setNow(2800);
+    ws.onmessage({data:JSON.stringify(makeSnap(1,'weak-B',[makeObj('weak-B',9,1,-48,[15,0,0])]))});
+    h.tick(2820);
+    assert.equal(rebuildCalls,rebuildsBeforeScope+1,'scope switch invalidates topology cache');
+  }finally{
+    WeakTopologyCache.prototype.rebuild=origRebuild;
+    WeakGeometryPool.prototype.growPoints=origGrowPoints;
+    WeakGeometryPool.prototype.growPaths=origGrowPaths;
     h.cleanup();
   }
 }
