@@ -41,7 +41,7 @@ workflows can reuse the same Linux lint and cross-platform test gate:
   test:offline` in `modules/visualization-frontend`, including `test-contrast.js`
   and `test-spatial-pattern.js` (which skips its optional replay fixture when
   absent) and excluding `test-navigation-fixture.js`; and
-  `node --test modules/browser-identity/atomic-file.test.mjs`), then installs
+  `node --test modules/browser-identity/atomic-file.test.mjs modules/browser-identity/media-internals-cache.test.mjs modules/browser-identity/worker-agent.test.mjs`), then installs
   cached, hash-locked `numpy==2.5.4` via
   `python -m pip install --require-hashes --only-binary=:all: --no-deps -r tools/ci/requirements-lsac-tests.txt`
   (keyed on `tools/ci/requirements-lsac-tests.txt` and matching
@@ -62,8 +62,9 @@ to give Croksor and the native receiver independent DLL files. The scheduler
 rejects hard-linked modules even in unelevated developer runs. A runtime copy
 and its Cargo cache entry must have equal bytes and separate file identities.
 The Core suite runs `Test-PrepareWindows.ps1` against disposable local Git
-repositories, including patch reversal, failed refresh, checkout drift and
-active-lock cases. Cargo fetch and build use lockfiles and the same
+repositories (including patch reversal, failed refresh, checkout drift and
+active-lock cases) and `tools/ci/Test-InstallLayoutStage.ps1` to verify
+disposable install-layout staging. Cargo fetch and build use lockfiles and the same
 registry configuration. Before building, `tools/ci/Lint-Windows.ps1` enforces
 `cargo fmt --check`, `cargo clippy --all-targets --no-deps --locked --offline -- -D warnings`
 on the first-party Cargo manifests (running both default features and
@@ -163,7 +164,10 @@ status check for branch protection:
     `tools/ci/requirements-windows-schema.txt` (`~/AppData/Local/pip/Cache`),
     installs `jsonschema==4.26.0` via
     `python -m pip install --require-hashes --only-binary=:all: --no-deps -r tools/ci/requirements-windows-schema.txt`
-    for the playback fixtures tested by the scheduler, runs the full
+    for the playback fixtures tested by the scheduler, runs the `Core` helper
+    regression tests (`tools/Test-ResolveLlvmBin.ps1`,
+    `tools/ci/Test-PrepareWindows.ps1`, and
+    `tools/ci/Test-InstallLayoutStage.ps1`), runs the full
     Croksor unit and integration test suite once with `--features aoip-output`
     under `[profile.test]` (`opt-level = 3`, `debug-assertions = true`,
     `overflow-checks = true`, skipping the `#[ignore]` external-model test)
@@ -200,9 +204,12 @@ status check for branch protection:
     offline Rust suites.
   - `native-cpp` (`-Suite Wasapi,SincResampler,NativeCapture,Asio,SpatialRenderer,FreeSurround,PackageRelease -SkipCrossPlatform`):
     prepares only the pinned LLVM and Zig toolchains and runs the isolated
-    C/C++ and Zig host-ABI suites (including
+    C/C++ and Zig host-ABI suites (including the `Wasapi` mock-pool and
+    spatial-endpoint binaries `wasapi_pool_tests.exe`,
+    `spatial_endpoint_guard_tests.exe`, and
+    `spatial_endpoint_windows_tests.exe`, plus
     `tools/asio-output/Test-ControlWorker.py` for the fake-DLL ASIO
-    owner-worker lifecycle test in `output_control_tests.zig`) plus
+    owner-worker lifecycle test in `output_control_tests.zig`) and
     `PackageRelease` (`tools/ci`).
 - `source-and-contracts` (`ubuntu-latest`, `needs: [build-and-lint, test-shards]`,
   `if: always()`): verifies that both `build-and-lint` and all `test-shards`
@@ -213,7 +220,8 @@ Because `.github/workflows/lint.yml` (`cross-platform-tests`) already gates the
 five cross-platform Python and Node suites (`modules/croksor`,
 `tools/edid-probe`, `modules/visualization-contract`,
 `modules/visualization-frontend` via `npm run test:offline`, and
-`modules/browser-identity/atomic-file.test.mjs`), `.github/workflows/windows-build.yml`
+`modules/browser-identity` via `atomic-file.test.mjs`,
+`media-internals-cache.test.mjs`, and `worker-agent.test.mjs`), `.github/workflows/windows-build.yml`
 passes `-SkipCrossPlatform` to `tools/ci/Test-Candidate.ps1` and omits
 `actions/setup-node`. Core still runs the release-DLL tests for headphones,
 PCM ingress and the LIRA pipeline. Linux skips these device-free contracts. Omitting `-SkipCrossPlatform` (the default for local runs

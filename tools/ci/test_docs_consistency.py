@@ -1,4 +1,4 @@
-"""CI checks for Markdown link integrity, heading anchors, and bilingual doc parity."""
+"""CI checks for Markdown link integrity, heading anchors, bilingual parity, and CI doc parity."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 DOC_FILES = [
     ROOT / "README.md",
     ROOT / "README.zh-CN.md",
+    ROOT / "AGENTS.md",
     *sorted((ROOT / "docs").glob("*.md")),
 ]
 BILINGUAL_PAIRS = [
@@ -85,6 +86,61 @@ def extract_relative_links(path: Path) -> list[str]:
     return links
 
 
+def normalize_powershell_continuations(text: str) -> str:
+    """Join PowerShell backtick line continuations for whitespace-tolerant parsing."""
+    return re.sub(r"`\r?\n\s*", " ", text)
+
+
+def extract_ps_suite_blocks(script_text: str, suite_name: str) -> list[str]:
+    """Return all brace-balanced `if (Test-ShouldRun '<suite_name>') { ... }` bodies."""
+    pattern = re.compile(
+        rf"if\s*\(\s*Test-ShouldRun\s+['\"]{re.escape(suite_name)}['\"]\s*\)\s*\{{"
+    )
+    blocks: list[str] = []
+    for match in pattern.finditer(script_text):
+        start = match.end()
+        depth = 1
+        idx = start
+        while idx < len(script_text) and depth > 0:
+            ch = script_text[idx]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            idx += 1
+        if depth == 0:
+            blocks.append(script_text[start : idx - 1])
+    return blocks
+
+
+def extract_browser_identity_tests(text: str) -> list[str]:
+    """Return unique `modules/browser-identity/*.test.mjs` paths referenced in text."""
+    return sorted(set(re.findall(r"modules/browser-identity/[\w.-]+\.test\.mjs", text)))
+
+
+def extract_browser_identity_node_commands(text: str) -> list[str]:
+    """Return `node --test ...` invocations targeting modules/browser-identity."""
+    return re.findall(
+        r"node\s+--test\s+[^\n`'\")]*modules/browser-identity/[^\n`'\")]+",
+        text,
+    )
+
+
+def extract_core_script_entrypoints(candidate_text: str) -> list[str]:
+    """Extract invoked PowerShell and Python script entry points from Core blocks."""
+    normalized = normalize_powershell_continuations(candidate_text)
+    core_body = "\n".join(extract_ps_suite_blocks(normalized, "Core"))
+    ps_scripts = re.findall(
+        r"-File\s+(?:\(Join-Path\s+\$root\s+['\"])?((?:tools|modules)/[\w./-]+\.ps1)",
+        core_body,
+    )
+    py_scripts = re.findall(
+        r"&\s+\$Python\s+(?:\(Join-Path\s+\$root\s+['\"])?((?:tools|modules)/[\w./-]+\.py)",
+        core_body,
+    )
+    return sorted(set(ps_scripts + py_scripts))
+
+
 class DocsConsistencyTests(unittest.TestCase):
     def test_relative_links_and_heading_anchors_resolve(self) -> None:
         heading_cache: dict[Path, set[str]] = {}
@@ -154,6 +210,124 @@ class DocsConsistencyTests(unittest.TestCase):
         self.assertIn("resident AoIP", guide_en)
         self.assertIn("需要重启会话的设置在下次启动播放会话时生效", guide_zh)
         self.assertIn("仅驻留 AoIP", guide_zh)
+
+    def test_ci_commands_and_docs_parity(self) -> None:
+        lint_yml = (ROOT / ".github" / "workflows" / "lint.yml").read_text(
+            encoding="utf-8"
+        )
+        candidate_ps1 = (ROOT / "tools" / "ci" / "Test-Candidate.ps1").read_text(
+            encoding="utf-8"
+        )
+        agents_md = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        ci_md = (ROOT / "docs" / "ci.md").read_text(encoding="utf-8")
+
+        # 1. Browser-identity Node test files in lint.yml and Test-Candidate.ps1
+        lint_browser_tests = extract_browser_identity_tests(lint_yml)
+        candidate_browser_tests = extract_browser_identity_tests(
+            normalize_powershell_continuations(candidate_ps1)
+        )
+        self.assertTrue(
+            lint_browser_tests,
+            "Expected browser-identity Node tests in .github/workflows/lint.yml",
+        )
+        self.assertEqual(
+            lint_browser_tests,
+            candidate_browser_tests,
+            "Browser-identity Node test lists differ between lint.yml and Test-Candidate.ps1",
+        )
+
+        for doc_name, doc_text in (("AGENTS.md", agents_md), ("docs/ci.md", ci_md)):
+            commands = extract_browser_identity_node_commands(doc_text)
+            self.assertTrue(
+                commands,
+                f"Expected at least one `node --test` browser-identity command in {doc_name}",
+            )
+            for cmd in commands:
+                for test_file in lint_browser_tests:
+                    self.assertIn(
+                        test_file,
+                        cmd,
+                        f"{doc_name} browser-identity command is missing '{test_file}': {cmd}",
+                    )
+            for test_file in lint_browser_tests:
+                self.assertIn(
+                    Path(test_file).name,
+                    doc_text,
+                    f"{doc_name} does not mention '{test_file}'",
+                )
+
+        # 2. Wasapi C++20 test binaries in Test-Candidate.ps1
+        wasapi_body = "\n".join(
+            extract_ps_suite_blocks(
+                normalize_powershell_continuations(candidate_ps1), "Wasapi"
+            )
+        )
+        wasapi_exes = sorted(set(re.findall(r"[\w-]+_tests\.exe", wasapi_body)))
+        self.assertTrue(
+            wasapi_exes,
+            "Expected Wasapi *_tests.exe targets in tools/ci/Test-Candidate.ps1",
+        )
+        for exe_name in wasapi_exes:
+            self.assertIn(
+                exe_name,
+                agents_md,
+                f"AGENTS.md is missing Wasapi test binary '{exe_name}'",
+            )
+            self.assertIn(
+                exe_name,
+                ci_md,
+                f"docs/ci.md is missing Wasapi test binary '{exe_name}'",
+            )
+
+        # 3. Core suite script entry points in Test-Candidate.ps1
+        core_scripts = extract_core_script_entrypoints(candidate_ps1)
+        self.assertTrue(
+            core_scripts,
+            "Expected Core script entry points in tools/ci/Test-Candidate.ps1",
+        )
+        for script_path in core_scripts:
+            self.assertIn(
+                script_path,
+                agents_md,
+                f"AGENTS.md is missing Core CI script '{script_path}'",
+            )
+        for required_ci_doc_script in (
+            "Test-PrepareWindows.ps1",
+            "tools/ci/Test-InstallLayoutStage.ps1",
+            "modules/croksor/Test-GainReuse.py",
+            "modules/croksor/Test-ZeroGain.py",
+        ):
+            self.assertIn(
+                required_ci_doc_script,
+                ci_md,
+                f"docs/ci.md is missing Core CI script '{required_ci_doc_script}'",
+            )
+
+        # 4. NSP_RENDER_BRIDGE_TEST_DLL must be set before modules/zig-scheduler/Build.ps1
+        dll_env_match = re.search(
+            r"^\s*\$env:NSP_RENDER_BRIDGE_TEST_DLL\s*=",
+            agents_md,
+            re.MULTILINE,
+        )
+        zig_build_match = re.search(
+            r"^\s*\./modules/zig-scheduler/Build\.ps1\b",
+            agents_md,
+            re.MULTILINE,
+        )
+        self.assertIsNotNone(
+            dll_env_match,
+            "AGENTS.md must set $env:NSP_RENDER_BRIDGE_TEST_DLL for Zig scheduler tests",
+        )
+        self.assertIsNotNone(
+            zig_build_match,
+            "AGENTS.md must invoke ./modules/zig-scheduler/Build.ps1",
+        )
+        assert dll_env_match is not None and zig_build_match is not None
+        self.assertLess(
+            dll_env_match.start(),
+            zig_build_match.start(),
+            "AGENTS.md must set $env:NSP_RENDER_BRIDGE_TEST_DLL before running ./modules/zig-scheduler/Build.ps1",
+        )
 
 
 if __name__ == "__main__":
