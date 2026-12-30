@@ -1621,8 +1621,8 @@
     },
     {
       "path": "modules/binaural-renderer/src/sofa_library.rs",
-      "sha256": "6023b46707051af866e26d868f7db357241217ec67d5cca96a78ef42a852677e",
-      "bytes": 78980,
+      "sha256": "7490047ee0c08105bbb7f3a69abde6d9de7124ae9102e0b6c345910a5fa93ea9",
+      "bytes": 78961,
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },

@@ -1266,10 +1266,10 @@ pub fn build_candidates_json_with_options(
             && entry.accepted
             && current_path
                 .as_deref()
-                .is_none_or(|current| current.as_path() != Path::new(&entry.path))
+                .is_none_or(|current| current != Path::new(&entry.path))
             && current_sha
                 .as_deref()
-                .is_none_or(|sha| sha.as_str() != entry.sha256_hex.as_str())
+                .is_none_or(|sha| sha != entry.sha256_hex.as_str())
         {
             entries.push(entry);
         }
