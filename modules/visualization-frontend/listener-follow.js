@@ -73,7 +73,8 @@ export class DirectPoseState {
   update(pose, {now = this.now()} = {}) {
     const transformed = directPoseTransform(pose);
     const timestampUs = Number.isFinite(pose?.timestampUs) ? pose.timestampUs :
-      Number.isFinite(pose?.timestamp_ns) ? pose.timestamp_ns / 1000 : now;
+      Number.isFinite(pose?.timestamp_ns) ? pose.timestamp_ns / 1000 :
+        Number.isFinite(pose?.ageUs) ? now - Math.max(0, pose.ageUs) : now;
     this.poseAgeUs = Math.max(0, now - timestampUs);
     this._acceptedAt = now;
     this._timestampUs = timestampUs;
@@ -91,7 +92,11 @@ export class DirectPoseState {
   snapshot({now = this.now()} = {}) {
     if (this.pose && this._timestampUs !== null) {
       this.poseAgeUs = Math.max(0, now - this._timestampUs);
-      if (this.status === 'measured' && this.poseAgeUs > this.staleAfterUs) this.status = 'stale';
+      if (this.status === 'measured' && this.poseAgeUs > this.staleAfterUs) {
+        this.status = 'stale';
+        this.pose.provenance = 'stale';
+        this.pose.stale = true;
+      }
     }
     return {pose: this.pose, status: this.status, poseAgeUs: this.poseAgeUs, sequence: this.sequence};
   }

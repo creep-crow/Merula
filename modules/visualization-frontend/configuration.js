@@ -9,7 +9,12 @@ import {attachResponseProbe} from './eq-probe.js';
 import {createConfigNavigator} from './configuration-nav.js';
 import {speakerLabel} from './speaker-map.js';
 import {bindCalibrationBrush} from './calibration-brush.js';
+import {isRevisionConflict} from './output-drafts.js';
+import {mountSofaLibraryPanel} from './sofa-library-panel.js';
+import {mountEarSelectionWizard} from './ear-selection-wizard.js';
+import SofaLibraryClient from './sofa-library.js';
 await uiReady;
+export function isOutputDraftRevisionConflict(response){return isRevisionConflict(response);}
 const $=id=>document.getElementById(id);
 const updateNavigator=createConfigNavigator(document.querySelector?.('#configNavigator'),$('fields'));
 const GAIN_UNIT_STORAGE_KEY='merula.config.gainUnit';
@@ -41,6 +46,7 @@ let gainUnitButtons=[],delayUnitButtons=[],unitFieldBindings=[];
 let rendererDrafts={};
 let masterLabelEl=null,trimHeaderEl=null,delayHeaderEl=null;
 let token='',id='playback',loaded=null,working=null,dirty=false,loading=false,rawDirty=false,routePreview=null,hostConnected=false,tokenRefreshPromise=null;
+let binauralClient=null,binauralLibrariesPromise=null;
 let activeSessionRevision=null,pendingSessionRevision=null,dspReloadError=null,sessionRunning=false,activePlaybackBaseline=null,activePlaybackBaselineRevision=null,pendingPlaybackBaseline=null,pendingPlaybackBaselineRevision=null;
 let registeredDrivers=[],registeredEndpoints=[],endpointPickers=[],endpointsRefreshing=false,lastStatus=null;
 let faultActionBusy=false,faultActionKind=null,faultFeedbackText='',faultFeedbackTone='',lastFaultKey=null;
@@ -75,6 +81,18 @@ const formats=[
  {value:'DTSXUltra',key:'config.option.formatDtsXUltra'}
 ];
 const errorGuidance={
+ CalibrationCompilerUnavailable:{key:'config.err.CalibrationCompilerUnavailable'},
+ CalibrationCompilerProtocolError:{key:'config.err.CalibrationCompilerProtocolError'},
+ CalibrationCompileFailed:{key:'config.err.CalibrationCompileFailed'},
+ HptfUnsupported:{field:'outputProcessing.headphoneCalibration',key:'config.err.HptfUnsupported'},
+ HptfFirRequired:{field:'outputProcessing.headphoneCalibration.firFile',key:'config.err.HptfFirRequired'},
+ DigestMismatch:{field:'outputProcessing.headphoneCalibration.digest',key:'config.err.DigestMismatch'},
+ InvalidWave:{field:'outputProcessing.headphoneCalibration.firFile',key:'config.err.InvalidWave'},
+ PiiNotAllowed:{key:'config.err.PiiNotAllowed'},
+ BinauralPreviewUnavailable:{key:'config.err.BinauralPreviewUnavailable'},
+ BinauralInspectFailed:{key:'config.err.BinauralInspectFailed'},
+ AuditionBusy:{key:'config.err.AuditionBusy'},
+ StalePreviewSession:{key:'config.err.StalePreviewSession'},
  RevisionConflict:{key:'config.err.RevisionConflict'},
  RestartRequiredForStructuralChange:{key:'config.err.RestartRequiredForStructuralChange'},
  DspReloadUnavailable:{key:'config.err.DspReloadUnavailable'},
@@ -344,6 +362,19 @@ async function runAuthorizedRequest(send){
   }
   throw error;
  }
+}
+function createBinauralClient(){
+ return new SofaLibraryClient({getToken:()=>token,onUnauthorized:refreshWriteToken});
+}
+function getBinauralClient(){
+ return binauralClient??=createBinauralClient();
+}
+function loadBinauralLibraries(force=false){
+ if(force||!binauralLibrariesPromise){
+  const client=getBinauralClient();
+  binauralLibrariesPromise=client.libraries().catch(error=>{binauralLibrariesPromise=null;throw error;});
+ }
+ return binauralLibrariesPromise;
 }
 async function ensureAuthorizedWrite(path,options={}){
  return runAuthorizedRequest(()=>{
@@ -936,6 +967,8 @@ function applyValidationError(detail,options={}){
   if(targetPath==='binaural.nearFieldDvf')baseText=t('config.err.binauralDvf');
   if(targetPath==='binaural.decayTrimS')baseText=t('config.err.binauralDecayTrim');
   if(targetPath==='binaural.drrFrontProtectDb')baseText=t('config.err.binauralDrrFrontProtect');
+  if(targetPath==='binaural.drrFrComp')baseText=t('config.err.binauralDrrFrComp');
+  if(targetPath==='binaural.preferenceTiltDbPerOct')baseText=t('config.err.binauralPreferenceTilt');
   if(targetPath==='binaural.roomDimsM'||targetPath?.startsWith('binaural.roomDimsM.'))baseText=t('config.err.binauralRoomDims');
   if(targetPath?.startsWith('binaural.headTracking.')){
    const key=targetPath.split('.').at(-1);
@@ -1407,12 +1440,15 @@ function renderRuntimeSummary(state){
  }
  const endpointLabel=fsa?.endpoint||state?.backend?.session?.endpoint||'–';
  const trackingSummary=formatRuntimeTrackingState(session,activePlayback);
+ const runtimeCalibration=state?.backend?.binauralSettings?.headphoneCalibration??state?.backend?.binaspect?.headphoneCalibration??session?.playback?.outputProcessing?.headphoneCalibration??activePlayback?.outputProcessing?.headphoneCalibration;
+ const calibrationSummary=activePlayback?.renderer==='binaural'&&runtimeCalibration?`${runtimeCalibration.source??'bypass'} · ${runtimeCalibration.compensationPolicy??'auto'} · ${runtimeCalibration.active===false||runtimeCalibration.bypassed===true?t('config.runtime.calibrationBypassed'):t('config.runtime.calibrationActive')}`:null;
  const items=[
   {label:t('config.runtime.fsaStatus'),value:fsaLabel,tone:fsaTone},
   ...health.rows,
   {label:t('config.runtime.outputBackend'),value:modeLabel},
   {label:t('config.runtime.layout'),value:layoutLabel},
   ...(trackingSummary?[{label:t('config.runtime.headTracking'),value:trackingSummary.label,tone:trackingSummary.tone}]:[]),
+  ...(calibrationSummary?[{label:t('config.runtime.headphoneCalibration'),value:calibrationSummary,tone:runtimeCalibration?.active===false||runtimeCalibration?.bypassed===true?'stale':'online'}]:[]),
   ...rateRows.map(([label,value,tone])=>({label,value,tone})),
   {label:t('config.runtime.activeEndpoint'),value:endpointLabel}
  ];
@@ -3013,9 +3049,9 @@ const FR_COMPILER_MAX_BYTES=512*1024;
 const FR_COMPILER_MAX_PAYLOAD_BYTES=1024*1024;
 const FR_SHELF_PRESETS=Object.freeze({
  flat:{bassShelfDb:0,bassShelfHz:125,trebleShelfDb:0,trebleShelfHz:2500,shelfQ:0.7071},
- dfmod:{bassShelfDb:6.4,bassShelfHz:125,trebleShelfDb:-1.4,trebleShelfHz:2500,shelfQ:0.7071},
- 'harman-oe-2018':{bassShelfDb:5.5,bassShelfHz:105,trebleShelfDb:-1.5,trebleShelfHz:2500,shelfQ:0.7071},
- 'harman-ie-2019':{bassShelfDb:9.5,bassShelfHz:105,trebleShelfDb:-1,trebleShelfHz:2500,shelfQ:0.7071}
+ 'studio-nearfield':{bassShelfDb:3.5,bassShelfHz:160,trebleShelfDb:-1.5,trebleShelfHz:3000,shelfQ:0.55},
+ 'living-room-speaker':{bassShelfDb:5.5,bassShelfHz:140,trebleShelfDb:-2.2,trebleShelfHz:2800,shelfQ:0.55},
+ 'cinema-atmos':{bassShelfDb:6.5,bassShelfHz:110,trebleShelfDb:-2.5,trebleShelfHz:2500,shelfQ:0.6}
 });
 const FR_COMPILER_DEFAULTS=Object.freeze({
  curveMode:'raw-5128',leftText:'',leftFilename:'',rightText:'',rightFilename:'',targetText:'',targetFilename:'',targetIsInverse:false,
@@ -3159,7 +3195,7 @@ function renderFrCompiler(container){
  });
  targetClear.addEventListener('click',()=>{targetInput.value='';targetFileState('','');});
  const shelfPreset=makeSelect('shelfPreset','config.fr.shelfPreset',[
-  ['flat',t('config.fr.shelfFlat')],['dfmod',t('config.fr.shelfDfmod')],['harman-oe-2018',t('config.fr.shelfHarmanOe')],['harman-ie-2019',t('config.fr.shelfHarmanIe')],['custom',t('config.fr.shelfCustom')]
+  ['flat',t('config.fr.shelfFlat')],['studio-nearfield',t('config.fr.shelfStudioNearfield')],['living-room-speaker',t('config.fr.shelfLivingRoomSpeaker')],['cinema-atmos',t('config.fr.shelfCinemaAtmos')],['custom',t('config.fr.shelfCustom')]
  ]);
  const shelfGrid=document.createElement('div');shelfGrid.className='fr-compiler-shelf-grid';
  const shelfSpecs=[['bassShelfDb','config.fr.bassShelfDb','-12','12','0.1','dB'],['bassShelfHz','config.fr.bassShelfHz','30','500','1','Hz'],['trebleShelfDb','config.fr.trebleShelfDb','-12','12','0.1','dB'],['trebleShelfHz','config.fr.trebleShelfHz','1000','12000','10','Hz'],['shelfQ','config.fr.shelfQ','0.3','1.5','0.01','']];
@@ -3791,6 +3827,7 @@ function renderHeadProfile(container){
  select.value=working.binaural.sofaFile?'user-sofa':rendererDrafts.profile??'sadie-h7';
  row.append(title,select);container.append(row);
  const input=field(container,'binaural.sofaFile',t('config.binaural.sofa'),'text',null,t('config.binaural.sofaNote'));
+  renderLibraryQuickPick(input?.parentElement,'binaural.sofaFile','head');
  function showProfile(explicit=false){
   rendererDrafts.profile=select.value;
   input.disabled=select.value!=='user-sofa';
@@ -3807,6 +3844,248 @@ function renderHeadProfile(container){
   if(!input.disabled)input.focus?.();
  });
  showProfile();
+}
+function renderLibraryQuickPick(container,targetPath,roleFilter){
+ if(!container||!globalThis.document?.createElement)return null;
+ const select=document.createElement('select');select.dataset.sofaQuickPick=roleFilter;select.setAttribute('aria-label',t('config.sofaLibrary.quickPick'));
+ const empty=document.createElement('option');empty.value='';empty.textContent=t('config.sofaLibrary.quickPick');select.append(empty);container.append(select);
+ select.addEventListener('change',()=>{
+  if(!select.value)return;
+  const input=findInput(targetPath);
+  if(input&&roleFilter==='head'){
+   const profile=document.querySelector?.('[data-binaural-profile]');
+   if(profile&&profile.value!=='user-sofa'){
+    profile.value='user-sofa';
+    profile.dispatchEvent?.(new Event('change',{bubbles:true}));
+   }
+   input.disabled=false;
+   if(input.parentElement)input.parentElement.hidden=false;
+  }
+  if(input){
+   input.value=select.value;
+   input._fieldEdited=true;
+   if(typeof globalThis.Event==='function'){input.dispatchEvent?.(new Event('input',{bubbles:true}));input.dispatchEvent?.(new Event('change',{bubbles:true}));}
+  }
+  markDirty();
+ });
+ loadBinauralLibraries().then(result=>{
+  const rows=(result?.libraries??[]).flatMap(library=>Array.isArray(library?.results)?library.results:[]).filter(row=>String(row?.status??'').toLowerCase()==='accepted'&&String(row?.role??(row?.room?'room':'head'))===roleFilter);
+  for(const row of rows){const option=document.createElement('option');option.value=String(row.path??'');option.textContent=String(row.path??'');if(option.value)select.append(option);}
+ }).catch(()=>{});
+ return select;
+}
+function renderPersonalL1Compiler(container){
+ const panel=document.createElement('details');panel.className='config-subdisclosure personal-l1-compiler';panel.dataset.section='personal-l1';
+ const summary=document.createElement('summary');summary.textContent=t('config.l1.title');panel.append(summary);
+ const body=document.createElement('div');body.className='config-fields';panel.append(body);
+ const left=[];const right=[];
+ for(const side of ['left','right']){
+  const heading=document.createElement('p');heading.textContent=t(side==='left'?'config.l1.left':'config.l1.right');body.append(heading);
+  for(let i=0;i<5;i++){
+   const row=document.createElement('label');row.className='config-field';const title=document.createElement('span');title.textContent=t('config.l1.measurement',{index:i+1});
+   const input=document.createElement('input');input.type='text';input.dataset.l1Measurement=side;input.dataset.l1Index=String(i);input.placeholder=t('config.l1.pathPlaceholder');row.append(title,input);body.append(row);(side==='left'?left:right).push(input);
+  }
+ }
+ const sensitivity=document.createElement('select');sensitivity.dataset.l1Sensitivity='true';
+ for(const [value,key] of [['conservative','config.l1.sensitivity.conservative'],['nominal','config.l1.sensitivity.nominal'],['sensitive','config.l1.sensitivity.sensitive']]){const option=document.createElement('option');option.value=value;option.textContent=t(key);sensitivity.append(option);}
+ const sensitivityRow=document.createElement('label');sensitivityRow.className='config-field';const sensitivityTitle=document.createElement('span');sensitivityTitle.textContent=t('config.l1.sensitivityLabel');sensitivityRow.append(sensitivityTitle,sensitivity);body.append(sensitivityRow);
+ const compile=document.createElement('button');compile.type='button';compile.dataset.l1Compile='true';compile.textContent=t('config.l1.compile');body.append(compile);
+ const result=document.createElement('p');result.dataset.l1Result='true';result.setAttribute('role','status');body.append(result);
+ compile.addEventListener('click',async()=>{
+  compile.disabled=true;
+  try{
+   const payload={sensitivity:sensitivity.value,leftFiles:left.map(input=>input.value.trim()).filter(Boolean),rightFiles:right.map(input=>input.value.trim()).filter(Boolean)};
+    const response=await getBinauralClient().compilePersonalL1(payload);
+   const compiled=response?.result??response;working.outputProcessing??={};working.outputProcessing.headphoneCalibration??={};
+   working.outputProcessing.headphoneCalibration.source='personal';working.outputProcessing.headphoneCalibration.firFile=compiled?.firFile??'';working.outputProcessing.headphoneCalibration.digest=compiled?.digest??'';
+   const sourceControl=findInput('outputProcessing.headphoneCalibration.source');const fir=findInput('outputProcessing.headphoneCalibration.firFile');const digest=findInput('outputProcessing.headphoneCalibration.digest');
+   if(sourceControl){sourceControl.value='personal';sourceControl._fieldEdited=true;if(typeof globalThis.Event==='function'){sourceControl.dispatchEvent?.(new Event('input',{bubbles:true}));sourceControl.dispatchEvent?.(new Event('change',{bubbles:true}));}}
+   if(fir){fir.value=working.outputProcessing.headphoneCalibration.firFile;fir._fieldEdited=true;if(typeof globalThis.Event==='function'){fir.dispatchEvent?.(new Event('input',{bubbles:true}));fir.dispatchEvent?.(new Event('change',{bubbles:true}));}}
+   if(digest){digest.value=working.outputProcessing.headphoneCalibration.digest;digest._fieldEdited=true;if(typeof globalThis.Event==='function'){digest.dispatchEvent?.(new Event('input',{bubbles:true}));digest.dispatchEvent?.(new Event('change',{bubbles:true}));}}
+   const formatRms=value=>Number.isFinite(Number(value))?Number(value).toFixed(2):'n/a';
+   result.textContent=t('config.l1.result',{sealLeft:compiled?.sealLeakLeft??'n/a',sealRight:compiled?.sealLeakRight??'n/a',left:formatRms(compiled?.loo?.meanLeftRmsDb),right:formatRms(compiled?.loo?.meanRightRmsDb),min:compiled?.gainRangeDb?.minDb??'n/a',max:compiled?.gainRangeDb?.maxDb??'n/a'});markDirty();
+  }catch(error){result.textContent=errorGuidance[error?.code]?.key?t(errorGuidance[error.code].key):t('config.l1.failed');}
+  finally{compile.disabled=false;}
+ });
+ container.append(panel);return panel;
+}
+function renderHeadphoneCalibration(){
+ const body=group(t('config.binaural.calibrationGroup'),null,$('fields'),'headphone-calibration');
+ const sourceControl=field(body,'outputProcessing.headphoneCalibration.source',t('config.binaural.calibrationSource'),'text', [{value:'bypass',label:t('config.binaural.calibrationBypass')},{value:'model-5128',label:t('config.binaural.calibrationModel')},{value:'personal',label:t('config.binaural.calibrationPersonal')}]);
+ field(body,'outputProcessing.headphoneCalibration.firFile',t('config.binaural.calibrationFirFile'),'text');field(body,'outputProcessing.headphoneCalibration.digest',t('config.binaural.calibrationDigest'),'text');field(body,'outputProcessing.headphoneCalibration.reference',t('config.binaural.calibrationReference'),'text');
+ field(body,'outputProcessing.headphoneCalibration.compensationPolicy',t('config.binaural.compensationPolicy'),'text',[{value:'auto',label:t('config.binaural.compensationAuto')},{value:'bypass-on-brir',label:t('config.binaural.compensationBypass')},{value:'force-apply',label:t('config.binaural.compensationForce')}]);
+ const l1Panel=renderPersonalL1Compiler(body);l1Panel.hidden=(sourceControl?.value??working.outputProcessing?.headphoneCalibration?.source)!=='personal';
+ renderFrCompiler(body);
+ sourceControl?.addEventListener?.('change',()=>{l1Panel.hidden=sourceControl.value!=='personal';});
+ return body;
+}
+function renderLoudnessControls(parent){
+ if(working.outputBackend!=='wasapi')return;
+ const details=document.createElement('details');details.className='config-disclosure';details.dataset.section='loudness';const summary=document.createElement('summary');summary.textContent=t('config.loudness.title');details.append(summary);const body=document.createElement('div');body.className='disclosure-body';details.append(body);
+ const defaults=()=>({referenceSplDb:80,levels:[{splDb:40,lowDb:2,highDb:0.5},{splDb:80,lowDb:0,highDb:0}]});
+ const normalize=value=>{const next={referenceSplDb:Number(value?.referenceSplDb??80),levels:Array.isArray(value?.levels)?value.levels.map(level=>({splDb:Number(level?.splDb??0),lowDb:Number(level?.lowDb??0),highDb:Number(level?.highDb??0)})):[]};return next;};
+ let enabled=Boolean(working.outputProcessing?.loudness);let loudness=enabled?normalize(working.outputProcessing.loudness):defaults();
+ if(enabled){working.outputProcessing.loudness=loudness;}
+ const enabledRow=document.createElement('label');enabledRow.className='config-field';const enabledTitle=document.createElement('span');enabledTitle.textContent=t('config.loudness.enabled');const enabledInput=document.createElement('input');enabledInput.type='checkbox';enabledInput.dataset.loudnessEnabled='true';enabledInput.checked=enabled;enabledRow.append(enabledTitle,enabledInput);body.append(enabledRow);
+ const reference=field(body,'outputProcessing.loudness.referenceSplDb',t('config.loudness.reference'),'number');
+ const rows=document.createElement('div');rows.dataset.loudnessLevels='true';body.append(rows);
+ const add=document.createElement('button');add.type='button';add.textContent=t('config.loudness.add');body.append(add);
+ const syncDisabled=()=>{reference.disabled=!enabled;reference.parentElement.hidden=!enabled;rows.hidden=!enabled;for(const input of rows.querySelectorAll?.('[data-path]')??[])input.disabled=!enabled;add.disabled=!enabled;};
+ const renderRows=()=>{rows.replaceChildren?.();for(const [index,level] of (loudness.levels??[]).entries()){const row=document.createElement('div');row.className='loudness-level';for(const [key,labelKey] of [['splDb','config.loudness.splDb'],['lowDb','config.loudness.lowDb'],['highDb','config.loudness.highDb']]){const input=document.createElement('input');input.type='text';input.dataset.path=`outputProcessing.loudness.levels.${index}.${key}`;input.dataset.kind='number';input.value=String(level?.[key]??'');input.setAttribute('aria-label',t(labelKey));input.addEventListener('input',()=>{if(!enabled)return;working.outputProcessing??={};working.outputProcessing.loudness=loudness;loudness.levels[index]??={};loudness.levels[index][key]=Number(input.value);input._fieldEdited=true;markDirty();});row.append(input);}const remove=document.createElement('button');remove.type='button';remove.textContent=t('config.loudness.remove');remove.addEventListener('click',()=>{if(!enabled)return;loudness.levels.splice(index,1);working.outputProcessing.loudness=loudness;renderRows();markDirty();});row.append(remove);rows.append(row);}};
+ enabledInput.addEventListener('change',()=>{enabled=enabledInput.checked;working.outputProcessing??={};if(enabled){loudness=normalize(working.outputProcessing.loudness??defaults());working.outputProcessing.loudness=loudness;reference.value=String(loudness.referenceSplDb);reference._fieldEdited=true;}else delete working.outputProcessing.loudness;renderRows();syncDisabled();markDirty();});
+ reference.addEventListener('input',()=>{if(!enabled)return;working.outputProcessing??={};working.outputProcessing.loudness=loudness;loudness.referenceSplDb=Number(reference.value);});
+ add.addEventListener('click',()=>{if(!enabled)return;loudness.levels.push({splDb:(loudness.levels.at(-1)?.splDb??loudness.referenceSplDb??80)+1,lowDb:0,highDb:0});working.outputProcessing.loudness=loudness;renderRows();markDirty();});
+ renderRows();syncDisabled();parent.append(details);return details;
+}
+const DRR_FR_COMP_FACTORS=[1,1,0.85,1.45,1.15,0.85];
+const DRR_FR_COMP_SHELF_Q=0.45;
+const DRR_FR_COMP_SAMPLE_RATE=48000;
+function drrFrCompShelfCoefficients(gainDb,frequency,high){
+ if(gainDb===0)return [1,0,0,0,0];
+ const A=10**(gainDb/40);
+ const omega=2*Math.PI*frequency/DRR_FR_COMP_SAMPLE_RATE;
+ const sin=Math.sin(omega),cos=Math.cos(omega);
+ const alpha=sin/(2*DRR_FR_COMP_SHELF_Q);
+ const twoSqrtAAlpha=2*Math.sqrt(A)*alpha;
+ let b0,b1,b2,a0,a1,a2;
+ if(high){
+  b0=A*((A+1)+(A-1)*cos+twoSqrtAAlpha);
+  b1=-2*A*((A-1)+(A+1)*cos);
+  b2=A*((A+1)+(A-1)*cos-twoSqrtAAlpha);
+  a0=(A+1)-(A-1)*cos+twoSqrtAAlpha;
+  a1=2*((A-1)-(A+1)*cos);
+  a2=(A+1)-(A-1)*cos-twoSqrtAAlpha;
+ }else{
+  b0=A*((A+1)-(A-1)*cos+twoSqrtAAlpha);
+  b1=2*A*((A-1)-(A+1)*cos);
+  b2=A*((A+1)-(A-1)*cos-twoSqrtAAlpha);
+  a0=(A+1)+(A-1)*cos+twoSqrtAAlpha;
+  a1=-2*((A-1)+(A+1)*cos);
+  a2=(A+1)+(A-1)*cos-twoSqrtAAlpha;
+ }
+ return [b0/a0,b1/a0,b2/a0,a1/a0,a2/a0];
+}
+function drrFrCompBiquadPower(coefficients,frequency){
+ const [b0,b1,b2,a1,a2]=coefficients;
+ const omega=2*Math.PI*frequency/DRR_FR_COMP_SAMPLE_RATE;
+ const cos=Math.cos(omega),sin=Math.sin(omega),cos2=Math.cos(2*omega),sin2=Math.sin(2*omega);
+ const numeratorReal=b0+b1*cos+b2*cos2;
+ const numeratorImag=-b1*sin-b2*sin2;
+ const denominatorReal=1+a1*cos+a2*cos2;
+ const denominatorImag=-a1*sin-a2*sin2;
+ const numerator=numeratorReal*numeratorReal+numeratorImag*numeratorImag;
+ const denominator=denominatorReal*denominatorReal+denominatorImag*denominatorImag;
+ return numerator/denominator;
+}
+function drrFrCompPolynomialPower(a,b,c,frequency){
+ const omega=2*Math.PI*frequency/DRR_FR_COMP_SAMPLE_RATE;
+ const cos=Math.cos(omega),sin=Math.sin(omega),cos2=Math.cos(2*omega),sin2=Math.sin(2*omega);
+ const real=a+b*cos+c*cos2;
+ const imag=-b*sin-c*sin2;
+ return real*real+imag*imag;
+}
+function drrFrCompPinkWeight(frequency){
+ const shelf=drrFrCompPolynomialPower(1.53512485958697,-2.69169618940638,1.19839281085285,frequency)
+  /drrFrCompPolynomialPower(1,-1.69065929318241,0.73248077421585,frequency);
+ const highPass=drrFrCompPolynomialPower(1,-2,1,frequency)
+  /drrFrCompPolynomialPower(1,-1.99004745483398,0.99007225036621,frequency);
+ return shelf*highPass/frequency;
+}
+function drrFrCompWetDiPower(frequency,gamma){
+ if(gamma===0)return 1;
+ const low=drrFrCompShelfCoefficients(3.8*gamma,320,false);
+ const high=drrFrCompShelfCoefficients(-5.2*gamma,2800,true);
+ const raw=freq=>drrFrCompBiquadPower(low,freq)*drrFrCompBiquadPower(high,freq);
+ let reference=0;
+ let response=0;
+ for(let i=0;i<128;i++){
+  const gridFreq=20*1000**(i/127);
+  const weight=drrFrCompPinkWeight(gridFreq)*gridFreq;
+  reference+=weight;
+  response+=weight*raw(gridFreq);
+ }
+ return raw(frequency)*reference/response;
+}
+function computeDrrFrCompPreview({w,d,h,rt60MidS,externalization,drrFrontProtectDb,drrFrComp,preferenceTiltDbPerOct}){
+ if(![w,d,h,rt60MidS,externalization,drrFrontProtectDb,drrFrComp,preferenceTiltDbPerOct].every(Number.isFinite)
+   ||w<2.5||w>12||d<2.5||d>12||h<2.5||h>12||rt60MidS<0.1||rt60MidS>0.8||externalization<0||externalization>1
+   ||drrFrontProtectDb<0||drrFrontProtectDb>24||drrFrComp<0||drrFrComp>1
+   ||preferenceTiltDbPerOct<-1.2||preferenceTiltDbPerOct>0.6)return null;
+ const volume=w*d*h;
+ if(!Number.isFinite(volume)||volume<30||volume>250)return null;
+ const surface=2*(w*d+d*h+w*h);
+ const rListen=Math.min(3.5,Math.max(1.2,0.40*Math.sqrt(w*d)));
+ const fSchroeder=Math.min(200,Math.max(105,2000*Math.sqrt(rt60MidS/volume)));
+ if(!Number.isFinite(volume)||!Number.isFinite(surface)||surface<=0||!Number.isFinite(rListen)||!Number.isFinite(fSchroeder))return null;
+ const qMonitor=f=>1+2.55*(f/1000)**0.78;
+ const rtRatio=f=>{
+  const oct=Math.log2(f/1000);
+  return oct<0?1+0.38*(1-Math.exp(0.45*oct)):Math.max(0.45,1-0.105*oct);
+ };
+ const protection=10**(-0.5625*drrFrontProtectDb/10);
+ const mean=0.161*volume/(surface*rt60MidS);
+ const size=[w,h,d];
+ const pPhys=f=>{
+  const alpha=Math.min(0.95,1-Math.exp(-0.161*volume/(surface*rt60MidS*rtRatio(f))));
+  const resistance=surface*alpha/(1-alpha);
+  return 1+(16*Math.PI*rListen*rListen)/(qMonitor(f)*resistance);
+ };
+ const earlyE=f=>{
+  let energy=0;
+  for(let i=0;i<6;i++){
+   const idx=Math.min(256,Math.max(0,Math.round(mean*DRR_FR_COMP_FACTORS[i]*32)));
+   const pressure=Math.exp(-0.5*idx/32);
+   const pole=0.12+0.19*(1-pressure);
+   const omega=2*Math.PI*f/DRR_FR_COMP_SAMPLE_RATE;
+   const h2=(1-pole)**2/(1+pole*pole-2*pole*Math.cos(omega));
+   energy+=2*(pressure*0.265/size[i>>1])**2*h2;
+  }
+  return energy;
+ };
+ const pMerula=(f,gamma)=>1+(earlyE(f)+0.049/(1+(f/8000)**2))*drrFrCompWetDiPower(f,gamma)*externalization*externalization*protection;
+ const gamma=drrFrComp===0?1:drrFrComp;
+ const pPhys63=pPhys(63),pPhys1000=pPhys(1000);
+ const pMerula63=pMerula(63,gamma),pMerula1000=pMerula(1000,gamma);
+ const rawBassDb=10*Math.log10(pPhys63/pPhys1000)-10*Math.log10(pMerula63/pMerula1000);
+ const bassFullDb=5.5*Math.tanh(Math.max(0,rawBassDb)/5.5);
+ const bassDb=gamma*bassFullDb;
+ const wetDi8kDb=10*Math.log10(drrFrCompWetDiPower(8000,gamma)/drrFrCompWetDiPower(1000,gamma));
+ if(![rawBassDb,bassFullDb,bassDb,wetDi8kDb].every(Number.isFinite))return null;
+ return {distance:rListen,fSchroeder,bassDb,wetDi8kDb,preferenceTiltDbPerOct};
+}
+function formatDrrFrCompDb(value){return `${value>=0?'+':''}${value.toFixed(1)}`;}
+function updateDrrFrCompPreview(preview){
+ const read=path=>{
+  const input=findInput(path);
+  if(!input)return Number.NaN;
+  try{return numeric(input.value,false);}catch{return Number.NaN;}
+ };
+ const inputValues=['binaural.drrFrComp','binaural.preferenceTiltDbPerOct','binaural.roomDimsM.0','binaural.roomDimsM.1','binaural.roomDimsM.2','binaural.rt60MidS','binaural.externalization','binaural.drrFrontProtectDb'].map(read);
+ preview.dataset.inputSignature=inputValues.join('|');
+ const drrFrComp=read('binaural.drrFrComp');
+ const result=computeDrrFrCompPreview({
+  w:read('binaural.roomDimsM.0'),d:read('binaural.roomDimsM.1'),h:read('binaural.roomDimsM.2'),
+  rt60MidS:read('binaural.rt60MidS'),externalization:read('binaural.externalization'),
+  drrFrontProtectDb:read('binaural.drrFrontProtectDb'),drrFrComp,preferenceTiltDbPerOct:read('binaural.preferenceTiltDbPerOct'),
+ });
+ if(!result){preview.textContent='';preview.dataset.tone='';return;}
+ const bass=formatDrrFrCompDb(result.bassDb);
+ const wet8k=formatDrrFrCompDb(result.wetDi8kDb);
+ const directMid='0.0';
+ preview.textContent=t(drrFrComp===0?'config.binaural.drrFrCompPreviewOff':'config.binaural.drrFrCompPreviewActive',{
+  fs:result.fSchroeder.toFixed(0),bass,wet8k,directMid,tilt:result.preferenceTiltDbPerOct===0?'':t('config.binaural.preferenceTiltPreview',{tilt:formatDrrFrCompDb(result.preferenceTiltDbPerOct)}),
+ });
+ preview.dataset.tone=drrFrComp===0?'off':'live';
+}
+function bindDrrFrCompPreview(preview){
+ const paths=['binaural.drrFrComp','binaural.preferenceTiltDbPerOct','binaural.roomDimsM.0','binaural.roomDimsM.1','binaural.roomDimsM.2','binaural.rt60MidS','binaural.externalization','binaural.drrFrontProtectDb'];
+ const update=()=>updateDrrFrCompPreview(preview);
+ for(const path of paths){
+  const input=findInput(path);
+  input?.addEventListener('input',update);
+  input?.addEventListener('change',update);
+ }
+ update();
 }
 function render(){
  recenterUi=null;
@@ -4120,7 +4399,8 @@ function render(){
   }else if(binauralMode==='brir'){
    field(body,'binaural.lfeGainDb',t('config.binaural.lfe'));
    body=group(t('config.binaural.profiles'),true,$('fields'),'profiles');
-   field(body,'binaural.brirFile',t('config.binaural.wav'),'text',null,t('config.binaural.wavNote'));
+   const brirInput=field(body,'binaural.brirFile',t('config.binaural.wav'),'text',null,t('config.binaural.wavNote'));
+   renderLibraryQuickPick(brirInput?.parentElement,'binaural.brirFile','room');
    const trim=field(body,'binaural.decayTrimS',t('config.binaural.decayTrim'),'number',null,t('config.binaural.decayTrimNote'));
    trim.inputMode='decimal';
    trim._decayStart=trim.value;
@@ -4129,6 +4409,12 @@ function render(){
    field(body,'binaural.rt60MidS',t('config.binaural.rt60'));
    field(body,'binaural.lfeGainDb',t('config.binaural.lfe'));
    field(body,'binaural.drrFrontProtectDb',t('config.binaural.drrFrontProtect'));
+   const drrFrComp=field(body,'binaural.drrFrComp',t('config.binaural.drrFrComp'),'number',null,t('config.binaural.drrFrCompNote'));
+   const drrFrCompPreview=document.createElement('small');
+   drrFrCompPreview.className='drr-fr-comp-preview';
+   drrFrCompPreview.setAttribute('aria-live','polite');
+   drrFrComp.parentElement.append(drrFrCompPreview);
+   field(body,'binaural.preferenceTiltDbPerOct',t('config.binaural.preferenceTilt'),'number',null,t('config.binaural.preferenceTiltNote'));
    const roomDimsGroup=document.createElement('div');
    roomDimsGroup.className='room-dims-group';
    roomDimsGroup.setAttribute('role','group');
@@ -4147,6 +4433,7 @@ function render(){
    roomDimsNote.textContent=t('config.binaural.roomDimsNote');
    roomDimsGroup.append(roomDimsTitle,roomDimsFields,roomDimsNote);
    body.append(roomDimsGroup);
+   bindDrrFrCompPreview(drrFrCompPreview);
    const geometryBody=subdisclosure(body.parentElement,'binaural-geometry',t('config.binaural.geometryDisclosure'));
    field(geometryBody,'binaural.headRadiusMm',t('config.binaural.radius'));
    const dvf=field(geometryBody,'binaural.nearFieldDvf',t('config.binaural.dvf'),'checkbox',null,t('config.binaural.dvfNote'));
@@ -4168,18 +4455,28 @@ function render(){
    const decoder=field(body,'binaural.decoder',t('config.binaural.decoder'),'text',decoders,t('config.binaural.decoderNote'));
    decoder._titleEl.append(scopeLabel(false));
    field(body,'binaural.sofaLibrary',t('config.binaural.sofaLibrary'),'text',null,t('config.binaural.sofaLibraryNote'));
-   field(body,'outputProcessing.headphoneCalibration.source',t('config.binaural.calibrationSource'),'text',[
-    {value:'bypass',label:t('config.binaural.calibrationBypass')},{value:'model-5128',label:t('config.binaural.calibrationModel')},{value:'personal',label:t('config.binaural.calibrationPersonal')}
-   ]);
-   field(body,'outputProcessing.headphoneCalibration.firFile',t('config.binaural.calibrationFirFile'),'text');
-   field(body,'outputProcessing.headphoneCalibration.digest',t('config.binaural.calibrationDigest'),'text');
-   field(body,'outputProcessing.headphoneCalibration.reference',t('config.binaural.calibrationReference'),'text');
-   field(body,'outputProcessing.headphoneCalibration.compensationPolicy',t('config.binaural.compensationPolicy'),'text',[
-    {value:'auto',label:t('config.binaural.compensationAuto')},{value:'bypass-on-brir',label:t('config.binaural.compensationBypass')},{value:'force-apply',label:t('config.binaural.compensationForce')}
-   ]);
-   renderFrCompiler(body);
+
    renderHeadProfile(body);
+   const libraryHost=document.createElement('div');libraryHost.className='sofa-library-panel';libraryHost.dataset.section='sofa-library';body.append(libraryHost);
+   const wizardHost=document.createElement('div');wizardHost.className='ear-selection-wizard';wizardHost.dataset.section='ear-selection-wizard';wizardHost.hidden=true;body.append(wizardHost);
+   const binauralClient=getBinauralClient();
+   let wizard=null;
+   const applyHeadProfilePath=path=>{
+    const profile=body.querySelector?.('[data-binaural-profile]');
+    const sofaInput=findInput('binaural.sofaFile');
+    rendererDrafts.profile=path?'user-sofa':'sadie-h7';
+    if(profile){profile.value=rendererDrafts.profile;profile.dispatchEvent?.(new Event('change',{bubbles:true}));}
+    if(sofaInput){sofaInput.value=path??'';sofaInput.disabled=!path;sofaInput._fieldEdited=true;if(sofaInput.parentElement)sofaInput.parentElement.hidden=!path;sofaInput.dispatchEvent?.(new Event('input',{bubbles:true}));sofaInput.dispatchEvent?.(new Event('change',{bubbles:true}));}
+   };
+   const applyWizardWinner=winner=>{
+    const sofaPath=winner?.sofaPath??null;
+    working.binaural.sofaFile=sofaPath;
+    applyHeadProfilePath(sofaPath);
+    markDirty();
+   };
+   mountSofaLibraryPanel(libraryHost,{client:binauralClient,load:true,loadLibraries:loadBinauralLibraries,getConfig:()=>working,onChange:(next,entry)=>{working=next;const entryRole=String(entry?.role??(entry?.room?'room':'head'));if(entryRole==='room'){const brirInput=findInput('binaural.brirFile');if(brirInput){brirInput.value=next.binaural?.brirFile??entry?.path??'';brirInput._fieldEdited=true;brirInput.dispatchEvent?.(new Event('input',{bubbles:true}));brirInput.dispatchEvent?.(new Event('change',{bubbles:true}));}}else if(working.binaural?.mode==='hybrid'){applyHeadProfilePath(next.binaural?.sofaFile??entry?.path??'');}markDirty();},onStartWizard:candidates=>{wizardHost.hidden=false;if(!wizard)wizard=mountEarSelectionWizard(wizardHost,{client:binauralClient,candidates,config:working,onApply:winner=>{applyWizardWinner(winner);wizardHost.hidden=true;},onCancel:()=>{wizardHost.hidden=true;}});else{wizard.config=working;wizard.open(candidates);}}});
   }
+  renderHeadphoneCalibration();
   renderHeadTracking(headphonePanel);
  }else{
 
@@ -4187,6 +4484,7 @@ function render(){
  field(body,'outputLayout',t('config.field.outputLayout'),'text',outputLayouts.map(p=>({value:p.id,label:t('config.runtime.layoutValue',{layout:p.id,count:p.channels.length}),disabled:working.outputBackend==='wasapi'&&p.id!=='7.1.4'})),t(working.outputBackend==='wasapi'?'config.note.outputLayoutWasapi':'config.note.outputLayoutDefault'));
 
  }
+ if(working.outputBackend==='wasapi')renderLoudnessControls($('fields'));
  // 5. Collapsed Disclosure: Device Routing (ASIO only)
  if(working.outputBackend==='asio'){
   const routingPanel=disclosure('routing',t('config.group.routingDisclosure'));
@@ -6454,6 +6752,9 @@ function collect(options){
   if((path==='binaural.sofaLibrary'||path.startsWith('outputProcessing.headphoneCalibration.'))
     &&(input._initialConfigured===undefined||input._initialConfigured===null)
     &&!input._fieldEdited)continue;
+  if(path.startsWith('outputProcessing.loudness.')
+    &&(input._initialConfigured===undefined||input._initialConfigured===null)
+    &&!input._fieldEdited)continue;
   if((path==='pcmCapture.captureDll'||path==='pcmCapture.ingressDll')&&working.pcmCapture?.enabled
     &&!getPath(working,path)&&input.value===getPath(loaded?.formDefaults,path))continue;
   if(path==='wasapi.mode'&&input.value==='shared'&&value.wasapi?.mode===undefined&&loaded?.config?.outputBackend==='wasapi')continue;
@@ -6562,6 +6863,11 @@ function collect(options){
     }
    }
   }
+ }
+ const calibration=value.outputProcessing?.headphoneCalibration;
+ if(calibration&&typeof calibration==='object'&&!Array.isArray(calibration)){
+  calibration.source??=getPath(working,'outputProcessing.headphoneCalibration.source')??'bypass';
+  calibration.compensationPolicy??=getPath(working,'outputProcessing.headphoneCalibration.compensationPolicy')??'auto';
  }
  if(!draft){
   if(id==='playback'&&!options?.preserveInactive){

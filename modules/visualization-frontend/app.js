@@ -20,7 +20,7 @@ import {isVoiceCategory,visualLayer,voiceArcVisible,voiceArcRadius,voiceArcSegme
 import {createVoiceOverlay} from './voice-labels.js';
 import {listenerLines,listenerFaces,listenerConeFaces,listenerCore} from './assets/toilet-wire.js';
 import {ListenerFollow,DirectPoseState,listenerBoundsCenter,listenerTransform} from './listener-follow.js';
-import {renderBinaspectView} from './binaspect-view.js';
+import {renderBinaspectView,formatCalibration} from './binaspect-view.js';
 import {prepareListenerOccluders,coveredListenerLine} from './listener-occlusion.js';
 import {createViewProjector,namedView,dragView,keyboardOrbitView,keyboardZoomView} from './view-camera.js';
 import {scenarios,scenarioObjects,metricScenario} from './navigation-scenarios.js';
@@ -310,11 +310,15 @@ function accept(m,{validated=false}={}){
   if(m.messageType==='binaspect'){
     state.binaspect=m;
     if(m.directPose) directPoseState.update(m.directPose);
-    state.directPose=directPoseState.snapshot();
+    currentDirectPose();
     const panel=$('binaspectPanel');
     if(panel) panel.hidden=false;
     const view=$('binaspectView');
-    if(view) renderBinaspectView(view,m);
+    if(view){
+      const summary=renderBinaspectView(view,{...m,...cachedBinaspectMeta});
+      const preview=$('binaspectPreview');
+      if(preview) preview.textContent=summary?.directPose?.status??'';
+    }
     return;
   }
   if(m.messageType!=='snapshot')return;
@@ -803,11 +807,16 @@ function measuredListenerTransform(pose,height){
     return [listenerCenter[0]+position[0]+rotated[0],listenerCenter[1]+position[1]+rotated[1]+height,listenerCenter[2]+position[2]+rotated[2]];
   };
 }
+function currentDirectPose(){
+  if(directPoseState.pose) state.directPose=directPoseState.snapshot();
+  return state.directPose;
+}
 function posedReference(){
   const {yaw,pitch,roll}=listenerFollow,height=state.listenerHeight;
-  const measured=measuredListenerTransform(state.directPose,height);
+  const directPose=currentDirectPose();
+  const measured=measuredListenerTransform(directPose,height);
   const pose=measured??listenerTransform(listenerCenter,listenerFollow,height);
-  const key=measured?JSON.stringify(state.directPose):'';
+  const key=measured?JSON.stringify({quat:directPose.pose.quat,position:directPose.pose.position}):'';
   if(listenerMesh&&listenerMesh.yaw===yaw&&listenerMesh.pitch===pitch
       &&listenerMesh.roll===roll&&listenerMesh.height===height&&listenerMesh.measuredKey===key)return listenerMesh;
   listenerMesh={yaw,pitch,roll,height,measuredKey:key,pose,lowerRim,core:pose(listenerCore),
@@ -1369,7 +1378,7 @@ function viewFitPoints(now){
       :object.spatial.positionValid?positionAt(value,now):null;
     if(p?.every(Number.isFinite))points.push(p);
   }
-  const pose=measuredListenerTransform(state.directPose,state.listenerHeight)??listenerTransform(listenerCenter,listenerFollow,state.listenerHeight);
+  const pose=measuredListenerTransform(currentDirectPose(),state.listenerHeight)??listenerTransform(listenerCenter,listenerFollow,state.listenerHeight);
   for(const [a,b] of listenerLines){points.push(pose(a),pose(b));}
   return points;
 }
@@ -1746,7 +1755,7 @@ window.addEventListener('keydown',e=>{
   if(!$('signalPath').open)$('signalPath').open=true;
   return recenterFromObservatory();
 });
-function disconnect(){socketGeneration++;clearInterval(signalPathTimer);clearObsRecenterPoll();obsRecenterRequest=null;renderSignalPathTracking(false,null,null);outputLevel=null;showOutputLevel();$('signalPath').hidden=true;if($('binaspectPanel'))$('binaspectPanel').hidden=true;$('signalSpatialWarning').hidden=true;if($('signalPathDiagnostics'))$('signalPathDiagnostics').open=false;if(socket){socket.close();socket=null;}negotiated=false;syncConnectButton();}
+function disconnect(){socketGeneration++;clearInterval(signalPathTimer);cachedBinaspectMeta={};clearObsRecenterPoll();obsRecenterRequest=null;renderSignalPathTracking(false,null,null);outputLevel=null;showOutputLevel();$('signalPath').hidden=true;if($('binaspectPanel'))$('binaspectPanel').hidden=true;$('signalSpatialWarning').hidden=true;if($('signalPathDiagnostics'))$('signalPathDiagnostics').open=false;if(socket){socket.close();socket=null;}negotiated=false;syncConnectButton();}
 function updateHistoryControls(){
   for(const button of historyButtons){
     const seconds=Number(button.dataset.window);
@@ -1933,6 +1942,18 @@ spaciousInspector.addEventListener?.('change',()=>{
   if(!pathPreference)pathPanel.open=spaciousInspector.matches;
 });
 let signalPathTimer;
+let cachedBinaspectMeta={};
+function binaspectMetaFromSignalPath(status){
+  const settings=status?.binauralSettings;
+  const calibration=status?.headphoneCalibration ?? settings?.headphoneCalibration;
+  const meta={};
+  if(status?.hoaInput!==undefined)meta.hoaInput=status.hoaInput;
+  if(status?.iamfIngress!==undefined)meta.iamfIngress=status.iamfIngress;
+  if(calibration!==undefined)meta.headphoneCalibration=calibration;
+  const calibrationSource=status?.calibrationSource ?? settings?.calibrationSource ?? calibration?.source;
+  if(calibrationSource!==undefined)meta.calibrationSource=calibrationSource;
+  return meta;
+}
 function frameTotal(frames,seconds){
   if(!Number.isSafeInteger(frames)||frames<0)return null;
   // The driver can change rate on reset. Only the host knows elapsed
@@ -1950,12 +1971,21 @@ function binauralDiagnostics(metrics,settings,tracking,pathStatus=null){
   const missing=t('common.unavailable');
   // Tracker input can be visible before the renderer has consumed a block.
   const tracker=trackerRows(tracking);
-  if(!metrics)return [[t('config.binaural.title'),t('common.waitingSample')],...tracker,[t('app.signal.poseAge'),missing]];
+  const waitingCalibration=formatCalibration(settings?.headphoneCalibration ?? pathStatus?.headphoneCalibration)
+    ?? pathStatus?.calibrationSource
+    ?? settings?.calibrationSource
+    ?? null;
+  if(!metrics)return [[t('config.binaural.title'),t('common.waitingSample')],...(waitingCalibration?[[t('app.binaspect.calibration'),waitingCalibration]]:[]),...tracker,[t('app.signal.poseAge'),missing]];
   const count=n=>Number.isSafeInteger(n)&&n>=0?String(n):'–';
   const {direct,overflow,beds,fading,age_us,ild_db,ic}=metrics;
   const directPose=metrics.directPose ?? tracking?.directPose;
   const decoder=settings?.decoder==='bimagls'?'BiMagLS':settings?.decoder==='magls-pc'?'MagLS-PC':missing;
   const profile=settings?.profile==='sadie-h7'?t('config.binaural.sadie'):settings?.profile==='user-sofa'?t('config.binaural.userSofa'):missing;
+  const calibration=settings?.headphoneCalibration ?? pathStatus?.headphoneCalibration;
+  const calibrationLabel=formatCalibration(calibration)
+    ?? pathStatus?.calibrationSource
+    ?? settings?.calibrationSource
+    ?? null;
   // A zero pose timestamp is the ABI sentinel for no head pose. ILD and IC
   // are raw block readings and can both legitimately be zero.
   return [
@@ -1964,6 +1994,7 @@ function binauralDiagnostics(metrics,settings,tracking,pathStatus=null){
       [t('config.binaural.decoder'),decoder],
       [t('config.binaural.dvf'),typeof settings.nearFieldDvf==='boolean'?t(settings.nearFieldDvf?'common.enabled':'common.notEnabled'):missing],
     ]:[]),
+    ...(calibrationLabel?[[t('app.binaspect.calibration'),calibrationLabel]]:[]),
     [t('app.signal.binauralCounts'),[direct,overflow,beds].map(count).join(' / ')],
     [t('app.signal.modeFade'),fading===1?t('common.active'):fading===0?t('common.idle'):missing],
     ...tracker,
@@ -1987,6 +2018,7 @@ function watchSignalPath(http, generation) {
       const response = await fetch(url, {signal:AbortSignal.timeout(1800), cache:'no-store'});
       const status = response.ok ? await response.json() : null;
       if (generation !== socketGeneration) return;
+      cachedBinaspectMeta=binaspectMetaFromSignalPath(status);
       const input = status?.input;
       $('signalPath').hidden = !status;
       const binaspect = status?.binaspect;
@@ -1994,8 +2026,9 @@ function watchSignalPath(http, generation) {
       if (binaspectPanel) {
         binaspectPanel.hidden = !binaspect;
         if (binaspect) {
-          const summary = renderBinaspectView($('binaspectView'), {...binaspect, hoaInput: status.hoaInput, iamfIngress: status.iamfIngress});
-          $('binaspectPreview').textContent = summary?.directPose?.status ?? '';
+          const summary = renderBinaspectView($('binaspectView'), {...binaspect,...cachedBinaspectMeta});
+          const preview = $('binaspectPreview');
+          if (preview) preview.textContent = summary?.directPose?.status ?? '';
         }
       }
       const wasapi = status?.outputBackend === 'wasapi';

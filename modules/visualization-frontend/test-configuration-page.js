@@ -1942,6 +1942,14 @@ try{
  convChLInput.listeners.input();
  input('outputBackend').value='wasapi';input('outputBackend').listeners.change();
  assert.equal(convEnable(),undefined,'FIR convolution controls hidden on WASAPI (LSAC isolated)');
+  const loudnessToggle=element('fields').querySelector('[data-loudness-enabled]');
+  assert.ok(loudnessToggle,'Loudness uses a local UI toggle');
+  assert.equal(input('outputProcessing.loudness.enabled'),undefined,'Loudness enabled is never a schema data-path');
+  loudnessToggle.checked=true;loudnessToggle.listeners.change();
+  element('toJson').onclick();
+  const loudnessJson=JSON.parse(element('rawConfig').value).outputProcessing.loudness;
+  assert.deepEqual(Object.keys(loudnessJson).sort(),['levels','referenceSplDb'],'Loudness JSON contains only schema fields');
+  assert.equal(loudnessJson.levels.length,2,'Loudness enable creates the two safe default levels');
  input('outputBackend').value='aoip';input('outputBackend').listeners.change();
  assert.ok(convEnable(),'FIR convolution controls render on AoIP');
  // Exercise the actual form and serializer for both headphone output paths.
@@ -2009,9 +2017,9 @@ try{
   const frPanel=()=>element('fields').querySelector('.fr-compiler');
   const frField=key=>frPanel().querySelector(`[data-fr-field="${key}"]`);
   const shelfCases=[
-   ['dfmod',['6.4','125','-1.4','2500','0.7071']],
-   ['harman-oe-2018',['5.5','105','-1.5','2500','0.7071']],
-   ['harman-ie-2019',['9.5','105','-1','2500','0.7071']],
+   ['studio-nearfield',['3.5','160','-1.5','3000','0.55']],
+   ['living-room-speaker',['5.5','140','-2.2','2800','0.55']],
+   ['cinema-atmos',['6.5','110','-2.5','2500','0.6']],
    ['flat',['0','125','0','2500','0.7071']]
   ];
   for(const [preset,values] of shelfCases){
@@ -2031,19 +2039,19 @@ try{
   frField('trebleShelfDb').value='-1.4';frField('trebleShelfDb').listeners.input();
   frField('trebleShelfHz').value='2500';frField('trebleShelfHz').listeners.input();
   frField('shelfQ').value='0.7071';frField('shelfQ').listeners.input();
-  frField('shelfPreset').value='dfmod';frField('shelfPreset').listeners.change();
+  frField('shelfPreset').value='studio-nearfield';frField('shelfPreset').listeners.change();
   frField('taps').value='4096';frField('taps').listeners.change();
   frField('name').value='Studio Reference';frField('name').listeners.input();
   const studioDigest='fedcba9876543210'.repeat(4);
-  compileResponse={ok:true,source:'personal',firFile:'D:/compiled/studio.wav',digest:studioDigest,reference:'Studio Reference (5128 DF +6.4/-1.4 dB shelf)',compensationPolicy:'auto',channels:1,sampleRateHz:48000,taps:4096,preampDb:-3.25,detectedFormat:'AutoEq CSV',detectedRig:'5128',curveMode:'raw-5128',shelfPreset:'dfmod',warnings:['Low-frequency extrapolation'],t7:{preOnsetDb:-240,maxGainDb:-0.2,gain1khzDb:-3.25,minPhase:true,passed:true}};
+  compileResponse={ok:true,source:'personal',firFile:'D:/compiled/studio.wav',digest:studioDigest,reference:'Studio Reference (speaker target +3.5/-1.5 dB shelf)',compensationPolicy:'auto',channels:1,sampleRateHz:48000,taps:4096,preampDb:-3.25,detectedFormat:'AutoEq CSV',detectedRig:'5128',curveMode:'raw-5128',shelfPreset:'studio-nearfield',warnings:['Low-frequency extrapolation'],t7:{preOnsetDb:-240,maxGainDb:-0.2,gain1khzDb:-3.25,minPhase:true,passed:true}};
   const compileButton=frPanel().querySelector('[data-fr-compile="true"]');
   await compileButton.listeners.click();
   assert.equal(compilePosts.at(-1).url,'/api/web/binaural/calibration/compile-fr');
-  assert.deepEqual(compilePosts.at(-1).body,{format:'auto',curveMode:'raw-5128',leftText,leftFilename:'Studio Reference.csv',rightText:null,rightFilename:null,targetText:null,targetFilename:null,targetIsInverse:false,shelfPreset:'dfmod',bassShelfDb:6.4,bassShelfHz:125,trebleShelfDb:-1.4,trebleShelfHz:2500,shelfQ:0.7071,taps:4096,maxBoostDb:6.0,name:'Studio Reference'});
+  assert.deepEqual(compilePosts.at(-1).body,{format:'auto',curveMode:'raw-5128',leftText,leftFilename:'Studio Reference.csv',rightText:null,rightFilename:null,targetText:null,targetFilename:null,targetIsInverse:false,shelfPreset:'studio-nearfield',bassShelfDb:3.5,bassShelfHz:160,trebleShelfDb:-1.5,trebleShelfHz:3000,shelfQ:0.55,taps:4096,maxBoostDb:6.0,name:'Studio Reference'});
   assert.equal(input('outputProcessing.headphoneCalibration.source').value,'personal');
   assert.equal(input('outputProcessing.headphoneCalibration.firFile').value,'D:/compiled/studio.wav');
   assert.equal(input('outputProcessing.headphoneCalibration.digest').value,studioDigest);
-  assert.equal(input('outputProcessing.headphoneCalibration.reference').value,'Studio Reference (5128 DF +6.4/-1.4 dB shelf)');
+  assert.equal(input('outputProcessing.headphoneCalibration.reference').value,'Studio Reference (speaker target +3.5/-1.5 dB shelf)');
   assert.equal(input('outputProcessing.headphoneCalibration.compensationPolicy').value,'auto');
   assert.match(frPanel().querySelector('.fr-compiler-status').textContent,/Auto-preamp: -3\.25 dB/);
   assert.match(frPanel().querySelector('.fr-compiler-status').textContent,/T7 verification: passed/);
@@ -2051,7 +2059,7 @@ try{
   assert.equal(input('outputProcessing.headphoneCalibration.source')._fieldEdited,true);
   element('toJson').onclick();
   const compiledDraft=JSON.parse(element('rawConfig').value);
-  assert.deepEqual(compiledDraft.outputProcessing.headphoneCalibration,{source:'personal',firFile:'D:/compiled/studio.wav',digest:studioDigest,reference:'Studio Reference (5128 DF +6.4/-1.4 dB shelf)',compensationPolicy:'auto'});
+  assert.deepEqual(compiledDraft.outputProcessing.headphoneCalibration,{source:'personal',firFile:'D:/compiled/studio.wav',digest:studioDigest,reference:'Studio Reference (speaker target +3.5/-1.5 dB shelf)',compensationPolicy:'auto'});
   validatePlayback(compiledDraft);
   await submit();
   assert.deepEqual(playback.outputProcessing.headphoneCalibration,compiledDraft.outputProcessing.headphoneCalibration);
@@ -2079,6 +2087,8 @@ try{
   assert.equal(input('binaural.crossfeed.feedDb'),undefined);
   assert.equal(input('binaural.crossfeed.lowpassHz'),undefined);
   assert.equal(input('binaural.crossfeed.itdUs'),undefined);
+  assert.ok(input('outputProcessing.headphoneCalibration.source'));
+  assert.ok(element('fields').querySelector('[data-section="headphone-calibration"]'));
   const geometryDetails=element('fields').querySelector('[data-section="binaural-geometry"]');
   assert.ok(geometryDetails&&geometryDetails.open===false,'Acoustic geometry inner disclosure starts collapsed in hybrid mode');
   assert.ok(input('binaural.headRadiusMm')&&input('binaural.maxDirectObjects')&&input('binaural.hoaOrder'));
@@ -2117,6 +2127,8 @@ try{
   assert.equal(input('binaural.decoder'),undefined);
   assert.equal(input('binaural.nearFieldDvf'),undefined);
   assert.equal(profile(),null);
+  assert.ok(input('outputProcessing.headphoneCalibration.source'),'HpTF calibration remains available in crossfeed mode');
+  assert.ok(element('fields').querySelector('[data-section="headphone-calibration"]'));
   // Edit crossfeed numbers, switch to hybrid and back, and confirm values are retained.
   input('binaural.crossfeed.angleDeg').value='35';
   input('binaural.crossfeed.feedDb').value='-6';
@@ -2145,6 +2157,7 @@ try{
   assert.equal(input('binaural.headRadiusMm'),undefined);
   assert.equal(input('binaural.sofaFile'),undefined);
   assert.equal(input('binaural.crossfeed.angleDeg'),undefined);
+  assert.ok(input('outputProcessing.headphoneCalibration.source'),'HpTF calibration remains available in BRIR mode');
   await submit();
   assert.equal(saves,before);
   assert.equal(focusedElement,input('binaural.brirFile'));
@@ -2483,8 +2496,10 @@ try{
   change('binaural.mode','hybrid');
   chooseProfile('sadie-h7');
   {
-   const alignmentPaths=['binaural.drrFrontProtectDb','binaural.roomDimsM.0','binaural.roomDimsM.1','binaural.roomDimsM.2'];
+   const alignmentPaths=['binaural.drrFrontProtectDb','binaural.drrFrComp','binaural.preferenceTiltDbPerOct','binaural.roomDimsM.0','binaural.roomDimsM.1','binaural.roomDimsM.2'];
    assert.equal(input('binaural.drrFrontProtectDb').value,'3');
+   assert.equal(input('binaural.drrFrComp').value,'0');
+   assert.equal(input('binaural.preferenceTiltDbPerOct').value,'0');
    assert.equal(input('binaural.roomDimsM.0').value,'4.2');
    assert.equal(input('binaural.roomDimsM.1').value,'5');
    assert.equal(input('binaural.roomDimsM.2').value,'2.8');
@@ -2501,13 +2516,46 @@ try{
    }
    assert.equal(input('binaural.drrFrontProtectDb').attrs['aria-valuemin'],'0');
    assert.equal(input('binaural.drrFrontProtectDb').attrs['aria-valuemax'],'24');
+   assert.equal(input('binaural.drrFrComp').attrs['aria-valuemin'],'0');
+   assert.equal(input('binaural.drrFrComp').attrs['aria-valuemax'],'1');
+   assert.equal(input('binaural.preferenceTiltDbPerOct').attrs['aria-valuemin'],'-1.2');
+   assert.equal(input('binaural.preferenceTiltDbPerOct').attrs['aria-valuemax'],'0.6');
    assert.equal(input('binaural.roomDimsM.2').attrs['aria-valuemin'],'2.5');
    assert.equal(input('binaural.roomDimsM.2').attrs['aria-valuemax'],'12');
+   const drrPreview=element('fields').querySelector('.drr-fr-comp-preview');
+   assert.ok(drrPreview);
+   assert.match(drrPreview.textContent,/Off/);
+   assert.match(drrPreview.textContent,/Schroeder 138 Hz.*low \+3\.3 dB.*wet DI @ 8 kHz -4\.3 dB/);
+   assert.doesNotMatch(drrPreview.textContent,/NaN/);
 
    change('binaural.drrFrontProtectDb','6.5');
    change('binaural.roomDimsM.0','6.4');
    change('binaural.roomDimsM.1','7.2');
    change('binaural.roomDimsM.2','3.1');
+   change('binaural.drrFrComp','0.5');
+   const previewBeforeTilt=drrPreview.textContent;
+   change('binaural.preferenceTiltDbPerOct','-0.4');
+   assert.notEqual(drrPreview.textContent,previewBeforeTilt,'DRR preview updates with preference tilt');
+   assert.match(drrPreview.textContent,/preference tilt/);
+   const previewBeforeRoom= drrPreview.dataset.inputSignature;
+   change('binaural.roomDimsM.0','6.0');
+   assert.notEqual(drrPreview.dataset.inputSignature,previewBeforeRoom,'DRR preview updates with room dimensions');
+   change('binaural.roomDimsM.0','6.4');
+   const previewBeforeRt60=drrPreview.textContent;
+   change('binaural.rt60MidS','0.34');
+   assert.notEqual(drrPreview.textContent,previewBeforeRt60,'DRR preview updates with RT60');
+   const previewBeforeExternalization=drrPreview.dataset.inputSignature;
+   change('binaural.externalization','1');
+   assert.notEqual(drrPreview.dataset.inputSignature,previewBeforeExternalization,'DRR preview updates with room level');
+   const previewBeforeComp=drrPreview.textContent;
+   change('binaural.drrFrComp','0.75');
+   assert.notEqual(drrPreview.textContent,previewBeforeComp,'DRR preview updates with compensation amount');
+   assert.match(drrPreview.textContent,/Active/);
+   assert.match(drrPreview.textContent,/Schroeder \d+ Hz/);
+   assert.match(drrPreview.textContent,/sub-Schroeder low shelf [+-]\d+\.\d dB/);
+   assert.match(drrPreview.textContent,/wet-only speaker DI @ 8 kHz [+-]\d+\.\d dB/);
+   assert.match(drrPreview.textContent,/direct 500 Hz–20 kHz 0\.0 dB/);
+   assert.doesNotMatch(drrPreview.textContent,/NaN/);
    for(const hiddenMode of ['crossfeed','brir']){
     change('binaural.mode',hiddenMode);
     for(const path of alignmentPaths)assert.equal(input(path),undefined,`${path} hidden in ${hiddenMode}`);
@@ -2517,6 +2565,7 @@ try{
    assert.equal(input('binaural.roomDimsM.0').value,'6.4');
    assert.equal(input('binaural.roomDimsM.1').value,'7.2');
    assert.equal(input('binaural.roomDimsM.2').value,'3.1');
+   assert.equal(input('binaural.preferenceTiltDbPerOct').value,'−0.4');
 
    const savesBeforeValid=saves;
    await submit();
@@ -2524,16 +2573,22 @@ try{
    assert.equal(Array.isArray(playback.binaural.roomDimsM),true);
    assert.deepEqual(playback.binaural.roomDimsM,[6.4,7.2,3.1]);
    assert.equal(playback.binaural.drrFrontProtectDb,6.5);
+   assert.equal(playback.binaural.drrFrComp,0.75);
+   assert.equal(playback.binaural.preferenceTiltDbPerOct,-0.4);
 
    // Live-reloadable classification: editing room alignment does not require restart.
    const savedSnapshot=structuredClone(playback);
    change('binaural.drrFrontProtectDb','4.5');
    change('binaural.roomDimsM.0','5.5');
+   change('binaural.drrFrComp','0.6');
+   change('binaural.preferenceTiltDbPerOct','0.2');
    element('toJson').onclick();
    const liveDraft=JSON.parse(element('rawConfig').value);
    assert.equal(Array.isArray(liveDraft.binaural.roomDimsM),true);
    assert.deepEqual(liveDraft.binaural.roomDimsM,[5.5,7.2,3.1]);
    assert.equal(liveDraft.binaural.drrFrontProtectDb,4.5);
+   assert.equal(liveDraft.binaural.drrFrComp,0.6);
+   assert.equal(liveDraft.binaural.preferenceTiltDbPerOct,0.2);
    assert.equal(hasStructuralChanges(savedSnapshot,liveDraft),false);
 
    // Out-of-range form inputs: scrubber rejects on change/blur, and an unblurred draft is caught client-side before submission.
@@ -2541,6 +2596,10 @@ try{
     ['binaural.roomDimsM.0','1','5.5',/2\.5.*12/],
     ['binaural.roomDimsM.2','12.5','3.1',/2\.5.*12/],
     ['binaural.drrFrontProtectDb','30','4.5',/0.*24/],
+    ['binaural.drrFrComp','-0.01','0.6',/0.*1/],
+    ['binaural.drrFrComp','1.01','0.6',/0.*1/],
+    ['binaural.preferenceTiltDbPerOct','-1.3','0.2',/-1\.2.*0\.6/],
+    ['binaural.preferenceTiltDbPerOct','0.7','0.2',/-1\.2.*0\.6/],
    ]){
     change(path,badVal);
     assert.equal(input(path).value,prevVal,`${path}=${badVal} reverts on scrubber change`);
@@ -2575,6 +2634,8 @@ try{
     ['binaural.roomDimsM','binaural.roomDimsM.0',cfg=>{cfg.binaural.roomDimsM=[3,3,3];},/30.*250/],
     ['binaural.roomDimsM','binaural.roomDimsM.0',cfg=>{cfg.binaural.roomDimsM=[10,10,3];},/30.*250/],
     ['binaural.drrFrontProtectDb','binaural.drrFrontProtectDb',cfg=>{cfg.binaural.drrFrontProtectDb=30;},/0.*24/],
+    ['binaural.drrFrComp','binaural.drrFrComp',cfg=>{cfg.binaural.drrFrComp=1.01;},/0.*1/],
+    ['binaural.preferenceTiltDbPerOct','binaural.preferenceTiltDbPerOct',cfg=>{cfg.binaural.preferenceTiltDbPerOct=0.7;},/-1\.2.*0\.6/],
    ]){
     const badJson=structuredClone(playback);
     badJson.binaural.mode='hybrid';
@@ -2592,6 +2653,8 @@ try{
    cleanHybrid.binaural.mode='hybrid';
    cleanHybrid.binaural.roomDimsM=[4.2,5,2.8];
    cleanHybrid.binaural.drrFrontProtectDb=3;
+   cleanHybrid.binaural.drrFrComp=0;
+   cleanHybrid.binaural.preferenceTiltDbPerOct=0;
    applyJson(cleanHybrid);
    await submit();
    chooseProfile('sadie-h7');
