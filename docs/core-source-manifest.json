@@ -2425,8 +2425,8 @@
       "path": "modules/croksor/src/dsp/convolution.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "fcd0c45b96ed48b94f64a9213021ca120e6cedc7a0aa90895f3813b7a0cf013f",
-      "bytes": 104786
+      "sha256": "7982dd5a286b72c991cba639ab7b39c3e9b69ba6d5ab11bdee8d3b07949b4c04",
+      "bytes": 104098
     },
     {
       "path": "modules/croksor/src/dsp/joint.rs",
@@ -2544,8 +2544,8 @@
       "path": "modules/croksor/src/output/output_pool/network.rs",
       "sourcePath": "modules/croksor/src/output/output_pool/network.rs",
       "sourceSha256": "a61dc8b453daa8ca0727f5b0f5e3a2ebb93f1dd5daeab8ab572b47429262276f",
-      "sha256": "a1a42efdd3c7002d373e5a82a1ec22284d0cb9e4aa9987f23f8b4a243c9fa5ca",
-      "bytes": 124639
+      "sha256": "67d48ae6be5f73df018a6d3d4e6fa3105389f4bdc2093e1634c1d26895749fa0",
+      "bytes": 120601
     },
     {
       "path": "modules/croksor/src/output/output_pool/output_route.rs",
