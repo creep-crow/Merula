@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {Navigation,VisualHeading,rad,rotation,apply,norm} from './navigation.js';
+import {Navigation,VisualHeading,rad,rotation,apply,norm,unit,dot,sub} from './navigation.js';
 import {scenarioObjects,metricScenario} from './navigation-scenarios.js';
 export function snapshot(name,time,seq){return {routeId:'test',sessionId:'test',streamEpoch:0,meterRevision:'test',sourceTimeUs:Math.round(time*1e6),sourceSequenceRange:{start:seq*10,endExclusive:(seq+1)*10},taps:{'decoded-input':{quality:'live',snapshotComplete:true,objects:scenarioObjects(name,time).map(o=>({objectKey:{sessionId:'test',streamEpoch:0,slot:o.slot,generation:o.generation},kind:'dynamic',spatial:{positionValid:true,position:o.p},meter:{meanSquare:o.peak**2}}))}}};}
 const results=[];
@@ -23,6 +23,25 @@ const before=large.nav.yaw,stableView=new VisualHeading();for(let i=0;i<100;i++)
 const epoch=new Navigation();for(let i=0;i<5;i++)epoch.ingest(snapshot('turn',i/10,i));m=snapshot('turn',.5,5);m.streamEpoch=1;epoch.ingest(m);assert(!epoch.result.valid);assert.equal(epoch.yaw,0);
 const clones=new Navigation();for(let i=0;i<6;i++){m=snapshot('still',i/10,i);for(const o of m.taps['decoded-input'].objects)o.spatial.position=m.taps['decoded-input'].objects[0].spatial.position;clones.ingest(m);}assert(!clones.result.valid);
 const reordered=new Navigation();for(let i=0;i<8;i++){m=snapshot('turn',i/10,i);if(i%2)for(const o of m.taps['decoded-input'].objects)o.objectKey=Object.fromEntries(Object.entries(o.objectKey).reverse());reordered.ingest(m);}assert(reordered.result.valid);
+// Collision-safe length-prefixed keys distinguish delimiter-bearing sessionIds regardless of field order.
+const delimiterNav=new Navigation();
+for(let i=0;i<8;i++){
+  m=snapshot('turn',i/10,i);
+  for(const o of m.taps['decoded-input'].objects){
+    const k=o.objectKey;
+    o.objectKey=i%2?{generation:k.generation,slot:k.slot,streamEpoch:k.streamEpoch,sessionId:'a:1'}:{sessionId:'a:1',streamEpoch:k.streamEpoch,slot:k.slot,generation:k.generation};
+  }
+  delimiterNav.ingest(m);
+}
+assert(delimiterNav.result.valid);
+// unit() normalizes zero and non-zero 3D vectors identically to dividing by Math.hypot.
+assert.deepEqual(unit([0,0,0]),[0,0,0]);
+const u34=unit([3,4,0]);
+assert(Math.abs(u34[0]-0.6)<1e-15&&Math.abs(u34[1]-0.8)<1e-15&&u34[2]===0);
+const u3d=unit([-1,2,-2]);
+assert(Math.abs(u3d[0]+1/3)<1e-15&&Math.abs(u3d[1]-2/3)<1e-15&&Math.abs(u3d[2]+2/3)<1e-15);
+assert.equal(dot([1,2,3],[4,-5,6]),12);
+assert.deepEqual(sub([5,3,1],[2,4,-1]),[3,-1,2]);
 const p=[.2,.3,-.8];
 // Exact inverse is carried as a matrix, not a negated Euler triplet.
 const inverse=reordered.result.observerDeltaRotation,forward=inverse.map((_,i)=>inverse[(i%3)*3+Math.floor(i/3)]);
