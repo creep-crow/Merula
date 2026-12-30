@@ -18,7 +18,11 @@ export function frame(socket,opcode,payload=Buffer.alloc(0)){const h=payload.len
 
 function hasValidActiveTopFrame(frames){
  if(!Array.isArray(frames)||frames.length===0)return false;
- return frames.some(f=>f&&typeof f==='object'&&f.frameId===0&&f.lifecycle==='active'&&f.processId>=0&&Boolean(f.documentId));
+ for(let i=0;i<frames.length;i++){
+  const f=frames[i];
+  if(f&&typeof f==='object'&&f.frameId===0&&f.lifecycle==='active'&&f.processId>=0&&Boolean(f.documentId))return true;
+ }
+ return false;
 }
 
 export function collectOwners(peers,targetIds,now=Date.now()){
@@ -52,6 +56,37 @@ export function collectOwners(peers,targetIds,now=Date.now()){
   }
  }
  return map;
+}
+
+export function hasSameRouteState(prev,next){
+ if(!prev||!next)return false;
+ const pb=prev.blockedTabs,nb=next.blockedTabs;
+ if(Array.isArray(pb)!==Array.isArray(nb))return false;
+ if(Array.isArray(pb)){
+  if(pb.length!==nb.length)return false;
+  for(let i=0;i<pb.length;i++)if(pb[i]!==nb[i])return false;
+ }else if(pb!==nb){
+  return false;
+ }
+ const pt=prev.tabs,nt=next.tabs;
+ if(!Array.isArray(pt)||!Array.isArray(nt)||pt.length!==nt.length)return false;
+ for(let i=0;i<pt.length;i++){
+  const a=pt[i],b=nt[i];
+  if(a.tabId!==b.tabId||a.targetId!==b.targetId)return false;
+  const af=a.frames,bf=b.frames;
+  if(!Array.isArray(af)||!Array.isArray(bf)||af.length!==bf.length)return false;
+  for(let j=0;j<af.length;j++){
+   const fa=af[j],fb=bf[j];
+   if(
+    fa.frameId!==fb.frameId||
+    fa.parentFrameId!==fb.parentFrameId||
+    fa.processId!==fb.processId||
+    fa.documentId!==fb.documentId||
+    fa.lifecycle!==fb.lifecycle
+   )return false;
+  }
+ }
+ return true;
 }
 
 function isValidSnapshotMessage(m){
@@ -105,7 +140,8 @@ export function createPeerConsumer({peer,socket,onInvalidateTab,onInvalidateAll,
     fragments.push(data);
     if(fragments.reduce((n,x)=>n+x.length,0)>1048576)throw Error('oversized message');
     if(!fin)continue;
-    const m=JSON.parse(Buffer.concat(fragments).toString());
+    const rawBuf=fragments.length===1?fragments[0]:Buffer.concat(fragments);
+    const m=JSON.parse(rawBuf.toString());
     fragments=[];
     if(m.version!==1||typeof m.instance!=='string'||!Number.isSafeInteger(m.seq))continue;
     const currentNow=now();
@@ -176,10 +212,9 @@ export function createPeerConsumer({peer,socket,onInvalidateTab,onInvalidateAll,
       invalidatePeer();
       continue;
      }
-     const routeKey=JSON.stringify([m.blockedTabs,m.tabs.map(t=>[t.tabId,t.targetId,t.frames])]);
-     const changed=!peer.snapshotValid||peer.routeKey!==routeKey;
+     const changed=!peer.snapshotValid||peer.routeKey===undefined||!hasSameRouteState(peer.latest,m);
      if(changed)onRouteChange();
-     peer.routeKey=routeKey;
+     peer.routeKey=m.seq;
      peer.latest=m;
      peer.snapshotValid=true;
      peer.snapshotSeq=m.seq;
