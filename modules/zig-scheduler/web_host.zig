@@ -1065,14 +1065,71 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
     try u.write(path, encoded);
     try send(stream, 200, buildDspApplyResponse(path, &new_rev, parsed.value.config.root, suggestions, .{}, any_solo));
 }
+const RecenterError = struct {
+    code: []const u8,
+    fault: ?[]const u8 = null,
+    faultDetail: ?[]const u8 = null,
+};
+
+fn classifyRecenterFailure(err: anyerror, status_json: ?u.Value, requested_session_id: []const u8) RecenterError {
+    if (err == error.FileNotFound or err == error.ConnectionRefused or err == error.BackendIsNotZig or err == error.BadResponse) {
+        return .{ .code = "BackendUnavailable" };
+    }
+    const root = status_json orelse return .{ .code = "BackendUnavailable" };
+    const session_state = u.string(u.field(root, "sessionState")) catch "";
+    const session_val = u.field(root, "session");
+    if (!std.mem.eql(u8, session_state, "running") or session_val != .object) {
+        return .{ .code = "SessionNotRunning" };
+    }
+    const session_id = u.string(u.field(session_val, "id")) catch "";
+    if (!std.mem.eql(u8, session_id, requested_session_id)) {
+        return .{ .code = "SessionNotRunning" };
+    }
+    const playback_val = u.field(session_val, "playback");
+    if (playback_val == .object) {
+        const renderer = u.string(u.field(playback_val, "renderer")) catch "";
+        if (std.mem.eql(u8, renderer, "binaural")) {
+            const binaural_val = u.field(playback_val, "binaural");
+            if (binaural_val == .object) {
+                const mode = u.string(u.field(binaural_val, "mode")) catch "";
+                if (std.mem.eql(u8, mode, "crossfeed")) {
+                    return .{ .code = "TrackerCrossfeedFixed" };
+                }
+            }
+        }
+    }
+    const tracking = u.field(session_val, "headTrackingStatus");
+    if (tracking == .object) {
+        const fault = u.string(u.field(tracking, "fault")) catch null;
+        const fault_detail = u.string(u.field(tracking, "faultDetail")) catch null;
+        if (fault) |f| {
+            if (std.mem.eql(u8, f, "stale")) return .{ .code = "TrackerStale", .fault = "stale" };
+            if (std.mem.eql(u8, f, "noData")) return .{ .code = "TrackerWaiting", .fault = "noData" };
+            if (std.mem.eql(u8, f, "socket") or std.mem.eql(u8, f, "device") or std.mem.eql(u8, f, "publish")) {
+                return .{ .code = "TrackerFaulted", .fault = f, .faultDetail = fault_detail };
+            }
+        }
+    }
+    return .{ .code = "TrackerUnavailable" };
+}
+
 fn recenterHead(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
     var parsed = std.json.parseFromSlice(struct { sessionId: []const u8 }, a, bytes, .{}) catch
         return send(stream, 400, .{ .@"error" = "InvalidRecenterRequest" });
     defer parsed.deinit();
     if (parsed.value.sessionId.len == 0 or parsed.value.sessionId.len > 128)
         return send(stream, 400, .{ .@"error" = "InvalidRecenterRequest" });
-    const reply = backend.requestWeb(ctx.backend_runtime_dir, ctx.fallback_web_dir, ctx.allow_runtime_fallback, "head-recenter", parsed.value) catch
-        return send(stream, 409, .{ .@"error" = "TrackerUnavailable" });
+    const reply = backend.requestWeb(ctx.backend_runtime_dir, ctx.fallback_web_dir, ctx.allow_runtime_fallback, "head-recenter", parsed.value) catch |err| {
+        const raw_status = if (err == error.FileNotFound or err == error.ConnectionRefused or err == error.BackendIsNotZig or err == error.BadResponse)
+            null
+        else
+            queryBackendStatusRaw(ctx);
+        defer if (raw_status) |buf| a.free(buf);
+        var parsed_status: ?std.json.Parsed(u.Value) = if (raw_status) |buf| u.parse(buf) catch null else null;
+        defer if (parsed_status) |*st| st.deinit();
+        const failure = classifyRecenterFailure(err, if (parsed_status) |st| st.value else null, parsed.value.sessionId);
+        return send(stream, 409, .{ .@"error" = failure.code, .fault = failure.fault, .faultDetail = failure.faultDetail });
+    };
     defer a.free(reply);
     try backend.sendResponse(stream, 200, "application/json; charset=utf-8", reply);
 }
@@ -2210,4 +2267,41 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
             connection.stream.close();
         };
     }
+}
+
+test "classifyRecenterFailure maps missing session, crossfeed, stale, faulted, and unavailable backend" {
+    const unavailable = classifyRecenterFailure(error.ConnectionRefused, null, "s1");
+    try std.testing.expectEqualStrings("BackendUnavailable", unavailable.code);
+
+    const no_status = classifyRecenterFailure(error.BackendRejected, null, "s1");
+    try std.testing.expectEqualStrings("BackendUnavailable", no_status.code);
+
+    var idle = try u.parse("{\"sessionState\":\"idle\",\"session\":null}");
+    defer idle.deinit();
+    try std.testing.expectEqualStrings("SessionNotRunning", classifyRecenterFailure(error.BackendRejected, idle.value, "s1").code);
+
+    var wrong_id = try u.parse("{\"sessionState\":\"running\",\"session\":{\"id\":\"s2\"}}");
+    defer wrong_id.deinit();
+    try std.testing.expectEqualStrings("SessionNotRunning", classifyRecenterFailure(error.BackendRejected, wrong_id.value, "s1").code);
+
+    var crossfeed = try u.parse("{\"sessionState\":\"running\",\"session\":{\"id\":\"s1\",\"playback\":{\"renderer\":\"binaural\",\"binaural\":{\"mode\":\"crossfeed\"}}}}");
+    defer crossfeed.deinit();
+    try std.testing.expectEqualStrings("TrackerCrossfeedFixed", classifyRecenterFailure(error.BackendRejected, crossfeed.value, "s1").code);
+
+    var stale = try u.parse("{\"sessionState\":\"running\",\"session\":{\"id\":\"s1\",\"playback\":{\"renderer\":\"binaural\",\"binaural\":{\"mode\":\"hybrid\"}},\"headTrackingStatus\":{\"fresh\":false,\"fault\":\"stale\"}}}");
+    defer stale.deinit();
+    const stale_res = classifyRecenterFailure(error.BackendRejected, stale.value, "s1");
+    try std.testing.expectEqualStrings("TrackerStale", stale_res.code);
+    try std.testing.expectEqualStrings("stale", stale_res.fault.?);
+
+    var waiting = try u.parse("{\"sessionState\":\"running\",\"session\":{\"id\":\"s1\",\"playback\":{\"renderer\":\"binaural\",\"binaural\":{\"mode\":\"hybrid\"}},\"headTrackingStatus\":{\"fresh\":false,\"fault\":\"noData\"}}}");
+    defer waiting.deinit();
+    try std.testing.expectEqualStrings("TrackerWaiting", classifyRecenterFailure(error.BackendRejected, waiting.value, "s1").code);
+
+    var faulted = try u.parse("{\"sessionState\":\"running\",\"session\":{\"id\":\"s1\",\"playback\":{\"renderer\":\"binaural\",\"binaural\":{\"mode\":\"hybrid\"}},\"headTrackingStatus\":{\"fresh\":false,\"fault\":\"socket\",\"faultDetail\":\"udpPortInUse\"}}}");
+    defer faulted.deinit();
+    const faulted_res = classifyRecenterFailure(error.BackendRejected, faulted.value, "s1");
+    try std.testing.expectEqualStrings("TrackerFaulted", faulted_res.code);
+    try std.testing.expectEqualStrings("socket", faulted_res.fault.?);
+    try std.testing.expectEqualStrings("udpPortInUse", faulted_res.faultDetail.?);
 }

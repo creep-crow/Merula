@@ -430,6 +430,25 @@ _ROUTE_FIELDS = frozenset(
 )
 _TRACKING_COUNTS = frozenset("received rejected published dropped".split())
 _TRACKING_FIELDS = _TRACKING_COUNTS | {"source", "fresh", "fault", "ageUs"}
+_TRACKING_FAULT_DETAILS = frozenset(
+    (
+        "udpPortInUse",
+        "udpBindFailed",
+        "udpSocketFailed",
+        "serialInvalidPort",
+        "serialOpenFailed",
+        "serialConfigureFailed",
+        "serialReadFailed",
+        "midiInvalidDevice",
+        "midiAmbiguousDevice",
+        "midiDeviceUnavailable",
+        "midiDeviceRemoved",
+        "midiOpenFailed",
+        "midiLibraryUnavailable",
+        "midiBusy",
+        "midiIoFailed",
+    )
+)
 _INPUT_COUNTS = frozenset(
     "pcmBlocks upmixedPcmBlocks upmixedWithSpatialBlocks pcmUpmixFallbackBlocks "
     "discardedBlocks queueRejected".split()
@@ -473,12 +492,19 @@ def _head_tracking(route):
     if (
         route.get("adapter") != "Binaural"
         or not isinstance(raw, dict)
-        or raw.keys() != _TRACKING_FIELDS
+        or raw.keys() - {"faultDetail"} != _TRACKING_FIELDS
         or raw["source"] not in ("opentrack", "osc", "usb-imu", "midi")
         or raw["fault"] not in (None, "noData", "socket", "device", "publish", "stale")
         or raw["fresh"] is not (raw["fault"] is None)
         or not all(_counter(raw[key]) for key in _TRACKING_COUNTS)
         or raw["received"] != raw["rejected"] + raw["published"] + raw["dropped"]
+    ):
+        return None
+    detail = raw.get("faultDetail")
+    if detail is not None and (
+        raw["fresh"]
+        or raw["fault"] not in ("socket", "device")
+        or detail not in _TRACKING_FAULT_DETAILS
     ):
         return None
     age = raw["ageUs"]

@@ -3,7 +3,7 @@
 import {orders,getPath,setPath,prepare,numeric,parseConfigJson,finish,outputLayouts,layoutFor,deviceChannels,migrateLayout,switchRenderer,switchDeviceRate,switchTrackerSource,binauralErrors,updateSourceSelection,hasStructuralChanges,DSP_SAMPLE_RATE,BINAURAL_DEVICE_RATES,HEAD_TRACKING_DEFAULTS,EQ_FILTER_TYPES,EQ_MAX_BANDS,EQ_BOUNDS,parseEqFieldPath,validateEqNumber,validateEqConfig,getInvalidEqScopes,defaultEqConfig,compileEqBiquads,createEqEvaluator,evaluateCompiledEqSamples,parseEqFilterText,isAbsoluteFilePath,linearToDb,formatDbInput,formatMsInput,formatDelayInput,parseGainInput,parseDelayInput,DELAY_UNITS,PCM_STEREO_GAIN,validateStereoGainDb,preserveStereoGainEdit} from './configuration-model.js';
 import {bindNumber,delayNumber,eqNumbers,fieldNumber,gainNumber,pendingNumber,setNumberText,settleNumber} from './numeric.js';
 import {getLanguage,t,uiReady} from './i18n.js';
-import {deviceRateRows,spatialAudioState} from './diagnostics.js';
+import {deviceRateRows,formatRecenterError,formatRuntimeTrackingState,formatTrackerFault,isRecenterShortcut,requestHeadRecenter,spatialAudioState,trackerSourceLabel} from './diagnostics.js';
 import {visuallyHideLabel,syncToggleGroup,announceStatus,addDescribedBy,removeDescribedBy} from './a11y.js';
 import {attachResponseProbe} from './eq-probe.js';
 import {createConfigNavigator} from './configuration-nav.js';
@@ -264,6 +264,7 @@ async function api(path,options={}){
   if(data&&typeof data==='object'&&data.error){
    const error=Error(data.error);
    error.status=response.status;error.code=data.error;error.field=data.field??null;error.expected=data.expected??null;
+   error.fault=data.fault??null;error.faultDetail=data.faultDetail??null;
    throw error;
   }
   const error=Error(isJson?`HTTP ${response.status}`:t('config.error.hostApiUnavailable'));
@@ -1368,11 +1369,13 @@ function renderRuntimeSummary(state){
   dot.dataset.state=faulted?'error':needsSetup?'setup':deviceState;
  }
  const endpointLabel=fsa?.endpoint||state?.backend?.session?.endpoint||'–';
+ const trackingSummary=formatRuntimeTrackingState(session,activePlayback);
  const items=[
   {label:t('config.runtime.fsaStatus'),value:fsaLabel,tone:fsaTone},
   ...health.rows,
   {label:t('config.runtime.outputBackend'),value:modeLabel},
   {label:t('config.runtime.layout'),value:layoutLabel},
+  ...(trackingSummary?[{label:t('config.runtime.headTracking'),value:trackingSummary.label,tone:trackingSummary.tone}]:[]),
   ...rateRows.map(([label,value,tone])=>({label,value,tone})),
   {label:t('config.runtime.activeEndpoint'),value:endpointLabel}
  ];
@@ -3146,47 +3149,90 @@ function renderLsacFilter(body){
  };
 }
 let recenterUi=null,recenterRequest=null;
+function isCrossfeedTrackingMode(){
+ const draftCrossfeed=working?.renderer==='binaural'&&working?.binaural?.mode==='crossfeed';
+ const liveCrossfeed=sessionRunning&&lastStatus?.backend?.session?.playback?.renderer==='binaural'&&lastStatus?.backend?.session?.playback?.binaural?.mode==='crossfeed';
+ return draftCrossfeed||liveCrossfeed;
+}
 function activeTrackingSession(){
  const session=lastStatus?.backend?.session;
- if(!hostConnected||!sessionRunning||id!=='playback'||working?.renderer!=='binaural'||isSessionFaultedState(lastStatus))return null;
- if(session?.playback?.renderer!=='binaural'||session.playback.binaural?.headTracking?.enabled!==true)return null;
+ if(!hostConnected||!sessionRunning||id!=='playback'||working?.renderer!=='binaural'||working?.binaural?.mode==='crossfeed'||isSessionFaultedState(lastStatus))return null;
+ if(session?.playback?.renderer!=='binaural'||session.playback.binaural?.mode==='crossfeed'||session.playback.binaural?.headTracking?.enabled!==true)return null;
  return typeof session.id==='string'&&session.id?session:null;
 }
+function trackingSourceSubtitle(tracker){
+ const source=tracker?.source;
+ if(!source||source==='none')return t('config.tracking.none');
+ const port=Number.isInteger(tracker?.port)&&tracker.port>0?tracker.port:4242;
+ if(source==='opentrack')return `OpenTrack · 127.0.0.1:${port}`;
+ if(source==='osc')return `Supperware Bridgehead · OSC · 127.0.0.1:${port}`;
+ if(source==='midi')return 'Supperware · USB-MIDI';
+ if(source==='usb-imu'){
+  return Number.isInteger(tracker?.serialPort)&&tracker.serialPort>0
+   ?`CCTrack · USB-CDC · COM${tracker.serialPort}`
+   :'CCTrack · USB-CDC';
+ }
+ return trackerSourceLabel(source)??String(source);
+}
 function updateRecenterControl(){
+ const crossfeed=isCrossfeedTrackingMode();
  const session=activeTrackingSession(),status=session?.headTrackingStatus;
  if(!session||recenterRequest?.sessionId!==session.id)recenterRequest=null;
  if(!recenterUi)return;
- const {button,note}=recenterUi;
- const ready=status?.fresh===true&&status.fault==null;
+ const {bar,button,note,hint,sourceEl}=recenterUi;
+ const activeConfig=session?.playback?.binaural?.headTracking??working?.binaural?.headTracking;
+ const port=Number.isInteger(activeConfig?.port)&&activeConfig.port>0?activeConfig.port:4242;
+ if(sourceEl){
+  const subtitle=trackingSourceSubtitle({...HEAD_TRACKING_DEFAULTS,...activeConfig});
+  if(sourceEl.textContent!==subtitle)sourceEl.textContent=subtitle;
+ }
+ const ready=!crossfeed&&status?.fresh===true&&status.fault==null;
  const request=recenterRequest;
  if(request?.phase==='pending'&&request.revision){
   if(status?.recenteredUs===request.revision)request.phase='done';
-  else if(Date.now()-request.start>=2500)request.phase='failed';
+  else if(Date.now()-request.start>=2500){request.phase='failed';request.error=null;}
  }
- button.disabled=!ready||request?.phase==='pending'||loading||writeBusy||presetBusy;
- let key='config.tracking.inactive';
- if(session){
-  const faults={socket:'config.tracking.socket',device:'config.tracking.device',publish:'config.tracking.publish',stale:'config.tracking.stale'};
-  key=ready?'config.tracking.ready':faults[status?.fault]??'config.tracking.waiting';
-  if(request?.phase==='pending')key='config.tracking.pending';
-  else if(ready&&request?.phase==='done')key='config.tracking.centered';
-  else if(ready&&request?.phase==='failed')key='config.tracking.unconfirmed';
+ button.disabled=crossfeed||!ready||request?.phase==='pending'||loading||writeBusy||presetBusy;
+ let text=t('config.tracking.inactive');
+ let tone='';
+ let hintText='';
+ if(crossfeed){
+  text=t('config.tracking.crossfeedFixed');
+ }else if(session){
+  if(request?.phase==='pending'){
+   text=t('config.tracking.pending');
+  }else if(request?.phase==='failed'){
+   text=formatRecenterError(request.error,{port});
+   tone='warn';
+  }else if(ready){
+   text=t(request?.phase==='done'?'config.tracking.centered':'config.tracking.ready');
+   tone='live';
+  }else{
+   text=formatTrackerFault(status?.fault,status?.faultDetail,{port});
+   tone=status?.fault&&status.fault!=='noData'?'warn':'';
+   hintText=t('config.tracking.unlockHint');
+  }
  }
- const text=t(key);
  if(note.textContent!==text)note.textContent=text;
+ if(bar&&bar.dataset.tone!==tone)bar.dataset.tone=tone;
+ if(hint){
+  if(hint.textContent!==hintText)hint.textContent=hintText;
+  hint.hidden=!hintText;
+ }
 }
 async function recenterTracker(){
  updateRecenterControl();
  const session=activeTrackingSession();
  if(!session||!recenterUi||recenterUi.button.disabled)return;
- const request={sessionId:session.id,phase:'pending',start:Date.now(),revision:null};
+ const request={sessionId:session.id,phase:'pending',start:Date.now(),revision:null,error:null};
  recenterRequest=request;
  updateRecenterControl();
  try{
-  const reply=await ensureAuthorizedWrite('head-tracking/recenter',{method:'POST',body:JSON.stringify({sessionId:session.id})});
+  const reply=await requestHeadRecenter({sessionId:session.id,send:ensureAuthorizedWrite});
   if(reply?.queued===true&&Number.isSafeInteger(reply.revisionUs)&&reply.revisionUs>0)request.revision=reply.revisionUs;
   else request.phase='failed';
- }catch{
+ }catch(error){
+  request.error=error;
   request.phase='failed';
  }
  if(recenterRequest!==request)return;
@@ -3264,9 +3310,41 @@ function renderHeadTracking(container){
  // A malformed object is kept intact for repair in the JSON editor.
  if(saved!==undefined&&(!saved||typeof saved!=='object'||Array.isArray(saved)))return;
  const tracker={...HEAD_TRACKING_DEFAULTS,...saved};
+ const bar=document.createElement('div');
+ bar.className='tracking-live-bar';
+ bar.dataset.trackingLiveBar='true';
+ bar.dataset.tone='';
+ const header=document.createElement('div');
+ header.className='tracking-live-header';
+ const title=document.createElement('strong');
+ title.className='tracking-live-title';
+ title.textContent=t('config.tracking.liveTitle');
+ const sourceEl=document.createElement('span');
+ sourceEl.className='tracking-live-source';
+ sourceEl.textContent=trackingSourceSubtitle(tracker);
+ header.append(title,sourceEl);
+ const note=document.createElement('small');
+ note.id='headTrackingFeedback';
+ note.className='tracking-live-feedback';
+ note.setAttribute('role','status');
+ const button=document.createElement('button');
+ button.type='button';
+ button.className='tracking-live-recenter';
+ button.dataset.recenter='true';
+ button.setAttribute('aria-keyshortcuts','Control+Alt+H');
+ button.setAttribute('aria-describedby','headTrackingFeedback');
+ button.textContent=t('config.tracking.recenter');
+ button.onclick=recenterTracker;
+ const hint=document.createElement('small');
+ hint.className='tracking-live-hint';
+ hint.hidden=true;
+ bar.append(header,note,button,hint);
+ container.append(bar);
+ recenterUi={bar,button,note,hint,sourceEl};
+ updateRecenterControl();
  const panel=subdisclosure(container,'binaural-tracking',t('config.tracking.title'));
- function add(key,kind='text',options=null,note=''){
-  const control=field(panel,'binaural.headTracking.'+key,t(trackerLabels[key][0]),kind,options,note);
+ function add(key,kind='text',options=null,noteText=''){
+  const control=field(panel,'binaural.headTracking.'+key,t(trackerLabels[key][0]),kind,options,noteText);
   if(kind==='checkbox'){
    control.indeterminate=typeof tracker[key]!=='boolean';
    control.checked=tracker[key]===true;
@@ -3309,21 +3387,6 @@ function renderHeadTracking(container){
  }else if(tracker.source==='midi'){
   midiInputPicker(panel,add('midiDevice','text',null,t('config.tracking.midiNote')));
  }
- const row=document.createElement('div');
- row.className='config-field';
- const button=document.createElement('button');
- button.type='button';
- button.dataset.recenter='true';
- button.setAttribute('aria-keyshortcuts','Control+Alt+H');
- button.setAttribute('aria-describedby','headTrackingFeedback');
- button.textContent=t('config.tracking.recenter');
- button.onclick=recenterTracker;
- const note=document.createElement('small');
- note.id='headTrackingFeedback';
- note.setAttribute('role','status');
- row.append(button,note);panel.append(row);
- recenterUi={button,note};
- updateRecenterControl();
 }
 function renderHeadProfile(container){
  // The stored ABI selects the measured default with a null path. Keep the
@@ -6260,14 +6323,10 @@ document.addEventListener?.('focusin',dismissOutsidePanels);
 window.addEventListener('keydown',event=>{
  const manager=$('presetManager');
  if($('confirmAction').open)return;
- if(event.ctrlKey&&event.altKey&&!event.metaKey&&!event.shiftKey&&String(event.key??'').toLowerCase()==='h'){
-  if(event.repeat||event.defaultPrevented||event.isComposing||document.hidden||manager?.open||event.getModifierState?.('AltGraph'))return;
-  if(event.target?.isContentEditable||['INPUT','TEXTAREA','SELECT'].includes(event.target?.tagName))return;
+ if(isRecenterShortcut(event)&&!manager?.open){
   updateRecenterControl();
   if(!recenterUi||recenterUi.button.disabled)return;
   event.preventDefault?.();
-  const section=recenterUi.button.closest?.('details');
-  if(section)section.open=true;
   return recenterTracker();
  }
  if(event.key==='Escape'&&manager?.open){
