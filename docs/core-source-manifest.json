@@ -1497,15 +1497,15 @@
       "path": "modules/binaural-renderer/src/room/alignment.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "554c71adcc8366e3660b6401c26b62276c20ecfed0fbaca10ba3bd285ee45b3e",
-      "bytes": 23781
+      "sha256": "4a7b21ca92900a886fb0f73ed8a95764f0bdc3b32b84ec536ad0f19ea63e4c58",
+      "bytes": 23824
     },
     {
       "path": "modules/binaural-renderer/src/room/early.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "c31e7962d1725d1dec8576487b3212bf787a0afb494a8134f047ccb6080a4c71",
-      "bytes": 32559
+      "sha256": "91eeee64b68e06fb686dd126354539287c0de62c0bc01b65b8bce58a5f62362d",
+      "bytes": 32863
     },
     {
       "path": "modules/binaural-renderer/src/room/late.rs",

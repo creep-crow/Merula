@@ -414,9 +414,11 @@ impl Ear {
     fn scatter(&mut self, pos: usize, pcm: &[f32], ray: Arrival) {
         for (i, gain) in ray.gain.into_iter().enumerate() {
             let phase = ray.index + i;
-            self.bins[phase % PHASES]
-                .line
-                .scatter(pos + ray.lag + phase / PHASES, pcm, gain);
+            self.bins[phase % PHASES].line.scatter(
+                pos.wrapping_add(ray.lag + phase / PHASES),
+                pcm,
+                gain,
+            );
         }
     }
 
@@ -426,7 +428,7 @@ impl Ear {
             for i in 0..2 {
                 let phase = to.index + i;
                 self.bins[phase % PHASES].line.blend(
-                    pos + to.lag + phase / PHASES,
+                    pos.wrapping_add(to.lag + phase / PHASES),
                     a,
                     b,
                     from.gain[i],
@@ -812,12 +814,18 @@ impl Early {
                                 .zip(ray.image(wall))
                             {
                                 furthest = furthest.max(from.lag).max(to.lag);
-                                line.blend(self.pos + base, old_wave, new_wave, from, to);
+                                line.blend(
+                                    self.pos.wrapping_add(base),
+                                    old_wave,
+                                    new_wave,
+                                    from,
+                                    to,
+                                );
                             }
                         } else {
                             for (line, tap) in input.objects.iter_mut().zip(ray.image(wall)) {
                                 furthest = furthest.max(tap.lag);
-                                line.scatter(self.pos + base, new_wave, tap);
+                                line.scatter(self.pos.wrapping_add(base), new_wave, tap);
                             }
                         }
                     }
@@ -834,7 +842,7 @@ impl Early {
     pub(super) fn collect(&mut self, frames: usize) {
         let mut offset = 0;
         while offset < frames {
-            let world = self.pos + offset;
+            let world = self.pos.wrapping_add(offset);
             let bin_start = world & BIN_RING_MASK;
             let history_start = world & HISTORY_MASK;
             let n = (frames - offset)

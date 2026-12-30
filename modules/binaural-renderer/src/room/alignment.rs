@@ -435,30 +435,30 @@ fn reference(
         &pose,
     );
     let edges = EDGES.map(|e| e + REFERENCE_DELAY);
-    let mut collected = 0;
-    while collected < edges[WINDOWS] {
-        let chunk = (edges[WINDOWS] - collected).min(early::MAX_ROOM_CHUNK);
-        field.collect(chunk);
-        if collected == 0 {
+    let mut out = Response::default();
+    let mut offset = 0;
+    while offset < edges[WINDOWS] {
+        let end = (offset + early::MAX_ROOM_CHUNK).min(edges[WINDOWS]);
+        field.collect(end - offset);
+        if offset == 0 {
             field.begin(&mut walls, &pose);
         }
-        collected += chunk;
-    }
-    let mut out = Response::default();
-    for i in 0..edges[WINDOWS] {
-        network.push(if i == 0 { direction } else { [0.; 4] });
-        let a = field.read(&mut walls, 1.);
-        let b = network.sample(read);
-        field.advance();
-        if i < edges[0] {
-            continue;
+        for i in offset..end {
+            network.push(if i == 0 { direction } else { [0.; 4] });
+            let a = field.read(&mut walls, 1.);
+            let b = network.sample(read);
+            field.advance();
+            if i < edges[0] {
+                continue;
+            }
+            let window = edges.partition_point(|&edge| i >= edge) - 1;
+            for (x, y) in a.into_iter().zip(b) {
+                out.walls[window] += f64::from(x).powi(2);
+                out.cross[window] += 2. * f64::from(x) * f64::from(y);
+                out.scatter[window] += f64::from(y).powi(2);
+            }
         }
-        let window = edges.partition_point(|&end| i >= end) - 1;
-        for (x, y) in a.into_iter().zip(b) {
-            out.walls[window] += f64::from(x).powi(2);
-            out.cross[window] += 2. * f64::from(x) * f64::from(y);
-            out.scatter[window] += f64::from(y).powi(2);
-        }
+        offset = end;
     }
     if read.mixing_frame() < edges[WINDOWS] {
         // Advancing the transition shortens the scattering interval.
