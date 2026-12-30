@@ -2628,7 +2628,7 @@ test "collectPresetSummaries caches metadata by mtime and size, handles invalid/
     }
 
     // 4. Modifying a file (different size/content) invalidates only that preset.
-    const beta_now_live = "{\"driver\":\"asio:test\",\"master\":0.50,\"sampleRate\":48000,\"drainTimeoutMs\":1500}";
+    const beta_now_live = "{\"driver\":\"asio:test\",\"master\":0.50,\"sampleRate\":48000,\"outputProcessing\":{\"limiter\":{\"enabled\":true,\"ceiling\":0.85}}}";
     try tmp.dir.writeFile(.{ .sub_path = "Beta.json", .data = beta_now_live });
     var arena3 = std.heap.ArenaAllocator.init(testing_alloc);
     defer arena3.deinit();

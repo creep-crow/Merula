@@ -9686,8 +9686,8 @@
       "path": "modules/zig-scheduler/web_host.zig",
       "sourcePath": "modules/zig-scheduler/web_host.zig",
       "sourceSha256": "a4881cb0ab9d5105bddf2605edca9073bc1615b0107f60fc3a0a3b8ca29b2dfb",
-      "sha256": "3e7c66217d2268c8cd23cdbd02fbc9899b9eecdee2b72794c09d614e9ef71cc2",
-      "bytes": 142615,
+      "sha256": "54dcac4c63d865d18c771e36f204e265b02c47cbe1719f461e4dbee4b50c60f2",
+      "bytes": 142662,
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
