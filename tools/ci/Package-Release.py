@@ -138,6 +138,7 @@ RUNTIME_FILES = (
     "contracts/visualization/v0/fixtures/history-silent-3600.json",
     "modules/visualization-contract/contract.py",
     "modules/zig-scheduler/Run-GameTelemetry.ps1",
+    "modules/zig-scheduler/Download-SofaCatalog.ps1",
     "tools/zig-scheduler/Confirm-EndpointRestore.ps1",
     "modules/telemetry/standalone.py",
     "modules/telemetry/service.py",
