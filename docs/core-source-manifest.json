@@ -596,17 +596,17 @@
     },
     {
       "path": "docs/user-guide.md",
-      "sha256": "5ac4adde109159d08cb3d0bdab4784cb9a315d727148c34c6697e445aed6d07f",
+      "sha256": "39596d77df6ceedb824ab4d57cc23c36b0b8876ab4e230ba205bb64fae515302",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 14019
+      "bytes": 14320
     },
     {
       "path": "docs/user-guide.zh-CN.md",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "724c84ac9484f2d41a70bba42920b06d2332948a57665b8c767506b6eb982de6",
-      "bytes": 13664
+      "sha256": "f9ede19b42a297e3db7650b993264601f06c82fe93dc4314ea238671a36dadca",
+      "bytes": 13994
     },
     {
       "path": "docs/wasapi-diagnostics.md",
@@ -6880,8 +6880,8 @@
       "path": "modules/visualization-frontend/configuration-model.js",
       "sourcePath": "modules/visualization-frontend/configuration-model.js",
       "sourceSha256": "3000996c39c9d8f35cded181654ec78c5a5de47b1cde2506109e588919b1ecbd",
-      "sha256": "075aa4d3c5feadd10d3754cf403ccf171587af6cb63092556c72d3aad4fe6715",
-      "bytes": 48643
+      "sha256": "4dd9078fa38f6988849362b0a9806a1c3247db055e74c0429a0c050e1d0f5ad2",
+      "bytes": 48710
     },
     {
       "path": "modules/visualization-frontend/configuration-nav.css",
@@ -6915,8 +6915,8 @@
       "path": "modules/visualization-frontend/configuration.js",
       "sourcePath": "modules/visualization-frontend/configuration.js",
       "sourceSha256": "90a6948b7e941d4d10972d22d6b4ede5aa7ddd71da4dfdbf415fbc45c1a412f5",
-      "sha256": "8588c8ec3bc07e00841574a2b4198e341189a32cc963a6a79dbf4237ac00c206",
-      "bytes": 300620
+      "sha256": "cd2553ec6fdf50b1bf9977aa5221133c22dde89b894d71fb03a8388ae3b3d464",
+      "bytes": 304094
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -6978,8 +6978,8 @@
       "path": "modules/visualization-frontend/i18n-messages.js",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "6f5c993892e84fea80f67566a99b55c6458eb5befb48968225b2bc0cceaa5859",
-      "bytes": 196814
+      "sha256": "49716ec5ed0dee977c5f97ea5b658afef0462f3aca0d0dc82d1457ce727685e6",
+      "bytes": 197845
     },
     {
       "path": "modules/visualization-frontend/i18n.js",
@@ -7247,15 +7247,15 @@
       "path": "modules/visualization-frontend/test-configuration-page.js",
       "sourcePath": "modules/visualization-frontend/test-configuration-page.js",
       "sourceSha256": "37b60370ecf58bfc3f9dfc5c7398ec3fdcfc925ec4ec272e1514cb19be83fdd6",
-      "sha256": "590e98add4b5b047a5af39ee6d38aeed0fe154519e77e51f8e1529e9559347b6",
-      "bytes": 469674
+      "sha256": "d17e693c23fa58a4853700dbd50cda16268f1c7df2973030a00f155f348dadd8",
+      "bytes": 474885
     },
     {
       "path": "modules/visualization-frontend/test-configuration.js",
       "sourcePath": "modules/visualization-frontend/test-configuration.js",
       "sourceSha256": "9a8e7c2f0f03d2b0177d93a5805616ff3459cffbec44d225e679f3773e6d7909",
-      "sha256": "9514d93ed900f676e671a393a4e8e106d3b3611b9fbaa4edb7c469288b302c9a",
-      "bytes": 55464
+      "sha256": "ecd7e0c377eec9e84c50cf6efe1a7a7dcd8e430ec2444bd2fa64bb7ebbc5d260",
+      "bytes": 56186
     },
     {
       "path": "modules/visualization-frontend/test-contrast.js",
@@ -7287,8 +7287,8 @@
       "path": "modules/visualization-frontend/test-i18n.js",
       "sourcePath": "modules/visualization-frontend/test-i18n.js",
       "sourceSha256": "c8ae59d59d07dc9114c71345686191331969165aca368a9e4dcf1a859a4d4370",
-      "sha256": "1a477fd9b40bb16a233ec48baeeea52cc2ea7f180595ca8a239be739514467a6",
-      "bytes": 23989
+      "sha256": "51b55a5f8a3c9a403562342d1d10b5406cc0178d7132b2c5844fa87d781d9f98",
+      "bytes": 23995
     },
     {
       "path": "modules/visualization-frontend/test-live-default-ui.js",

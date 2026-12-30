@@ -35,14 +35,14 @@
 
 ### 头部追踪与重复空间化
 
-头追默认关闭。在耳机设置中选择“头部追踪”，启用后选择来源，保存并重启播放。先面向屏幕正中，等到收到有效数据，再在配置页点“立即回中”或按 `Ctrl+Alt+H`。快捷键仅在该页面生效。断流超过 100 ms 后声场平滑回到中性姿态，恢复接收后逐渐跟上新姿态。
+头追默认关闭。在耳机设置中展开“头部追踪（重启播放后生效）”，先选择“追踪来源”（系统会自动勾选“启用头部追踪”），完成连接参数后保存并重启播放。先面向屏幕正中，等到收到有效数据，再在配置页点“立即回中”或按 `Ctrl+Alt+H`。快捷键仅在该页面生效。断流超过 100 ms 后声场平滑回到中性姿态，恢复接收后逐渐跟上新姿态。
 
 | 来源 | 如何连接 |
 |---|---|
-| OpenTrack | 让发送端将六个小端双精度数发到本机 `127.0.0.1:4242`。位置用厘米，旋转用度。如果偏航、俯仰或横滚方向相反，分别用掩码 1、2、4 反转，可以相加。 |
-| CCTrack | 选择 USB-IMU 并填写串口编号，例如 COM5 填 5。使用设备出厂的共轭四元数输出。启动时会滤除积压的姿态包。 |
-| Supperware MIDI | 点“列出输入”并选中设备，也可运行 `merula-scheduler.exe list-tracker-midi` 查看接口 ID。设备应已启用四元数 SysEx 输出。枚举不会打开输入或改写设备配置。 |
-| Bridgehead OSC | 选择本机 UDP 端口和 OSC 地址，与 [Bridgehead 配置](https://supperware.net/headtracker/profile-txt/)匹配。每包用 `qw,qx,qy,qz` 顺序发送四个浮点数。分开发送四条消息的配置无法使用。 |
+| OpenTrack | 选择 **OpenTrack · 127.0.0.1:4242**，让发送端将六个小端双精度数发到本机 `127.0.0.1:4242`（位置用厘米，旋转用度）。如果偏航、俯仰或横滚方向相反，在“反转旋转方向”下拉菜单中选择对应轴或组合。 |
+| CCTrack | 选择 **CCTrack · USB-CDC** 并填写 COM 端口号，例如 COM5 填 5。使用设备出厂的共轭四元数输出。启动时会滤除积压的姿态包。 |
+| Supperware MIDI | 选择 **Supperware · USB-MIDI**，点“列出输入”并从“MIDI 输入”中选择设备（也可选择“自定义设备 ID…”手动粘贴 `merula-scheduler.exe list-tracker-midi` 输出的设备 ID）。请先在追踪器上开启四元数输出。枚举不会打开输入或改写设备配置。 |
+| Bridgehead OSC | 选择 **Supperware Bridgehead · OSC**，设置本机 UDP 端口和 OSC 地址以匹配 [Bridgehead 配置](https://supperware.net/headtracker/profile-txt/)。每包用 `qw,qx,qy,qz` 顺序发送四个浮点数。分开发送四条消息的配置无法使用。 |
 
 使用 WASAPI 共享模式时，若 Windows Sonic、Dolby Atmos 或 DTS 也在处理当前输出，配置页和托盘会按实际格式告警。可关闭该输出的 Windows 空间音效，或在配置页选择独占模式后保存并重启。未知或不可用时请手动核对端点。Merula 不会替你改动系统设置。
 
