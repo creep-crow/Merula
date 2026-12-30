@@ -596,17 +596,17 @@
     },
     {
       "path": "docs/user-guide.md",
-      "sha256": "96a45b8e44450d7cfe880548409e5fe54e1b1e81791ea86a4f83ac1cd59c8bda",
+      "sha256": "802910b4cb7f0df4c2634f6d4c5e6c34e015ce5dfe0418af1946cc97a2b06837",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 13797
+      "bytes": 13990
     },
     {
       "path": "docs/user-guide.zh-CN.md",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "bbc148fbf43e91bfafbf8f4cf89112680064b489dc010f90a018a50b72f9a3ae",
-      "bytes": 13358
+      "sha256": "2e76b6ba2d666ac274c09e982fd172ad261c26284cbb0f28baa2f98a7d5a5f8a",
+      "bytes": 13637
     },
     {
       "path": "docs/wasapi-diagnostics.md",
@@ -6894,8 +6894,8 @@
       "path": "modules/visualization-frontend/configuration.css",
       "sourcePath": "modules/visualization-frontend/configuration.css",
       "sourceSha256": "eeca443b1f3b6cdebea74b469a4f0d83140e0ec7f2bacfc44c572b9486e4a579",
-      "sha256": "b88cc5f69b1ecd2b2942bf768020ae6e880b11a7c07604682b5d44bd46f41464",
-      "bytes": 30291
+      "sha256": "1354e2cf4f5159475dafd221013dc878a3e31a057e14716c0544b5bc559554a8",
+      "bytes": 30104
     },
     {
       "path": "modules/visualization-frontend/configuration.html",
@@ -6908,8 +6908,8 @@
       "path": "modules/visualization-frontend/configuration.js",
       "sourcePath": "modules/visualization-frontend/configuration.js",
       "sourceSha256": "90a6948b7e941d4d10972d22d6b4ede5aa7ddd71da4dfdbf415fbc45c1a412f5",
-      "sha256": "373c7c36b0916e6931306e3351eb726f52598bb83cb9fd1833ee166492697636",
-      "bytes": 300317
+      "sha256": "fcaa4ec737bca1b409a7642bb2e7c1c4bebf8a7afdf4d4a69d14ccfb6f0690c2",
+      "bytes": 294852
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -6971,8 +6971,8 @@
       "path": "modules/visualization-frontend/i18n-messages.js",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "cb0774d99a27dc2f397f0d4b12289117cb43a520eaab5f6f2d3154ed02d0b1f8",
-      "bytes": 186797
+      "sha256": "4401f89687b47ea2fc8dfb10de93dc574ca193b2d30ea85b0e9367b850b4ebf4",
+      "bytes": 184912
     },
     {
       "path": "modules/visualization-frontend/i18n.js",
@@ -7074,17 +7074,17 @@
     },
     {
       "path": "modules/visualization-frontend/numeric.css",
-      "sha256": "da7c11d2ada802af8d0e70373e46e359776607dcfb95a8b599c15038d586476a",
+      "sha256": "a5f562a0b6881cc4e30a9716d890ce9b0142b4053692adbe68a038e414aab151",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 3813
+      "bytes": 3956
     },
     {
       "path": "modules/visualization-frontend/numeric.js",
-      "sha256": "2521976b8766169c022091f6c2bb2e42459e25f29d344a172855be1cf7d06e03",
+      "sha256": "cc1f70e17031b4b716e4965b2658ec12ee28405ee20f4fcb5eb84b28e791f414",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 14103
+      "bytes": 14008
     },
     {
       "path": "modules/visualization-frontend/observatory.css",
@@ -7240,8 +7240,8 @@
       "path": "modules/visualization-frontend/test-configuration-page.js",
       "sourcePath": "modules/visualization-frontend/test-configuration-page.js",
       "sourceSha256": "37b60370ecf58bfc3f9dfc5c7398ec3fdcfc925ec4ec272e1514cb19be83fdd6",
-      "sha256": "a5fd9ec892498b0fab850badffc67bed26200e3ccba4d3f67f1008add6879653",
-      "bytes": 450228
+      "sha256": "7b1e7b64710c66e4a6b7c5084fef9717d70140b74f56dcb8210e842c82bdad7b",
+      "bytes": 447999
     },
     {
       "path": "modules/visualization-frontend/test-configuration.js",
@@ -7334,10 +7334,10 @@
     },
     {
       "path": "modules/visualization-frontend/test-numeric.js",
-      "sha256": "13cbcbc754d766fbe282ab670ed95c9c08d69dd3b6766e5797a6fbcc34280bf2",
+      "sha256": "bafaec1dd4de06af9eaee1bd3e7ba0bb67c6966425592db07106ad3ab6cd8577",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 7204
+      "bytes": 7966
     },
     {
       "path": "modules/visualization-frontend/test-offline-assets.js",

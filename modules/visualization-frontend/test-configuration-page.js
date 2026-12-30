@@ -2311,6 +2311,104 @@ try{
   assert.deepEqual(JSON.parse(element('rawConfig').value).outputProcessing.loudness,loudness);
   change('binaural.mode','hybrid');
   chooseProfile('sadie-h7');
+  {
+   const alignmentPaths=['binaural.drrFrontProtectDb','binaural.roomDimsM.0','binaural.roomDimsM.1','binaural.roomDimsM.2'];
+   assert.equal(input('binaural.drrFrontProtectDb').value,'3');
+   assert.equal(input('binaural.roomDimsM.0').value,'4.2');
+   assert.equal(input('binaural.roomDimsM.1').value,'5');
+   assert.equal(input('binaural.roomDimsM.2').value,'2.8');
+   for(const path of alignmentPaths){
+    const ctl=input(path);
+    assert.equal(ctl.attrs.role,'spinbutton',path);
+    assert.equal(ctl.dataset.scrub,'',path);
+    let ancestor=ctl.parentElement,insideGeometry=false;
+    while(ancestor){
+     if(ancestor.dataset?.section==='binaural-geometry')insideGeometry=true;
+     ancestor=ancestor.parentElement;
+    }
+    assert.equal(insideGeometry,false,`${path} should render inline outside Acoustic geometry`);
+   }
+   assert.equal(input('binaural.drrFrontProtectDb').attrs['aria-valuemin'],'0');
+   assert.equal(input('binaural.drrFrontProtectDb').attrs['aria-valuemax'],'24');
+   assert.equal(input('binaural.roomDimsM.2').attrs['aria-valuemin'],'1');
+   assert.equal(input('binaural.roomDimsM.2').attrs['aria-valuemax'],'30');
+
+   change('binaural.drrFrontProtectDb','6.5');
+   change('binaural.roomDimsM.0','6.4');
+   change('binaural.roomDimsM.1','7.2');
+   change('binaural.roomDimsM.2','3.1');
+   for(const hiddenMode of ['crossfeed','brir']){
+    change('binaural.mode',hiddenMode);
+    for(const path of alignmentPaths)assert.equal(input(path),undefined,`${path} hidden in ${hiddenMode}`);
+   }
+   change('binaural.mode','hybrid');
+   assert.equal(input('binaural.drrFrontProtectDb').value,'6.5');
+   assert.equal(input('binaural.roomDimsM.0').value,'6.4');
+   assert.equal(input('binaural.roomDimsM.1').value,'7.2');
+   assert.equal(input('binaural.roomDimsM.2').value,'3.1');
+
+   const savesBeforeValid=saves;
+   await submit();
+   assert.equal(saves,savesBeforeValid+1,element('result').textContent);
+   assert.equal(Array.isArray(playback.binaural.roomDimsM),true);
+   assert.deepEqual(playback.binaural.roomDimsM,[6.4,7.2,3.1]);
+   assert.equal(playback.binaural.drrFrontProtectDb,6.5);
+
+   // Live-reloadable classification: editing room alignment does not require restart.
+   const savedSnapshot=structuredClone(playback);
+   change('binaural.drrFrontProtectDb','4.5');
+   change('binaural.roomDimsM.0','5.5');
+   element('toJson').onclick();
+   const liveDraft=JSON.parse(element('rawConfig').value);
+   assert.equal(Array.isArray(liveDraft.binaural.roomDimsM),true);
+   assert.deepEqual(liveDraft.binaural.roomDimsM,[5.5,7.2,3.1]);
+   assert.equal(liveDraft.binaural.drrFrontProtectDb,4.5);
+   assert.equal(hasStructuralChanges(savedSnapshot,liveDraft),false);
+
+   // Out-of-range form inputs: scrubber rejects on change/blur, and an unblurred draft is caught client-side before submission.
+   for(const [path,badVal,prevVal,pattern] of [
+    ['binaural.roomDimsM.2','0.5','3.1',/1.*30/],
+    ['binaural.drrFrontProtectDb','30','4.5',/0.*24/],
+   ]){
+    change(path,badVal);
+    assert.equal(input(path).value,prevVal,`${path}=${badVal} reverts on scrubber change`);
+    const beforeReject=saves;
+    const ctl=input(path);
+    ctl.value=badVal;
+    ctl.listeners.input();
+    await submit();
+    assert.equal(saves,beforeReject,`${path}=${badVal} must not submit`);
+    assert.equal(focusedElement,ctl,`focus ${path}`);
+    assert.equal(ctl.attrs['aria-invalid'],'true',`aria-invalid ${path}`);
+    assert.match(element('result').textContent,pattern,path);
+    change(path,prevVal);
+   }
+
+   // Out-of-range Full JSON values also target the exact field before submission.
+   for(const [fieldPath,mutate,pattern] of [
+    ['binaural.roomDimsM.2',cfg=>{cfg.binaural.roomDimsM=[4.2,5,0.5];},/1.*30/],
+    ['binaural.drrFrontProtectDb',cfg=>{cfg.binaural.drrFrontProtectDb=30;},/0.*24/],
+   ]){
+    const badJson=structuredClone(playback);
+    badJson.binaural.mode='hybrid';
+    mutate(badJson);
+    applyJson(badJson);
+    const beforeReject=saves;
+    await submit();
+    assert.equal(saves,beforeReject,`${fieldPath} JSON must not submit`);
+    assert.equal(focusedElement,input(fieldPath),`focus JSON ${fieldPath}`);
+    assert.match(element('result').textContent,pattern,fieldPath);
+   }
+
+   // Restore clean hybrid defaults before continuing.
+   const cleanHybrid=structuredClone(playback);
+   cleanHybrid.binaural.mode='hybrid';
+   cleanHybrid.binaural.roomDimsM=[4.2,5,2.8];
+   cleanHybrid.binaural.drrFrontProtectDb=3;
+   applyJson(cleanHybrid);
+   await submit();
+   chooseProfile('sadie-h7');
+  }
   change('binaural.headRadiusMm','92.5');
   change('binaural.maxDirectObjects','24');
   change('binaural.hoaOrder','4');
