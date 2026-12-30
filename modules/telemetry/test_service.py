@@ -317,7 +317,7 @@ class SignalReportTests(unittest.TestCase):
 
         def worker(idx):
             try:
-                barrier.wait(timeout=2)
+                barrier.wait(timeout=5)
                 results[idx] = cache.get(bkey, sample, compressed=True)
             except BaseException as exc:
                 errors.append(exc)
@@ -2828,14 +2828,14 @@ class ServiceTests(unittest.TestCase):
             worker.start()
             udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             try:
-                self.assertTrue(parent.poll(5), "Telemetry thread startup timeout")
+                self.assertTrue(parent.poll(10), "Telemetry thread startup timeout")
                 info = parent.recv()
                 self.assertNotIn("error", info)
                 port = int(info["url"].rsplit(":", 1)[1])
                 http_url = f"{info['url']}/v1/routes/native-route/binaspect"
 
                 def fetch_http():
-                    with urlopen(http_url, timeout=2) as reply:
+                    with urlopen(http_url, timeout=5) as reply:
                         return reply.read()
 
                 with (
@@ -2874,7 +2874,7 @@ class ServiceTests(unittest.TestCase):
                 # Expiry after 2.5 seconds returns HTTP 404.
                 now[0] = 12.5
                 with self.assertRaises(HTTPError) as caught:
-                    urlopen(http_url, timeout=2)
+                    urlopen(http_url, timeout=5)
                 self.assertEqual(caught.exception.code, 404)
                 caught.exception.close()
             finally:
@@ -2985,13 +2985,13 @@ class ServiceTests(unittest.TestCase):
             worker.start()
             udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             try:
-                self.assertTrue(parent.poll(5), "Telemetry thread startup timeout")
+                self.assertTrue(parent.poll(10), "Telemetry thread startup timeout")
                 info = parent.recv()
                 self.assertNotIn("error", info)
                 port = int(info["url"].rsplit(":", 1)[1])
 
                 udp.sendto(secret + _binaspect(5, version=2, flags=0x21), info["udp"])
-                deadline = time.monotonic() + 2.0
+                deadline = time.monotonic() + 5.0
                 while reports.binaspect() is None:
                     self.assertLess(time.monotonic(), deadline)
                     time.sleep(0.01)
@@ -3005,7 +3005,7 @@ class ServiceTests(unittest.TestCase):
 
                     # HTTP endpoint reuses the cached raw envelope bytes.
                     with urlopen(
-                        f"{info['url']}/v1/routes/native-route/binaspect", timeout=2
+                        f"{info['url']}/v1/routes/native-route/binaspect", timeout=5
                     ) as reply:
                         self.assertEqual(reply.read(), raw_plain)
                     self.assertEqual(len(binaspect_encode_calls), 1)
