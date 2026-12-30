@@ -17,7 +17,7 @@ const child_timeout_ms: u32 = 30_000;
 pub const RequestContext = struct {
     home: []const u8,
     root: []const u8,
-    backend_runtime_dir: []const u8,
+    backend_runtime_dir: []const u8 = "",
     fallback_web_dir: ?[]const u8 = null,
     allow_runtime_fallback: bool = false,
 };
