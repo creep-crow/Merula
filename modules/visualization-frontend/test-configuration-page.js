@@ -102,6 +102,7 @@ let mockEndpoints=[
 let endpointsFetchCount=0;
 const presetStore=new Map();
 const recenterPosts=[];
+let recenterErrorResponse=null;
 let midiQueries=0;
 const midiDevice='\\\\?\\usb#vid_1234&pid_1060#device';
 let presetSeq=0;
@@ -120,6 +121,10 @@ globalThis.fetch=async(url,options={})=>{
   assert.equal(options.headers['X-NSP-Token'],'fixture');
   assert.equal(options.headers['Content-Type'],'application/json');
   recenterPosts.push(JSON.parse(options.body));
+  if(recenterErrorResponse){
+   const err=recenterErrorResponse;
+   return {ok:false,status:err.status??409,json:async()=>err.body};
+  }
   body={queued:true,revisionUs:7000+recenterPosts.length};
  }
  else if(url.endsWith('/head-tracking/midi-inputs')){
@@ -2469,6 +2474,97 @@ try{
    assert.match(feedback.textContent,/Tracking is live/,'a new session cannot acknowledge the previous request');
    assert.equal(element('rawConfig').value,raw);
    assert.deepEqual({saves,liveApplies},before);
+   delete sessionRates.id;
+   delete sessionRates.playback;
+   delete sessionRates.headTrackingStatus;
+   await nextPoll();
+  }
+  // Verify inline live tracking bar sits above the collapsed binaural-tracking subdisclosure,
+  // Runtime Summary Head tracking row reflects live/waiting/stale/crossfeed/fault states,
+  // Crossfeed mode disables Recenter, and typed faultDetail / HTTP 409 errors surface clearly.
+  {
+   const liveBar=element('fields').querySelector('.tracking-live-bar');
+   const button=liveBar.querySelector('[data-recenter]');
+   const feedback=liveBar.querySelector('small');
+   const trackingDetails=element('fields').querySelector('[data-section="binaural-tracking"]');
+   assert.ok(liveBar,'inline #headTrackingLiveBar is rendered');
+   assert.ok(trackingDetails,'binaural-tracking subdisclosure is rendered');
+   assert.equal(trackingDetails.querySelector('[data-recenter]'),null,'recenter button lives outside binaural-tracking subdisclosure');
+   assert.equal(liveBar.parentElement,trackingDetails.parentElement,'inline live bar sits alongside binaural-tracking subdisclosure');
+   assert.ok(liveBar.parentElement.children.indexOf(liveBar)<trackingDetails.parentElement.children.indexOf(trackingDetails),'inline live bar appears directly above binaural-tracking subdisclosure');
+   const runtimeRow=()=>{
+    const items=element('runtimeConfig').querySelectorAll('.runtime-item');
+    const match=items.find(row=>row.children[0]?.textContent==='Head tracking'||row.children[0]?.textContent==='头部追踪');
+    return match?{label:match.children[0].textContent,value:match.children[1].textContent,tone:match.children[1].dataset.tone??null}:null;
+   };
+   const active=structuredClone(playback);
+   active.binaural.mode='hrtf';
+   active.binaural.headTracking={enabled:true,source:'opentrack',port:4242};
+   sessionRates.id='tracking-typed';
+   sessionRates.playback=active;
+
+   // Live active state
+   sessionRates.headTrackingStatus={fresh:true,fault:null,faultDetail:null,recenteredUs:null};
+   await nextPoll();
+   assert.equal(liveBar.dataset.tone,'live');
+   assert.equal(button.disabled,false);
+   assert.deepEqual(runtimeRow(),{label:'Head tracking',value:'Active',tone:'online'});
+
+   // Waiting for pose
+   sessionRates.headTrackingStatus={fresh:false,fault:'noData',faultDetail:null,recenteredUs:null};
+   await nextPoll();
+   assert.equal(liveBar.dataset.tone,'');
+   assert.equal(button.disabled,true);
+   assert.deepEqual(runtimeRow(),{label:'Head tracking',value:'Waiting for data',tone:null});
+
+   // Stale
+   sessionRates.headTrackingStatus={fresh:false,fault:'stale',faultDetail:null,recenteredUs:null};
+   await nextPoll();
+   assert.equal(liveBar.dataset.tone,'warn');
+   assert.equal(button.disabled,true);
+   assert.deepEqual(runtimeRow(),{label:'Head tracking',value:'Paused (data stale)',tone:'stale'});
+
+   // Typed UDP port conflict fault
+   sessionRates.headTrackingStatus={fresh:false,fault:'socket',faultDetail:'udpPortInUse',recenteredUs:null};
+   await nextPoll();
+   assert.equal(liveBar.dataset.tone,'warn');
+   assert.equal(button.disabled,true);
+   assert.match(feedback.textContent,/UDP port 4242 is already in use/);
+   assert.deepEqual(runtimeRow(),{label:'Head tracking',value:'Fault · UDP port in use',tone:'warn'});
+
+   // Typed MIDI ambiguous device fault
+   sessionRates.headTrackingStatus={fresh:false,fault:'device',faultDetail:'midiAmbiguousDevice',recenteredUs:null};
+   await nextPoll();
+   assert.equal(liveBar.dataset.tone,'warn');
+   assert.match(feedback.textContent,/Multiple MIDI inputs matched/);
+   assert.deepEqual(runtimeRow(),{label:'Head tracking',value:'Fault · Ambiguous MIDI device',tone:'warn'});
+
+   // Crossfeed mode disables recenter even if tracker reports fresh
+   active.binaural.mode='crossfeed';
+   sessionRates.headTrackingStatus={fresh:true,fault:null,faultDetail:null,recenteredUs:null};
+   await nextPoll();
+   assert.equal(liveBar.dataset.tone,'');
+   assert.equal(button.disabled,true,'crossfeed mode disables recenter');
+   assert.match(feedback.textContent,/Crossfeed stays fixed/);
+   assert.deepEqual(runtimeRow(),{label:'Head tracking',value:'Inactive (Crossfeed fixed)',tone:null});
+   const postsBeforeCrossfeed=recenterPosts.length;
+   await button.onclick();
+   assert.equal(recenterPosts.length,postsBeforeCrossfeed,'clicking disabled recenter in crossfeed mode does not POST');
+
+   // Structured HTTP 409 recenter error mapping
+   active.binaural.mode='hrtf';
+   sessionRates.headTrackingStatus={fresh:true,fault:null,faultDetail:null,recenteredUs:null};
+   await nextPoll();
+   assert.equal(button.disabled,false);
+   recenterErrorResponse={status:409,body:{error:'TrackerFaulted',fault:'socket',faultDetail:'udpPortInUse'}};
+   await button.onclick();
+   assert.match(feedback.textContent,/UDP port 4242 is already in use/);
+   recenterErrorResponse={status:409,body:{error:'TrackerCrossfeedFixed',fault:null,faultDetail:null}};
+   await button.onclick();
+   assert.match(feedback.textContent,/Crossfeed/);
+   recenterErrorResponse=null;
+
+   // Cleanup
    delete sessionRates.id;
    delete sessionRates.playback;
    delete sessionRates.headTrackingStatus;
