@@ -69,6 +69,73 @@
 .ear-selection-wizard button:focus-visible,
 .sofa-library-panel input:focus-visible,
 .ear-selection-wizard select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.sofa-catalog-disclosure {
+  display: grid;
+  gap: 0.6rem;
+  border-top: 1px solid var(--border-hairline);
+  padding-top: 0.7rem;
+}
+.sofa-catalog-disclosure > summary {
+  cursor: pointer;
+  font-weight: 600;
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+}
+.sofa-catalog-hint,
+.sofa-catalog-meta,
+.sofa-catalog-license,
+.sofa-catalog-status {
+  margin: 0;
+  color: var(--ink-secondary);
+}
+.sofa-catalog-list,
+.sofa-catalog-options {
+  display: grid;
+  gap: 0.55rem;
+}
+.sofa-catalog-row {
+  display: grid;
+  gap: 0.25rem;
+  border-top: 1px solid var(--border-hairline);
+  padding-top: 0.55rem;
+  font-variant-numeric: tabular-nums;
+}
+.sofa-catalog-choice,
+.sofa-catalog-check {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 0.5rem;
+  align-items: start;
+  cursor: pointer;
+}
+.sofa-catalog-name {
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+.sofa-catalog-link {
+  color: var(--accent);
+}
+.sofa-catalog-options input[type='text'] {
+  min-height: 44px;
+  border: 1px solid var(--border-control);
+  background: var(--bg-well);
+  color: var(--ink-primary);
+  padding: 0.5rem;
+}
+.sofa-catalog-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+.sofa-catalog-progress {
+  width: 100%;
+  height: 0.5rem;
+}
+.sofa-catalog-status[data-tone='error'],
+.sofa-library-error {
+  color: var(--danger);
+}
 .ear-wizard-recommendation {
   border: 1px solid var(--accent);
   background: var(--bg-raised);
