@@ -1905,6 +1905,18 @@ const PendingReload = struct {
     owner: std.json.Parsed(Playback),
     stereo_gain_db: ?f64 = null,
     pcm_gain_only: bool = false,
+    transient_preview: bool = false,
+    preview_id: ?[]const u8 = null,
+    is_restore: bool = false,
+};
+
+const BinauralPreviewState = struct {
+    preview_id: []const u8,
+    base_revision: []const u8,
+    sofa_file: ?[]const u8,
+    expires_tick_ms: u64,
+    applied: bool = false,
+    @"error": ?[]const u8 = null,
 };
 
 pub const Controller = struct {
@@ -1921,6 +1933,7 @@ pub const Controller = struct {
     playback_owner: ?std.json.Parsed(Playback) = null,
     pending_reloads: std.ArrayListUnmanaged(PendingReload) = .{},
     reload_save_pending: bool = false,
+    binaural_preview: ?BinauralPreviewState = null,
     session: ?Session = null,
     process: ?u.Process = null,
     ready_event: c.HANDLE = null,
@@ -2346,17 +2359,32 @@ pub const Controller = struct {
         for (self.pending_reloads.items) |*item| item.owner.deinit();
         self.pending_reloads.clearAndFree(a);
     }
+    fn clearBinauralPreview(self: *Controller) void {
+        if (self.binaural_preview) |preview| {
+            a.free(preview.preview_id);
+            a.free(preview.base_revision);
+            if (preview.sofa_file) |path| a.free(path);
+            if (preview.@"error") |message| a.free(message);
+            self.binaural_preview = null;
+        }
+    }
     fn promoteReload(self: *Controller, request_id: u64, revision: []const u8, gain: ?f64) bool {
         for (self.pending_reloads.items, 0..) |item, i| {
             if (item.request != request_id or !std.mem.eql(u8, item.revision, revision)) continue;
             // Older hosts ignore unknown request fields. Never report a gain
             // edit as active without confirmation of the actual target.
             if (item.stereo_gain_db != null and item.stereo_gain_db != gain) return false;
-            const applied = self.pending_reloads.swapRemove(i);
-            if (self.playback_owner) |*prior| prior.deinit();
-            self.playback_owner = applied.owner;
-            self.session.?.playback = applied.owner.value;
-            self.session.?.activeConfigurationRevision = applied.revision;
+            var applied = self.pending_reloads.swapRemove(i);
+            if (!applied.transient_preview) {
+                if (self.playback_owner) |*prior| prior.deinit();
+                self.playback_owner = applied.owner;
+                self.session.?.playback = applied.owner.value;
+                self.session.?.activeConfigurationRevision = applied.revision;
+            } else if (self.binaural_preview) |*preview| {
+                preview.applied = true;
+                if (applied.is_restore) self.clearBinauralPreview();
+                applied.owner.deinit();
+            }
             return true;
         }
         return false;
@@ -2378,6 +2406,13 @@ pub const Controller = struct {
         const applied_req = u.number(u.field(ack.value, "appliedRevision")) catch null;
         const applied_cfg = u.string(u.field(ack.value, "appliedConfigRevision")) catch null;
         const applied_gain = jsonFloat(u.field(ack.value, "appliedPcmStereoGainDb")) catch null;
+        var transient_ack = false;
+        for (self.pending_reloads.items) |item| {
+            if (item.request == ack_rev) {
+                transient_ack = item.transient_preview;
+                break;
+            }
+        }
         if (ack_rev < pending_req) {
             // An older acknowledgement must never complete the newest edit.
             // Once an in-flight commit is confirmed, earlier snapshots cannot
@@ -2399,6 +2434,21 @@ pub const Controller = struct {
         }
         const consistent = (applied_req == null and applied_cfg == null) or
             (applied_req == pending_req and applied_cfg != null and ack_cfg_rev != null and std.mem.eql(u8, applied_cfg.?, ack_cfg_rev.?));
+        if (transient_ack) {
+            if (self.binaural_preview) |*preview| {
+                if (ack_applied and ack_err == null and consistent) {
+                    preview.applied = true;
+                } else {
+                    preview.@"error" = if (ack_err) |msg| try a.dupe(u8, msg) else "DspReloadFailed";
+                }
+            }
+            _ = self.promoteReload(ack_rev, ack_cfg_rev orelse "", applied_gain);
+            session.pendingConfigurationRevision = null;
+            session.pendingDspRequestRevision = null;
+            self.clearPendingReloads();
+            self.reload_save_pending = false;
+            return;
+        }
         if (ack_applied and ack_err == null and consistent and ack_cfg_rev != null and self.promoteReload(ack_rev, ack_cfg_rev.?, applied_gain)) {
             session.dspReloadError = null;
         } else {
@@ -2459,6 +2509,22 @@ pub const Controller = struct {
         }
         if (!std.mem.eql(u8, self.state, "running")) {
             self.telemetry_live.store(false, .release);
+        }
+        const expired_preview_id: ?[]u8 = if (self.binaural_preview) |preview|
+            if (c.GetTickCount64() >= preview.expires_tick_ms) a.dupe(u8, preview.preview_id) catch null else null
+        else
+            null;
+        if (expired_preview_id) |preview_id| {
+            defer a.free(preview_id);
+            const restore_json = u.fmt("{{\"action\":\"restore\",\"previewId\":\"{s}\"}}", .{preview_id}) catch null;
+            if (restore_json) |bytes| {
+                defer a.free(bytes);
+                if (u.parse(bytes)) |document| {
+                    var owned = document;
+                    defer owned.deinit();
+                    _ = self.commandLocked("preview-binaural-profile", owned.value) catch self.clearBinauralPreview();
+                } else |_| self.clearBinauralPreview();
+            } else self.clearBinauralPreview();
         }
         try self.syncDspReloadStatus();
         // The request file is already live. Retry just the session mirror if
@@ -3130,7 +3196,8 @@ pub const Controller = struct {
         const observed = self.cachedHookObservationLocked(c.GetTickCount64());
         const session = if (self.session) |s| s.withOutputStatus(running) else null;
         const data_state: []const u8 = if (running) (if (self.telemetry_live.load(.acquire)) "live" else "waiting-or-stale") else "disconnected";
-        return u.json(.{ .backend = "ready", .scheduler = "zig", .root = self.root, .capabilities = .{ .desktopPlayback = true, .guardedStop = true, .hotOutputRouting = true, .liveDspReload = true }, .pid = c.GetCurrentProcessId(), .checkedAt = std.time.timestamp(), .sessionState = self.state, .observedCode = observed.code, .hookVerified = observed.verified, .dataState = data_state, .inputHealth = self.inputHealthLocked(running), .@"error" = self.err, .fault = self.fault, .session = session, .config = self.config });
+        const preview = if (self.binaural_preview) |state| .{ .active = true, .previewId = state.preview_id, .baseRevision = state.base_revision, .applied = state.applied, .expiresInMs = state.expires_tick_ms -| c.GetTickCount64(), .@"error" = state.@"error" } else @as(?struct { active: bool, previewId: []const u8, baseRevision: []const u8, applied: bool, expiresInMs: u64, @"error": ?[]const u8 }, null);
+        return u.json(.{ .backend = "ready", .scheduler = "zig", .root = self.root, .capabilities = .{ .desktopPlayback = true, .guardedStop = true, .hotOutputRouting = true, .liveDspReload = true }, .pid = c.GetCurrentProcessId(), .checkedAt = std.time.timestamp(), .sessionState = self.state, .observedCode = observed.code, .hookVerified = observed.verified, .dataState = data_state, .inputHealth = self.inputHealthLocked(running), .@"error" = self.err, .fault = self.fault, .session = session, .config = self.config, .binauralPreview = preview });
     }
     pub fn command(self: *Controller, action: []const u8, value: u.Value) ![]u8 {
         self.mutex.lock();
@@ -3342,6 +3409,53 @@ pub const Controller = struct {
                 revision = @max(revision, (try u.number(u.field(previous.value, "revision"))) + 1);
             }
             try u.writeJson(path, .{ .revision = revision, .sourcePolicy = policy, .sourceStream = source });
+        } else if (std.mem.eql(u8, action, "preview-binaural-profile")) {
+            const session = self.session orelse return error.BinauralPreviewUnavailable;
+            if (!std.mem.eql(u8, self.state, "running")) return error.BinauralPreviewUnavailable;
+            const active_playback = session.playback orelse return error.BinauralPreviewUnavailable;
+            const active_binaural = active_playback.binaural orelse return error.BinauralPreviewUnavailable;
+            if (active_binaural.mode == .crossfeed) return error.BinauralPreviewUnavailable;
+            const operation = u.string(u.field(value, "action")) catch return error.InvalidRequest;
+            if (std.mem.eql(u8, operation, "restore")) {
+                if (self.binaural_preview == null) return .{ .immediate = try u.json(.{ .ok = true, .active = false }) };
+                const supplied = u.string(u.field(value, "previewId")) catch return error.StalePreviewSession;
+                if (!std.mem.eql(u8, supplied, self.binaural_preview.?.preview_id)) return error.StalePreviewSession;
+            } else if (!std.mem.eql(u8, operation, "preview")) return error.InvalidRequest;
+            const preview_id = if (std.mem.eql(u8, operation, "restore")) self.binaural_preview.?.preview_id else blk: {
+                var nonce: [16]u8 = undefined;
+                std.crypto.random.bytes(&nonce);
+                var id_buf: [32]u8 = undefined;
+                _ = std.fmt.bufPrint(&id_buf, "{s}", .{std.fmt.fmtSliceHexLower(&nonce)}) catch unreachable;
+                break :blk try a.dupe(u8, &id_buf);
+            };
+            defer if (!std.mem.eql(u8, operation, "restore")) a.free(preview_id);
+            const encoded = try u.json(active_playback);
+            defer a.free(encoded);
+            var playback_doc = try u.parse(encoded);
+            defer playback_doc.deinit();
+            const binaural_ptr = playback_doc.value.object.getPtr("binaural") orelse return error.BinauralPreviewUnavailable;
+            if (binaural_ptr.* != .object) return error.BinauralPreviewUnavailable;
+            var binaural = binaural_ptr.*;
+            const profile_key: []const u8 = if (active_binaural.mode == .brir) "brirFile" else "sofaFile";
+            if (std.mem.eql(u8, operation, "preview")) {
+                const requested = u.field(value, "sofaPath");
+                try binaural.object.put(profile_key, if (requested == .null) .null else .{ .string = try playback_doc.arena.allocator().dupe(u8, u.string(requested) catch return error.InvalidPath) });
+            } else {
+                const committed = if (profile_key[0] == 's') active_binaural.sofaFile else active_binaural.brirFile;
+                try binaural.object.put(profile_key, if (committed) |path| .{ .string = try playback_doc.arena.allocator().dupe(u8, path) } else .null);
+            }
+            const ttl = @max(@as(u64, 5_000), @min(@as(u64, 600_000), u.number(u.field(value, "ttlMs")) catch 300_000));
+            const request_json = try u.json(.{ .playback = playback_doc.value, .preserveConvolution = true, .previewProfileOnly = true, .previewId = preview_id, .isRestore = std.mem.eql(u8, operation, "restore") });
+            defer a.free(request_json);
+            var request_doc = try u.parse(request_json);
+            defer request_doc.deinit();
+            const result = try self.commandLocked("reload-dsp", request_doc.value);
+            if (std.mem.eql(u8, operation, "preview")) {
+                self.clearBinauralPreview();
+                self.binaural_preview = .{ .preview_id = try a.dupe(u8, preview_id), .base_revision = try a.dupe(u8, session.activeConfigurationRevision orelse ""), .sofa_file = if (binaural.object.get(profile_key)) |selected| if (selected == .string) try a.dupe(u8, selected.string) else null else null, .expires_tick_ms = c.GetTickCount64() + ttl };
+                if (self.pending_reloads.items.len > 0) self.pending_reloads.items[self.pending_reloads.items.len - 1].transient_preview = true;
+            }
+            return result;
         } else if (std.mem.eql(u8, action, "reload-dsp")) {
             const session = self.session orelse return error.NoOwnedSession;
             if (!std.mem.eql(u8, self.state, "running")) return error.SessionNotRunning;
@@ -3358,18 +3472,19 @@ pub const Controller = struct {
             try next_owner.?.value.resolvePcmInput(owner_allocator, session.endpoint);
             if (!try onlyLiveDspChanged(active_playback, next_owner.?.value)) return error.RestartRequiredForStructuralChange;
             const preserve_convolution = u.yes(u.field(value, "preserveConvolution"));
+            const transient_preview = u.yes(u.field(value, "previewProfileOnly"));
             const active_gain = active_playback.pcmStereoGainDb();
             var gain_pending = false;
             var output_pending = false;
             for (self.pending_reloads.items) |item| {
                 gain_pending = gain_pending or item.stereo_gain_db != null;
                 output_pending = output_pending or !item.pcm_gain_only;
-                if (preserve_convolution and binauralFilesChanged(active_playback, item.owner.value)) return error.DspReloadBusy;
+                if (preserve_convolution and !transient_preview and binauralFilesChanged(active_playback, item.owner.value)) return error.DspReloadBusy;
             }
             if (preserve_convolution) {
                 // A transient mask must not supersede an unacknowledged
                 // permanent gain or carry a draft target into the session.
-                if (gain_pending or binauralFilesChanged(active_playback, next_owner.?.value)) return error.DspReloadBusy;
+                if (gain_pending or (!transient_preview and binauralFilesChanged(active_playback, next_owner.?.value))) return error.DspReloadBusy;
                 if (next_owner.?.value.pcmCapture) |*capture| capture.stereoGainDb = active_gain orelse 0;
             }
             const next_gain = next_owner.?.value.pcmStereoGainDb();
@@ -3414,6 +3529,7 @@ pub const Controller = struct {
                 try u.json(.{
                     .revision = revision,
                     .configRevision = config_revision,
+                    .previewProfileOnly = transient_preview,
                     .pcmStereoGainDb = gain,
                     .binaural = if (next_owner.?.value.binauralEnabled()) next_owner.?.value.binaural orelse @import("binaural.zig").Settings{} else null,
                     .processing = .{
@@ -3454,12 +3570,15 @@ pub const Controller = struct {
                 .owner = next_owner.?,
                 .stereo_gain_db = gain,
                 .pcm_gain_only = gain_only,
+                .transient_preview = transient_preview,
+                .preview_id = if (transient_preview) u.string(u.field(value, "previewId")) catch null else null,
+                .is_restore = if (transient_preview) u.yes(u.field(value, "isRestore")) else false,
             });
             next_owner = null;
             self.session.?.pendingConfigurationRevision = config_revision;
             self.session.?.pendingDspRequestRevision = revision;
             self.session.?.dspReloadError = null;
-            self.reload_save_pending = true;
+            if (!transient_preview) self.reload_save_pending = true;
         } else if (std.mem.eql(u8, action, "head-recenter")) {
             const session = self.session orelse return error.SessionNotRunning;
             if (!std.mem.eql(u8, self.state, "running")) return error.SessionNotRunning;
@@ -3839,6 +3958,7 @@ const AuthScope = enum {
 pub fn isWebAllowedAction(action: []const u8) bool {
     return std.mem.eql(u8, action, "status") or
         std.mem.eql(u8, action, "reload-dsp") or
+        std.mem.eql(u8, action, "preview-binaural-profile") or
         std.mem.eql(u8, action, "head-recenter") or
         std.mem.eql(u8, action, "test-signal-start") or
         std.mem.eql(u8, action, "test-signal-stop") or

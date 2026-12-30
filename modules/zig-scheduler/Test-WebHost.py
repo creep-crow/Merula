@@ -683,6 +683,21 @@ def test_binaural_library_routes(host_executable, root):
                     headers,
                 )
                 assert code == 400, code
+                for payload in (
+                    {"nested": [{"sofaPath": "C:\\private\\x.sofa"}]},
+                    {"nested": [{"value": "/home/private/x.wav"}]},
+                ):
+                    code, _, _ = request(
+                        "POST",
+                        "/api/web/binaural/selection/summary",
+                        json.dumps(payload),
+                        headers,
+                    )
+                    assert code == 400, code
+                code, _, _ = request(
+                    "POST", "/api/web/binaural/selection/summary", "{bad", headers
+                )
+                assert code == 400, code
                 code, _, _ = request(
                     "POST",
                     "/api/web/binaural/selection/summary",
@@ -690,6 +705,20 @@ def test_binaural_library_routes(host_executable, root):
                     headers,
                 )
                 assert code == 200, code
+                code, _, _ = request(
+                    "POST",
+                    "/api/web/binaural/libraries/candidates",
+                    "{bad",
+                    headers,
+                )
+                assert code == 400, code
+                code, _, _ = request(
+                    "DELETE",
+                    f"/api/web/binaural/libraries/{library_id}",
+                    json.dumps({"revision": 0}),
+                    headers,
+                )
+                assert code == 409, code
                 code, _, _ = request(
                     "DELETE",
                     f"/api/web/binaural/libraries/{library_id}",

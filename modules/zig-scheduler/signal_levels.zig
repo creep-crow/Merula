@@ -288,6 +288,27 @@ pub const Headphones = struct {
     decoder: []const u8,
     nearFieldDvf: bool,
     profile: []const u8,
+    headphoneCalibration: ?HeadphoneCalibrationReport = null,
+
+    pub fn jsonStringify(self: Headphones, stream: anytype) !void {
+        try stream.beginObject();
+        try stream.objectField("decoder");
+        try stream.write(self.decoder);
+        try stream.objectField("nearFieldDvf");
+        try stream.write(self.nearFieldDvf);
+        try stream.objectField("profile");
+        try stream.write(self.profile);
+        if (self.headphoneCalibration) |calibration| {
+            try stream.objectField("headphoneCalibration");
+            try stream.write(calibration);
+        }
+        try stream.endObject();
+    }
+};
+pub const HeadphoneCalibrationReport = struct {
+    source: []const u8,
+    compensationPolicy: []const u8,
+    active: bool,
 };
 pub const Route = struct {
     version: u32 = 1,

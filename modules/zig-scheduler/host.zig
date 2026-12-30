@@ -671,10 +671,16 @@ const Bridge = struct {
     fn currentBinauralSettings(self: *const Bridge) ?BinauralSettingsReport {
         const settings = self.currentBinauralConfig() orelse return null;
         // Report the committed profile category. Never publish a local path.
+        const calibration = self.committed_hptf_calibration;
         return .{
             .decoder = @tagName(settings.decoder),
             .nearFieldDvf = settings.nearFieldDvf,
             .profile = if (settings.sofaFile == null) "sadie-h7" else "user-sofa",
+            .headphoneCalibration = if (calibration.source == .bypass) null else .{
+                .source = @tagName(calibration.source),
+                .compensationPolicy = @tagName(calibration.compensationPolicy),
+                .active = true,
+            },
         };
     }
     fn currentBinauralMetrics(self: *Bridge) ?binaural.Metrics {

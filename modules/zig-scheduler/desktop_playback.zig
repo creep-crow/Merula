@@ -1216,6 +1216,10 @@ pub fn parseLivePreserveConvolution(root_val: std.json.Value) !bool {
     return optionalBool(proc_val, "preserveConvolution");
 }
 
+fn parsePreviewProfileOnly(root_val: std.json.Value) bool {
+    return optionalBool(root_val, "previewProfileOnly");
+}
+
 const live_binaural = @import("binaural.zig");
 const hptf_loader = @import("hptf_loader.zig");
 
@@ -1286,7 +1290,7 @@ fn parseLiveBinaural(arena: std.mem.Allocator, request: std.json.Value, current:
         return error.RestartRequiredForStructuralChange;
     var native = next.native();
     if (!sameBinauralFiles(active, next)) {
-        if (try parseLivePreserveConvolution(request)) return error.DspReloadBusy;
+        if (try parseLivePreserveConvolution(request) and !parsePreviewProfileOnly(request)) return error.DspReloadBusy;
         // Null pointers retain the active pair. A replacement supplies both
         // NUL-terminated strings, including "" to remove a profile. The caller
         // owns their storage through every pipeline's commit or discard.
@@ -1471,8 +1475,12 @@ pub fn PreparedOutput(comptime Pipeline: type) type {
             }
             if (current != null and @hasDecl(Pipeline, "prepareBinauralExtension")) {
                 const raw_binaural = jsonField(request, "binaural");
-                if (raw_binaural == .object) {
-                    const next = std.json.parseFromValueLeaky(live_binaural.Settings, allocator, raw_binaural, .{}) catch return error.InvalidBinauralConfig;
+                const processing_has_calibration = request.object.get("processing") != null and jsonField(jsonField(request, "processing"), "headphoneCalibration") != .null;
+                if (raw_binaural == .object or processing_has_calibration) {
+                    const next = if (raw_binaural == .object)
+                        std.json.parseFromValueLeaky(live_binaural.Settings, allocator, raw_binaural, .{}) catch return error.InvalidBinauralConfig
+                    else
+                        current.?;
                     var calibration: ?live_binaural.HeadphoneCalibration = null;
                     if (request.object.get("processing")) |processing_value| if (processing_value == .object) {
                         if (processing_value.object.get("headphoneCalibration")) |calibration_value| {
