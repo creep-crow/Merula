@@ -7,7 +7,7 @@ mod resample;
 #[cfg(test)]
 mod tests;
 
-pub use crate::dtf::CommonTransferFunction;
+pub use crate::dtf::{CommonTransferFunction, CtfConditioning};
 pub use crate::hrtf::Kernel;
 pub use crate::upsample::Refinement;
 use crate::{
@@ -63,6 +63,110 @@ pub struct Provenance {
     pub author_contact: Option<String>,
     pub comment: Option<String>,
     pub data_ir_units: Option<String>,
+}
+
+/// Declared compensation state for a directional HRIR asset.  The renderer
+/// always prepares a DTF from the source IR on the control thread, so an asset
+/// that explicitly contains DFEQ or headphone EQ must be rejected by callers
+/// before another equalizer is attached.  Unknown metadata remains loadable
+/// for compatibility and is surfaced for an explicit control-plane decision.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HrirCompensation {
+    #[default]
+    Unknown,
+    /// Raw or explicitly uncompensated source responses.
+    Uncompensated,
+    /// Diffuse-field equalization is already present in the source data.
+    DiffuseField,
+    /// Free-field equalization is already present in the source data.
+    FreeField,
+    /// A headphone transfer function has already been applied.
+    HeadphoneEq,
+}
+
+impl HrirCompensation {
+    pub fn already_equalized(self) -> bool {
+        matches!(
+            self,
+            Self::DiffuseField | Self::FreeField | Self::HeadphoneEq
+        )
+    }
+
+    /// Whether applying the renderer's DFEQ is explicitly safe.
+    pub fn permits_dfeq(self) -> bool {
+        matches!(self, Self::Uncompensated)
+    }
+
+    pub fn from_provenance(provenance: &Provenance) -> Self {
+        let text = [
+            provenance.title.as_deref(),
+            provenance.database_name.as_deref(),
+            provenance.listener_short_name.as_deref(),
+            provenance.listener_description.as_deref(),
+            provenance.receiver_description.as_deref(),
+            provenance.room_description.as_deref(),
+            provenance.origin.as_deref(),
+            provenance.comment.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("; ")
+        .to_ascii_lowercase();
+        let has = |phrases: &[&str]| phrases.iter().any(|phrase| text.contains(phrase));
+        // Negated phrases are checked first so e.g. "no headphone EQ" does
+        // not become a false positive for an already equalized asset.
+        let no_headphone_eq = has(&[
+            "no headphone eq",
+            "no headphone compensation",
+            "without headphone eq",
+            "without hptf",
+            "uncompensated headphone",
+        ]);
+        if !no_headphone_eq
+            && has(&[
+                "headphone eq",
+                "headphone compensation",
+                "headphone compensated",
+                "headphone equalized",
+                "hptf",
+                "impulcifer",
+                "hesuvi",
+            ])
+        {
+            return Self::HeadphoneEq;
+        }
+        if has(&[
+            "diffuse field compensation",
+            "diffuse-field compensation",
+            "diffuse field compensated",
+            "diffuse-field compensated",
+            "dfeq",
+        ]) {
+            return Self::DiffuseField;
+        }
+        if has(&[
+            "free field compensation",
+            "free-field compensation",
+            "free field compensated",
+            "free-field compensated",
+        ]) {
+            return Self::FreeField;
+        }
+        // A negated headphone-EQ phrase only rules out that one category. It
+        // does not prove that the HRIR is raw, so leave otherwise unspecified
+        // provenance conservative and let the caller request an explicit
+        // control-plane decision.
+        if has(&[
+            "raw",
+            "uncompensated",
+            "no compensation",
+            "compensation: none",
+        ]) {
+            return Self::Uncompensated;
+        }
+        Self::Unknown
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -345,6 +449,12 @@ impl Profile {
 
     pub fn common_transfer_function(&self) -> &CommonTransferFunction {
         &self.common_transfer_function
+    }
+
+    /// Declared source compensation, retained separately from the prepared
+    /// kernels so callers can enforce the single-DFEQ rule before playback.
+    pub fn hrir_compensation(&self) -> HrirCompensation {
+        HrirCompensation::from_provenance(&self.metadata.provenance)
     }
 
     pub fn measured_distances_m(&self) -> &[f32] {

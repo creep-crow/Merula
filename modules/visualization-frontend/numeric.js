@@ -33,6 +33,8 @@ const parameters = {
   'binaural.lfeGainDb': {...db, max: 10},
   'binaural.rt60MidS': range(0.1, 0.8, 0.01, 0.28, 's'),
   'binaural.drrFrontProtectDb': range(0, 24, 0.5, 3, 'dB'),
+  'binaural.drrFrComp': range(0, 1, 0.05, 0),
+  'binaural.preferenceTiltDbPerOct': range(-1.2, 0.6, 0.1, 0, 'dB/oct'),
   'binaural.roomDimsM.0': range(2.5, 12, 0.1, 4.2, 'm'),
   'binaural.roomDimsM.1': range(2.5, 12, 0.1, 5, 'm'),
   'binaural.roomDimsM.2': range(2.5, 12, 0.1, 2.8, 'm'),

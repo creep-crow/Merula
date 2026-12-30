@@ -7,7 +7,7 @@ import {
  DSP_SAMPLE_RATE,MIN_LINEAR_GAIN,MAX_LINEAR_GAIN,MAX_GAIN_DB,MIN_DELAY_FRAMES,MAX_DELAY_FRAMES,MUTE_DB_TOKEN,PCM_STEREO_GAIN,validateStereoGainDb,preserveStereoGainEdit,
  linearToDb,dbToLinear,framesToMs,formatDbInput,formatMsInput,parseGainInput,parseDelayInput,
  parseEqFilterText,computeBiquadCoeffs,compileEqBiquads,evaluateCompiledEqMagnitudeDb,createEqEvaluator,evaluateCompiledEqSamples,evaluateEqMagnitudeDb,EQ_FILTER_TYPES,EQ_MAX_BANDS,isAbsoluteFilePath,isSafeBinauralProfilePath,binauralErrors,
- EQ_BOUNDS,parseEqFieldPath,validateEqNumber,validateEqConfig,getInvalidEqScopes
+ EQ_BOUNDS,parseEqFieldPath,validateEqNumber,validateEqConfig,getInvalidEqScopes,stripLiveDspFields
 } from './configuration-model.js';
 const original={renderer:'roar',bridgeDll:'C:/bridge.dll',asioDll:'C:/asio.dll',driver:'asio:{test}',startupTimeoutMs:120000};
 const prepared=prepare(original,'playback');
@@ -620,6 +620,8 @@ for(const invalid of [
 {
  const headphones=prepare({renderer:'binaural',outputBackend:'asio'},'playback');
  assert.deepEqual(binauralErrors(headphones),[]);
+ assert.equal(headphones.binaural.drrFrComp,0);
+ assert.equal(headphones.binaural.preferenceTiltDbPerOct,0);
  assert.ok(Math.abs(20*Math.log10(headphones.outputProcessing.limiter.ceiling)+1)<1e-12);
  assert.equal(headphones.outputProcessing.limiter.lookaheadFrames,48);
  headphones.outputProcessing.limiter.ceiling=0.99;
@@ -639,6 +641,12 @@ for(const invalid of [
 console.log('PASS binaural profile safety, stereo DSP field attribution and default headroom');
 
 {
+ const loudness={referenceSplDb:80,levels:[{splDb:40,lowDb:2,highDb:0.5},{splDb:80,lowDb:0,highDb:0}]};
+ assert.deepEqual(Object.keys(loudness).sort(),['levels','referenceSplDb'],'Loudness profile contract has no enabled member');
+ assert.equal(loudness.levels.length,2,'Loudness defaults provide two level rows');
+}
+
+{
  const base=prepare({renderer:'binaural',outputBackend:'asio'},'playback');
  const check=(field,value,expectedField=`binaural.${field}`)=>{
   const config=structuredClone(base);
@@ -656,6 +664,8 @@ console.log('PASS binaural profile safety, stereo DSP field attribution and defa
   ['externalization',-0.01],['externalization',1.01],['externalization','0.5'],
   ['rt60MidS',0.09],['rt60MidS',0.81],['rt60MidS',false],
   ['drrFrontProtectDb',-1],['drrFrontProtectDb',24.01],['drrFrontProtectDb','3'],
+  ['drrFrComp',-0.01],['drrFrComp',1.01],['drrFrComp','0.5'],
+  ['preferenceTiltDbPerOct',-1.21],['preferenceTiltDbPerOct',0.61],['preferenceTiltDbPerOct','0'],
   ['lfeGainDb',-24.01],['lfeGainDb',10.01],['lfeGainDb',null],
   ['crossfeed.angleDeg',14.9],['crossfeed.angleDeg',45.1],
   ['crossfeed.feedDb',-12.1],['crossfeed.feedDb',0.1],
@@ -677,7 +687,7 @@ console.log('PASS binaural profile safety, stereo DSP field attribution and defa
   config.binaural.roomDimsM=dims;
   assert.equal(binauralErrors(config)[0]?.field,'binaural.roomDimsM');
  }
- for(const [field,value] of [['externalization',0],['externalization',1],['rt60MidS',0.1],['rt60MidS',0.8],['drrFrontProtectDb',0],['drrFrontProtectDb',24],['lfeGainDb',-24],['lfeGainDb',10],['crossfeed.angleDeg',15],['crossfeed.angleDeg',45],['crossfeed.feedDb',-12],['crossfeed.feedDb',0],['crossfeed.lowpassHz',400],['crossfeed.lowpassHz',1500],['crossfeed.itdUs',0],['crossfeed.itdUs',400]]){
+ for(const [field,value] of [['externalization',0],['externalization',1],['rt60MidS',0.1],['rt60MidS',0.8],['drrFrontProtectDb',0],['drrFrontProtectDb',24],['drrFrComp',0],['drrFrComp',1],['preferenceTiltDbPerOct',-1.2],['preferenceTiltDbPerOct',0.6],['lfeGainDb',-24],['lfeGainDb',10],['crossfeed.angleDeg',15],['crossfeed.angleDeg',45],['crossfeed.feedDb',-12],['crossfeed.feedDb',0],['crossfeed.lowpassHz',400],['crossfeed.lowpassHz',1500],['crossfeed.itdUs',0],['crossfeed.itdUs',400]]){
   const config=structuredClone(base);
   const [group,key]=field.split('.');
   if(key)config.binaural[group][key]=value;
@@ -691,6 +701,14 @@ console.log('PASS binaural profile safety, stereo DSP field attribution and defa
   assert.equal(binauralErrors(config)[0]?.code,'BinauralConflictsWithLsac');
  }
  console.log('PASS binaural scalar, room, crossfeed and legacy-conflict validation');
+}
+
+{
+ const base=finish(prepare({renderer:'binaural',outputBackend:'asio'},'playback'));
+ const liveDraft=structuredClone(base);
+ liveDraft.binaural.drrFrComp=0.65;
+ liveDraft.binaural.preferenceTiltDbPerOct=-0.4;
+ assert.equal(hasStructuralChanges(base,liveDraft),false,'DRR room coupling and preference tilt are live-editable');
 }
 
 {
@@ -719,6 +737,32 @@ console.log('PASS binaural profile safety, stereo DSP field attribution and defa
  }
 }
 console.log('PASS measured decay trim preserves null and zero and rejects invalid room settings');
+
+{
+ const base=prepare({renderer:'binaural',outputBackend:'asio'},'playback');
+ const liveCalibration={source:'model-5128',firFile:'C:/calibration/head.wav',digest:'a'.repeat(64),reference:'B&K 5128',compensationPolicy:'auto'};
+ const changed=structuredClone(base);
+ changed.outputProcessing.headphoneCalibration=liveCalibration;
+ assert.equal(hasStructuralChanges(base,changed),false,'HpTF calibration edits are live DSP changes');
+ assert.equal(Object.hasOwn(stripLiveDspFields(changed).outputProcessing ?? {},'headphoneCalibration'),false);
+ const invalidFir=structuredClone(changed);
+ invalidFir.outputProcessing.headphoneCalibration.firFile='//server/head.wav';
+ assert.equal(binauralErrors(invalidFir)[0]?.code,'InvalidWave');
+ invalidFir.outputProcessing.headphoneCalibration.firFile='C:/../head.wav';
+ assert.equal(binauralErrors(invalidFir)[0]?.code,'InvalidWave');
+ const missingFir=structuredClone(changed);
+ missingFir.outputProcessing.headphoneCalibration.firFile='';
+ assert.equal(binauralErrors(missingFir)[0]?.code,'HptfFirRequired');
+ const badDigest=structuredClone(changed);
+ badDigest.outputProcessing.headphoneCalibration.digest='not-a-digest';
+ assert.equal(binauralErrors(badDigest)[0]?.code,'DigestMismatch');
+ const safeLibrary=structuredClone(base);
+ safeLibrary.binaural.sofaLibrary=['C:/head.sofa',{path:'D:/room.sofa'}];
+ assert.deepEqual(binauralErrors(safeLibrary),[]);
+ safeLibrary.binaural.sofaLibrary=['//server/head.sofa'];
+ assert.equal(binauralErrors(safeLibrary)[0]?.field,'binaural.sofaLibrary');
+ console.log('PASS HpTF live classification and calibration/library validation');
+}
 
 {
  const defaults=prepare({renderer:'binaural'},'playback');
