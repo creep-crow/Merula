@@ -345,11 +345,11 @@
     },
     {
       "path": "docs/user-guide.md",
-      "sha256": "39596d77df6ceedb824ab4d57cc23c36b0b8876ab4e230ba205bb64fae515302"
+      "sha256": "db8439a4662955d1ab3e978a9af759e6521069e5d3df2f523418904d36d5515e"
     },
     {
       "path": "docs/user-guide.zh-CN.md",
-      "sha256": "f9ede19b42a297e3db7650b993264601f06c82fe93dc4314ea238671a36dadca"
+      "sha256": "beaaeaf1bca775fea19d8cf3c3ef87ec5dcb31eab87794f88585a174a718afa1"
     },
     {
       "path": "docs/wasapi-diagnostics.md",
@@ -737,7 +737,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/assets.rs",
-      "sha256": "4ff4e390fd7188f2b039ba173164d881d04e46f91884a5ea2a13e4ee05e70528"
+      "sha256": "7540f7dd76573c3fcf8fbd98ce14445573397a8fa6ca55207b36b202b66ff51f"
     },
     {
       "path": "modules/binaural-renderer/src/bin/merula_binaural_inspect.rs",
@@ -797,7 +797,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/glide.rs",
-      "sha256": "543b95bd6f932a7870ea94d17e8830d35e9cf5dee5f37e01bea1ce07d979de40"
+      "sha256": "1acf7ade5abe481aef9a1d45aa0514f8938168ae193095c26f11994ccfad5ba1"
     },
     {
       "path": "modules/binaural-renderer/src/glide/crossover.rs",
@@ -821,7 +821,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/glide/tests.rs",
-      "sha256": "4a2fee0b15e467f1d33931eafcb38903c974c43deb07872226f92ac441fe3198"
+      "sha256": "0048bd7aab0ffd4b67139e6c2420284b239f6a2739be62ff418ec6631debdf29"
     },
     {
       "path": "modules/binaural-renderer/src/glide/winding.rs",
@@ -925,7 +925,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/routing.rs",
-      "sha256": "fe569863afb23d3bd3ad6bdac916829dcdb7136ac598592d2a7f20ada25a5203"
+      "sha256": "2d358d5d94637b39bcb4d5a0b30a9c959918dea1db6696b3f4ed0f9bf53c0864"
     },
     {
       "path": "modules/binaural-renderer/src/scene.rs",
@@ -4045,7 +4045,7 @@
     },
     {
       "path": "modules/visualization-frontend/i18n-messages.js",
-      "sha256": "e713af5b11ab64780fca9668c9b7f0be51a23089bb6c25966d6a65531fbe75e1"
+      "sha256": "2f3560c490ddcfc290498e5ebc8b38a448726f07e5b6a6634c37b5068795f8f1"
     },
     {
       "path": "modules/visualization-frontend/i18n.js",
