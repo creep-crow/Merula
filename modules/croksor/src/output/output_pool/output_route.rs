@@ -104,6 +104,7 @@ impl Router {
 
 #[cfg(test)]
 mod tests {
+    use super::super::FreePool;
     use super::super::aoip_source::{Adapter, Metrics};
     use super::*;
     use std::sync::{Arc, mpsc::sync_channel};
@@ -116,14 +117,8 @@ mod tests {
             metrics: m.clone(),
         });
         let mut a = Adapter::new(2, 8, 32, rx, m.clone()).unwrap();
-        let (free, returned) = sync_channel(8);
-        let block = |v| {
-            Box::new(Block {
-                channels: 2,
-                data: vec![v; 64],
-                recycle: free.clone(),
-            })
-        };
+        let (free, returned) = FreePool::new(8).unwrap();
+        let block = |v| Box::new(Block::new(2, vec![v; 64], free.clone()));
         let mut pcm = [0u8; 192];
         a.prepare(0, 0, 32, &[Some(0), Some(1)], 3, &mut pcm)
             .unwrap();
@@ -134,16 +129,16 @@ mod tests {
             .unwrap();
         a.commit(0);
         assert_eq!(&pcm[..3], &[0x20, 0, 0]);
-        assert!(returned.try_recv().is_ok());
+        assert!(returned.try_pop().is_ok());
         r.select(Some(1)).unwrap();
         r.publish(0, 48032, 32, false, block(-1.)).unwrap();
-        assert!(returned.try_recv().is_ok());
+        assert!(returned.try_pop().is_ok());
         r.publish(1, 912000, 32, false, block(0.5)).unwrap();
         a.prepare(0, 64, 32, &[Some(0), Some(1)], 3, &mut pcm)
             .unwrap();
         a.commit(0);
         assert_eq!(&pcm[..3], &[0x40, 0, 0]);
-        assert!(returned.try_recv().is_ok());
+        assert!(returned.try_pop().is_ok());
         assert_eq!(m.fault.load(std::sync::atomic::Ordering::Acquire), 0);
         assert_eq!(m.clock_jumps.load(std::sync::atomic::Ordering::Acquire), 0);
         assert!(!r.finish_source(0));
@@ -178,14 +173,8 @@ mod tests {
             metrics: m.clone(),
         });
         let mut a = Adapter::new(2, 8, 32, rx, m.clone()).unwrap();
-        let (free, returned) = sync_channel(8);
-        let block = |v| {
-            Box::new(Block {
-                channels: 2,
-                data: vec![v; 64],
-                recycle: free.clone(),
-            })
-        };
+        let (free, returned) = FreePool::new(8).unwrap();
+        let block = |v| Box::new(Block::new(2, vec![v; 64], free.clone()));
         let mut pcm = [0u8; 192];
         a.prepare(0, 0, 32, &[Some(0), Some(1)], 3, &mut pcm)
             .unwrap();
@@ -207,8 +196,8 @@ mod tests {
             .unwrap();
         a.commit(0);
         assert_eq!(&pcm[..3], &[0x40, 0, 0]);
-        assert!(returned.try_recv().is_ok());
-        assert!(returned.try_recv().is_ok());
+        assert!(returned.try_pop().is_ok());
+        assert!(returned.try_pop().is_ok());
         assert_eq!(m.fault.load(std::sync::atomic::Ordering::Acquire), 0);
     }
 
@@ -221,14 +210,8 @@ mod tests {
             metrics: m.clone(),
         });
         let mut a = Adapter::new(2, 8, 32, rx, m.clone()).unwrap();
-        let (free, returned) = sync_channel(8);
-        let block = |v| {
-            Box::new(Block {
-                channels: 2,
-                data: vec![v; 64],
-                recycle: free.clone(),
-            })
-        };
+        let (free, returned) = FreePool::new(8).unwrap();
+        let block = |v| Box::new(Block::new(2, vec![v; 64], free.clone()));
         let mut pcm = [0u8; 192];
         a.prepare(0, 0, 32, &[Some(0), Some(1)], 3, &mut pcm)
             .unwrap();
@@ -282,7 +265,7 @@ mod tests {
         assert_eq!(m.fault.load(std::sync::atomic::Ordering::Acquire), 0);
         assert!(!m.drained.load(std::sync::atomic::Ordering::Acquire));
         let mut recycled = 0usize;
-        while returned.try_recv().is_ok() {
+        while returned.try_pop().is_ok() {
             recycled += 1;
         }
         assert_eq!(recycled, 4);
@@ -297,14 +280,8 @@ mod tests {
             metrics: m.clone(),
         });
         let mut a = Adapter::new(2, 8, 32, rx, m.clone()).unwrap();
-        let (free, returned) = sync_channel(8);
-        let block = |v| {
-            Box::new(Block {
-                channels: 2,
-                data: vec![v; 64],
-                recycle: free.clone(),
-            })
-        };
+        let (free, returned) = FreePool::new(8).unwrap();
+        let block = |v| Box::new(Block::new(2, vec![v; 64], free.clone()));
         let mut pcm = [0u8; 192];
         a.prepare(0, 0, 32, &[Some(0), Some(1)], 3, &mut pcm)
             .unwrap();
@@ -314,7 +291,7 @@ mod tests {
         // Simulate a faulted state when block 0 arrives: block 0 is dropped and must not latch base.
         m.fault.store(2, std::sync::atomic::Ordering::Release);
         r.publish(0, 10000, 32, false, block(0.25)).unwrap();
-        assert!(returned.try_recv().is_ok());
+        assert!(returned.try_pop().is_ok());
 
         // Once fault clears, block 1 rebases to relative frame 0 and plays cleanly.
         m.fault.store(0, std::sync::atomic::Ordering::Release);
@@ -323,7 +300,7 @@ mod tests {
             .unwrap();
         assert_eq!(&pcm[..3], &[0x40, 0, 0]);
         a.commit(0);
-        assert!(returned.try_recv().is_ok());
+        assert!(returned.try_pop().is_ok());
         assert_eq!(m.fault.load(std::sync::atomic::Ordering::Acquire), 0);
     }
 
@@ -336,14 +313,8 @@ mod tests {
             metrics: m.clone(),
         });
         let mut a = Adapter::new(2, 8, 32, rx, m.clone()).unwrap();
-        let (free, returned) = sync_channel(8);
-        let block = |v| {
-            Box::new(Block {
-                channels: 2,
-                data: vec![v; 64],
-                recycle: free.clone(),
-            })
-        };
+        let (free, returned) = FreePool::new(8).unwrap();
+        let block = |v| Box::new(Block::new(2, vec![v; 64], free.clone()));
         let mut pcm = [0u8; 192];
         a.prepare(0, 0, 32, &[Some(0), Some(1)], 3, &mut pcm)
             .unwrap();
@@ -359,8 +330,8 @@ mod tests {
             m.channel_drops.load(std::sync::atomic::Ordering::Acquire),
             2
         );
-        assert!(returned.try_recv().is_ok());
-        assert!(returned.try_recv().is_ok());
+        assert!(returned.try_pop().is_ok());
+        assert!(returned.try_pop().is_ok());
 
         // Drain SelectEpoch, then publish the first accepted block (rebased to relative frame 0).
         a.poll();
@@ -369,7 +340,7 @@ mod tests {
             .unwrap();
         assert_eq!(&pcm[..3], &[0x40, 0, 0]);
         a.commit(0);
-        assert!(returned.try_recv().is_ok());
+        assert!(returned.try_pop().is_ok());
         assert_eq!(m.fault.load(std::sync::atomic::Ordering::Acquire), 0);
 
         // Unrelated 160-frame gap without further drops must report Fault 2, not reuse the rebased drop credits.
@@ -380,6 +351,6 @@ mod tests {
             m.channel_drops.load(std::sync::atomic::Ordering::Acquire),
             2
         );
-        assert!(returned.try_recv().is_ok());
+        assert!(returned.try_pop().is_ok());
     }
 }

@@ -4,12 +4,15 @@
 //! handles the `/api/web/binaural/*` namespace and uses the same lock/atomic
 //! writer as the playback configuration editor.
 const std = @import("std");
+const builtin = @import("builtin");
 const u = @import("common.zig");
 const config_file = @import("config_file.zig");
 const backend = @import("backend.zig");
 const validate_binaural = @import("validate_binaural.zig");
 const module_guard = @import("module_guard.zig");
 const c = u.c;
+
+const child_timeout_ms: u32 = 30_000;
 
 pub const RequestContext = struct {
     home: []const u8,
@@ -36,6 +39,7 @@ const ScanState = struct {
     }
 };
 var scan_counter = std.atomic.Value(u64).init(0);
+var compile_request_counter = std.atomic.Value(u64).init(0);
 var scan_states: [16]?ScanState = [_]?ScanState{null} ** 16;
 var scan_mutex: std.Thread.Mutex = .{};
 var audition_inflight = std.atomic.Value(usize).init(0);
@@ -340,6 +344,267 @@ fn runInspectWithTimeout(argv: []const []const u8) !std.process.Child.RunResult 
     return .{ .term = term, .stdout = stdout_reader.bytes.?, .stderr = stderr_reader.bytes.? };
 }
 
+const CompileResponseClass = enum {
+    success,
+    rejected_json,
+    rejected_fallback,
+    protocol_error,
+    unavailable,
+};
+
+fn isBatchWrapper(path: []const u8) bool {
+    return std.ascii.endsWithIgnoreCase(path, ".cmd") or std.ascii.endsWithIgnoreCase(path, ".bat");
+}
+
+fn hasShellMetacharacters(arg: []const u8) bool {
+    for (arg) |ch| {
+        if (ch == 0 or ch == '\r' or ch == '\n' or std.mem.indexOfScalar(u8, "&|<>^%\"!", ch) != null) {
+            return true;
+        }
+    }
+    return false;
+}
+
+const BoundedChildResult = struct {
+    stdout: []u8,
+    stderr: []u8,
+    term: std.process.Child.Term,
+};
+
+const PipeCollector = struct {
+    file: std.fs.File,
+    allocator: std.mem.Allocator,
+    max_bytes: usize,
+    output: []u8 = &.{},
+    failed: bool = false,
+
+    fn run(self: *PipeCollector) void {
+        var list = std.ArrayList(u8).init(self.allocator);
+        errdefer list.deinit();
+        var scratch: [4096]u8 = undefined;
+        while (true) {
+            const n = self.file.read(&scratch) catch {
+                self.failed = true;
+                return;
+            };
+            if (n == 0) break;
+            if (list.items.len < self.max_bytes) {
+                const take = @min(n, self.max_bytes - list.items.len);
+                list.appendSlice(scratch[0..take]) catch {
+                    self.failed = true;
+                    return;
+                };
+            }
+        }
+        self.output = list.toOwnedSlice() catch {
+            self.failed = true;
+            return;
+        };
+    }
+};
+
+fn runChildBounded(
+    allocator: std.mem.Allocator,
+    argv: []const []const u8,
+    max_output_bytes: usize,
+    timeout_ms: u32,
+) !BoundedChildResult {
+    var child = std.process.Child.init(argv, allocator);
+    child.stdin_behavior = .Ignore;
+    child.stdout_behavior = .Pipe;
+    child.stderr_behavior = .Pipe;
+    try child.spawn();
+
+    var stdout_collector = PipeCollector{
+        .file = child.stdout.?,
+        .allocator = allocator,
+        .max_bytes = max_output_bytes,
+    };
+    var stderr_collector = PipeCollector{
+        .file = child.stderr.?,
+        .allocator = allocator,
+        .max_bytes = max_output_bytes,
+    };
+    const stdout_thread = std.Thread.spawn(.{}, PipeCollector.run, .{&stdout_collector}) catch |err| {
+        _ = child.kill() catch {};
+        return err;
+    };
+    const stderr_thread = std.Thread.spawn(.{}, PipeCollector.run, .{&stderr_collector}) catch |err| {
+        _ = child.kill() catch {};
+        stdout_thread.join();
+        if (stdout_collector.output.len != 0) allocator.free(stdout_collector.output);
+        return err;
+    };
+
+    var timed_out = false;
+    if (builtin.os.tag == .windows) {
+        const wait_res = u.c.WaitForSingleObject(@ptrCast(child.id), timeout_ms);
+        if (wait_res == u.c.WAIT_TIMEOUT) {
+            timed_out = true;
+            _ = u.c.TerminateProcess(@ptrCast(child.id), 1);
+        }
+    }
+
+    stdout_thread.join();
+    stderr_thread.join();
+
+    if (timed_out) {
+        _ = child.wait() catch {};
+        if (stdout_collector.output.len != 0) allocator.free(stdout_collector.output);
+        if (stderr_collector.output.len != 0) allocator.free(stderr_collector.output);
+        return error.ChildTimedOut;
+    }
+
+    const term = child.wait() catch |err| {
+        if (stdout_collector.output.len != 0) allocator.free(stdout_collector.output);
+        if (stderr_collector.output.len != 0) allocator.free(stderr_collector.output);
+        return err;
+    };
+    if (stdout_collector.failed or stderr_collector.failed) {
+        if (stdout_collector.output.len != 0) allocator.free(stdout_collector.output);
+        if (stderr_collector.output.len != 0) allocator.free(stderr_collector.output);
+        return error.ChildOutputReadFailed;
+    }
+    return .{
+        .stdout = stdout_collector.output,
+        .stderr = stderr_collector.output,
+        .term = term,
+    };
+}
+
+fn isCompileFrRoute(path: []const u8) bool {
+    const prefix = "/api/web/binaural/";
+    return std.mem.startsWith(u8, path, prefix) and
+        std.mem.eql(u8, path[prefix.len..], "calibration/compile-fr");
+}
+
+fn compileOutputDir(ctx: RequestContext) ![]u8 {
+    return u.join(&.{ ctx.home, "headphone-calibrations" });
+}
+
+fn compileRequestPath(output_dir: []const u8) ![]u8 {
+    const timestamp: u64 = @intCast(@max(std.time.milliTimestamp(), 0));
+    const serial = compile_request_counter.fetchAdd(1, .monotonic) + 1;
+    const pid = if (builtin.os.tag == .windows) u.c.GetCurrentProcessId() else 0;
+    const filename = try u.fmt(".compile-req-{d}-{d}-{d}.json", .{ pid, timestamp, serial });
+    defer u.a.free(filename);
+    return u.join(&.{ output_dir, filename });
+}
+
+fn classifyCompileResponse(exit_code: ?u8, stdout: []const u8) CompileResponseClass {
+    const parsed = u.parse(std.mem.trim(u8, stdout, " \r\n\t")) catch {
+        return if (exit_code != null and (exit_code.? == 2 or exit_code.? == 20))
+            .rejected_fallback
+        else if (exit_code != null and exit_code.? == 0)
+            .protocol_error
+        else
+            .unavailable;
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) {
+        return if (exit_code != null and (exit_code.? == 2 or exit_code.? == 20))
+            .rejected_fallback
+        else if (exit_code != null and exit_code.? == 0)
+            .protocol_error
+        else
+            .unavailable;
+    }
+    if (exit_code) |code| switch (code) {
+        0 => return if (u.field(parsed.value, "ok") == .bool and u.field(parsed.value, "ok").bool)
+            .success
+        else
+            .protocol_error,
+        2, 20 => return if (u.field(parsed.value, "ok") == .bool and
+            !u.field(parsed.value, "ok").bool and
+            u.field(parsed.value, "error") == .string)
+            .rejected_json
+        else
+            .rejected_fallback,
+        else => return .unavailable,
+    };
+    return .unavailable;
+}
+
+fn compileFr(ctx: RequestContext, stream: std.net.Stream, method: []const u8, body: []const u8) !void {
+    if (!std.mem.eql(u8, method, "POST")) {
+        try send(stream, 405, .{ .@"error" = "MethodNotAllowed" });
+        return;
+    }
+    if (body.len == 0) {
+        try send(stream, 400, .{ .ok = false, .@"error" = "InvalidRequest", .detail = "Expected a JSON object" });
+        return;
+    }
+    var request_document = u.parse(body) catch {
+        try send(stream, 400, .{ .ok = false, .@"error" = "InvalidRequest", .detail = "Expected a JSON object" });
+        return;
+    };
+    defer request_document.deinit();
+    if (request_document.value != .object) {
+        try send(stream, 400, .{ .ok = false, .@"error" = "InvalidRequest", .detail = "Expected a JSON object" });
+        return;
+    }
+
+    const output_dir = try compileOutputDir(ctx);
+    defer u.a.free(output_dir);
+    std.fs.cwd().makePath(output_dir) catch |err| switch (err) {
+        error.PathAlreadyExists => {},
+        else => return err,
+    };
+
+    const req_path = try compileRequestPath(output_dir);
+    defer u.a.free(req_path);
+    defer std.fs.cwd().deleteFile(req_path) catch {};
+    try u.writeAtomicNoSync(req_path, body);
+
+    const executable = inspectExecutable(ctx) catch {
+        try send(stream, 502, .{ .ok = false, .@"error" = "CalibrationCompilerUnavailable", .detail = "Failed to execute calibration compiler" });
+        return;
+    };
+    defer u.a.free(executable);
+    var argv = std.ArrayList([]const u8).init(u.a);
+    defer argv.deinit();
+    const is_batch = isBatchWrapper(executable);
+    if (is_batch) {
+        if (hasShellMetacharacters(executable) or hasShellMetacharacters(req_path) or hasShellMetacharacters(output_dir)) {
+            try send(stream, 502, .{ .ok = false, .@"error" = "CalibrationCompilerUnavailable", .detail = "Unsafe batch wrapper argument" });
+            return;
+        }
+        try argv.append("cmd.exe");
+        try argv.append("/c");
+    }
+    try argv.append(executable);
+    try argv.append("compile-hptf-fr");
+    try argv.append("--request-file");
+    try argv.append(req_path);
+    try argv.append("--output-dir");
+    try argv.append(output_dir);
+
+    const result = runChildBounded(u.a, argv.items, 4 * 1024 * 1024, child_timeout_ms) catch |err| switch (err) {
+        error.ChildTimedOut => {
+            try send(stream, 504, .{ .ok = false, .@"error" = "CalibrationCompilerTimeout", .detail = "Calibration compiler timed out" });
+            return;
+        },
+        else => {
+            try send(stream, 502, .{ .ok = false, .@"error" = "CalibrationCompilerUnavailable", .detail = "Failed to execute calibration compiler" });
+            return;
+        },
+    };
+    defer if (result.stdout.len != 0) u.a.free(result.stdout);
+    defer if (result.stderr.len != 0) u.a.free(result.stderr);
+    const trimmed = std.mem.trim(u8, result.stdout, " \r\n\t");
+    const response_class = switch (result.term) {
+        .Exited => |code| classifyCompileResponse(code, trimmed),
+        else => classifyCompileResponse(null, trimmed),
+    };
+    switch (response_class) {
+        .success => try backend.sendResponse(stream, 200, "application/json; charset=utf-8", trimmed),
+        .rejected_json => try backend.sendResponse(stream, 400, "application/json; charset=utf-8", trimmed),
+        .rejected_fallback => try send(stream, 400, .{ .ok = false, .@"error" = "CalibrationCompileFailed", .detail = "FR curve compilation rejected" }),
+        .protocol_error => try send(stream, 502, .{ .ok = false, .@"error" = "CalibrationCompilerProtocolError", .detail = "Compiler returned unexpected payload" }),
+        .unavailable => try send(stream, 502, .{ .ok = false, .@"error" = "CalibrationCompilerUnavailable", .detail = "Failed to execute calibration compiler" }),
+    }
+}
+
 fn inspect(ctx: RequestContext, command: []const u8, body: []const u8) !?[]u8 {
     const executable = inspectExecutable(ctx) catch return null;
     defer u.a.free(executable);
@@ -348,7 +613,9 @@ fn inspect(ctx: RequestContext, command: []const u8, body: []const u8) !?[]u8 {
     var owned_args = std.ArrayList([]u8).init(u.a);
     defer owned_args.deinit();
     defer for (owned_args.items) |arg| u.a.free(arg);
-    if (std.ascii.endsWithIgnoreCase(executable, ".cmd") or std.ascii.endsWithIgnoreCase(executable, ".bat")) {
+    const is_batch = isBatchWrapper(executable);
+    if (is_batch) {
+        if (hasShellMetacharacters(executable)) return null;
         try argv.append("cmd.exe");
         try argv.append("/c");
     }
@@ -429,17 +696,23 @@ fn inspect(ctx: RequestContext, command: []const u8, body: []const u8) !?[]u8 {
             }
         }
     }
+    if (is_batch) {
+        for (argv.items[2..]) |arg| {
+            if (hasShellMetacharacters(arg)) return null;
+        }
+    }
     const result = runInspectWithTimeout(argv.items) catch |err| switch (err) {
         error.BinauralInspectTimeout => return error.BinauralInspectTimeout,
         else => return null,
     };
     defer u.a.free(result.stderr);
+
     const success = switch (result.term) {
         .Exited => |code| code == 0,
         else => false,
     };
     if (!success) {
-        u.a.free(result.stdout);
+        if (result.stdout.len != 0) u.a.free(result.stdout);
         return null;
     }
     if (!std.mem.eql(u8, command, "inspect-sofa")) return result.stdout;
@@ -596,6 +869,11 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
     defer u.a.free(libraries_path);
     const history_path = try jsonPath(ctx, "binaural-selection-history.json");
     defer u.a.free(history_path);
+
+    if (std.mem.eql(u8, tail, "calibration/compile-fr")) {
+        try compileFr(ctx, stream, method, body);
+        return true;
+    }
 
     if (std.mem.eql(u8, tail, "libraries")) {
         if (std.mem.eql(u8, method, "GET")) {
@@ -1091,4 +1369,28 @@ test "SOFA scan identifiers are monotonic and owned" {
 test "SOFA route prefix matching stays exact" {
     try std.testing.expect(std.mem.startsWith(u8, "/api/web/binaural/libraries", "/api/web/binaural/"));
     try std.testing.expect(!std.mem.startsWith(u8, "/api/web/other/libraries", "/api/web/binaural/"));
+}
+
+test "compile FR route and output directory helpers stay scoped" {
+    try std.testing.expect(isCompileFrRoute("/api/web/binaural/calibration/compile-fr"));
+    try std.testing.expect(!isCompileFrRoute("/api/web/binaural/calibration/compile-fr/extra"));
+    try std.testing.expect(!isCompileFrRoute("/api/web/other/calibration/compile-fr"));
+
+    const output_dir = try compileOutputDir(.{ .home = "compile-fr-test-home", .root = "root" });
+    defer u.a.free(output_dir);
+    try std.testing.expect(std.mem.endsWith(u8, output_dir, "headphone-calibrations"));
+}
+
+test "compile FR response classification maps compiler contracts" {
+    try std.testing.expectEqual(.success, classifyCompileResponse(0, " \r\n{\"ok\":true,\"firFile\":\"x\"}\n"));
+    try std.testing.expectEqual(.protocol_error, classifyCompileResponse(0, "{\"ok\":false}"));
+    try std.testing.expectEqual(.protocol_error, classifyCompileResponse(0, "not-json"));
+    try std.testing.expectEqual(.rejected_json, classifyCompileResponse(20, "{\"ok\":false,\"error\":\"InvalidFR\"}"));
+    try std.testing.expectEqual(.rejected_fallback, classifyCompileResponse(2, "{\"ok\":false}"));
+    try std.testing.expectEqual(.rejected_fallback, classifyCompileResponse(20, "{\"ok\":true,\"error\":\"Bad\"}"));
+    try std.testing.expectEqual(.rejected_fallback, classifyCompileResponse(20, "not-json"));
+    try std.testing.expectEqual(.unavailable, classifyCompileResponse(1, "{\"ok\":false}"));
+    try std.testing.expectEqual(.unavailable, classifyCompileResponse(null, "{\"ok\":true}"));
+    try std.testing.expect(hasShellMetacharacters("x\" & whoami & \""));
+    try std.testing.expect(!hasShellMetacharacters("D:\\merula\\build\\headphone-calibrations\\req.json"));
 }

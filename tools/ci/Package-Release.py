@@ -96,6 +96,7 @@ REQUIRED_NOTICES = (
     "licenses/ROAR-PATENTS",
     "modules/browser-identity/extension-id.txt.NOTICE",
     "modules/zig-scheduler/playback.example.json.NOTICE",
+    "modules/binaural-renderer/data/NOTICE-AUTOEQ.md",
     "modules/binaural-renderer/data/NOTICE-SADIE.md",
     "modules/binaural-renderer/data/NOTICE-RUST.md",
     "modules/binaural-renderer/data/LICENSE-SAF-DVF.txt",

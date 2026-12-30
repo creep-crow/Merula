@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -596,15 +597,76 @@ def test_binaural_library_routes(host_executable, root):
         home = fixture / "backend"
         ini = fixture / "fsa.ini"
         ini.write_text("[NSP]\nScheduler=Zig\n", encoding="utf-8")
+        inspector_script = fixture / "fake_inspect.py"
+        inspector_script.write_text(
+            "import json\n"
+            "import os\n"
+            "from pathlib import Path\n"
+            "import sys\n"
+            "\n"
+            "args = sys.argv[1:]\n"
+            "if args[:1] == ['inspect-sofa']:\n"
+            "    print(json.dumps({'type': 'entry', 'id': 'room', 'hash': 'abc'}))\n"
+            "    print(json.dumps({'type': 'summary', 'count': 1}))\n"
+            "    raise SystemExit(0)\n"
+            "if args[:1] == ['build-candidates']:\n"
+            "    print(json.dumps({'plan': 'stub', 'candidates': []}))\n"
+            "    raise SystemExit(0)\n"
+            "if args[:1] == ['compile-hptf-fr']:\n"
+            "    expected_args = [\n"
+            "        'compile-hptf-fr',\n"
+            "        '--request-file',\n"
+            "        args[2],\n"
+            "        '--output-dir',\n"
+            "        args[4],\n"
+            "    ]\n"
+            "    request_path = Path(args[2])\n"
+            "    output_dir = Path(args[4])\n"
+            "    expected = Path(os.environ['MERULA_COMPILE_EXPECTED']).read_bytes()\n"
+            "    record = {\n"
+            "        'argv': args,\n"
+            "        'expected_args': expected_args,\n"
+            "        'request_file': str(request_path),\n"
+            "        'output_dir': str(output_dir),\n"
+            "        'body_matches': request_path.read_bytes() == expected,\n"
+            "        'request_exists_during_compile': request_path.is_file(),\n"
+            "    }\n"
+            "    Path(os.environ['MERULA_COMPILE_OBSERVED']).write_text(\n"
+            "        json.dumps(record), encoding='utf-8'\n"
+            "    )\n"
+            "    if args != expected_args or not record['body_matches']:\n"
+            "        print(json.dumps({'ok': False, 'error': 'StubArgumentMismatch'}))\n"
+            "        raise SystemExit(20)\n"
+            "    if json.loads(request_path.read_text(encoding='utf-8')).get('format') == 'autoeq':\n"
+            "        print(json.dumps({'ok': False, 'error': 'InvalidFR', 'detail': 'stub rejection'}))\n"
+            "        raise SystemExit(20)\n"
+            "    print(json.dumps({\n"
+            "        'ok': True,\n"
+            "        'firFile': str(output_dir / 'stub-fir.wav'),\n"
+            "        'digest': 'a' * 64,\n"
+            "        'source': 'model-5128',\n"
+            "        'reference': 'B&K 5128',\n"
+            "        'compensationPolicy': 'auto',\n"
+            "        'channels': 1,\n"
+            "        'sampleRateHz': 48000,\n"
+            "        'taps': 2048,\n"
+            "        'preampDb': -3.25,\n"
+            "        'detectedFormat': 'AutoEq CSV',\n"
+            "        'detectedRig': '5128',\n"
+            "        'curveMode': 'raw-5128',\n"
+            "        'shelfPreset': 'flat',\n"
+            "        'warnings': [],\n"
+            "        't7': {'preOnsetDb': -240.0, 'maxGainDb': -0.2, 'gain1khzDb': -3.25, 'minPhase': True, 'passed': True},\n"
+            "    }))\n"
+            "    raise SystemExit(0)\n"
+            "raise SystemExit(2)\n",
+            encoding="utf-8",
+        )
         inspector = fixture / "fake-inspect.cmd"
         inspector.write_text(
             "@echo off\r\n"
-            'if "%1"=="inspect-sofa" (\r\n'
-            '  echo {"type":"entry","id":"room","hash":"abc"}\r\n'
-            '  echo {"type":"summary","count":1}\r\n'
-            "  exit /b 0\r\n"
-            ")\r\n"
-            'if "%1"=="build-candidates" (echo {"plan":"stub","candidates":[]})\r\n',
+            '"%MERULA_TEST_PYTHON%" "%~dp0fake_inspect.py" %*\r\n'
+            "exit /b %ERRORLEVEL%\r\n",
             encoding="utf-8",
             newline="",
         )
@@ -613,6 +675,11 @@ def test_binaural_library_routes(host_executable, root):
             port = sock.getsockname()[1]
         env = os.environ.copy()
         env["MERULA_BINAURAL_INSPECT"] = str(inspector)
+        env["MERULA_TEST_PYTHON"] = sys.executable
+        expected_body_path = fixture / "compile-expected.json"
+        observed_path = fixture / "compile-observed.json"
+        env["MERULA_COMPILE_EXPECTED"] = str(expected_body_path)
+        env["MERULA_COMPILE_OBSERVED"] = str(observed_path)
         command = [
             str(Path(host_executable).resolve()),
             "web-host",
@@ -659,6 +726,90 @@ def test_binaural_library_routes(host_executable, root):
                 }
                 code, _, _ = request("GET", "/api/web/binaural/libraries")
                 assert code == 403, code
+                compile_path = "/api/web/binaural/calibration/compile-fr"
+                code, _, _ = request("POST", compile_path, "{}", headers={})
+                assert code == 403, code
+                code, _, _ = request(
+                    "POST",
+                    compile_path,
+                    "{}",
+                    {**headers, "Content-Type": "text/plain"},
+                )
+                assert code == 415, code
+                code, payload, _ = request(
+                    "POST", compile_path, "{bad", headers=headers
+                )
+                invalid = json.loads(payload)
+                assert (
+                    code == 400
+                    and invalid["ok"] is False
+                    and invalid["error"] == "InvalidRequest"
+                ), (code, invalid)
+
+                fr_curve = "0.0,-20.0\n" * 7500
+                compile_body = json.dumps(
+                    {"format": "rew", "curve": fr_curve},
+                    separators=(",", ":"),
+                )
+                assert len(compile_body.encode("utf-8")) > 65536
+                expected_body_path.write_bytes(compile_body.encode("utf-8"))
+                code, payload, _ = request(
+                    "POST",
+                    compile_path,
+                    compile_body,
+                    headers={
+                        **headers,
+                        "Content-Type": "application/json; charset=utf-8",
+                    },
+                )
+                compiled = json.loads(payload)
+                assert code == 200 and compiled["ok"] is True, (code, compiled)
+                assert (
+                    compiled["firFile"].endswith(".wav")
+                    and len(compiled["digest"]) == 64
+                )
+                assert (
+                    compiled["source"] == "model-5128"
+                    and compiled["t7"]["passed"] is True
+                )
+                observed = json.loads(observed_path.read_text(encoding="utf-8"))
+                assert observed["argv"] == observed["expected_args"], observed
+                assert observed["body_matches"], observed
+                assert observed["request_exists_during_compile"], observed
+                assert observed["output_dir"] == str(
+                    (home / "headphone-calibrations").resolve()
+                ), observed
+                assert not Path(observed["request_file"]).exists(), observed
+
+                code, _, _ = request(
+                    "POST",
+                    "/api/web/binaural/libraries/scan",
+                    compile_body,
+                    headers=headers,
+                )
+                assert code == 413, code
+                oversized = json.dumps({"curve": "x" * (1024 * 1024)})
+                code, _, _ = request("POST", compile_path, oversized, headers=headers)
+                assert code == 413, code
+
+                rejected_body = json.dumps(
+                    {"format": "autoeq", "curve": fr_curve},
+                    separators=(",", ":"),
+                )
+                expected_body_path.write_bytes(rejected_body.encode("utf-8"))
+                code, payload, _ = request(
+                    "POST", compile_path, rejected_body, headers=headers
+                )
+                rejected = json.loads(payload)
+                assert (
+                    code == 400
+                    and rejected["ok"] is False
+                    and rejected["error"] == "InvalidFR"
+                ), (code, rejected)
+                observed = json.loads(observed_path.read_text(encoding="utf-8"))
+                assert observed["argv"] == observed["expected_args"], observed
+                assert observed["body_matches"], observed
+                assert not Path(observed["request_file"]).exists(), observed
                 code, payload, _ = request(
                     "GET", "/api/web/binaural/libraries", headers=headers
                 )

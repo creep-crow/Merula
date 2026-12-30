@@ -463,7 +463,7 @@ export function binauralErrors(value){
     if(!fir)problem('outputProcessing.headphoneCalibration.firFile','HptfFirRequired');
     else if(!/\.wav$/i.test(fir)||fir.startsWith('//')||fir.startsWith('\\\\')||fir.split(/[\\/]+/).includes('..'))problem('outputProcessing.headphoneCalibration.firFile','InvalidWave');
    }
-   if(calibration.digest!==undefined&&calibration.digest!==''&&!/^[0-9a-f]{64}$/i.test(String(calibration.digest)))
+   if(calibration.digest!=null&&calibration.digest!==''&&!/^[0-9a-f]{64}$/i.test(String(calibration.digest)))
     problem('outputProcessing.headphoneCalibration.digest','DigestMismatch');
   }
  }

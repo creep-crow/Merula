@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import random
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -708,3 +709,107 @@ class HeadphoneOutputTests(unittest.TestCase):
                         self.assertEqual(pcm[:first], [0.0] * first)
                         self.assertGreater(abs(pcm[first]), 0.3)
                         self.assertLessEqual(annex_peak(pcm), CEILING)
+
+    def test_dll_unload_after_pipeline_pool_cycle_does_not_crash(self):
+        script = """
+import ctypes as c
+import os
+from pathlib import Path
+import sys
+import threading
+import time
+
+dll_path = Path(sys.argv[1])
+sys.path.insert(0, sys.argv[2])
+from test_binaural_output import (
+    OutputV3,
+    PTR,
+    PUBLISH,
+    U32,
+    burst_packet,
+    headphone_config,
+    output_config,
+)
+
+kernel32 = c.WinDLL("kernel32", use_last_error=True)
+kernel32.FreeLibrary.argtypes = [PTR]
+kernel32.FreeLibrary.restype = c.c_int
+kernel32.GetModuleHandleW.argtypes = [c.c_wchar_p]
+kernel32.GetModuleHandleW.restype = PTR
+
+packet = burst_packet(0, 0)
+
+for cycle in range(2):
+    with os.add_dll_directory(str(dll_path.parent)):
+        dll = c.CDLL(str(dll_path))
+    dll.nsp_pipeline_create_binaural_live.argtypes = [
+        U32, c.c_char_p, U32, PTR, U32, U32, PTR
+    ]
+    dll.nsp_pipeline_create_binaural_live.restype = PTR
+    dll.nsp_pipeline_set_native_pool_output.argtypes = [
+        PTR, c.POINTER(OutputV3), PUBLISH, PTR
+    ]
+    dll.nsp_pipeline_set_native_pool_output.restype = c.c_int
+    dll.nsp_pipeline_submit.argtypes = [
+        PTR, c.c_uint64, U32, c.c_char_p, c.c_size_t
+    ]
+    dll.nsp_pipeline_submit.restype = c.c_int
+    dll.nsp_pipeline_finish.argtypes = [PTR, PTR, c.c_size_t]
+    dll.nsp_pipeline_finish.restype = c.c_size_t
+    dll.nsp_pipeline_destroy.argtypes = [PTR]
+    dll.nsp_pipeline_destroy.restype = None
+
+    cfg = headphone_config(1)
+    assert cfg.size == 88, f"cycle {cycle}: unexpected NativeBinauralConfig size {cfg.size}"
+    dsp = output_config(lookahead=48)
+    assert dsp.size == 17488, f"cycle {cycle}: unexpected OutputV3 size {dsp.size}"
+    ready = threading.Event()
+
+    @PUBLISH
+    def on_publish(_ctx, _first, _pcm, frames, channels, tail, token, release):
+        if tail == 0 and frames > 0 and channels == 2:
+            ready.set()
+        release(token)
+        return 0
+
+    pipe = dll.nsp_pipeline_create_binaural_live(
+        8, b"", 0, c.byref(cfg), 0, 0, None
+    )
+    assert pipe, f"cycle {cycle}: failed to create pipeline"
+    assert (
+        dll.nsp_pipeline_set_native_pool_output(pipe, c.byref(dsp), on_publish, None)
+        == 0
+    )
+    for seq in range(4):
+        assert dll.nsp_pipeline_submit(pipe, seq, 2, packet, len(packet)) == 0
+    assert ready.wait(5.0), f"cycle {cycle}: timed out waiting for published PCM"
+    assert dll.nsp_pipeline_finish(pipe, None, 0) > 0
+    dll.nsp_pipeline_destroy(pipe)
+
+    handle = dll._handle
+    del dll
+    assert kernel32.FreeLibrary(handle) != 0, f"cycle {cycle}: FreeLibrary failed"
+    assert (
+        kernel32.GetModuleHandleW(str(dll_path)) is None
+    ), f"cycle {cycle}: nsp_croksor.dll remained mapped after FreeLibrary"
+    time.sleep(0.25)
+"""
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                script,
+                str(CROKSOR_DLL),
+                str(Path(__file__).resolve().parent),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            f"DLL unload cycle crashed/failed (rc={result.returncode}):\n"
+            f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}",
+        )

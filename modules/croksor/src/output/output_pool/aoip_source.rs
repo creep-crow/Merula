@@ -251,8 +251,7 @@ pub struct Publisher {
     pub metrics: Arc<Metrics>,
 }
 pub(super) fn recycle(block: Box<Block>) {
-    let tx = block.recycle.clone();
-    let _ = tx.try_send(block);
+    let _ = block.recycle_rt();
 }
 impl Publisher {
     pub fn send_reset(&self) -> Result<(), TrySendError<Message>> {
@@ -1556,17 +1555,13 @@ impl Drop for Adapter {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{FreePool, FreePoolConsumer};
     use super::*;
-    use std::sync::mpsc::{Receiver, sync_channel};
-    fn setup() -> (
-        Publisher,
-        Adapter,
-        SyncSender<Box<Block>>,
-        Receiver<Box<Block>>,
-    ) {
+    use std::sync::mpsc::sync_channel;
+    fn setup() -> (Publisher, Adapter, Arc<FreePool>, FreePoolConsumer) {
         let (tx, rx) = sync_channel(8);
         let m = Arc::new(Metrics::default());
-        let (recycle, returned) = sync_channel(16);
+        let (recycle, returned) = FreePool::new(16).unwrap();
         (
             Publisher {
                 tx,
@@ -1577,12 +1572,8 @@ mod tests {
             returned,
         )
     }
-    fn block(tx: &SyncSender<Box<Block>>, frames: usize) -> Box<Block> {
-        Box::new(Block {
-            channels: 2,
-            data: vec![0.5; frames * 2],
-            recycle: tx.clone(),
-        })
+    fn block(tx: &Arc<FreePool>, frames: usize) -> Box<Block> {
+        Box::new(Block::new(2, vec![0.5; frames * 2], tx.clone()))
     }
     fn prepare(a: &mut Adapter, flow: usize, ts: u64, frames: usize) -> Result<bool, PrepareError> {
         a.prepare(flow, ts, frames, &[Some(0), Some(1)], 3, &mut [0; 1536])
@@ -1594,7 +1585,7 @@ mod tests {
         p.publish(0, 35, false, block(&tx, 35)).unwrap();
         assert!(prepare(&mut a, 0, 1000, 32).unwrap());
         assert!(prepare(&mut a, 0, 1000, 32).unwrap());
-        assert!(rx.try_recv().is_err());
+        assert!(rx.try_pop().is_err());
         a.commit(0);
         p.tx.send(Message::Finish).unwrap();
         let mut bytes = [0xff; 192];
@@ -1604,7 +1595,7 @@ mod tests {
         );
         assert!(bytes[18..].iter().all(|b| *b == 0));
         a.commit(0);
-        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_pop().is_ok());
         assert!(p.metrics.drained.load(Ordering::Acquire));
         assert_eq!(p.metrics.sent.load(Ordering::Relaxed), 2);
     }
@@ -1620,7 +1611,7 @@ mod tests {
         assert_eq!(p.metrics.fault.load(Ordering::Acquire), 0);
         assert_eq!(p.metrics.underflows.load(Ordering::Acquire), 1);
         assert_eq!(p.metrics.silence_packets.load(Ordering::Acquire), 1);
-        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_pop().is_ok());
     }
     #[test]
     fn same_network_time_uses_same_source_frames_across_flows() {
@@ -1639,9 +1630,9 @@ mod tests {
         a.remove(1);
         assert!(prepare(&mut a, 0, 1032, 32).unwrap());
         a.commit(0);
-        assert!(rx.try_recv().is_err());
+        assert!(rx.try_pop().is_err());
         a.remove(0);
-        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_pop().is_ok());
     }
     #[test]
     fn clock_jump_rebuffers_without_terminating_capture() {
@@ -1655,19 +1646,19 @@ mod tests {
         assert_eq!(p.metrics.fault.load(Ordering::Acquire), 0);
         assert_eq!(p.metrics.clock_jumps.load(Ordering::Acquire), 1);
         a.remove(0);
-        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_pop().is_ok());
     }
     #[test]
     fn no_subscriptions_and_shutdown_return_owned_blocks() {
         let (p, mut a, tx, rx) = setup();
         p.publish(0, 480, false, block(&tx, 480)).unwrap();
         a.poll();
-        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_pop().is_ok());
         p.publish(480, 480, false, block(&tx, 480)).unwrap();
         drop(a);
-        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_pop().is_ok());
         assert!(p.publish(960, 480, false, block(&tx, 480)).is_ok());
-        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_pop().is_ok());
         assert_eq!(p.metrics.fault.load(Ordering::Acquire), 1);
     }
     #[test]
@@ -1678,7 +1669,7 @@ mod tests {
         p.publish(0, 32, false, block(&tx, 32)).unwrap();
         assert!(prepare(&mut a, 0, 32, 32).unwrap());
         a.commit(0);
-        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_pop().is_ok());
         p.tx.send(Message::Finish).unwrap();
         a.poll();
         assert!(p.metrics.drained.load(Ordering::Acquire));
@@ -1689,7 +1680,7 @@ mod tests {
         p.publish(0, 32, false, block(&tx, 32)).unwrap();
         assert!(prepare(&mut a, 0, 96, 32).unwrap());
         a.commit(0);
-        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_pop().is_ok());
         assert_eq!(p.metrics.fault.load(Ordering::Acquire), 0);
         assert_eq!(p.metrics.silence_packets.load(Ordering::Acquire), 2);
     }
@@ -1726,14 +1717,14 @@ mod tests {
                 template[f * channels + c] = if c % 2 == 0 { sine as f32 } else { ramp as f32 };
             }
         }
-        let (free_tx, free_rx) = sync_channel(40);
+        let (free_tx, free_rx) = FreePool::new(40).unwrap();
         for _ in 0..40 {
             free_tx
-                .send(Box::new(Block {
+                .try_push(Box::new(Block::new(
                     channels,
-                    data: template.clone(),
-                    recycle: free_tx.clone(),
-                }))
+                    template.clone(),
+                    free_tx.clone(),
+                )))
                 .unwrap();
         }
 
@@ -1755,7 +1746,7 @@ mod tests {
 
         // Pre-fill target prebuffer (2 blocks = 960 frames) so playback starts cleanly without initial silence.
         for _ in 0..2 {
-            let blk = free_rx.try_recv().unwrap();
+            let blk = free_rx.try_pop().unwrap();
             publisher
                 .publish(next_input_frame, BLOCK_FRAMES, false, blk)
                 .unwrap();
@@ -1772,7 +1763,7 @@ mod tests {
             host_accum += (FPP as f64) * host_rate;
             while host_accum >= BLOCK_FRAMES as f64 {
                 host_accum -= BLOCK_FRAMES as f64;
-                let blk = free_rx.try_recv().expect("free pool must not exhaust");
+                let blk = free_rx.try_pop().expect("free pool must not exhaust");
                 publisher
                     .publish(next_input_frame, BLOCK_FRAMES, false, blk)
                     .unwrap();
@@ -1892,25 +1883,25 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(2, 2, 32, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = sync_channel(8);
+        let (free_tx, free_rx) = FreePool::new(8).unwrap();
         let mut pcm = [0u8; 32 * 2 * 3];
         adapter
             .prepare(0, 0, 32, &[Some(0), Some(1)], 3, &mut pcm)
             .unwrap();
         for i in 0..4u64 {
-            let b = Box::new(Block {
-                channels: 2,
-                data: vec![0.25 + (i as f32) * 0.1; 32 * 2],
-                recycle: free_tx.clone(),
-            });
+            let b = Box::new(Block::new(
+                2,
+                vec![0.25 + (i as f32) * 0.1; 32 * 2],
+                free_tx.clone(),
+            ));
             publisher.publish(i * 32, 32, false, b).unwrap();
         }
         adapter.poll();
         assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
         assert_eq!(metrics.overflows.load(Ordering::Acquire), 2);
         // Two oldest blocks were evicted and recycled immediately.
-        assert!(free_rx.try_recv().is_ok());
-        assert!(free_rx.try_recv().is_ok());
+        assert!(free_rx.try_pop().is_ok());
+        assert!(free_rx.try_pop().is_ok());
         assert!(
             adapter
                 .prepare(0, 0, 32, &[Some(0), Some(1)], 3, &mut pcm)
@@ -1935,14 +1926,14 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(CHANNELS, 32, PREBUFFER, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = sync_channel(POOL_SIZE);
+        let (free_tx, free_rx) = FreePool::new(POOL_SIZE).unwrap();
         for _ in 0..POOL_SIZE {
             free_tx
-                .send(Box::new(Block {
-                    channels: CHANNELS,
-                    data: vec![0.25; BLOCK_FRAMES * CHANNELS],
-                    recycle: free_tx.clone(),
-                }))
+                .try_push(Box::new(Block::new(
+                    CHANNELS,
+                    vec![0.25; BLOCK_FRAMES * CHANNELS],
+                    free_tx.clone(),
+                )))
                 .unwrap();
         }
         let map_a: [Option<usize>; 8] = std::array::from_fn(Some);
@@ -1961,7 +1952,7 @@ mod tests {
         // Inject a 48-block burst faster than the 32-slot channel drains.
         let mut first = 0u64;
         for _ in 0..48 {
-            let mut blk = free_rx.try_recv().unwrap();
+            let mut blk = free_rx.try_pop().unwrap();
             blk.data.fill(0.25);
             publisher.publish(first, BLOCK_FRAMES, false, blk).unwrap();
             first += BLOCK_FRAMES as u64;
@@ -1974,7 +1965,7 @@ mod tests {
         let mut first_nonzero_packet: Option<usize> = None;
         for pkt in 0..7500 {
             if pkt % (BLOCK_FRAMES / FPP) == 0 {
-                let mut blk = free_rx.try_recv().unwrap();
+                let mut blk = free_rx.try_pop().unwrap();
                 blk.data.fill(0.5);
                 publisher.publish(first, BLOCK_FRAMES, false, blk).unwrap();
                 first += BLOCK_FRAMES as u64;
@@ -2019,7 +2010,7 @@ mod tests {
         }
         assert!(metrics.drained.load(Ordering::Acquire));
         let mut returned = 0usize;
-        while free_rx.try_recv().is_ok() {
+        while free_rx.try_pop().is_ok() {
             returned += 1;
         }
         assert_eq!(returned, POOL_SIZE, "leaked recycled blocks");
@@ -2158,14 +2149,10 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(2, 2, 32, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = sync_channel(POOL_SIZE);
+        let (free_tx, free_rx) = FreePool::new(POOL_SIZE).unwrap();
         for _ in 0..POOL_SIZE {
             free_tx
-                .send(Box::new(Block {
-                    channels: 2,
-                    data: vec![0.5; 32 * 2],
-                    recycle: free_tx.clone(),
-                }))
+                .try_push(Box::new(Block::new(2, vec![0.5; 32 * 2], free_tx.clone())))
                 .unwrap();
         }
         let mut pcm = [0u8; 32 * 2 * 3];
@@ -2176,14 +2163,14 @@ mod tests {
 
         // Fill Source (cap 2) with blocks 0 and 1.
         for i in 0..2u64 {
-            let blk = free_rx.try_recv().unwrap();
+            let blk = free_rx.try_pop().unwrap();
             publisher.publish(i * 32, 32, false, blk).unwrap();
         }
         adapter.poll();
 
         // Fill channel (cap 2) with blocks 2 and 3, then drop block 4 on channel full.
         for i in 2..5u64 {
-            let blk = free_rx.try_recv().unwrap();
+            let blk = free_rx.try_pop().unwrap();
             publisher.publish(i * 32, 32, false, blk).unwrap();
         }
         assert_eq!(metrics.channel_drops.load(Ordering::Acquire), 1);
@@ -2195,7 +2182,7 @@ mod tests {
         assert_eq!(metrics.overflows.load(Ordering::Acquire), 3);
 
         // Block 5 arrives after the dropped block 4 gap.
-        let blk = free_rx.try_recv().unwrap();
+        let blk = free_rx.try_pop().unwrap();
         publisher.publish(5 * 32, 32, false, blk).unwrap();
         adapter.poll();
         assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
@@ -2225,7 +2212,7 @@ mod tests {
         assert!(metrics.drained.load(Ordering::Acquire));
         assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
         let mut returned = 0usize;
-        while free_rx.try_recv().is_ok() {
+        while free_rx.try_pop().is_ok() {
             returned += 1;
         }
         assert_eq!(returned, POOL_SIZE);
@@ -2241,14 +2228,10 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(2, 8, 32, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = sync_channel(POOL_SIZE);
+        let (free_tx, free_rx) = FreePool::new(POOL_SIZE).unwrap();
         for _ in 0..POOL_SIZE {
             free_tx
-                .send(Box::new(Block {
-                    channels: 2,
-                    data: vec![0.5; 32 * 2],
-                    recycle: free_tx.clone(),
-                }))
+                .try_push(Box::new(Block::new(2, vec![0.5; 32 * 2], free_tx.clone())))
                 .unwrap();
         }
         let mut pcm = [0u8; 32 * 2 * 3];
@@ -2259,14 +2242,14 @@ mod tests {
 
         // Push block 0 and drain it.
         publisher
-            .publish(0, 32, false, free_rx.try_recv().unwrap())
+            .publish(0, 32, false, free_rx.try_pop().unwrap())
             .unwrap();
         adapter.poll();
 
         // Fill channel with blocks 1 and 2; drop block 3 (drop #1).
         for i in 1..4u64 {
             publisher
-                .publish(i * 32, 32, false, free_rx.try_recv().unwrap())
+                .publish(i * 32, 32, false, free_rx.try_pop().unwrap())
                 .unwrap();
         }
         assert_eq!(metrics.channel_drops.load(Ordering::Acquire), 1);
@@ -2278,7 +2261,7 @@ mod tests {
         // Fill channel with blocks 4 (gap #1) and 5; drop block 6 (drop #2) before poll().
         for i in 4..7u64 {
             publisher
-                .publish(i * 32, 32, false, free_rx.try_recv().unwrap())
+                .publish(i * 32, 32, false, free_rx.try_pop().unwrap())
                 .unwrap();
         }
         assert_eq!(metrics.channel_drops.load(Ordering::Acquire), 2);
@@ -2289,7 +2272,7 @@ mod tests {
 
         // Block 7 (gap #2) must be absorbed without Fault 2.
         publisher
-            .publish(7 * 32, 32, false, free_rx.try_recv().unwrap())
+            .publish(7 * 32, 32, false, free_rx.try_pop().unwrap())
             .unwrap();
         adapter.poll();
         assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
@@ -2319,7 +2302,7 @@ mod tests {
         assert!(metrics.drained.load(Ordering::Acquire));
         assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
         let mut returned = 0usize;
-        while free_rx.try_recv().is_ok() {
+        while free_rx.try_pop().is_ok() {
             returned += 1;
         }
         assert_eq!(returned, POOL_SIZE);
@@ -2335,14 +2318,10 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(2, 8, 32, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = sync_channel(POOL_SIZE);
+        let (free_tx, free_rx) = FreePool::new(POOL_SIZE).unwrap();
         for _ in 0..POOL_SIZE {
             free_tx
-                .send(Box::new(Block {
-                    channels: 2,
-                    data: vec![0.25; 32 * 2],
-                    recycle: free_tx.clone(),
-                }))
+                .try_push(Box::new(Block::new(2, vec![0.25; 32 * 2], free_tx.clone())))
                 .unwrap();
         }
         let mut pcm = [0u8; 32 * 2 * 3];
@@ -2353,7 +2332,7 @@ mod tests {
 
         // Trigger a latched Fault 2 via discontinuous block.
         publisher
-            .publish(96, 32, false, free_rx.try_recv().unwrap())
+            .publish(96, 32, false, free_rx.try_pop().unwrap())
             .unwrap();
         adapter.poll();
         assert_eq!(metrics.fault.load(Ordering::Acquire), 2);
@@ -2367,7 +2346,7 @@ mod tests {
                 frames: 32,
                 tail: false,
                 drops: 0,
-                block: free_rx.try_recv().unwrap(),
+                block: free_rx.try_pop().unwrap(),
             })
             .unwrap();
 
@@ -2377,10 +2356,10 @@ mod tests {
         assert!(!metrics.drained.load(Ordering::Acquire));
 
         // Publish block 0 and block 1 before adapter.poll() runs.
-        let mut b0 = free_rx.try_recv().unwrap();
+        let mut b0 = free_rx.try_pop().unwrap();
         b0.data.fill(0.25);
         publisher.publish(0, 32, false, b0).unwrap();
-        let mut b1 = free_rx.try_recv().unwrap();
+        let mut b1 = free_rx.try_pop().unwrap();
         b1.data.fill(0.5);
         publisher.publish(32, 32, false, b1).unwrap();
 
@@ -2401,7 +2380,7 @@ mod tests {
         assert!(!metrics.drained.load(Ordering::Acquire));
 
         let mut returned = 0usize;
-        while free_rx.try_recv().is_ok() {
+        while free_rx.try_pop().is_ok() {
             returned += 1;
         }
         assert_eq!(returned, POOL_SIZE);
@@ -2421,7 +2400,7 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(CHANNELS, 8, PREBUFFER, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = sync_channel(4);
+        let (free_tx, free_rx) = FreePool::new(4).unwrap();
 
         let make_block = |base_frame: usize| {
             let mut data = vec![0.0f32; BLOCK_FRAMES * CHANNELS];
@@ -2434,11 +2413,7 @@ mod tests {
                     data[f * CHANNELS + c] = sine;
                 }
             }
-            Box::new(Block {
-                channels: CHANNELS,
-                data,
-                recycle: free_tx.clone(),
-            })
+            Box::new(Block::new(CHANNELS, data, free_tx.clone()))
         };
         let blk0 = make_block(0);
         let blk1 = make_block(BLOCK_FRAMES);
@@ -2536,7 +2511,7 @@ mod tests {
 
         adapter.remove(0);
         adapter.remove(1);
-        assert!(free_rx.try_recv().is_ok());
+        assert!(free_rx.try_pop().is_ok());
     }
 
     #[test]
@@ -2549,14 +2524,10 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(2, 8, 32, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = sync_channel(POOL_SIZE);
+        let (free_tx, free_rx) = FreePool::new(POOL_SIZE).unwrap();
         for _ in 0..POOL_SIZE {
             free_tx
-                .send(Box::new(Block {
-                    channels: 2,
-                    data: vec![0.25; 32 * 2],
-                    recycle: free_tx.clone(),
-                }))
+                .try_push(Box::new(Block::new(2, vec![0.25; 32 * 2], free_tx.clone())))
                 .unwrap();
         }
         let mut pcm = [0u8; 32 * 2 * 3];
@@ -2568,7 +2539,7 @@ mod tests {
         // Publish 0, 32 (queued) and 64, 96 (dropped as a 2-block burst).
         for first in [0u64, 32, 64, 96] {
             publisher
-                .publish(first, 32, false, free_rx.try_recv().unwrap())
+                .publish(first, 32, false, free_rx.try_pop().unwrap())
                 .unwrap();
         }
         assert_eq!(metrics.channel_drops.load(Ordering::Acquire), 2);
@@ -2578,21 +2549,21 @@ mod tests {
         assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
 
         publisher
-            .publish(128, 32, false, free_rx.try_recv().unwrap())
+            .publish(128, 32, false, free_rx.try_pop().unwrap())
             .unwrap();
         adapter.poll();
         assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
 
         // Unrelated 160-frame gap at 320 without further channel drops must report Fault 2.
         publisher
-            .publish(320, 32, false, free_rx.try_recv().unwrap())
+            .publish(320, 32, false, free_rx.try_pop().unwrap())
             .unwrap();
         adapter.poll();
         assert_eq!(metrics.fault.load(Ordering::Acquire), 2);
         assert_eq!(metrics.channel_drops.load(Ordering::Acquire), 2);
 
         let mut returned = 0usize;
-        while free_rx.try_recv().is_ok() {
+        while free_rx.try_pop().is_ok() {
             returned += 1;
         }
         assert_eq!(returned, POOL_SIZE);
@@ -2612,14 +2583,14 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(2, 32, prebuffer, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = sync_channel(40);
+        let (free_tx, free_rx) = FreePool::new(40).unwrap();
         for _ in 0..40 {
             free_tx
-                .send(Box::new(Block {
-                    channels: 2,
-                    data: vec![0.25; block_frames * 2],
-                    recycle: free_tx.clone(),
-                }))
+                .try_push(Box::new(Block::new(
+                    2,
+                    vec![0.25; block_frames * 2],
+                    free_tx.clone(),
+                )))
                 .unwrap();
         }
         let mut payload = vec![0u8; fpp * 2 * 3];
@@ -2640,7 +2611,7 @@ mod tests {
             host_accum += (fpp as f64) * host_rate;
             while host_accum + 1e-9 >= block_frames as f64 {
                 host_accum -= block_frames as f64;
-                let blk = free_rx.try_recv().expect("free pool must not exhaust");
+                let blk = free_rx.try_pop().expect("free pool must not exhaust");
                 publisher
                     .publish(next_in, block_frames, false, blk)
                     .unwrap();
@@ -2718,14 +2689,14 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(2, 32, PREBUFFER, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = sync_channel(40);
+        let (free_tx, free_rx) = FreePool::new(40).unwrap();
         for _ in 0..40 {
             free_tx
-                .send(Box::new(Block {
-                    channels: 2,
-                    data: vec![0.25; BLOCK_FRAMES * 2],
-                    recycle: free_tx.clone(),
-                }))
+                .try_push(Box::new(Block::new(
+                    2,
+                    vec![0.25; BLOCK_FRAMES * 2],
+                    free_tx.clone(),
+                )))
                 .unwrap();
         }
         let mut payload = [0u8; FPP * 2 * 3];
@@ -2745,7 +2716,7 @@ mod tests {
             host_accum += (FPP as f64) * host_rate;
             while host_accum + 1e-9 >= BLOCK_FRAMES as f64 {
                 host_accum -= BLOCK_FRAMES as f64;
-                let blk = free_rx.try_recv().unwrap();
+                let blk = free_rx.try_pop().unwrap();
                 publisher
                     .publish(next_in, BLOCK_FRAMES, false, blk)
                     .unwrap();
@@ -2790,14 +2761,10 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(2, 8, 32, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = sync_channel(POOL_SIZE);
+        let (free_tx, free_rx) = FreePool::new(POOL_SIZE).unwrap();
         for _ in 0..POOL_SIZE {
             free_tx
-                .send(Box::new(Block {
-                    channels: 2,
-                    data: vec![0.25; 32 * 2],
-                    recycle: free_tx.clone(),
-                }))
+                .try_push(Box::new(Block::new(2, vec![0.25; 32 * 2], free_tx.clone())))
                 .unwrap();
         }
         let mut pcm = [0xffu8; 32 * 2 * 3];
@@ -2809,7 +2776,7 @@ mod tests {
         adapter.commit(0);
 
         // Publish a NonFinite block to trigger Fault 2 inside prepare_s24_resampled.
-        let mut bad = free_rx.try_recv().unwrap();
+        let mut bad = free_rx.try_pop().unwrap();
         bad.data[0] = f32::NAN;
         publisher.publish(0, 32, false, bad).unwrap();
 
@@ -2838,7 +2805,7 @@ mod tests {
 
         // Recovery via send_reset resumes non-zero PCM on the attached flow.
         publisher.send_reset().unwrap();
-        let mut healthy = free_rx.try_recv().unwrap();
+        let mut healthy = free_rx.try_pop().unwrap();
         healthy.data.fill(0.5);
         publisher.publish(0, 32, false, healthy).unwrap();
 
@@ -2853,7 +2820,7 @@ mod tests {
         adapter.commit(0);
 
         let mut returned = 0usize;
-        while free_rx.try_recv().is_ok() {
+        while free_rx.try_pop().is_ok() {
             returned += 1;
         }
         assert_eq!(returned, POOL_SIZE);
@@ -2928,7 +2895,7 @@ mod tests {
 
         // All three blocks (queued, pending, and rejected) must be returned to the pool.
         let mut returned = 0usize;
-        while free_rx.try_recv().is_ok() {
+        while free_rx.try_pop().is_ok() {
             returned += 1;
         }
         assert_eq!(returned, 3);
@@ -2966,14 +2933,14 @@ mod tests {
                 template[f * CHANNELS + c] = if c % 2 == 0 { sine as f32 } else { ramp as f32 };
             }
         }
-        let (free_tx, free_rx) = sync_channel(POOL_SIZE);
+        let (free_tx, free_rx) = FreePool::new(POOL_SIZE).unwrap();
         for _ in 0..POOL_SIZE {
             free_tx
-                .send(Box::new(Block {
-                    channels: CHANNELS,
-                    data: template.clone(),
-                    recycle: free_tx.clone(),
-                }))
+                .try_push(Box::new(Block::new(
+                    CHANNELS,
+                    template.clone(),
+                    free_tx.clone(),
+                )))
                 .unwrap();
         }
 
@@ -2995,7 +2962,7 @@ mod tests {
         if !start_from_empty {
             let prefill_blocks = prebuffer.div_ceil(BLOCK_FRAMES).max(2);
             for _ in 0..prefill_blocks {
-                let blk = free_rx.try_recv().unwrap();
+                let blk = free_rx.try_pop().unwrap();
                 publisher
                     .publish(next_input_frame, BLOCK_FRAMES, false, blk)
                     .unwrap();
@@ -3023,7 +2990,7 @@ mod tests {
             host_accum += (tick_step as f64) * host_rate;
             while host_accum + 1e-9 >= BLOCK_FRAMES as f64 {
                 host_accum -= BLOCK_FRAMES as f64;
-                let blk = free_rx.try_recv().expect("free pool must not exhaust");
+                let blk = free_rx.try_pop().expect("free pool must not exhaust");
                 publisher
                     .publish(next_input_frame, BLOCK_FRAMES, false, blk)
                     .unwrap();
@@ -3209,7 +3176,7 @@ mod tests {
         );
         assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
         let mut returned = 0usize;
-        while free_rx.try_recv().is_ok() {
+        while free_rx.try_pop().is_ok() {
             returned += 1;
         }
         assert_eq!(returned, POOL_SIZE, "leaked recycled blocks on EOF drain");
@@ -3259,7 +3226,7 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(CHANNELS, 32, 960, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = sync_channel(POOL_SIZE);
+        let (free_tx, free_rx) = FreePool::new(POOL_SIZE).unwrap();
         for _ in 0..POOL_SIZE {
             let mut data = vec![0.0f32; BLOCK_FRAMES * CHANNELS];
             for f in 0..BLOCK_FRAMES {
@@ -3270,11 +3237,7 @@ mod tests {
                 }
             }
             free_tx
-                .send(Box::new(Block {
-                    channels: CHANNELS,
-                    data,
-                    recycle: free_tx.clone(),
-                }))
+                .try_push(Box::new(Block::new(CHANNELS, data, free_tx.clone())))
                 .unwrap();
         }
 
@@ -3289,7 +3252,7 @@ mod tests {
         let mut next_in = 0u64;
         for _ in 0..4 {
             publisher
-                .publish(next_in, BLOCK_FRAMES, false, free_rx.try_recv().unwrap())
+                .publish(next_in, BLOCK_FRAMES, false, free_rx.try_pop().unwrap())
                 .unwrap();
             next_in += BLOCK_FRAMES as u64;
         }
@@ -3298,7 +3261,7 @@ mod tests {
         let mut ts1 = 0u64;
         for step in 0..30u64 {
             if step % 8 == 0
-                && let Ok(blk) = free_rx.try_recv()
+                && let Ok(blk) = free_rx.try_pop()
             {
                 publisher
                     .publish(next_in, BLOCK_FRAMES, false, blk)
@@ -3353,7 +3316,7 @@ mod tests {
         assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
         assert_eq!(metrics.underflows.load(Ordering::Acquire), 0);
         let mut returned = 0usize;
-        while free_rx.try_recv().is_ok() {
+        while free_rx.try_pop().is_ok() {
             returned += 1;
         }
         assert_eq!(returned, POOL_SIZE);
@@ -3376,7 +3339,7 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(CHANNELS, 32, 960, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = sync_channel(POOL_SIZE);
+        let (free_tx, free_rx) = FreePool::new(POOL_SIZE).unwrap();
         for _ in 0..POOL_SIZE {
             let mut data = vec![0.0f32; BLOCK_FRAMES * CHANNELS];
             for f in 0..BLOCK_FRAMES {
@@ -3387,11 +3350,7 @@ mod tests {
                 }
             }
             free_tx
-                .send(Box::new(Block {
-                    channels: CHANNELS,
-                    data,
-                    recycle: free_tx.clone(),
-                }))
+                .try_push(Box::new(Block::new(CHANNELS, data, free_tx.clone())))
                 .unwrap();
         }
 
@@ -3403,7 +3362,7 @@ mod tests {
         let mut next_in = 0u64;
         for _ in 0..3 {
             publisher
-                .publish(next_in, BLOCK_FRAMES, false, free_rx.try_recv().unwrap())
+                .publish(next_in, BLOCK_FRAMES, false, free_rx.try_pop().unwrap())
                 .unwrap();
             next_in += BLOCK_FRAMES as u64;
         }
@@ -3417,7 +3376,7 @@ mod tests {
             while host_accum + 1e-9 >= BLOCK_FRAMES as f64 {
                 host_accum -= BLOCK_FRAMES as f64;
                 publisher
-                    .publish(next_in, BLOCK_FRAMES, false, free_rx.try_recv().unwrap())
+                    .publish(next_in, BLOCK_FRAMES, false, free_rx.try_pop().unwrap())
                     .unwrap();
                 next_in += BLOCK_FRAMES as u64;
             }
@@ -3441,7 +3400,7 @@ mod tests {
             while host_accum + 1e-9 >= BLOCK_FRAMES as f64 {
                 host_accum -= BLOCK_FRAMES as f64;
                 publisher
-                    .publish(next_in, BLOCK_FRAMES, false, free_rx.try_recv().unwrap())
+                    .publish(next_in, BLOCK_FRAMES, false, free_rx.try_pop().unwrap())
                     .unwrap();
                 next_in += BLOCK_FRAMES as u64;
             }
@@ -3506,14 +3465,14 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(CHANNELS, CAPACITY, PREBUFFER, rx, metrics.clone()).unwrap();
-        let (recycle_tx, _recycle_rx) = sync_channel(8);
+        let (recycle_tx, _recycle_rx) = FreePool::new(8).unwrap();
 
         let make_block = |val: f32| {
-            Box::new(Block {
-                channels: CHANNELS,
-                data: vec![val; BLOCK_FRAMES * CHANNELS],
-                recycle: recycle_tx.clone(),
-            })
+            Box::new(Block::new(
+                CHANNELS,
+                vec![val; BLOCK_FRAMES * CHANNELS],
+                recycle_tx.clone(),
+            ))
         };
 
         let mut payload_a = vec![0u8; FPP * map_a.len() * 3];
@@ -3601,7 +3560,7 @@ mod tests {
         base_frame: u64,
         frames: usize,
         channels: usize,
-        recycle: &SyncSender<Box<Block>>,
+        recycle: &Arc<FreePool>,
     ) -> Box<Block> {
         let mut data = vec![0.0f32; frames * channels];
         for f in 0..frames {
@@ -3612,11 +3571,7 @@ mod tests {
                 data[f * channels + c] = sample;
             }
         }
-        Box::new(Block {
-            channels,
-            data,
-            recycle: recycle.clone(),
-        })
+        Box::new(Block::new(channels, data, recycle.clone()))
     }
 
     fn assert_flows_aligned(payload0: &[u8], ch0: usize, payload1: &[u8], ch1: usize, fpp: usize) {
@@ -3642,10 +3597,10 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(CHANNELS, CAPACITY, PREBUFFER, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = sync_channel(POOL_SIZE);
+        let (free_tx, free_rx) = FreePool::new(POOL_SIZE).unwrap();
         for _ in 0..POOL_SIZE {
             free_tx
-                .send(make_frame_indexed_block(
+                .try_push(make_frame_indexed_block(
                     0,
                     BLOCK_FRAMES,
                     CHANNELS,
@@ -3671,8 +3626,8 @@ mod tests {
         let initial_silence = metrics.silence_packets.load(Ordering::Relaxed);
 
         let mut next_in = 0u64;
-        let mut push_next = |pub_: &Publisher, free_rx: &Receiver<Box<Block>>| {
-            let mut blk = free_rx.try_recv().expect("free pool must not exhaust");
+        let mut push_next = |pub_: &Publisher, free_rx: &FreePoolConsumer| {
+            let mut blk = free_rx.try_pop().expect("free pool must not exhaust");
             for f in 0..BLOCK_FRAMES {
                 let sample = 0.01 + (((next_in + f as u64) % 9000) as f32) * 1e-4;
                 for c in 0..CHANNELS {
@@ -3753,7 +3708,7 @@ mod tests {
         assert!(metrics.drained.load(Ordering::Acquire));
         assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
         let mut returned = 0usize;
-        while free_rx.try_recv().is_ok() {
+        while free_rx.try_pop().is_ok() {
             returned += 1;
         }
         assert_eq!(returned, POOL_SIZE, "leaked recycled blocks");
@@ -3794,10 +3749,10 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(CHANNELS, CAPACITY, PREBUFFER, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = sync_channel(POOL_SIZE);
+        let (free_tx, free_rx) = FreePool::new(POOL_SIZE).unwrap();
         for i in 0..POOL_SIZE {
             free_tx
-                .send(make_frame_indexed_block(
+                .try_push(make_frame_indexed_block(
                     (i * BLOCK_FRAMES) as u64,
                     BLOCK_FRAMES,
                     CHANNELS,
@@ -3825,14 +3780,14 @@ mod tests {
 
         // Fill Source to capacity (2 blocks).
         publisher
-            .publish(0, BLOCK_FRAMES, false, free_rx.try_recv().unwrap())
+            .publish(0, BLOCK_FRAMES, false, free_rx.try_pop().unwrap())
             .unwrap();
         publisher
             .publish(
                 BLOCK_FRAMES as u64,
                 BLOCK_FRAMES,
                 false,
-                free_rx.try_recv().unwrap(),
+                free_rx.try_pop().unwrap(),
             )
             .unwrap();
         adapter.poll();
@@ -3847,7 +3802,7 @@ mod tests {
                 (2 * BLOCK_FRAMES) as u64,
                 BLOCK_FRAMES,
                 false,
-                free_rx.try_recv().unwrap(),
+                free_rx.try_pop().unwrap(),
             )
             .unwrap();
         adapter
@@ -3888,7 +3843,7 @@ mod tests {
         adapter.remove(0);
         adapter.remove(1);
         let mut returned = 0usize;
-        while free_rx.try_recv().is_ok() {
+        while free_rx.try_pop().is_ok() {
             returned += 1;
         }
         assert_eq!(returned, POOL_SIZE);
@@ -3911,10 +3866,10 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(CHANNELS, CAPACITY, PREBUFFER, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = sync_channel(POOL_SIZE);
+        let (free_tx, free_rx) = FreePool::new(POOL_SIZE).unwrap();
         for i in 0..POOL_SIZE {
             free_tx
-                .send(make_frame_indexed_block(
+                .try_push(make_frame_indexed_block(
                     (i * BLOCK_FRAMES) as u64,
                     BLOCK_FRAMES,
                     CHANNELS,
@@ -3943,14 +3898,14 @@ mod tests {
 
         // Enqueue two 480-frame blocks (fills Source to capacity=2).
         publisher
-            .publish(0, BLOCK_FRAMES, false, free_rx.try_recv().unwrap())
+            .publish(0, BLOCK_FRAMES, false, free_rx.try_pop().unwrap())
             .unwrap();
         publisher
             .publish(
                 BLOCK_FRAMES as u64,
                 BLOCK_FRAMES,
                 false,
-                free_rx.try_recv().unwrap(),
+                free_rx.try_pop().unwrap(),
             )
             .unwrap();
         adapter.poll();
@@ -3969,7 +3924,7 @@ mod tests {
                 (2 * BLOCK_FRAMES) as u64,
                 BLOCK_FRAMES,
                 false,
-                free_rx.try_recv().unwrap(),
+                free_rx.try_pop().unwrap(),
             )
             .unwrap();
 
@@ -4021,7 +3976,7 @@ mod tests {
         adapter.remove(0);
         adapter.remove(1);
         let mut returned = 0usize;
-        while free_rx.try_recv().is_ok() {
+        while free_rx.try_pop().is_ok() {
             returned += 1;
         }
         assert_eq!(returned, POOL_SIZE);
@@ -4043,10 +3998,10 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(CHANNELS, CAPACITY, PREBUFFER, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = sync_channel(POOL_SIZE);
+        let (free_tx, free_rx) = FreePool::new(POOL_SIZE).unwrap();
         for i in 0..POOL_SIZE {
             free_tx
-                .send(make_frame_indexed_block(
+                .try_push(make_frame_indexed_block(
                     (i * BLOCK_FRAMES) as u64,
                     BLOCK_FRAMES,
                     CHANNELS,
@@ -4072,14 +4027,14 @@ mod tests {
 
         // Fill Source to capacity (2 blocks).
         publisher
-            .publish(0, BLOCK_FRAMES, false, free_rx.try_recv().unwrap())
+            .publish(0, BLOCK_FRAMES, false, free_rx.try_pop().unwrap())
             .unwrap();
         publisher
             .publish(
                 BLOCK_FRAMES as u64,
                 BLOCK_FRAMES,
                 false,
-                free_rx.try_recv().unwrap(),
+                free_rx.try_pop().unwrap(),
             )
             .unwrap();
         adapter.poll();
@@ -4099,7 +4054,7 @@ mod tests {
                 (2 * BLOCK_FRAMES) as u64,
                 BLOCK_FRAMES,
                 false,
-                free_rx.try_recv().unwrap(),
+                free_rx.try_pop().unwrap(),
             )
             .unwrap();
         adapter.poll();
@@ -4146,7 +4101,7 @@ mod tests {
                 (3 * BLOCK_FRAMES) as u64,
                 BLOCK_FRAMES,
                 false,
-                free_rx.try_recv().unwrap(),
+                free_rx.try_pop().unwrap(),
             )
             .unwrap();
         adapter.poll();
@@ -4159,7 +4114,7 @@ mod tests {
 
         adapter.remove(1);
         let mut returned = 0usize;
-        while free_rx.try_recv().is_ok() {
+        while free_rx.try_pop().is_ok() {
             returned += 1;
         }
         assert_eq!(returned, POOL_SIZE);
@@ -4181,10 +4136,10 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(CHANNELS, CAPACITY, PREBUFFER, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = sync_channel(POOL_SIZE);
+        let (free_tx, free_rx) = FreePool::new(POOL_SIZE).unwrap();
         for i in 0..POOL_SIZE {
             free_tx
-                .send(make_frame_indexed_block(
+                .try_push(make_frame_indexed_block(
                     (i * BLOCK_FRAMES) as u64,
                     BLOCK_FRAMES,
                     CHANNELS,
@@ -4210,14 +4165,14 @@ mod tests {
 
         // Start Flow 0 at ts=48 with Source full (blocks 0 and 1).
         publisher
-            .publish(0, BLOCK_FRAMES, false, free_rx.try_recv().unwrap())
+            .publish(0, BLOCK_FRAMES, false, free_rx.try_pop().unwrap())
             .unwrap();
         publisher
             .publish(
                 BLOCK_FRAMES as u64,
                 BLOCK_FRAMES,
                 false,
-                free_rx.try_recv().unwrap(),
+                free_rx.try_pop().unwrap(),
             )
             .unwrap();
         adapter
@@ -4232,7 +4187,7 @@ mod tests {
                 (2 * BLOCK_FRAMES) as u64,
                 BLOCK_FRAMES,
                 false,
-                free_rx.try_recv().unwrap(),
+                free_rx.try_pop().unwrap(),
             )
             .unwrap();
         let mut evict_ts = 96u64;
@@ -4276,7 +4231,7 @@ mod tests {
         adapter.remove(0);
         adapter.remove(1);
         let mut returned = 0usize;
-        while free_rx.try_recv().is_ok() {
+        while free_rx.try_pop().is_ok() {
             returned += 1;
         }
         assert_eq!(returned, POOL_SIZE);
@@ -4303,7 +4258,7 @@ mod tests {
             };
             let mut adapter =
                 Adapter::new(CHANNELS, capacity, PREBUFFER, rx, metrics.clone()).unwrap();
-            let (free_tx, free_rx) = sync_channel(4);
+            let (free_tx, free_rx) = FreePool::new(4).unwrap();
 
             let map_a: [Option<usize>; 8] = std::array::from_fn(Some);
             let map_b: [Option<usize>; 4] = std::array::from_fn(|i| Some(8 + i));
@@ -4408,7 +4363,7 @@ mod tests {
             assert_eq!(metrics.overflows.load(Ordering::Acquire), 0);
             assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
             let mut returned = 0usize;
-            while free_rx.try_recv().is_ok() {
+            while free_rx.try_pop().is_ok() {
                 returned += 1;
             }
             assert_eq!(returned, 2);
@@ -4435,7 +4390,7 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(CHANNELS, CAPACITY, PREBUFFER, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = sync_channel(4);
+        let (free_tx, free_rx) = FreePool::new(4).unwrap();
 
         let map_a: [Option<usize>; 8] = std::array::from_fn(Some);
         let map_b: [Option<usize>; 4] = std::array::from_fn(|i| Some(8 + i));
@@ -4545,7 +4500,7 @@ mod tests {
         assert_eq!(metrics.overflows.load(Ordering::Acquire), 0);
         assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
         let mut returned = 0usize;
-        while free_rx.try_recv().is_ok() {
+        while free_rx.try_pop().is_ok() {
             returned += 1;
         }
         assert_eq!(returned, 2);
@@ -4577,7 +4532,7 @@ mod tests {
             };
             let mut adapter =
                 Adapter::new(CHANNELS, ADAPTER_DEPTH, PREBUFFER, rx, metrics.clone()).unwrap();
-            let (free_tx, free_rx) = sync_channel(POOL_BLOCKS);
+            let (free_tx, free_rx) = FreePool::new(POOL_BLOCKS).unwrap();
 
             let mut payload_a = vec![0u8; FPP_A * 8 * 3];
             let mut payload_b = vec![0u8; FPP_B * 4 * 3];
@@ -4608,7 +4563,7 @@ mod tests {
             }
 
             let refill_recycled = |next_in: &mut u64| {
-                while let Ok(mut blk) = free_rx.try_recv() {
+                while let Ok(mut blk) = free_rx.try_pop() {
                     let base = *next_in;
                     for f in 0..BLOCK_FRAMES {
                         let sample = ((((base as usize + f) % 1000) + 1) as f32) / 1024.0;
@@ -4723,7 +4678,7 @@ mod tests {
             adapter.remove(1);
             adapter.poll();
             let mut returned = 0usize;
-            while free_rx.try_recv().is_ok() {
+            while free_rx.try_pop().is_ok() {
                 returned += 1;
             }
             assert_eq!(returned, POOL_BLOCKS);
@@ -4754,7 +4709,7 @@ mod tests {
         };
         let mut adapter =
             Adapter::new(CHANNELS, ADAPTER_DEPTH, PREBUFFER, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = sync_channel(POOL_BLOCKS);
+        let (free_tx, free_rx) = FreePool::new(POOL_BLOCKS).unwrap();
 
         let mut payload_a = vec![0u8; FPP * 8 * 3];
         let mut payload_b = vec![0u8; FPP * 4 * 3];
@@ -4803,7 +4758,7 @@ mod tests {
             }
             assert_flows_aligned(&payload_a, 8, &payload_b, 4, FPP);
 
-            while let Ok(mut blk) = free_rx.try_recv() {
+            while let Ok(mut blk) = free_rx.try_pop() {
                 let base = next_in;
                 for f in 0..BLOCK_FRAMES {
                     let sample = ((((base as usize + f) % 1000) + 1) as f32) / 1024.0;
@@ -4831,7 +4786,7 @@ mod tests {
         adapter.remove(1);
         adapter.poll();
         let mut returned = 0usize;
-        while free_rx.try_recv().is_ok() {
+        while free_rx.try_pop().is_ok() {
             returned += 1;
         }
         assert_eq!(returned, POOL_BLOCKS);
@@ -4851,7 +4806,7 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(CHANNELS, CAPACITY, PREBUFFER, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = sync_channel(4);
+        let (free_tx, free_rx) = FreePool::new(4).unwrap();
 
         let map_a: [Option<usize>; 8] = std::array::from_fn(Some);
         let map_b: [Option<usize>; 4] = std::array::from_fn(|i| Some(8 + i));
@@ -4938,7 +4893,7 @@ mod tests {
         assert_eq!(metrics.underflows.load(Ordering::Acquire), 0);
         assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
         let mut returned = 0usize;
-        while free_rx.try_recv().is_ok() {
+        while free_rx.try_pop().is_ok() {
             returned += 1;
         }
         assert_eq!(returned, 3);
@@ -4969,10 +4924,10 @@ mod tests {
             };
             let mut adapter =
                 Adapter::new(CHANNELS, CAPACITY, prebuffer, rx, metrics.clone()).unwrap();
-            let (free_tx, free_rx) = sync_channel(POOL_SIZE);
+            let (free_tx, free_rx) = FreePool::new(POOL_SIZE).unwrap();
             for i in 0..POOL_SIZE {
                 free_tx
-                    .send(make_frame_indexed_block(
+                    .try_push(make_frame_indexed_block(
                         (i * BLOCK_FRAMES) as u64,
                         BLOCK_FRAMES,
                         CHANNELS,
@@ -5004,7 +4959,7 @@ mod tests {
                         next_block_first,
                         BLOCK_FRAMES,
                         false,
-                        free_rx.try_recv().unwrap(),
+                        free_rx.try_pop().unwrap(),
                     )
                     .unwrap();
                 next_block_first += BLOCK_FRAMES as u64;
@@ -5027,7 +4982,7 @@ mod tests {
                     next_block_first,
                     BLOCK_FRAMES,
                     false,
-                    free_rx.try_recv().unwrap(),
+                    free_rx.try_pop().unwrap(),
                 )
                 .unwrap();
             next_block_first += BLOCK_FRAMES as u64;
@@ -5088,7 +5043,7 @@ mod tests {
                     next_block_first,
                     BLOCK_FRAMES,
                     false,
-                    free_rx.try_recv().unwrap(),
+                    free_rx.try_pop().unwrap(),
                 )
                 .unwrap();
             adapter.commit(1);
@@ -5135,7 +5090,7 @@ mod tests {
             adapter.remove(1);
             adapter.poll();
             let mut returned = 0usize;
-            while free_rx.try_recv().is_ok() {
+            while free_rx.try_pop().is_ok() {
                 returned += 1;
             }
             assert_eq!(returned, POOL_SIZE);
@@ -5162,10 +5117,10 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(CHANNELS, CAPACITY, PREBUFFER, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = sync_channel(POOL_SIZE);
+        let (free_tx, free_rx) = FreePool::new(POOL_SIZE).unwrap();
         for i in 0..POOL_SIZE {
             free_tx
-                .send(make_frame_indexed_block(
+                .try_push(make_frame_indexed_block(
                     (i * BLOCK_FRAMES) as u64,
                     BLOCK_FRAMES,
                     CHANNELS,
@@ -5197,7 +5152,7 @@ mod tests {
                     next_block_first,
                     BLOCK_FRAMES,
                     false,
-                    free_rx.try_recv().unwrap(),
+                    free_rx.try_pop().unwrap(),
                 )
                 .unwrap();
             next_block_first += BLOCK_FRAMES as u64;
@@ -5217,7 +5172,7 @@ mod tests {
                 next_block_first,
                 BLOCK_FRAMES,
                 false,
-                free_rx.try_recv().unwrap(),
+                free_rx.try_pop().unwrap(),
             )
             .unwrap();
         next_block_first += BLOCK_FRAMES as u64;
@@ -5250,7 +5205,7 @@ mod tests {
                 next_block_first,
                 BLOCK_FRAMES,
                 false,
-                free_rx.try_recv().unwrap(),
+                free_rx.try_pop().unwrap(),
             )
             .unwrap();
         adapter
@@ -5265,7 +5220,7 @@ mod tests {
         adapter.remove(1);
         adapter.poll();
         let mut returned = 0usize;
-        while free_rx.try_recv().is_ok() {
+        while free_rx.try_pop().is_ok() {
             returned += 1;
         }
         assert_eq!(returned, POOL_SIZE);
@@ -5288,7 +5243,7 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(CHANNELS, CAPACITY, PREBUFFER, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = sync_channel(4);
+        let (free_tx, free_rx) = FreePool::new(4).unwrap();
 
         let map_0: [Option<usize>; 4] = [Some(0), Some(1), Some(2), Some(3)];
         let map_1: [Option<usize>; 4] = [Some(4), Some(5), Some(6), Some(7)];
@@ -5341,7 +5296,7 @@ mod tests {
         adapter.remove(1);
         adapter.remove(2);
         adapter.poll();
-        assert!(free_rx.try_recv().is_ok());
+        assert!(free_rx.try_pop().is_ok());
     }
 
     #[test]
@@ -5358,7 +5313,7 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(CHANNELS, CAPACITY, PREBUFFER, rx, metrics.clone()).unwrap();
-        let (free_tx, free_rx) = sync_channel(32);
+        let (free_tx, free_rx) = FreePool::new(32).unwrap();
         let map = [Some(0), Some(1)];
         let mut payload = vec![0u8; FPP * CHANNELS * 3];
 
@@ -5413,7 +5368,7 @@ mod tests {
         assert!(adapter.timeline.iter().all(Option::is_none));
 
         // Drain recycled blocks from the first session.
-        while free_rx.try_recv().is_ok() {}
+        while free_rx.try_pop().is_ok() {}
 
         // Reconnect flow 0 on a 48-frame prebuffer:
         // Tick 1 registers flow 0 at next_frame() (emits 1 initial silence packet before data).
@@ -5574,7 +5529,7 @@ mod tests {
             tx,
             metrics: metrics.clone(),
         };
-        let (recycle, returned) = sync_channel(65);
+        let (recycle, returned) = FreePool::new(65).unwrap();
         let mut adapter = Adapter::new(12, 32, 32, rx, metrics.clone()).unwrap();
         fn value(frame: u64, ch: usize) -> i32 {
             ((frame as i32) * 12 + ch as i32 + 1) * 8
@@ -5583,11 +5538,7 @@ mod tests {
             let data = (first..first + BLOCK_FRAMES as u64)
                 .flat_map(|frame| (0..12).map(move |ch| value(frame, ch) as f32 / 8_388_608.))
                 .collect();
-            let block = Box::new(Block {
-                channels: 12,
-                data,
-                recycle: recycle.clone(),
-            });
+            let block = Box::new(Block::new(12, data, recycle.clone()));
             publisher
                 .publish(first, BLOCK_FRAMES, false, block)
                 .unwrap();
@@ -5627,7 +5578,7 @@ mod tests {
         assert_eq!(metrics.clock_jumps.load(Ordering::Acquire), 0);
         assert_eq!(metrics.underflows.load(Ordering::Acquire), 0);
         assert_eq!(metrics.overflows.load(Ordering::Acquire), 1);
-        assert_eq!(returned.try_iter().count(), 34);
+        assert_eq!(std::iter::from_fn(|| returned.try_pop().ok()).count(), 34);
         let stats = metrics.slow_flows.lock().unwrap();
         assert_eq!(stats.recoveries, 1);
         let mut expected = [0; MAX_FLOWS];
@@ -5653,7 +5604,7 @@ mod tests {
             tx,
             metrics: metrics.clone(),
         };
-        let (recycle, returned) = sync_channel(64);
+        let (recycle, returned) = FreePool::new(64).unwrap();
         let mut adapter = Adapter::new(CHANNELS, CAPACITY, PREBUFFER, rx, metrics.clone()).unwrap();
 
         let map0: [Option<usize>; 6] = std::array::from_fn(Some);
@@ -5668,11 +5619,11 @@ mod tests {
         adapter.commit(1);
 
         let publish = |first: u64| {
-            let blk = Box::new(Block {
-                channels: CHANNELS,
-                data: vec![0.25; BLOCK_FRAMES * CHANNELS],
-                recycle: recycle.clone(),
-            });
+            let blk = Box::new(Block::new(
+                CHANNELS,
+                vec![0.25; BLOCK_FRAMES * CHANNELS],
+                recycle.clone(),
+            ));
             publisher.publish(first, BLOCK_FRAMES, false, blk).unwrap();
         };
 
@@ -5750,7 +5701,10 @@ mod tests {
 
         adapter.remove(0);
         adapter.remove(1);
-        assert_eq!(returned.try_iter().count(), (next_block + 1) as usize);
+        assert_eq!(
+            std::iter::from_fn(|| returned.try_pop().ok()).count(),
+            (next_block + 1) as usize
+        );
     }
 
     #[test]
@@ -5798,7 +5752,7 @@ mod tests {
             metrics: metrics.clone(),
         };
         let mut adapter = Adapter::new(2, 2, 32, rx, metrics.clone()).unwrap();
-        let (free_tx, _free_rx) = sync_channel(8);
+        let (free_tx, _free_rx) = FreePool::new(8).unwrap();
         prepare(&mut adapter, 2, 0, 32).unwrap();
         prepare(&mut adapter, 5, 0, 32).unwrap();
         for i in 0..4u64 {
