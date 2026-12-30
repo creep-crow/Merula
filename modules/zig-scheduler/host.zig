@@ -2344,7 +2344,7 @@ test "profile preparation through the live DLL keeps the audible room after a re
             try std.testing.expect(bridge.dspError == null);
             try tmp.dir.deleteFile("room.wav");
         } else {
-            try std.testing.expectEqualStrings("InvalidBinauralConfig", bridge.dspError.?);
+            try std.testing.expectEqualStrings("BinauralBrirReadFailed", bridge.dspError.?);
         }
         try bridge.writeDspStatus();
         try std.testing.expectEqualStrings(room, bridge.currentBinauralConfig().?.brirFile.?);

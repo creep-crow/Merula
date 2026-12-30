@@ -248,6 +248,53 @@ pub(super) struct BinauralLiveControl {
     pose_trace: OnceLock<phase2_profiles::PoseTrace>,
 }
 
+#[derive(Debug)]
+pub(super) struct ReloadError {
+    pub(super) code: i32,
+    pub(super) message: String,
+}
+
+impl ReloadError {
+    fn new(code: i32, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+fn is_profile_size_error(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::InvalidData && error.to_string().contains("128 MiB")
+}
+
+fn is_profile_size_reason(reason: &str) -> bool {
+    reason.contains("128 MiB") || reason.contains("size limit")
+}
+
+fn classify_engine_error(error: b::BinauralError) -> ReloadError {
+    let message = format!("{error:?}");
+    let code = match &error {
+        b::BinauralError::SofaLoadFailed(reason) => {
+            if is_profile_size_reason(reason) {
+                ERR_BINAURAL_SOFA_TOO_LARGE
+            } else if reason.starts_with("SOFA read: ") {
+                ERR_BINAURAL_SOFA_READ_FAILED
+            } else {
+                ERR_BINAURAL_SOFA_PARSE_FAILED
+            }
+        }
+        b::BinauralError::BrirLoadFailed(reason) => {
+            if is_profile_size_reason(reason) {
+                ERR_BINAURAL_BRIR_TOO_LARGE
+            } else {
+                ERR_BINAURAL_BRIR_PARSE_FAILED
+            }
+        }
+        _ => ERR_INVALID_BINAURAL_CONFIG,
+    };
+    ReloadError::new(code, message)
+}
+
 pub(super) struct PreparedHeadphones {
     ticket: u64,
     words: BinauralSettings,
@@ -265,26 +312,42 @@ impl BinauralLiveControl {
         &self,
         native: *const NativeBinauralConfig,
     ) -> Option<BinauralSettings> {
-        let request = unsafe { self.prepare_reload(native) }?;
+        let request = unsafe { self.prepare_reload(native) }.ok()?;
         request.bank.is_none().then_some(request.words)
     }
 
     pub(super) unsafe fn prepare_reload(
         &self,
         native: *const NativeBinauralConfig,
-    ) -> Option<PreparedHeadphones> {
+    ) -> Result<PreparedHeadphones, ReloadError> {
         self.reclaim();
-        let n = unsafe { NativeBinauralConfig::read_checked(native) }?;
+        let n = unsafe { NativeBinauralConfig::read_checked(native) }.ok_or_else(|| {
+            ReloadError::new(
+                ERR_INVALID_BINAURAL_CONFIG,
+                "Invalid binaural configuration",
+            )
+        })?;
         if n.words[DECODER] != self.decoder || n.flags == TRACKING {
-            return None;
+            return Err(ReloadError::new(
+                ERR_INVALID_BINAURAL_CONFIG,
+                "Incompatible binaural live reload configuration",
+            ));
         }
         let mut words = n.words;
-        let ticket = self.profiles.reserve()?;
+        let ticket = self.profiles.reserve().ok_or_else(|| {
+            ReloadError::new(
+                ERR_INVALID_BINAURAL_CONFIG,
+                "Binaural reload ticket exhausted",
+            )
+        })?;
         let bank = if n.flags == REPLACE_PROFILES {
             // Reserve the sequence before file I/O so a slow completion cannot
             // roll back a newer successfully committed request.
             words[BANK_ID] = ticket;
-            let (engine, room) = unsafe { prepare_engine(&n, &self.pose, self.tracking) }.ok()?;
+            let (engine, room) = unsafe { prepare_engine(&n, &self.pose, self.tracking) }
+                .inspect_err(|e| {
+                    eprintln!("Binaural reload failed: {}", e.message);
+                })?;
             Some(Box::new(Replacement {
                 engine,
                 words,
@@ -295,12 +358,15 @@ impl BinauralLiveControl {
                 || !n.brir.is_null()
                 || (n.words[0] == 2 && !self.has_room.load(Ordering::Acquire))
             {
-                return None;
+                return Err(ReloadError::new(
+                    ERR_INVALID_BINAURAL_CONFIG,
+                    "Scalar binaural reload cannot change profiles or enter missing room mode",
+                ));
             }
             words[BANK_ID] = self.profiles.committed();
             None
         };
-        Some(PreparedHeadphones {
+        Ok(PreparedHeadphones {
             ticket,
             words,
             bank,
@@ -506,10 +572,13 @@ unsafe fn prepare_engine(
     native: &CheckedConfig,
     slot: &Arc<b::AtomicHeadPoseSlot>,
     tracking: Option<u64>,
-) -> Result<(Box<b::BinauralEngine>, Option<profile_exchange::RoomKey>), String> {
+) -> Result<(Box<b::BinauralEngine>, Option<profile_exchange::RoomKey>), ReloadError> {
     let mut cfg = config(native.words);
     cfg.block_frames = block_size(tracking);
-    let path = |p: *const c_char, kind: ProfileKind| -> Result<Option<String>, String> {
+    let path = |p: *const c_char,
+                kind: ProfileKind,
+                read_code: i32|
+     -> Result<Option<String>, ReloadError> {
         if p.is_null() {
             return Ok(None);
         }
@@ -517,35 +586,64 @@ unsafe fn prepare_engine(
         // through preparation. Neither the worker nor the ticket borrows them.
         let s = unsafe { CStr::from_ptr(p) }
             .to_str()
-            .map_err(|e| e.to_string())?;
-        kind.validate(s).map_err(|e| e.to_string())?;
+            .map_err(|e| ReloadError::new(read_code, e.to_string()))?;
+        kind.validate(s)
+            .map_err(|e| ReloadError::new(read_code, e.to_string()))?;
         Ok(Some(s.into()))
     };
-    cfg.hybrid.sofa_path = path(native.sofa, ProfileKind::Sofa)?;
-    cfg.brir.brir_path = path(native.brir, ProfileKind::Brir)?;
+    cfg.hybrid.sofa_path = path(
+        native.sofa,
+        ProfileKind::Sofa,
+        ERR_BINAURAL_SOFA_READ_FAILED,
+    )?;
+    cfg.brir.brir_path = path(
+        native.brir,
+        ProfileKind::Brir,
+        ERR_BINAURAL_BRIR_READ_FAILED,
+    )?;
     cfg.brir.decay_trim_s = native.decay_trim_s;
     let mut identity = None;
     let room = if let Some(file) = &cfg.brir.brir_path {
-        let bytes = ProfileKind::Brir.read(file).map_err(|e| e.to_string())?;
+        let bytes = ProfileKind::Brir.read(file).map_err(|e| {
+            let code = if is_profile_size_error(&e) {
+                ERR_BINAURAL_BRIR_TOO_LARGE
+            } else {
+                ERR_BINAURAL_BRIR_READ_FAILED
+            };
+            ReloadError::new(code, e.to_string())
+        })?;
         identity = Some(profile_exchange::RoomKey::new(&bytes, native.decay_trim_s));
         if file.to_ascii_lowercase().ends_with(".sofa")
             || b::brir_profile::is_multichannel_wav(&bytes)
         {
             let profile =
                 b::brir_profile::PreparedBrir::from_file_bytes(file, bytes, cfg.brir.decay_trim_s)
-                    .map_err(|e| format!("{e:?}"))?;
+                    .map_err(classify_engine_error)?;
             let brir =
-                b::brir::BrirRoom::new(profile, cfg.block_frames).map_err(|e| format!("{e:?}"))?;
+                b::brir::BrirRoom::new(profile, cfg.block_frames).map_err(classify_engine_error)?;
             return b::BinauralEngine::with_brir(cfg, slot.clone(), brir)
                 .map(|engine| (Box::new(engine), identity))
-                .map_err(|e| format!("{e:?}"));
+                .map_err(classify_engine_error);
         }
         if native.decay_trim_s.is_some() {
-            return err("Decay trim requires a multichannel WAV or room SOFA");
+            return Err(ReloadError::new(
+                ERR_BINAURAL_BRIR_DECAY_TRIM_UNSUPPORTED,
+                "Decay trim requires a multichannel WAV or room SOFA",
+            ));
         }
-        let wav = parse_wav_bytes(&bytes).map_err(|e| e.to_string())?;
+        let wav = parse_wav_bytes(&bytes).map_err(|e| {
+            let code = if e.code == crate::convolution::ERR_CHANNEL_MISMATCH {
+                ERR_BINAURAL_BRIR_INVALID_CHANNELS
+            } else {
+                ERR_BINAURAL_BRIR_PARSE_FAILED
+            };
+            ReloadError::new(code, e.to_string())
+        })?;
         if wav.channels.len() != 4 {
-            return err("Expected a four-channel matrix or a supported multichannel BRIR");
+            return Err(ReloadError::new(
+                ERR_BINAURAL_BRIR_INVALID_CHANNELS,
+                "Expected a four-channel matrix or a supported multichannel BRIR",
+            ));
         }
         let ir = [
             wav.channels[0].as_slice(),
@@ -554,14 +652,15 @@ unsafe fn prepare_engine(
             wav.channels[3].as_slice(),
         ];
         Some(Box::new(Matrix(
-            StereoMatrixConvolver::from_impulses(ir, 0.).map_err(|e| e.to_string())?,
+            StereoMatrixConvolver::from_impulses(ir, 0.)
+                .map_err(|e| ReloadError::new(ERR_BINAURAL_BRIR_PARSE_FAILED, e.to_string()))?,
         )) as Box<dyn MeasuredRoom>)
     } else {
         None
     };
     b::BinauralEngine::with_room(cfg, slot.clone(), room)
         .map(|engine| (Box::new(engine), identity))
-        .map_err(|e| format!("{e:?}"))
+        .map_err(classify_engine_error)
 }
 
 pub(super) struct Stage {
@@ -590,7 +689,8 @@ impl Stage {
             u64::from(native.prediction_us) * 1000
         });
         let pose = Arc::new(b::AtomicHeadPoseSlot::new());
-        let (engine, room) = unsafe { prepare_engine(&native, &pose, tracking) }?;
+        let (engine, room) =
+            unsafe { prepare_engine(&native, &pose, tracking) }.map_err(|e| e.message)?;
         let live = Arc::new(BinauralLiveControl {
             pose,
             settings: Snapshot::new(last),
@@ -984,7 +1084,7 @@ pub unsafe extern "C" fn nsp_pipeline_update_binaural_config(
         let Some(live) = (unsafe { control(p) }) else {
             return -1;
         };
-        let Some(request) = (unsafe { live.prepare_reload(native) }) else {
+        let Ok(request) = (unsafe { live.prepare_reload(native) }) else {
             return -1;
         };
         // control() already checked this handle. Use the same control-only
@@ -1094,11 +1194,13 @@ unsafe fn prepare_binaural_ext(
             _ => {}
         }
     }
-    let had_base = base.is_some();
-    let request = base.and_then(|base| unsafe { live.prepare_reload(base) });
-    if had_base && request.is_none() {
-        return ERR_INVALID_BINAURAL_CONFIG;
-    }
+    let request = match base {
+        Some(base) => match unsafe { live.prepare_reload(base) } {
+            Ok(request) => Some(request),
+            Err(e) => return e.code,
+        },
+        None => None,
+    };
     let prepared = Box::new(PreparedBinauralExt {
         output_updates: Arc::clone(&pipeline.output_updates),
         live,
@@ -2493,6 +2595,231 @@ mod tests {
             (1, 1, 1, 0)
         );
         assert_eq!(render(1), full);
+    }
+
+    #[test]
+    fn prepare_reload_returns_typed_error_codes_for_profile_failures() {
+        let pipe = Handle::new(&native(), 0, 0);
+        let live = unsafe { control(pipe.0) }.unwrap();
+        let dsp = crate::output_processing::Config::default();
+        let dir = std::env::temp_dir().join(format!(
+            "merula-binaural-reload-errors-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make_wav = |channels: u16, frames: usize| -> Vec<u8> {
+            let block_align = channels * 4;
+            let data_bytes = (frames * usize::from(block_align)) as u32;
+            let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+            wav.extend_from_slice(b"WAVEfmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes());
+            wav.extend_from_slice(&3u16.to_le_bytes()); // IEEE float
+            wav.extend_from_slice(&channels.to_le_bytes());
+            wav.extend_from_slice(&48_000u32.to_le_bytes());
+            wav.extend_from_slice(&(48_000u32 * u32::from(block_align)).to_le_bytes());
+            wav.extend_from_slice(&block_align.to_le_bytes());
+            wav.extend_from_slice(&32u16.to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&data_bytes.to_le_bytes());
+            for frame in 0..frames {
+                let sample = if frame == 0 { 1.0f32 } else { 0.0f32 };
+                for _ in 0..channels {
+                    wav.extend_from_slice(&sample.to_le_bytes());
+                }
+            }
+            wav
+        };
+
+        let missing_sofa = dir.join("missing.sofa");
+        let oversized_sofa = dir.join("oversized.sofa");
+        std::fs::File::create(&oversized_sofa)
+            .unwrap()
+            .set_len(nsp_binaural::profile_file::MAX_PROFILE_BYTES + 1)
+            .unwrap();
+        let corrupt_sofa = dir.join("corrupt.sofa");
+        std::fs::write(&corrupt_sofa, b"not a valid sofa file").unwrap();
+
+        let missing_brir = dir.join("missing.wav");
+        let oversized_brir = dir.join("oversized.wav");
+        std::fs::File::create(&oversized_brir)
+            .unwrap()
+            .set_len(nsp_binaural::profile_file::MAX_PROFILE_BYTES + 1)
+            .unwrap();
+        let four_ch_brir = dir.join("matrix4.wav");
+        std::fs::write(&four_ch_brir, make_wav(4, 16)).unwrap();
+        let two_ch_brir = dir.join("stereo.wav");
+        std::fs::write(&two_ch_brir, make_wav(2, 16)).unwrap();
+        let zero_ch_brir = dir.join("zero_ch.wav");
+        std::fs::write(&zero_ch_brir, make_wav(0, 16)).unwrap();
+        let too_many_ch_brir = dir.join("channels33.wav");
+        std::fs::write(&too_many_ch_brir, make_wav(33, 16)).unwrap();
+        let corrupt_brir = dir.join("corrupt.wav");
+        std::fs::write(&corrupt_brir, b"not a valid wav file").unwrap();
+
+        let check = |sofa: Option<&std::path::Path>,
+                     brir: Option<&std::path::Path>,
+                     decay_trim_s: Option<f32>,
+                     expected_code: i32| {
+            let sofa_c = sofa.map(|p| std::ffi::CString::new(p.to_str().unwrap()).unwrap());
+            let brir_c = brir.map(|p| std::ffi::CString::new(p.to_str().unwrap()).unwrap());
+            let base_v3 = NativeBinauralConfigV3 {
+                base: NativeBinauralConfigV2 {
+                    base: NativeBinauralConfig {
+                        size: if decay_trim_s.is_some() {
+                            size_of::<NativeBinauralConfigV4>() as u32
+                        } else {
+                            size_of::<NativeBinauralConfigV3>() as u32
+                        },
+                        version: if decay_trim_s.is_some() { 4 } else { 3 },
+                        sofa: sofa_c.as_ref().map_or(null(), |s| s.as_ptr()),
+                        brir: brir_c.as_ref().map_or(null(), |s| s.as_ptr()),
+                        ..native()
+                    },
+                    decoder: 1,
+                    near_field_dvf: 1,
+                },
+                flags: REPLACE_PROFILES,
+                prediction_us: 0,
+            };
+            let cfg_v4 = NativeBinauralConfigV4 {
+                base: base_v3,
+                decay_trim_s: decay_trim_s.unwrap_or(0.0),
+                reserved: 0,
+            };
+            let cfg_ptr: *const NativeBinauralConfig = if decay_trim_s.is_some() {
+                std::ptr::from_ref(&cfg_v4).cast()
+            } else {
+                std::ptr::from_ref(&cfg_v4.base).cast()
+            };
+            let err = unsafe { live.prepare_reload(cfg_ptr) }
+                .err()
+                .expect("expected prepare_reload failure");
+            assert_eq!(err.code, expected_code, "message: {}", err.message);
+            assert!(!err.message.is_empty());
+
+            let envelope = NativeOutputReloadConfig {
+                size: size_of::<NativeOutputReloadConfig>() as u32,
+                version: OUTPUT_RELOAD_VERSION,
+                dsp: &dsp,
+                binaural: cfg_ptr,
+            };
+            let mut prepared = std::ptr::dangling_mut();
+            let rc = unsafe {
+                nsp_pipeline_prepare_output_reload(
+                    pipe.0,
+                    std::ptr::from_ref(&envelope).cast(),
+                    null(),
+                    &mut prepared,
+                )
+            };
+            assert_eq!(rc, expected_code);
+            assert!(prepared.is_null());
+        };
+
+        check(
+            Some(&missing_sofa),
+            None,
+            None,
+            ERR_BINAURAL_SOFA_READ_FAILED,
+        );
+        check(
+            Some(&oversized_sofa),
+            None,
+            None,
+            ERR_BINAURAL_SOFA_TOO_LARGE,
+        );
+        check(
+            Some(&corrupt_sofa),
+            None,
+            None,
+            ERR_BINAURAL_SOFA_PARSE_FAILED,
+        );
+        check(
+            None,
+            Some(&missing_brir),
+            None,
+            ERR_BINAURAL_BRIR_READ_FAILED,
+        );
+        check(
+            None,
+            Some(&oversized_brir),
+            None,
+            ERR_BINAURAL_BRIR_TOO_LARGE,
+        );
+        check(
+            None,
+            Some(&four_ch_brir),
+            Some(0.25),
+            ERR_BINAURAL_BRIR_DECAY_TRIM_UNSUPPORTED,
+        );
+        check(
+            None,
+            Some(&two_ch_brir),
+            None,
+            ERR_BINAURAL_BRIR_INVALID_CHANNELS,
+        );
+        check(
+            None,
+            Some(&zero_ch_brir),
+            None,
+            ERR_BINAURAL_BRIR_INVALID_CHANNELS,
+        );
+        check(
+            None,
+            Some(&too_many_ch_brir),
+            None,
+            ERR_BINAURAL_BRIR_INVALID_CHANNELS,
+        );
+        check(
+            None,
+            Some(&corrupt_brir),
+            None,
+            ERR_BINAURAL_BRIR_PARSE_FAILED,
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classify_engine_error_maps_decoded_size_overflow_to_too_large() {
+        let sofa_decoded = classify_engine_error(b::BinauralError::SofaLoadFailed(
+            "Data.IR exceeds the decoded SOFA size limit".into(),
+        ));
+        assert_eq!(sofa_decoded.code, ERR_BINAURAL_SOFA_TOO_LARGE);
+
+        let sofa_resampled = classify_engine_error(b::BinauralError::SofaLoadFailed(
+            "Data.IR exceeds the resampled SOFA size limit".into(),
+        ));
+        assert_eq!(sofa_resampled.code, ERR_BINAURAL_SOFA_TOO_LARGE);
+
+        let brir_decoded = classify_engine_error(b::BinauralError::BrirLoadFailed(
+            "Decoded BRIR exceeds the decoded size limit".into(),
+        ));
+        assert_eq!(brir_decoded.code, ERR_BINAURAL_BRIR_TOO_LARGE);
+
+        let brir_resampled = classify_engine_error(b::BinauralError::BrirLoadFailed(
+            "Resampled BRIR exceeds the decoded size limit".into(),
+        ));
+        assert_eq!(brir_resampled.code, ERR_BINAURAL_BRIR_TOO_LARGE);
+
+        let brir_mib = classify_engine_error(b::BinauralError::BrirLoadFailed(
+            "Decoded BRIR exceeds 128 MiB".into(),
+        ));
+        assert_eq!(brir_mib.code, ERR_BINAURAL_BRIR_TOO_LARGE);
+
+        let sofa_parse = classify_engine_error(b::BinauralError::SofaLoadFailed(
+            "Unsupported SOFA convention".into(),
+        ));
+        assert_eq!(sofa_parse.code, ERR_BINAURAL_SOFA_PARSE_FAILED);
+
+        let brir_parse = classify_engine_error(b::BinauralError::BrirLoadFailed(
+            "Invalid BRIR header".into(),
+        ));
+        assert_eq!(brir_parse.code, ERR_BINAURAL_BRIR_PARSE_FAILED);
     }
 }
 

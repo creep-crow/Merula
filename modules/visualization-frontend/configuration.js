@@ -81,6 +81,14 @@ const errorGuidance={
  DspReloadFailed:{key:'config.err.DspReloadFailed'},
  DspReloadBusy:{key:'config.err.DspReloadBusy'},
  BinauralProfileReloadFailed:{key:'config.err.BinauralProfileReloadFailed'},
+ BinauralSofaReadFailed:{field:'binaural.sofaFile',key:'config.err.BinauralSofaReadFailed'},
+ BinauralSofaTooLarge:{field:'binaural.sofaFile',key:'config.err.BinauralSofaTooLarge'},
+ BinauralSofaParseFailed:{field:'binaural.sofaFile',key:'config.err.BinauralSofaParseFailed'},
+ BinauralBrirReadFailed:{field:'binaural.brirFile',key:'config.err.BinauralBrirReadFailed'},
+ BinauralBrirTooLarge:{field:'binaural.brirFile',key:'config.err.BinauralBrirTooLarge'},
+ BinauralBrirDecayTrimUnsupported:{field:'binaural.decayTrimS',key:'config.err.BinauralBrirDecayTrimUnsupported'},
+ BinauralBrirInvalidChannels:{field:'binaural.brirFile',key:'config.err.BinauralBrirInvalidChannels'},
+ BinauralBrirParseFailed:{field:'binaural.brirFile',key:'config.err.BinauralBrirParseFailed'},
  ConfigurationBusy:{key:'config.err.ConfigurationBusy'},
  InvalidJson:{field:null,key:'config.err.InvalidJson'},
  DuplicateField:{field:null,key:'config.err.DuplicateField'},
@@ -178,6 +186,12 @@ function reloadErrorText(code){
  const key=errorGuidance[code]?.key;
  return key?t(key):code;
 }
+function profileRollbackText(reloadError){
+ const cause=reloadError&&errorGuidance[reloadError]?.key?reloadErrorText(reloadError):null;
+ return cause
+  ?t('config.err.BinauralProfileReloadFailedWithCause',{cause})
+  :t('config.err.BinauralProfileReloadFailed');
+}
 function clearPendingUndo(){
  if(!pendingUndo)return;
  if(pendingUndo.dismissOnEdit){message('');return;}
@@ -264,6 +278,7 @@ async function api(path,options={}){
   if(data&&typeof data==='object'&&data.error){
    const error=Error(data.error);
    error.status=response.status;error.code=data.error;error.field=data.field??null;error.expected=data.expected??null;
+   error.dspReloadError=typeof data.dspReloadError==='string'?data.dspReloadError:null;
    error.fault=data.fault??null;error.faultDetail=data.faultDetail??null;
    throw error;
   }
@@ -900,11 +915,19 @@ const trackerLabels={
 function applyValidationError(detail,options={}){
  clearFieldErrors();
  const code=detail?.code??detail?.message??'InvalidConfig';
+ const reloadCode=code==='BinauralProfileReloadFailed'&&typeof detail?.dspReloadError==='string'?detail.dspReloadError:null;
+ const reloadGuide=reloadCode?errorGuidance[reloadCode]:null;
  const guide=errorGuidance[code];
  const migratedFilter=detail?.field==='notebookFilterFile'&&guide?.field==='lsac.filterFile'&&findInput('lsac.filterFile');
- const targetPath=migratedFilter?'lsac.filterFile':detail?.field??guide?.field??null;
+ const targetPath=migratedFilter?'lsac.filterFile':detail?.field??reloadGuide?.field??guide?.field??null;
  const suffix=targetPath==='binaural.sofaFile'?'.sofa':targetPath==='binaural.brirFile'?t('config.binaural.roomExtensions'):null;
- let baseText=code==='InvalidDesktopPlaybackPath'&&suffix?t('config.err.binauralPath',{suffix}):guide?t(guide.key):(detail?.message||code);
+ let baseText=code==='BinauralProfileReloadFailed'
+  ?profileRollbackText(reloadCode)
+  :code==='InvalidDesktopPlaybackPath'&&suffix?t('config.err.binauralPath',{suffix}):guide?t(guide.key):(detail?.message||code);
+ if(code==='BinauralProfileReloadFailed'&&reloadCode&&sessionRunning){
+  dspReloadError=reloadCode;
+  updateSyncStatus();
+ }
  if(code==='InvalidBinauralConfig'){
   if(targetPath==='binaural.decoder')baseText=t('config.err.binauralDecoder');
   if(targetPath==='binaural.nearFieldDvf')baseText=t('config.err.binauralDvf');
@@ -6585,7 +6608,7 @@ function schedulePoll(delay=2000){
   return poll();
  },delay);
 }
-async function readBackProfileRollback(rollback,startWriteGen){
+async function readBackProfileRollback(rollback,startWriteGen,reloadError=null){
  // A newer edit must survive an asynchronous rejection. Advance the revision
  // only when the server still exposes the exact document it restored.
  if(!rollback?.failed||!rollback.restored||rollback.failed===rollback.restored||
@@ -6597,6 +6620,7 @@ async function readBackProfileRollback(rollback,startWriteGen){
  loaded=restored;
  lastPlaybackRevision=restored.revision;
  if(restored.revision===activeSessionRevision)setActivePlaybackBaseline(restored.revision,restored.config);
+ const rollbackText=profileRollbackText(reloadError);
  if(!dirty&&!rawDirty&&!pendingNumber(document.activeElement)){
   rendererDrafts={};
   working=prepare(restored.config,'playback');
@@ -6604,9 +6628,13 @@ async function readBackProfileRollback(rollback,startWriteGen){
   render();
   $('rawConfig').value=JSON.stringify(restored.config,null,2);
   $('dirtyState').dataset.tone='warn';
-  announceStatus($('dirtyState'),'config.err.BinauralProfileReloadFailed');
+  if(reloadError&&errorGuidance[reloadError]?.key){
+   announceStatus($('dirtyState'),'config.err.BinauralProfileReloadFailedWithCause',{cause:reloadErrorText(reloadError)});
+  }else{
+   announceStatus($('dirtyState'),'config.err.BinauralProfileReloadFailed');
+  }
  }
- message(t('config.err.BinauralProfileReloadFailed'),true);
+ message(rollbackText,true);
 }
 async function poll(prefetchedStatusResult=null){
  pollStarted=true;
@@ -6649,7 +6677,7 @@ async function poll(prefetchedStatusResult=null){
   activeSessionRevision=state.activeConfigurationRevision??null;
   pendingSessionRevision=state.pendingConfigurationRevision??null;
   dspReloadError=state.dspReloadError??null;
-  if(sessionRunning&&dspReloadError&&!pendingSessionRevision)await readBackProfileRollback(state.profileRollback,startWriteGen);
+  if(sessionRunning&&dspReloadError&&!pendingSessionRevision)await readBackProfileRollback(state.profileRollback,startWriteGen,state.dspReloadError);
   const backendAbsentConfirmed=state.backend!==null&&state.backend!==undefined&&state.backend.sessionState!=='running'&&state.backend.sessionState!=='starting';
   if(!sessionRunning){
    clearActivePlaybackBaseline();
