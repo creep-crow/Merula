@@ -2580,7 +2580,7 @@
       "path": "modules/croksor/src/render/binaural.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "c1a530a624b763f8e3b3139fd9791b25ef4c63612d54bcc875028047af58e1d7",
+      "sha256": "226d1dae99159e12f9e4fa25e98c13108756d14a68145f0da5659c96dabb4e8a",
       "bytes": 100812
     },
     {
@@ -2601,8 +2601,8 @@
       "path": "modules/croksor/src/render/phase2_profiles.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "497892270696da7e0fd9ba12dd29880bed54ce8ef2fcd49c8162bf41ed95c8ba",
-      "bytes": 31947
+      "sha256": "bd5b7c0172e70b053bbb3794a2941ab82462081c9460fd40b348b150e61288e7",
+      "bytes": 31097
     },
     {
       "path": "modules/croksor/src/render/phase2_realtime.rs",
@@ -7863,8 +7863,8 @@
       "path": "modules/zig-scheduler/phase2_native_tests.zig",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "f306110107c5f438834051d66d1f8f74a0eae277cdbb9b1963575a5f4f45ab37",
-      "bytes": 16850
+      "sha256": "d7546d85bae495f0cf361a99cd726f30b4afb86d1c17bf2d9281254df503944d",
+      "bytes": 16861
     },
     {
       "path": "modules/zig-scheduler/playback.example.json",

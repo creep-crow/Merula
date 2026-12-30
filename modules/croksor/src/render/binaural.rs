@@ -248,6 +248,7 @@ pub(super) struct BinauralLiveControl {
     pose_trace: OnceLock<phase2_profiles::PoseTrace>,
 }
 
+#[derive(Debug)]
 pub(super) struct ReloadError {
     pub(super) code: i32,
     pub(super) message: String,
@@ -333,10 +334,9 @@ impl BinauralLiveControl {
             // Reserve the sequence before file I/O so a slow completion cannot
             // roll back a newer successfully committed request.
             words[BANK_ID] = ticket;
-            let (engine, room) =
-                unsafe { prepare_engine(&n, &self.pose, self.tracking) }.map_err(|e| {
+            let (engine, room) = unsafe { prepare_engine(&n, &self.pose, self.tracking) }
+                .inspect_err(|e| {
                     eprintln!("Binaural reload failed: {}", e.message);
-                    e
                 })?;
             Some(Box::new(Replacement {
                 engine,
