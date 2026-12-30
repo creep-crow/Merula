@@ -166,7 +166,8 @@ export class Navigation {
       }
     }
     result.commonFlow[0]=cfx;result.commonFlow[1]=cfy;result.commonFlow[2]=cfz;
-    if(flowWeight>1e-8&&movers>=3&&result.valid){result.dominantFlow[0]=dfx/flowWeight;result.dominantFlow[1]=dfy/flowWeight;result.dominantFlow[2]=dfz/flowWeight;result.flowAvailable=true;}
+    result.dominantFlow[0]=dfx;result.dominantFlow[1]=dfy;result.dominantFlow[2]=dfz;
+    if(flowWeight>1e-8&&movers>=3&&result.valid){result.dominantFlow[0]/=flowWeight;result.dominantFlow[1]/=flowWeight;result.dominantFlow[2]/=flowWeight;result.flowAvailable=true;}
     if(positional&&result.valid){
       if(sourceSpace){
         this.flowHistory.push({time:m.sourceTimeUs,v:trans.map(x=>x/dt),weight:confidence});

@@ -42,6 +42,21 @@ const u3d=unit([-1,2,-2]);
 assert(Math.abs(u3d[0]+1/3)<1e-15&&Math.abs(u3d[1]-2/3)<1e-15&&Math.abs(u3d[2]+2/3)<1e-15);
 assert.equal(dot([1,2,3],[4,-5,6]),12);
 assert.deepEqual(sub([5,3,1],[2,4,-1]),[3,-1,2]);
+// Unvalidated confirming frames retain unnormalized accumulated dominantFlow while flowAvailable stays false.
+const invalidFlowNav=new Navigation();
+invalidFlowNav.ingest(snapshot('mixed',0,0),{stableScale:true});
+const confirmingFrame=invalidFlowNav.ingest(snapshot('mixed',.1,1),{stableScale:true});
+assert.equal(confirmingFrame.valid,false);
+assert.equal(confirmingFrame.flowAvailable,false);
+assert(norm(confirmingFrame.dominantFlow)>.05);
+for(const [actual,expected] of confirmingFrame.dominantFlow.map((v,i)=>[v,[-0.03491282743783953,-0.06050542696304262,-0.041263803564217355][i]])){
+  assert(Math.abs(actual-expected)<=1e-9+1e-9*Math.abs(expected));
+}
+invalidFlowNav.ingest(snapshot('mixed',.2,2),{stableScale:true});
+const validFlowFrame=invalidFlowNav.ingest(snapshot('mixed',.3,3),{stableScale:true});
+assert.equal(validFlowFrame.valid,true);
+assert.equal(validFlowFrame.flowAvailable,true);
+assert(norm(validFlowFrame.dominantFlow)>norm(confirmingFrame.dominantFlow));
 const p=[.2,.3,-.8];
 // Exact inverse is carried as a matrix, not a negated Euler triplet.
 const inverse=reordered.result.observerDeltaRotation,forward=inverse.map((_,i)=>inverse[(i%3)*3+Math.floor(i/3)]);
