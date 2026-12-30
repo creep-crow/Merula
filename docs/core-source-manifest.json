@@ -6126,8 +6126,8 @@
       "path": "modules/pcm-capture/first_party_player_identity.h",
       "sourcePath": "modules/pcm-capture/first_party_player_identity.h",
       "sourceSha256": "2cf3aa8cb1659d2be5796218ef695a193b565ff02155729847561b9cc5bac5f6",
-      "sha256": "dc61b0d6e1451012188cf458c51cd8187ad4c0219f0eb1ff966be61c6c86eb2b",
-      "bytes": 12369
+      "sha256": "d0f61de3b4f0e0d9bb0c3a4cef2afb7c52d69b7465a86f6172ecd8f4396171e2",
+      "bytes": 12232
     },
     {
       "path": "modules/pcm-capture/first_party_player_identity_test.cpp",
@@ -6143,8 +6143,8 @@
     },
     {
       "path": "modules/pcm-capture/pcm_capture.cpp",
-      "bytes": 41597,
-      "sha256": "4752fb368e28ca6398fbca28a2669980d7b16e2e5896b235c348670dd2f74f4a"
+      "bytes": 40912,
+      "sha256": "77035da550b7a62179efe1e7ab1cf806e9fd88b01b2044e62fab32ecc968ae92"
     },
     {
       "path": "modules/pcm-capture/pcm_ingress.cpp",
@@ -6199,8 +6199,8 @@
       "path": "modules/pcm-capture/queue_probe.h",
       "sourcePath": "modules/pcm-capture/queue_probe.h",
       "sourceSha256": "d738382c8c2281724b76a51d4517575dc9a7e8b511a05a60ff3443f62d3e90f4",
-      "sha256": "b3b190d0135a0cbd862fff6cefa88d62860a32007fc415a84b7073f26f1413e4",
-      "bytes": 7711
+      "sha256": "8f67fc04dfd5d996af2f331d8cca53bffd4e2129f6ed0ab9f51cec226bd3e636",
+      "bytes": 7491
     },
     {
       "path": "modules/pcm-capture/scan_gate_test.cpp",

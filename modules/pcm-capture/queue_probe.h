@@ -40,8 +40,7 @@ struct QueueProbe {
  bool pcmFingerprint=false;
  std::wstring endpoint;
  ~QueueProbe(){if(process)CloseHandle(process);}
- std::atomic<uint64_t> eligibleCount{0},vtableHits{0},scanBytes{0},ownerMatches{0},formatRejected{0},readCalls{0};
- std::atomic<uint32_t> lastCandidatePid{0},lastOwnerPid{0},pidMatches{0};
+ std::atomic<uint64_t> formatRejected{0},readCalls{0};
  bool read(uint64_t at,void*out,size_t n){readCalls.fetch_add(1,std::memory_order_relaxed);SIZE_T got=0;return ReadProcessMemory(process,(void*)at,out,n,&got)&&got==n;}
  template<class T>bool value(uint64_t at,T&out){return read(at,&out,sizeof(out));}
  /* Identity and the 32-byte entry prologue come from the loaded image, not a
@@ -77,15 +76,12 @@ struct QueueProbe {
   uintptr_t vt=0,owner=0,association=0;DWORD pid=0,ownerPid=0;
   if(!value(base+0x1e0,vt)||vt!=inputVtable||!value(base+0x1cc,pid))return false;
   q={};q.base=base;q.pid=pid;
-  lastCandidatePid=pid;
   if(!pid&&appx){
    if(!value(base+0x40,owner)||owner||!value(base+0xe0,q.streamId)||q.streamId==PcmStreamId{})return false;
   }else{
-   if(!allowed.count(pid))return false;pidMatches++;
+   if(!allowed.count(pid))return false;
    if(!value(base+0x40,owner)||!owner||!value(owner+0x10,ownerPid))return false;
-   lastOwnerPid=ownerPid;
    if(ownerPid!=pid||!value(owner+0x20,association)||association!=base+0x1c0)return false;
-   ownerMatches++;
   }
   if(!value(base+0x50,q.mapping)||!value(base+0x58,q.control)||!value(base+0x60,q.stat)||!value(base+0x68,q.align)||!value(base+0xa8,q.capacity))return false;
   uint32_t end=0;BYTE fmt[40]{};
