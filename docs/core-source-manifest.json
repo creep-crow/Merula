@@ -47,8 +47,8 @@
     },
     {
       "path": "AGENTS.md",
-      "bytes": 27001,
-      "sha256": "d71ee6f94ae5df7f64a0e78eb3226ba9c802d5fb3174ddc77e793b08a02c8176"
+      "bytes": 26991,
+      "sha256": "738b50736798ad2c185c6bed89f7a9c88e399c475af88eb3bf795777e5a6207c"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -542,8 +542,8 @@
     },
     {
       "path": "docs/ci.md",
-      "bytes": 22006,
-      "sha256": "8a516fd32bed2809142b1d7885be93b9f5f6bd6d5c0a678d6db4dd0f6a31e4d2"
+      "bytes": 22022,
+      "sha256": "22e2adb804f56cc466dbd2b5b50be817007484b6451ad1594942f64c8f6056ad"
     },
     {
       "path": "docs/development.md",
@@ -8346,8 +8346,8 @@
     },
     {
       "path": "tools/ci/Test-Candidate.ps1",
-      "bytes": 24063,
-      "sha256": "b88d07ff617981f80bb53bcd83fd99fa1eab0592181f69e379661fbe39b65226"
+      "bytes": 24419,
+      "sha256": "690ffa9ca7db44052b03a679840bbb6ed5ddc5bb8f355c3e62e82ed382be76f1"
     },
     {
       "path": "tools/ci/Test-InstallLayoutStage.ps1",
@@ -8638,8 +8638,8 @@
       "path": "tools/endpoint-probe/Test-NativeReceiver.py",
       "sourcePath": "tools/endpoint-probe/Test-NativeReceiver.py",
       "sourceSha256": "61a0824c2673d401786f88cc87a97b654b7afcb30ef0ed7eb5b33f965c98d736",
-      "sha256": "4de5aac08a5f2e3133cf62c118b72e7f6a93517d5a64f970e5bd819eaa8ac998",
-      "bytes": 7572
+      "sha256": "ff56428f2b77980f1bb7ee21a83524b6d2f7b80507e0100e6323167ab00161f0",
+      "bytes": 7821
     },
     {
       "path": "tools/endpoint-probe/Test-NativeSend.py",
@@ -8659,8 +8659,8 @@
       "path": "tools/endpoint-probe/Test-Telemetry.py",
       "sourcePath": "tools/endpoint-probe/Test-Telemetry.py",
       "sourceSha256": "549518dd966255cf5a995c83a5421c70b9aa1f61ee981dcb08a240373f87eae5",
-      "sha256": "c425efc7be0d5fd214c125e7fab17aaec64c2d2c7b5c3079d4d375d8edb48fc6",
-      "bytes": 9812
+      "sha256": "5c182d7ac2dbc9be8704882419c0fc4dd9b1acdec50c5362110db525e45c47ee",
+      "bytes": 15201
     },
     {
       "path": "tools/mat-capture/GenerateNspMft.py",
