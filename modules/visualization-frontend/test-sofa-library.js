@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {SofaLibraryClient, normalizeImportEntry, summarizeScanResults} from './sofa-library.js';
+import {SofaLibraryClient, isLibraryEntryAccepted, libraryEntryStatusLabel, normalizeImportEntry, normalizeLibraryEntryRole, summarizeScanResults} from './sofa-library.js';
 import {SofaLibraryPanel} from './sofa-library-panel.js';
 
 assert.deepEqual(normalizeImportEntry('C:/耳机/test.sofa'), {path: 'C:/耳机/test.sofa', kind: 'file'});
@@ -80,4 +80,38 @@ await panel.scan('D:/HRTFs');
 assert.deepEqual(scanArgs, [[{path: 'D:/HRTFs', kind: 'directory'}], {root: 'D:/HRTFs', name: '', enabled: true}]);
 await panel.scan('D:/HRTFs/head.sofa', 'single');
 assert.deepEqual(scanArgs, [[{path: 'D:/HRTFs/head.sofa', kind: 'file'}], {root: undefined, name: 'single', enabled: true}]);
+await panel.scan('"D:\\merula\\work\\sofa-personal\\sonicom-chinese-east-asian-48k"', 'SONICOM');
+assert.deepEqual(scanArgs, [[{path: 'D:\\merula\\work\\sofa-personal\\sonicom-chinese-east-asian-48k', kind: 'directory'}], {root: 'D:\\merula\\work\\sofa-personal\\sonicom-chinese-east-asian-48k', name: 'SONICOM', enabled: true}]);
 console.log('SOFA panel directory and file scan modes passed');
+
+// Regression: real browsers reject Window.prototype.fetch called with a non-Window `this`
+const originalGlobalFetch = globalThis.fetch;
+try {
+  const strictAudio = new Uint8Array([82, 73, 70, 70]).buffer;
+  globalThis.fetch = async function strictWindowFetch(url) {
+    if (this !== globalThis) throw new TypeError("Failed to execute 'fetch' on 'Window': Illegal invocation");
+    if (String(url).endsWith('/selection/audition-audio')) return {ok: true, status: 200, arrayBuffer: async () => strictAudio};
+    return {ok: true, status: 200, json: async () => ({libraries: []})};
+  };
+  for (const strictClient of [new SofaLibraryClient(), new SofaLibraryClient({fetchImpl: globalThis.fetch})]) {
+    const listed = await strictClient.libraries();
+    assert.deepEqual(listed, {libraries: []});
+    const audio = await strictClient.auditionAudio({sofaPath: 'head.sofa', mode: 'timbre'});
+    assert.deepEqual(new Uint8Array(audio), new Uint8Array(strictAudio));
+  }
+} finally {
+  globalThis.fetch = originalGlobalFetch;
+}
+console.log('SOFA client Window-bound fetch regression passed');
+
+// Regression: merula-binaural-inspect emits role=human_hrtf|room_brir|rejected without a status field
+assert.equal(normalizeLibraryEntryRole({role: 'human_hrtf'}), 'head');
+assert.equal(normalizeLibraryEntryRole({role: 'artificial_head_5128'}), 'head');
+assert.equal(normalizeLibraryEntryRole({role: 'room_brir'}), 'room');
+assert.equal(isLibraryEntryAccepted({role: 'human_hrtf', duplicate: false, reason: null}), true);
+assert.equal(isLibraryEntryAccepted({role: 'room_brir', duplicate: false, reason: null}), true);
+assert.equal(isLibraryEntryAccepted({role: 'human_hrtf', duplicate: true, reason: null}), false);
+assert.equal(isLibraryEntryAccepted({role: 'rejected', reason: 'invalid SOFA'}), false);
+assert.equal(libraryEntryStatusLabel({role: 'human_hrtf', duplicate: false}), 'accepted');
+assert.equal(libraryEntryStatusLabel({role: 'rejected', reason: 'invalid SOFA'}), 'rejected (invalid SOFA)');
+console.log('SOFA inspect-sofa entry normalization tests passed');

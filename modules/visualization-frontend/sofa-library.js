@@ -34,14 +34,43 @@ export function summarizeScanResults(result) {
   }));
 }
 
+export function normalizeLibraryEntryRole(row) {
+  const raw = String(row?.role ?? '').toLowerCase();
+  if (raw === 'room' || raw === 'room_brir' || row?.room) return 'room';
+  if (raw === 'head' || raw === 'human_hrtf' || raw === 'artificial_head_5128') return 'head';
+  if (raw === 'rejected') return row?.brirCompensation != null ? 'room' : 'head';
+  return 'head';
+}
+
+export function isLibraryEntryAccepted(row) {
+  const status = String(row?.status ?? '').toLowerCase();
+  if (status) return status === 'accepted' || status === 'ok';
+  const rawRole = String(row?.role ?? '').toLowerCase();
+  if (!rawRole) return false;
+  return rawRole !== 'rejected' && !row?.duplicate && !row?.error;
+}
+
+export function libraryEntryStatusLabel(row) {
+  if (row?.status) return String(row.status);
+  if (row?.duplicate) return 'duplicate';
+  if (isLibraryEntryAccepted(row)) return 'accepted';
+  return row?.reason ? `rejected (${row.reason})` : 'rejected';
+}
+
 export class SofaLibraryClient {
-  constructor({base = '/api/web/binaural', fetchImpl = globalThis.fetch, token = null, getToken = null, onUnauthorized = null} = {}) {
+  constructor({base = '/api/web/binaural', fetchImpl = null, token = null, getToken = null, onUnauthorized = null} = {}) {
     this.base = String(base).replace(/\/$/, '');
     this.fetch = fetchImpl;
     this.token = token;
     this.getToken = typeof getToken === 'function' ? getToken : null;
     this.onUnauthorized = typeof onUnauthorized === 'function' ? onUnauthorized : null;
     this.activeScans = new Map();
+  }
+  #callFetch(url, options) {
+    const fetchFn = this.fetch ?? globalThis.fetch;
+    if (typeof fetchFn !== 'function') throw new Error('fetch is unavailable');
+    if (fetchFn === globalThis.fetch) return globalThis.fetch(url, options);
+    return fetchFn(url, options);
   }
   currentToken() {
     try {
@@ -66,10 +95,9 @@ export class SofaLibraryClient {
     }
   }
   async request(path, options = {}) {
-    if (typeof this.fetch !== 'function') throw new Error('fetch is unavailable');
     return this.#withUnauthorizedRetry(async () => {
       const headers = this.headers(options.body !== undefined ? {'Content-Type': 'application/json', ...options.headers} : options.headers);
-      return asJson(await this.fetch(`${this.base}${path}`, {...options, headers}));
+      return asJson(await this.#callFetch(`${this.base}${path}`, {...options, headers}));
     });
   }
   libraries() { return this.request('/libraries'); }
@@ -93,10 +121,9 @@ export class SofaLibraryClient {
   remove(id, {revision} = {}) { return this.request(`/libraries/${encodeLibraryId(id)}`, {method: 'DELETE', body: JSON.stringify({revision})}); }
   candidates(payload = {}) { return this.request('/selection/candidates', {method: 'POST', body: JSON.stringify(payload)}); }
   async auditionAudio(payload = {}) {
-    if (typeof this.fetch !== 'function') throw new Error('fetch is unavailable');
     return this.#withUnauthorizedRetry(async () => {
       const headers = this.headers({'Content-Type': 'application/json', Accept: 'audio/wav, application/json'});
-      const response = await this.fetch(`${this.base}/selection/audition-audio`, {method: 'POST', headers, body: JSON.stringify(payload)});
+      const response = await this.#callFetch(`${this.base}/selection/audition-audio`, {method: 'POST', headers, body: JSON.stringify(payload)});
       if (!response?.ok) {
         const body = await response?.json?.().catch?.(() => null);
         throw Object.assign(new Error(body?.error || `HTTP ${response?.status ?? 0}`), {status: response?.status, body, code: body?.error || (response?.status === 409 ? 'AuditionBusy' : 'RequestFailed')});
