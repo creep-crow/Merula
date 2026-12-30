@@ -151,7 +151,11 @@ def enable(endpoint, output):
             binding=binding,
         )
         result["plan"] = str(transaction / "edid-plan.json")
-        if planned["oldBlock"] == planned["newBlock"]:
+        existing_override = (
+            planned["oldBlock"] == planned["newBlock"]
+            and planned.get("oldBlockHadOverride") is True
+        )
+        if planned["oldBlock"] == planned["newBlock"] and not existing_override:
             raise ValueError(
                 "EDID already declares the requested formats; no useful override can be added"
             )
@@ -159,8 +163,12 @@ def enable(endpoint, output):
         current_binding = endpoint_binding(endpoint)
         if current_binding != binding:
             raise ValueError("Device binding changed before apply")
-        edid.mutate(result["plan"], binding=current_binding)
-        result["overrideApplied"] = True
+        if existing_override:
+            result["overrideApplied"] = False
+            result["overrideAlreadyPresent"] = True
+        else:
+            edid.mutate(result["plan"], binding=current_binding)
+            result["overrideApplied"] = True
         atomic(output / "result.json", result)
         ps(
             Path(__file__).with_name("Reload-Display.ps1"),

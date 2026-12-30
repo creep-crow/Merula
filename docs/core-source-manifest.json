@@ -6325,8 +6325,8 @@
       "path": "modules/pipeline-init/edid_menu.py",
       "sourcePath": "modules/pipeline-init/edid_menu.py",
       "sourceSha256": "9cbd999cfc26ae9aca070c79cab2cd4c501dbb347eb56fc06a7923f216ee8487",
-      "sha256": "6e46fb52059052ed1485b779b2b61106615bf118b88f86000e13bafd8223e121",
-      "bytes": 6889
+      "sha256": "44c055e1297b4024415e7197599a7d61417b13cc4689777180a8b91c704cd056",
+      "bytes": 7227
     },
     {
       "path": "modules/pipeline-init/edid_probe.py",
@@ -6387,8 +6387,8 @@
       "path": "modules/pipeline-init/test_edid_menu.py",
       "sourcePath": "modules/pipeline-init/test_edid_menu.py",
       "sourceSha256": "7e366318abda9a7a6c30aac64beeabe70f12f02bcb9e198cfba162521b502664",
-      "sha256": "72448208b89f2348bc6abb0aa8ce166ec95cb4d255f3e9723bcdc7fa31dc2678",
-      "bytes": 14459
+      "sha256": "6e879d16aaa1e353589d4f80c997607de45c60e98341b2a143c0337a7ddc333d",
+      "bytes": 16155
     },
     {
       "path": "modules/pipeline-init/test_edid_reload.py",
@@ -6590,8 +6590,8 @@
       "path": "modules/telemetry/service.py",
       "sourcePath": "modules/telemetry/service.py",
       "sourceSha256": "85083c17a84ea87e851aa02ba69eb29b9f4fc034e80a8fd5c31922d1c1ba731e",
-      "sha256": "8da9c525685e2eb245807a396fcc08fe8385f80b2eb6a45aefbeffb8e9dc1382",
-      "bytes": 64415
+      "sha256": "3153c4db178046f691ee68479bdd7ec212c2a026afc59d00c578ad9e89bdf3f2",
+      "bytes": 68874
     },
     {
       "path": "modules/telemetry/soundscape.py",
@@ -6632,11 +6632,11 @@
       "path": "modules/telemetry/test_service.py",
       "sourcePath": "modules/telemetry/test_service.py",
       "sourceSha256": "543468ba0dbb02eda94868aade94d8288ed68681c051d82f8d5ff7bb691e5d21",
-      "sha256": "ff59992aca741362dd247f932f9de288d502e3d96ca833f7d0fef5e2efbf40e7",
+      "sha256": "456c898edd1f2f474fd932732a55f85a047346e064f2787c2b18c0ec92a4ff6a",
       "adaptations": [
         "Point telemetry integration test at the current product bridge output"
       ],
-      "bytes": 129549
+      "bytes": 135122
     },
     {
       "path": "modules/telemetry/test_soundscape.py",
@@ -6712,8 +6712,8 @@
       "path": "modules/visualization-frontend/app.js",
       "sourcePath": "modules/visualization-frontend/app.js",
       "sourceSha256": "2f22ff5906e4be5f2fc2f93c811aed6cc9337278901456ed196aed15f573ed2a",
-      "sha256": "ee646b2c14e1ccb5604b7647225acc18eb2b14deb7db52e9a2e93a5f491f2062",
-      "bytes": 136952
+      "sha256": "e13ecba92dccd4df04a79bc3f115cc693953d91b18f1cb64f175e2904a45768c",
+      "bytes": 140723
     },
     {
       "path": "modules/visualization-frontend/assets/README.md",
@@ -6843,8 +6843,8 @@
     },
     {
       "path": "modules/visualization-frontend/binaspect-view.js",
-      "sha256": "0e87474c20bd605386bbd79c73e9e1d231a2eb3c5ce7f4b1a4d4c1e1c2fcdaa0",
-      "bytes": 6578,
+      "sha256": "3dee4f4e70e830d4f9a9e9f81fa2ba41daf9c2f0cc9f95561abb5e47ffd772c3",
+      "bytes": 7634,
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -7012,9 +7012,9 @@
     {
       "path": "modules/visualization-frontend/listener-follow.js",
       "origin": "public-maintained",
-      "sha256": "96075f9029c506779389d9359086281e929767a0084262ed4705b226b4147ae4",
+      "sha256": "8e2cedabb565ac530c5c2f6cf2538e0202dc55078691f4eca074d938d2dc0e80",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 5157
+      "bytes": 5251
     },
     {
       "path": "modules/visualization-frontend/listener-occlusion.js",
@@ -7224,8 +7224,8 @@
     },
     {
       "path": "modules/visualization-frontend/test-binaspect-view.js",
-      "sha256": "646c23a1115408809f6a3b1179db91b25152295148f3ae028977aea39f66d3d2",
-      "bytes": 1569,
+      "sha256": "896a02d81252297f111426767732e0e9e6c033bc05e2b1b8cea950f05691b8ad",
+      "bytes": 2188,
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
