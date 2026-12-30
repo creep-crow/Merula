@@ -12,9 +12,17 @@ const validate_binaural = @import("validate_binaural.zig");
 const module_guard = @import("module_guard.zig");
 
 const child_timeout_ms: u32 = 30_000;
+const scan_timeout_ms: u32 = 120_000;
 const max_scan_workers: u32 = 2;
 const max_sync_subprocesses: usize = 2;
 const max_scan_states: usize = 16;
+
+fn inspectTimeoutMs(command: []const u8) u32 {
+    if (std.mem.eql(u8, command, "inspect-sofa") or std.mem.eql(u8, command, "build-candidates")) {
+        return scan_timeout_ms;
+    }
+    return child_timeout_ms;
+}
 
 pub const RequestContext = struct {
     home: []const u8,
@@ -107,7 +115,312 @@ const ScanRecord = struct {
 
 var scan_counter = std.atomic.Value(u64).init(0);
 var scan_seq_counter = std.atomic.Value(u64).init(0);
+var download_counter = std.atomic.Value(u64).init(0);
 var compile_request_counter = std.atomic.Value(u64).init(0);
+
+const CatalogPack = struct {
+    id: []const u8,
+    name: []const u8,
+    region: []const u8,
+    subject_count: u32,
+    sample_rate_hz: u32,
+    approx_size_mb: u32,
+    license: []const u8,
+    commercial_safe: bool,
+    recommended_for_chinese: bool,
+    source_url: []const u8,
+};
+
+const catalog_packs = [_]CatalogPack{
+    .{
+        .id = "sonicom-chinese-east-asian-48k",
+        .name = "Extended SONICOM (Chinese & East Asian 48 kHz)",
+        .region = "Chinese / East Asian",
+        .subject_count = 51,
+        .sample_rate_hz = 48_000,
+        .approx_size_mb = 137,
+        .license = "Research / mixed upstream notice (MIT in paper; All rights reserved in catalog; CC BY-SA 3.0 in SOFA header)",
+        .commercial_safe = false,
+        .recommended_for_chinese = true,
+        .source_url = "https://transfer.ic.ac.uk:9090/#/2022_SONICOM-HRTF-DATASET/",
+    },
+    .{
+        .id = "sadie2-v2-2-human-48k",
+        .name = "SADIE II v2-2 (18 Human 48 kHz)",
+        .region = "UK / High-Density Reference",
+        .subject_count = 18,
+        .sample_rate_hz = 48_000,
+        .approx_size_mb = 170,
+        .license = "Apache-2.0",
+        .commercial_safe = true,
+        .recommended_for_chinese = false,
+        .source_url = "https://doi.org/10.5281/zenodo.12092466",
+    },
+    .{
+        .id = "riec-east-asian-human-48k",
+        .name = "RIEC (103 Japanese Human 48 kHz)",
+        .region = "East Asian (Tohoku Univ., excl. dummy heads)",
+        .subject_count = 103,
+        .sample_rate_hz = 48_000,
+        .approx_size_mb = 472,
+        .license = "Non-profit academic / educational only (no commercial use or modified redistribution)",
+        .commercial_safe = false,
+        .recommended_for_chinese = true,
+        .source_url = "https://www.riec.tohoku.ac.jp/pub/hrtf/index.html",
+    },
+    .{
+        .id = "hutubs-measured-44k",
+        .name = "HUTUBS (96 Subjects Measured 44.1 kHz)",
+        .region = "Germany / Multi-Subject with Anthropometry",
+        .subject_count = 96,
+        .sample_rate_hz = 44_100,
+        .approx_size_mb = 180,
+        .license = "CC BY 4.0",
+        .commercial_safe = true,
+        .recommended_for_chinese = false,
+        .source_url = "https://doi.org/10.14279/depositonce-8487",
+    },
+};
+
+fn findCatalogPack(id: []const u8) ?CatalogPack {
+    for (catalog_packs) |pack| {
+        if (std.mem.eql(u8, pack.id, id)) return pack;
+    }
+    return null;
+}
+
+fn isDigitsOnly(text: []const u8) bool {
+    if (text.len == 0 or text.len > 24) return false;
+    for (text) |ch| {
+        if (ch < '0' or ch > '9') return false;
+    }
+    return true;
+}
+
+fn isSafeCustomDestination(raw: []const u8) bool {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return false;
+    if (std.mem.startsWith(u8, trimmed, "\\") or std.mem.startsWith(u8, trimmed, "//")) return false;
+    if (hasShellMetacharacters(trimmed)) return false;
+    var iter = std.mem.tokenizeAny(u8, trimmed, "\\/");
+    while (iter.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return false;
+    }
+    return true;
+}
+
+fn countSofaFiles(dir_path: []const u8) usize {
+    var dir = std.fs.cwd().openDir(dir_path, .{ .iterate = true }) catch return 0;
+    defer dir.close();
+    var count: usize = 0;
+    var iter = dir.iterate();
+    while (iter.next() catch null) |entry| {
+        if (entry.kind == .file and std.ascii.endsWithIgnoreCase(entry.name, ".sofa")) {
+            count += 1;
+        }
+    }
+    return count;
+}
+
+fn nextDownloadId() u64 {
+    const now: u64 = @intCast(std.time.milliTimestamp());
+    const serial = download_counter.fetchAdd(1, .monotonic) + 1;
+    return now * 1000 + serial % 1000;
+}
+
+fn resolveCatalogScript(ctx: RequestContext) ![]u8 {
+    const candidates = [_][]const []const u8{
+        &.{ ctx.root, "modules", "zig-scheduler", "Download-SofaCatalog.ps1" },
+        &.{ ctx.root, "Download-SofaCatalog.ps1" },
+        &.{ ctx.root, "build", "nsp-product", "Download-SofaCatalog.ps1" },
+    };
+    for (candidates) |parts| {
+        const joined = try u.join(parts);
+        defer u.a.free(joined);
+        if (module_guard.resolveConfinedFileNoReparse(u.a, ctx.root, joined)) |verified| {
+            return verified;
+        } else |_| {}
+    }
+    var exe_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (std.fs.selfExeDirPath(&exe_dir_buf)) |exe_dir| {
+        const joined = try u.join(&.{ exe_dir, "Download-SofaCatalog.ps1" });
+        defer u.a.free(joined);
+        if (module_guard.resolveConfinedFileNoReparse(u.a, exe_dir, joined)) |verified| {
+            return verified;
+        } else |_| {}
+    } else |_| {}
+    return error.CatalogDownloaderMissing;
+}
+
+const CatalogDownloadJob = struct {
+    home: []u8,
+    root: []u8,
+    backend_runtime_dir: []u8,
+    script_path: []u8,
+    pack_id: []u8,
+    library_name: []u8,
+    destination: []u8,
+    status_path: []u8,
+    cancel_path: []u8,
+    libraries_path: []u8,
+    download_id: u64,
+    auto_scan: bool,
+
+    fn deinit(self: *CatalogDownloadJob) void {
+        u.a.free(self.home);
+        u.a.free(self.root);
+        u.a.free(self.backend_runtime_dir);
+        u.a.free(self.script_path);
+        u.a.free(self.pack_id);
+        u.a.free(self.library_name);
+        u.a.free(self.destination);
+        u.a.free(self.status_path);
+        u.a.free(self.cancel_path);
+        u.a.free(self.libraries_path);
+        u.a.destroy(self);
+    }
+
+    fn writeStatus(
+        self: *const CatalogDownloadJob,
+        status: []const u8,
+        completed: usize,
+        total: usize,
+        current_file: []const u8,
+        downloaded_bytes: u64,
+        library_id: ?[]const u8,
+        err_msg: ?[]const u8,
+    ) void {
+        const payload = u.json(.{
+            .downloadId = self.download_id,
+            .packId = self.pack_id,
+            .status = status,
+            .completed = completed,
+            .total = total,
+            .currentFile = current_file,
+            .downloadedBytes = downloaded_bytes,
+            .destination = self.destination,
+            .libraryId = library_id,
+            .@"error" = err_msg,
+        }) catch return;
+        defer u.a.free(payload);
+        writeUnlockedAtomic(self.status_path, payload) catch {};
+    }
+
+    fn run(self: *CatalogDownloadJob) void {
+        defer self.deinit();
+        const ps = module_guard.systemPowerShellPath(u.a) catch {
+            self.writeStatus("failed", 0, 0, "", 0, null, "PowerShellUnavailable");
+            return;
+        };
+        defer u.a.free(ps);
+
+        var argv = [_][]const u8{
+            ps,
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            self.script_path,
+            "-PackId",
+            self.pack_id,
+            "-Destination",
+            self.destination,
+            "-StatusFile",
+            self.status_path,
+            "-CancelFile",
+            self.cancel_path,
+        };
+        var child = std.process.Child.init(&argv, u.a);
+        child.stdin_behavior = .Ignore;
+        child.stdout_behavior = .Ignore;
+        child.stderr_behavior = .Ignore;
+        const term = child.spawnAndWait() catch {
+            self.writeStatus("failed", 0, 0, "", 0, null, "DownloadSpawnFailed");
+            return;
+        };
+        const exit_code: ?u32 = switch (term) {
+            .Exited => |code| code,
+            else => null,
+        };
+        const was_cancelled = blk: {
+            std.fs.cwd().access(self.cancel_path, .{}) catch break :blk false;
+            break :blk true;
+        };
+        if (was_cancelled or exit_code == 2) {
+            self.writeStatus("cancelled", 0, 0, "", 0, null, null);
+            return;
+        }
+        if (exit_code != 0) {
+            if (u.read(self.status_path)) |existing| {
+                defer u.a.free(existing);
+                if (std.mem.indexOf(u8, existing, "\"failed\"") != null) return;
+            } else |_| {}
+            self.writeStatus("failed", 0, 0, "", 0, null, "CatalogDownloadFailed");
+            return;
+        }
+
+        const file_count = countSofaFiles(self.destination);
+        var downloaded_bytes: u64 = 0;
+        if (u.read(self.status_path)) |existing| {
+            defer u.a.free(existing);
+            if (u.parse(existing)) |parsed_const| {
+                var parsed = parsed_const;
+                defer parsed.deinit();
+                downloaded_bytes = u.number(u.field(parsed.value, "downloadedBytes")) catch 0;
+            } else |_| {}
+        } else |_| {}
+
+        if (!self.auto_scan) {
+            self.writeStatus("complete", file_count, file_count, "", downloaded_bytes, null, null);
+            return;
+        }
+
+        self.writeStatus("scanning", file_count, file_count, "inspect-sofa", downloaded_bytes, null, null);
+        const scan_body = u.json(.{
+            .mode = "directory",
+            .inputs = [_][]const u8{self.destination},
+            .root = self.destination,
+            .name = self.library_name,
+            .enabled = true,
+        }) catch {
+            self.writeStatus("failed", file_count, file_count, "", downloaded_bytes, null, "ScanRequestBuildFailed");
+            return;
+        };
+        defer u.a.free(scan_body);
+
+        const req_ctx = RequestContext{
+            .home = self.home,
+            .root = self.root,
+            .backend_runtime_dir = self.backend_runtime_dir,
+        };
+        const ndjson_stdout = runInspectSubprocess(req_ctx, "inspect-sofa", scan_body, null) catch |err| switch (err) {
+            error.BinauralInspectTimeout => {
+                self.writeStatus("failed", file_count, file_count, "", downloaded_bytes, null, "BinauralInspectTimeout");
+                return;
+            },
+            else => null,
+        };
+        if (ndjson_stdout) |stdout| {
+            defer u.a.free(stdout);
+            var inspected = parseInspectedLibrary(stdout, scan_body, null) catch {
+                self.writeStatus("failed", file_count, file_count, "", downloaded_bytes, null, "BinauralInspectFailed");
+                return;
+            } orelse {
+                self.writeStatus("failed", file_count, file_count, "", downloaded_bytes, null, "BinauralInspectFailed");
+                return;
+            };
+            defer inspected.deinit();
+            _ = upsertLibrary(self.libraries_path, &inspected.library_value) catch {
+                self.writeStatus("failed", file_count, file_count, "", downloaded_bytes, null, "LibrarySaveFailed");
+                return;
+            };
+            const lib_id: ?[]const u8 = if (inspected.id.len != 0) inspected.id else self.library_name;
+            self.writeStatus("complete", file_count, file_count, "", downloaded_bytes, lib_id, null);
+        } else {
+            self.writeStatus("failed", file_count, file_count, "", downloaded_bytes, null, "BinauralInspectFailed");
+        }
+    }
+};
 var scan_states: [max_scan_states]?ScanRecord = [_]?ScanRecord{null} ** max_scan_states;
 var scan_mutex: std.Thread.Mutex = .{};
 var posix_write_mutex: std.Thread.Mutex = .{};
@@ -1269,7 +1582,7 @@ fn runInspectSubprocess(
             if (hasShellMetacharacters(arg)) return null;
         }
     }
-    const result = runChildBoundedWithCancel(u.a, argv.items, 4 * 1024 * 1024, child_timeout_ms, cancel_scan_id) catch |err| switch (err) {
+    const result = runChildBoundedWithCancel(u.a, argv.items, 4 * 1024 * 1024, inspectTimeoutMs(command), cancel_scan_id) catch |err| switch (err) {
         error.ChildCancelled => return error.ChildCancelled,
         error.ChildTimedOut => return error.BinauralInspectTimeout,
         else => return null,
@@ -1553,6 +1866,195 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
     if (std.mem.eql(u8, tail, "calibration/compile-fr")) {
         try compileFr(ctx, stream, method, body);
         return true;
+    }
+
+    if (std.mem.eql(u8, tail, "catalog") and std.mem.eql(u8, method, "GET")) {
+        const default_root = try u.join(&.{ ctx.home, "sofa-libraries" });
+        defer u.a.free(default_root);
+        const PackView = struct {
+            id: []const u8,
+            name: []const u8,
+            region: []const u8,
+            subjectCount: u32,
+            sampleRateHz: u32,
+            approxSizeMb: u32,
+            license: []const u8,
+            commercialSafe: bool,
+            recommendedForChinese: bool,
+            sourceUrl: []const u8,
+            defaultDir: []const u8,
+            installed: bool,
+            installedFiles: usize,
+        };
+        var owned_dirs = std.ArrayList([]u8).init(u.a);
+        defer {
+            for (owned_dirs.items) |d| u.a.free(d);
+            owned_dirs.deinit();
+        }
+        var views: [catalog_packs.len]PackView = undefined;
+        for (catalog_packs, 0..) |pack, idx| {
+            const dir = try u.join(&.{ default_root, pack.id });
+            try owned_dirs.append(dir);
+            const count = countSofaFiles(dir);
+            views[idx] = .{
+                .id = pack.id,
+                .name = pack.name,
+                .region = pack.region,
+                .subjectCount = pack.subject_count,
+                .sampleRateHz = pack.sample_rate_hz,
+                .approxSizeMb = pack.approx_size_mb,
+                .license = pack.license,
+                .commercialSafe = pack.commercial_safe,
+                .recommendedForChinese = pack.recommended_for_chinese,
+                .sourceUrl = pack.source_url,
+                .defaultDir = dir,
+                .installed = count > 0,
+                .installedFiles = count,
+            };
+        }
+        try send(stream, 200, .{ .defaultRoot = default_root, .packs = views });
+        return true;
+    }
+
+    if (std.mem.eql(u8, tail, "catalog/download") and std.mem.eql(u8, method, "POST")) {
+        var req = u.parse(body) catch {
+            try send(stream, 400, .{ .@"error" = "InvalidRequest" });
+            return true;
+        };
+        defer req.deinit();
+        if (req.value != .object) {
+            try send(stream, 400, .{ .@"error" = "InvalidRequest" });
+            return true;
+        }
+        const pack_id = u.string(u.field(req.value, "packId")) catch {
+            try send(stream, 400, .{ .@"error" = "InvalidPack" });
+            return true;
+        };
+        const pack = findCatalogPack(pack_id) orelse {
+            try send(stream, 400, .{ .@"error" = "InvalidPack" });
+            return true;
+        };
+        const ack = switch (u.field(req.value, "acknowledgeLicense")) {
+            .bool => |v| v,
+            else => false,
+        };
+        if (!ack) {
+            try send(stream, 400, .{ .@"error" = "LicenseAcknowledgementRequired" });
+            return true;
+        }
+        const auto_scan = switch (u.field(req.value, "autoScan")) {
+            .bool => |v| v,
+            else => true,
+        };
+        const custom_dest = u.string(u.field(req.value, "destination")) catch "";
+        const trimmed_dest = std.mem.trim(u8, custom_dest, " \t\r\n");
+        const dest = if (trimmed_dest.len != 0) blk: {
+            if (!isSafeCustomDestination(trimmed_dest)) {
+                try send(stream, 400, .{ .@"error" = "InvalidPath" });
+                return true;
+            }
+            break :blk try u.a.dupe(u8, trimmed_dest);
+        } else try u.join(&.{ ctx.home, "sofa-libraries", pack.id });
+        errdefer u.a.free(dest);
+
+        const custom_name = u.string(u.field(req.value, "name")) catch "";
+        const trimmed_name = std.mem.trim(u8, custom_name, " \t\r\n");
+        const lib_name = try u.a.dupe(u8, if (trimmed_name.len != 0) trimmed_name else pack.name);
+        errdefer u.a.free(lib_name);
+
+        const script_path = resolveCatalogScript(ctx) catch {
+            u.a.free(dest);
+            u.a.free(lib_name);
+            try send(stream, 500, .{ .@"error" = "CatalogDownloaderMissing" });
+            return true;
+        };
+        errdefer u.a.free(script_path);
+
+        const downloads_dir = try u.join(&.{ ctx.home, "sofa-downloads" });
+        defer u.a.free(downloads_dir);
+        std.fs.cwd().makePath(downloads_dir) catch {};
+
+        const id = nextDownloadId();
+        var id_buf: [32]u8 = undefined;
+        const id_text = try std.fmt.bufPrint(&id_buf, "{d}", .{id});
+        const status_name = try std.fmt.allocPrint(u.a, "download-{s}.json", .{id_text});
+        defer u.a.free(status_name);
+        const cancel_name = try std.fmt.allocPrint(u.a, "download-{s}.cancel", .{id_text});
+        defer u.a.free(cancel_name);
+        const status_path = try u.join(&.{ downloads_dir, status_name });
+        errdefer u.a.free(status_path);
+        const cancel_path = try u.join(&.{ downloads_dir, cancel_name });
+        errdefer u.a.free(cancel_path);
+
+        const job = try u.a.create(CatalogDownloadJob);
+        job.* = .{
+            .home = try u.a.dupe(u8, ctx.home),
+            .root = try u.a.dupe(u8, ctx.root),
+            .backend_runtime_dir = try u.a.dupe(u8, ctx.backend_runtime_dir),
+            .script_path = script_path,
+            .pack_id = try u.a.dupe(u8, pack.id),
+            .library_name = lib_name,
+            .destination = dest,
+            .status_path = status_path,
+            .cancel_path = cancel_path,
+            .libraries_path = try u.a.dupe(u8, libraries_path),
+            .download_id = id,
+            .auto_scan = auto_scan,
+        };
+        const reply_dest = try u.a.dupe(u8, job.destination);
+        defer u.a.free(reply_dest);
+        job.writeStatus("downloading", 0, pack.subject_count, "Starting...", 0, null, null);
+        const thread = std.Thread.spawn(.{}, CatalogDownloadJob.run, .{job}) catch {
+            job.deinit();
+            try send(stream, 500, .{ .@"error" = "DownloadThreadFailed" });
+            return true;
+        };
+        thread.detach();
+        try send(stream, 200, .{
+            .downloadId = id_text,
+            .packId = pack.id,
+            .status = "downloading",
+            .destination = reply_dest,
+            .autoScan = auto_scan,
+        });
+        return true;
+    }
+
+    if (std.mem.startsWith(u8, tail, "catalog/download/")) {
+        const rest = tail["catalog/download/".len..];
+        const downloads_dir = try u.join(&.{ ctx.home, "sofa-downloads" });
+        defer u.a.free(downloads_dir);
+        if (std.mem.endsWith(u8, rest, "/cancel") and std.mem.eql(u8, method, "POST")) {
+            const id_text = rest[0 .. rest.len - "/cancel".len];
+            if (!isDigitsOnly(id_text)) {
+                try send(stream, 400, .{ .@"error" = "InvalidDownloadId" });
+                return true;
+            }
+            const cancel_name = try std.fmt.allocPrint(u.a, "download-{s}.cancel", .{id_text});
+            defer u.a.free(cancel_name);
+            const cancel_path = try u.join(&.{ downloads_dir, cancel_name });
+            defer u.a.free(cancel_path);
+            std.fs.cwd().makePath(downloads_dir) catch {};
+            try writeUnlockedAtomic(cancel_path, "cancel");
+            try send(stream, 200, .{ .downloadId = id_text, .status = "cancelling" });
+            return true;
+        }
+        if (std.mem.eql(u8, method, "GET") and isDigitsOnly(rest)) {
+            const status_name = try std.fmt.allocPrint(u.a, "download-{s}.json", .{rest});
+            defer u.a.free(status_name);
+            const status_path = try u.join(&.{ downloads_dir, status_name });
+            defer u.a.free(status_path);
+            const bytes = u.read(status_path) catch |err| switch (err) {
+                error.FileNotFound => {
+                    try send(stream, 404, .{ .@"error" = "NotFound" });
+                    return true;
+                },
+                else => return err,
+            };
+            defer u.a.free(bytes);
+            try sendRawJson(stream, 200, bytes);
+            return true;
+        }
     }
 
     if (std.mem.eql(u8, tail, "libraries")) {
@@ -2052,6 +2554,20 @@ test "compile FR response classification maps compiler contracts" {
     try std.testing.expectEqual(.unavailable, classifyCompileResponse(null, "{\"ok\":true}"));
     try std.testing.expect(hasShellMetacharacters("x\" & whoami & \""));
     try std.testing.expect(!hasShellMetacharacters("D:\\merula\\build\\headphone-calibrations\\req.json"));
+    try std.testing.expectEqual(@as(u32, 120_000), inspectTimeoutMs("inspect-sofa"));
+    try std.testing.expectEqual(@as(u32, 120_000), inspectTimeoutMs("build-candidates"));
+    try std.testing.expectEqual(@as(u32, 30_000), inspectTimeoutMs("render-audition"));
+    try std.testing.expect(findCatalogPack("sonicom-chinese-east-asian-48k") != null);
+    try std.testing.expect(findCatalogPack("sadie2-v2-2-human-48k") != null);
+    try std.testing.expect(findCatalogPack("riec-east-asian-human-48k") != null);
+    try std.testing.expect(findCatalogPack("hutubs-measured-44k") != null);
+    try std.testing.expect(findCatalogPack("unknown-pack") == null);
+    try std.testing.expect(isDigitsOnly("1798658000001"));
+    try std.testing.expect(!isDigitsOnly("../etc"));
+    try std.testing.expect(isSafeCustomDestination("D:\\merula\\work\\sofa-personal\\custom"));
+    try std.testing.expect(!isSafeCustomDestination("\\\\server\\share\\sofa"));
+    try std.testing.expect(!isSafeCustomDestination("D:\\merula\\..\\escape"));
+    try std.testing.expect(!isSafeCustomDestination("D:\\sofa & whoami"));
 }
 
 const TestHttpReply = struct {
