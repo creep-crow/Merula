@@ -5965,8 +5965,8 @@
       "path": "modules/media-foundation/src/spatial_test.cpp",
       "sourcePath": "modules/media-foundation/src/spatial_test.cpp",
       "sourceSha256": "340ebdf7a996881765db6e2122c4b3b0bb7c221141fe5612f00deac8125f77d9",
-      "sha256": "340ebdf7a996881765db6e2122c4b3b0bb7c221141fe5612f00deac8125f77d9",
-      "bytes": 11809
+      "sha256": "23e25ee56c8f120ea023ec4c707206392bf1dd8a9d67e532bdbaaa5c412b815f",
+      "bytes": 11518
     },
     {
       "path": "modules/media-foundation/src/spsc_ring.h",
