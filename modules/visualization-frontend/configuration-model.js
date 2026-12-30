@@ -408,8 +408,18 @@ export function binauralErrors(value){
   }
   if(settings.lowLatencyMode!==undefined&&!['auto','standard','jit'].includes(settings.lowLatencyMode))
    problem('binaural.lowLatencyMode','InvalidBinauralConfig','auto | standard | jit');
-  if(settings.sofaLibrary!==undefined&&!Array.isArray(settings.sofaLibrary))
-   problem('binaural.sofaLibrary','InvalidBinauralConfig','array');
+  if(settings.sofaLibrary!==undefined){
+   const entries=settings.sofaLibrary;
+   const safeEntry=entry=>{
+    const path=typeof entry==='string'?entry:entry&&typeof entry==='object'&&!Array.isArray(entry)?entry.path??entry.sofaPath??entry.file:null;
+    if(typeof path!=='string'||!path.trim())return false;
+    const normalized=path.trim();
+    if(normalized.startsWith('//')||normalized.startsWith('\\\\')||normalized.split(/[\\/]+/).includes('..')||Array.from(normalized).some(char=>char.charCodeAt(0)<32))return false;
+    return true;
+   };
+   if(!Array.isArray(entries)||entries.some(entry=>!safeEntry(entry)))
+    problem('binaural.sofaLibrary','InvalidBinauralConfig','array of safe paths');
+  }
   if(settings.crossfeed!==undefined){
    if(!settings.crossfeed||typeof settings.crossfeed!=='object'||Array.isArray(settings.crossfeed)){
     problem('binaural.crossfeed','InvalidBinauralConfig','object');
@@ -438,6 +448,24 @@ export function binauralErrors(value){
   if(path==null||path===''){
    if(key==='brirFile'&&settings?.mode==='brir')problem('binaural.brirFile','BinauralBrirRequired');
   }else if(!suffix.some(ext=>isSafeBinauralProfilePath(path,ext)))problem('binaural.'+key,'InvalidDesktopPlaybackPath');
+ }
+ const calibration=value.outputProcessing?.headphoneCalibration;
+ if(calibration!==undefined){
+  if(!calibration||typeof calibration!=='object'||Array.isArray(calibration)){
+   problem('outputProcessing.headphoneCalibration','InvalidBinauralConfig','object');
+  }else{
+   if(!['bypass','model-5128','personal'].includes(calibration.source))
+    problem('outputProcessing.headphoneCalibration.source','InvalidBinauralConfig','bypass | model-5128 | personal');
+   if(calibration.compensationPolicy!==undefined&&!['auto','bypass-on-brir','force-apply'].includes(calibration.compensationPolicy))
+    problem('outputProcessing.headphoneCalibration.compensationPolicy','InvalidBinauralConfig','auto | bypass-on-brir | force-apply');
+   if(calibration.source!=='bypass'){
+    const fir=typeof calibration.firFile==='string'?calibration.firFile.trim():'';
+    if(!fir)problem('outputProcessing.headphoneCalibration.firFile','HptfFirRequired');
+    else if(!/\.wav$/i.test(fir)||fir.startsWith('//')||fir.startsWith('\\\\')||fir.split(/[\\/]+/).includes('..'))problem('outputProcessing.headphoneCalibration.firFile','InvalidWave');
+   }
+   if(calibration.digest!=null&&calibration.digest!==''&&!/^[0-9a-f]{64}$/i.test(String(calibration.digest)))
+    problem('outputProcessing.headphoneCalibration.digest','DigestMismatch');
+  }
  }
  return errors;
 }
@@ -1031,6 +1059,9 @@ export function stripLiveDspFields(config){
   delete copy.outputProcessing.limiter;
   delete copy.outputProcessing.eq;
   delete copy.outputProcessing.convolution;
+  // HpTF files and policy are staged by the running binaural renderer and can
+  // be applied without restarting the session.
+  delete copy.outputProcessing.headphoneCalibration;
   if(Object.keys(copy.outputProcessing).length===0)delete copy.outputProcessing;
  }
  if(copy.binaural){

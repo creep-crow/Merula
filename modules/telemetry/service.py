@@ -468,6 +468,19 @@ _SPATIAL_FORMATS = (
     "DTSXUltra",
     "DTSXForHomeTheater",
 )
+_BINASPECT_TAP_LABELS = {
+    0: "binaural-output / post-binaural-pre-hptf",
+    1: "post-hptf",
+    2: "pre-binaural",
+    3: "post-binaural",
+    4: "pre-hptf",
+    5: "post-output-processing",
+    6: "render-ready",
+    7: "device-output",
+    8: "analysis-output",
+}
+_CALIBRATION_SOURCES = ("bypass", "model-5128", "personal")
+_CALIBRATION_POLICIES = ("auto", "bypass-on-brir", "force-apply")
 
 
 def _counter(value, limit=2**53):
@@ -522,6 +535,27 @@ def _head_tracking(route):
     return dict(raw)
 
 
+def _headphone_calibration(value):
+    """Return the public calibration fields, or None for invalid input."""
+    if not isinstance(value, dict):
+        return None
+    if set(value) - {"source", "compensationPolicy", "active"}:
+        return None
+    if value.get("source") not in _CALIBRATION_SOURCES:
+        return None
+    if value.get("compensationPolicy") not in _CALIBRATION_POLICIES:
+        return None
+    if "active" in value and type(value["active"]) is not bool:
+        return None
+    result = {
+        "source": value["source"],
+        "compensationPolicy": value["compensationPolicy"],
+    }
+    if "active" in value:
+        result["active"] = value["active"]
+    return result
+
+
 def _wire_route(data):
     """Validate the complete NSPR v1 projection, including all nested keys."""
     try:
@@ -549,11 +583,17 @@ def _wire_route(data):
     settings = route["binauralSettings"]
     if settings is not None and (
         not isinstance(settings, dict)
-        or settings.keys() != {"decoder", "nearFieldDvf", "profile"}
+        or settings.keys()
+        - {"decoder", "nearFieldDvf", "profile", "headphoneCalibration"}
+        or not {"decoder", "nearFieldDvf", "profile"} <= settings.keys()
         or route["adapter"] != "Binaural"
         or settings["decoder"] not in ("bimagls", "magls-pc")
         or type(settings["nearFieldDvf"]) is not bool
         or settings["profile"] not in ("sadie-h7", "user-sofa")
+        or (
+            "headphoneCalibration" in settings
+            and _headphone_calibration(settings["headphoneCalibration"]) is None
+        )
     ):
         return None
     metrics = route["binauralMetrics"]
@@ -1021,11 +1061,41 @@ def _binaural_settings(route):
     decoder = settings.get("decoder")
     dvf = settings.get("nearFieldDvf")
     profile = settings.get("profile")
-    return dict(
+    result = dict(
         decoder=decoder if decoder in ("bimagls", "magls-pc") else None,
         nearFieldDvf=dvf if type(dvf) is bool else None,
         profile=profile if profile in ("sadie-h7", "user-sofa") else None,
     )
+    calibration = _headphone_calibration(
+        settings.get("headphoneCalibration", route.get("headphoneCalibration"))
+    )
+    if calibration is not None:
+        result["headphoneCalibration"] = calibration
+    return result
+
+
+def _http_binaspect(sample, route):
+    """Add route context to the HTTP projection without touching the WS sample."""
+    if not isinstance(sample, dict):
+        return sample
+    result = dict(sample)
+    tap_point = result.get("tapPoint")
+    if type(tap_point) is int and tap_point in _BINASPECT_TAP_LABELS:
+        result["tapName"] = _BINASPECT_TAP_LABELS[tap_point]
+    settings = route.get("binauralSettings") if isinstance(route, dict) else None
+    calibration = route.get("headphoneCalibration") if isinstance(route, dict) else None
+    if calibration is None and isinstance(settings, dict):
+        calibration = settings.get("headphoneCalibration")
+    calibration = _headphone_calibration(calibration)
+    if calibration is not None:
+        result["headphoneCalibration"] = calibration
+        result["calibrationSource"] = calibration["source"]
+    elif (
+        isinstance(route, dict)
+        and route.get("calibrationSource") in _CALIBRATION_SOURCES
+    ):
+        result["calibrationSource"] = route["calibrationSource"]
+    return result
 
 
 def signal_path(directory, reports=None):
@@ -1073,6 +1143,7 @@ def signal_path(directory, reports=None):
         )
     ):
         route = wire
+    binaspect = _http_binaspect(binaspect, route)
     ingress = _disk_input(route.get("unifiedInput"))
     if wire and not ingress:
         ingress = wire["unifiedInput"]

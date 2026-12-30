@@ -43,6 +43,7 @@ def _binaspect(
     sequence=1,
     *,
     version=1,
+    tap_point=0,
     frames=4800,
     dropped=0,
     pose_age=0,
@@ -57,7 +58,7 @@ def _binaspect(
         else telemetry_service._BINASPECT_SIZE
     )
     struct.pack_into("<4sIQQQ", packet, 0, b"NSPB", version, sequence, frames, dropped)
-    struct.pack_into("<IIIIQ", packet, 32, 1, 0, flags, 65535, pose_age)
+    struct.pack_into("<IIIIQ", packet, 32, 1, tap_point, flags, 65535, pose_age)
     struct.pack_into("<7f", packet, 56, *pose)
     struct.pack_into("<400H", packet, 84, *([1] + [0] * 399))
     struct.pack_into("<Q", packet, 2484, reserved)
@@ -119,6 +120,69 @@ def _route(sequence=1, **changes):
 
 
 class SignalReportTests(unittest.TestCase):
+    def test_signal_path_enriches_http_binaspect_without_mutating_ws_sample(self):
+        reports = telemetry_service._SignalReports(lambda: 10.0)
+        calibration = dict(
+            source="model-5128", compensationPolicy="bypass-on-brir", active=True
+        )
+        reports.accept(
+            _route(
+                binauralSettings=dict(
+                    decoder="bimagls",
+                    nearFieldDvf=True,
+                    profile="sadie-h7",
+                    headphoneCalibration=calibration,
+                )
+            )
+        )
+        reports.accept(_binaspect(tap_point=1))
+        ws_sample = reports.binaspect()
+        status = signal_path(None, reports)
+        self.assertNotIn("tapName", ws_sample)
+        self.assertEqual(status["binaspect"]["tapName"], "post-hptf")
+        self.assertEqual(status["binaspect"]["calibrationSource"], "model-5128")
+        self.assertEqual(status["binaspect"]["headphoneCalibration"], calibration)
+
+    def test_wire_route_accepts_optional_headphone_calibration_and_rejects_bad_values(
+        self,
+    ):
+        valid = telemetry_service._wire_route(
+            _route(
+                binauralSettings=dict(
+                    decoder="bimagls",
+                    nearFieldDvf=True,
+                    profile="sadie-h7",
+                    headphoneCalibration=dict(
+                        source="personal",
+                        compensationPolicy="force-apply",
+                        active=False,
+                    ),
+                )
+            )[4:]
+        )
+        self.assertEqual(
+            valid["binauralSettings"]["headphoneCalibration"]["source"], "personal"
+        )
+        for calibration in (
+            dict(source="unknown", compensationPolicy="auto"),
+            dict(source="bypass", compensationPolicy="unknown"),
+            dict(source="bypass", compensationPolicy="auto", active=1),
+            dict(source="bypass", compensationPolicy="auto", private=True),
+        ):
+            with self.subTest(calibration=calibration):
+                self.assertIsNone(
+                    telemetry_service._wire_route(
+                        _route(
+                            binauralSettings=dict(
+                                decoder="bimagls",
+                                nearFieldDvf=True,
+                                profile="sadie-h7",
+                                headphoneCalibration=calibration,
+                            )
+                        )[4:]
+                    )
+                )
+
     def test_binaspect_accepts_newer_sequence_and_rejects_bad_pose_or_length(self):
         reports = telemetry_service._SignalReports(lambda: 10.0)
         reports.accept(_binaspect())
@@ -191,10 +255,18 @@ class SignalReportTests(unittest.TestCase):
         self.assertIs(first, snapped)
         self.assertEqual(bkey, (1,))
 
-        # Snapshot original state and verify signal_path does not mutate it.
+        # Snapshot original state and verify signal_path enriches HTTP projection
+        # without deepcopying or mutating the shared immutable WS snapshot.
         expected = json.dumps(first, sort_keys=True)
-        path_payload = signal_path(None, reports)
-        self.assertIs(path_payload["binaspect"], first)
+        with mock.patch.object(
+            copy,
+            "deepcopy",
+            side_effect=AssertionError("copy.deepcopy must not run on signal_path"),
+        ):
+            path_payload = signal_path(None, reports)
+        self.assertIsNot(path_payload["binaspect"], first)
+        self.assertIn("tapName", path_payload["binaspect"])
+        self.assertNotIn("tapName", first)
         self.assertEqual(json.dumps(first, sort_keys=True), expected)
 
         # v2 key includes pose state and updates on same-sequence pose transition.
