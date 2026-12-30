@@ -685,6 +685,47 @@ class BinauralStackTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "frame is"):
             self.run_gate(*fixture(stage_size=16384))
 
+    def test_same_vector_closure_normalizes_icf_folded_nupols_slice(self):
+        caller = (
+            stack.VECTOR_PREFIXES[1] + stack.NUPOLS + "render<&[f32]>::{closure#1}>"
+        )
+        target = stack.NUPOLS_RENDER + "::{closure#1}"
+        self.assertTrue(stack.same_vector_closure(caller, target))
+        self.assertFalse(
+            stack.same_vector_closure(caller, stack.NUPOLS_RENDER + "::{closure#0}")
+        )
+        self.assertFalse(
+            stack.same_vector_closure(
+                caller, "<nsp_binaural::other::Owner>::render::{closure#1}"
+            )
+        )
+
+    def test_outlined_profile_weights_require_mesh_lookup(self):
+        wrappers = {}
+        expected = {stack.WEIGHTS, stack.RESIDUAL}
+        edges = {stack.PROFILE_WEIGHTS, stack.RESIDUAL}
+        self.assertEqual(
+            stack.expected_path_missing(stack.KERNEL, expected, edges, wrappers),
+            set(),
+        )
+        self.assertEqual(
+            stack.expected_path_missing(
+                stack.GLIDE + "rebuild", expected, edges, wrappers
+            ),
+            set(),
+        )
+        names = {1: stack.PROFILE_WEIGHTS, 2: stack.RING_LOOKUP}
+        stack.verify_profile_weights(1, names[1], {1: {2}}, names)
+        names[2] = "unrelated"
+        with self.assertRaisesRegex(ValueError, "missing mesh weights lookup"):
+            stack.verify_profile_weights(1, names[1], {1: {2}}, names)
+
+    def test_dual_schedule_summary_uses_partition_labels(self):
+        self.assertEqual(
+            stack.verified_schedule_label(True, True), "60/480/3840, 64/512/4096"
+        )
+        self.assertNotIn("480/3840/30720", stack.verified_schedule_label(True, True))
+
     def test_a_deep_notch_can_set_the_combined_stack_limit_on_either_route(self):
         # Force each formerly shorter path to be the longest one. Calls to
         # siblings (or to the same child twice) must not stack up together.

@@ -123,6 +123,8 @@ BASIS_OPS = {BASIS + op for op in ("analyze", "accumulate", "polish")}
 BOUNDARY = "<nsp_binaural::glide::design::Boundary>::"
 WINDING = "nsp_binaural::glide::winding::"
 WEIGHTS = "<nsp_binaural::mesh::Mesh>::weights"
+PROFILE_WEIGHTS = "<nsp_binaural::sofa::Profile>::weights"
+RING_LOOKUP = "<nsp_binaural::mesh::Ring>::lookup"
 RESIDUAL = "<nsp_binaural::sofa::Profile>::residual"
 DVF = "<nsp_binaural::dvf::Dvf>::process"
 ROTATION = "<nsp_binaural::rotation::Rotation>::process"
@@ -280,6 +282,14 @@ OPTIONAL_VECTOR_CALLERS = {
 
 def vector_prefix(name):
     return next((prefix for prefix in VECTOR_PREFIXES if name.startswith(prefix)), None)
+
+
+def canonical_vector_closure(name):
+    return (
+        name.replace(NUPOLS_RENDER, PLANAR_VECTOR)
+        .replace(NUPOLS + "render::<&[f32]>", PLANAR_VECTOR)
+        .replace(SLICE_VECTOR, PLANAR_VECTOR)
+    )
 
 
 DIRECT_KERNEL = "nsp_binaural::direct_path::convolve_moving"
@@ -693,12 +703,52 @@ def same_vector_closure(caller, target_name):
     caller_prefix = vector_prefix(caller)
     if caller_prefix is None:
         return False
-    closure_name = caller[len(caller_prefix) : -1]
+    closure_name = canonical_vector_closure(caller[len(caller_prefix) : -1])
     target_prefix = vector_prefix(target_name)
     target_logical = logical_name(target_name)
-    return target_logical == closure_name or (
-        target_prefix is not None
-        and target_logical[len(target_prefix) : -1] == closure_name
+    target_closure = (
+        target_logical[len(target_prefix) : -1]
+        if target_prefix is not None
+        else target_logical
+    )
+    return canonical_vector_closure(target_closure) == closure_name
+
+
+def expected_path_missing(parent, expected, edges, wrappers):
+    missing = {
+        child
+        for child in expected - edges
+        if wrappers.get((parent, child)) not in edges
+    }
+    if (
+        parent in (KERNEL, GLIDE + "rebuild")
+        and WEIGHTS in missing
+        and PROFILE_WEIGHTS in edges
+    ):
+        missing.discard(WEIGHTS)
+    return missing
+
+
+def verify_profile_weights(addr, name, graph, names):
+    if name == PROFILE_WEIGHTS:
+        callees = {names[i] for i in graph[addr]}
+        require(
+            WEIGHTS in callees or RING_LOOKUP in callees,
+            f"missing mesh weights lookup from {PROFILE_WEIGHTS}",
+        )
+
+
+def verified_schedule_label(canonical_present, power_present):
+    return (
+        ", ".join(
+            label
+            for present, label in (
+                (canonical_present, "60/480/3840"),
+                (power_present, "64/512/4096"),
+            )
+            if present
+        )
+        or "64/512/4096"
     )
 
 
@@ -1107,11 +1157,7 @@ def check(symbols, records, rdata=None, *, require_phase2=False):
         require(callers, f"missing hot path to {parent}")
         for caller in callers:
             edges = {names[i] for i in graph[caller]}
-            missing = {
-                child
-                for child in expected - edges
-                if wrappers.get((parent, child)) not in edges
-            }
+            missing = expected_path_missing(parent, expected, edges, wrappers)
             if parent == HOA + "finish_add" and ROTATION not in edges:
                 # Inlining must retain the actual SH preparation and multiply
                 # calls and the checked local layout switch in this frame.
@@ -1120,6 +1166,7 @@ def check(symbols, records, rdata=None, *, require_phase2=False):
                     missing.add(ROTATION)
             require(not missing, f"missing call from {parent} to {sorted(missing)}")
     for addr, name in names.items():
+        verify_profile_weights(addr, name, graph, names)
         if name == BILATERAL_MIX:
             require(switches[addr] == 1, "missing four-way bilateral mix switch")
         if name == ROTATION:
@@ -1182,9 +1229,7 @@ def check(symbols, records, rdata=None, *, require_phase2=False):
     print(f"process_block with callees {render_total} B")
     p2_paths = ()
     if phase2:
-        verified_schedules = ", ".join(
-            f"{hop}/{hop * 8}/{hop * 64}" for hop in sorted(tier_sets)
-        )
+        verified_schedules = verified_schedule_label(canonical_present, power_present)
         print(
             "Verified timed and fixed render entries and NUPOLS realfft "
             f"({verified_schedules} frames, one forward and inverse per tier)."

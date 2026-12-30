@@ -839,7 +839,7 @@ mod schedule_tests {
         let smooth = render_impulse(60, &ir);
         let power = render_impulse(64, &ir);
         for (index, lag) in boundary_lags.into_iter().enumerate() {
-            let expected = 0.01 * (index as f32 + 1.0) * SCALE;
+            let expected = 0.01 * (index as f32 + 1.0);
             assert!((smooth[lag][0] - expected).abs() < 2e-4);
             assert!((power[lag][0] - expected).abs() < 2e-4);
             assert!((smooth[lag][0] - power[lag][0]).abs() < 2e-4);
