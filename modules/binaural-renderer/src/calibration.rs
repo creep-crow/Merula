@@ -22,6 +22,20 @@ pub(crate) fn pink_weight(bin: usize, n: usize) -> f64 {
         return 0.;
     }
     let z = Complex64::from_polar(1., -TAU * bin as f64 / n as f64);
+    pink_weight_z(hz, z)
+}
+
+/// BS.1770 K-weighting power for a pink-noise spectral-density sample at an
+/// arbitrary frequency. The FFT-facing helper above uses this same formula.
+pub(crate) fn pink_weight_hz(hz: f64) -> f64 {
+    if !(20.0..=20_000.).contains(&hz) {
+        return 0.;
+    }
+    let z = Complex64::from_polar(1., -TAU * hz / SAMPLE_RATE_HZ as f64);
+    pink_weight_z(hz, z)
+}
+
+fn pink_weight_z(hz: f64, z: Complex64) -> f64 {
     let mag = |a: f64, b: f64, c: f64| (a + z * (b + z * c)).norm_sqr();
     let shelf = mag(1.53512485958697, -2.69169618940638, 1.19839281085285)
         / mag(1., -1.69065929318241, 0.73248077421585);

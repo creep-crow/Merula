@@ -5,7 +5,7 @@
 
 use crate::{
     profile_file::ProfileKind,
-    sofa::{self, Profile, Provenance, RoomProfile},
+    sofa::{self, HrirCompensation, Profile, Provenance, RoomProfile},
 };
 use std::{
     cmp::Ordering,
@@ -105,6 +105,13 @@ pub struct SofaLibraryEntry {
 impl SofaLibraryEntry {
     pub fn accepted(&self) -> bool {
         self.effective_role != SofaRole::Rejected
+    }
+
+    /// Derive the HRIR compensation state from the retained SOFA provenance.
+    /// The state is intentionally computed on inspection/control paths and is
+    /// never copied into a render-time asset.
+    pub fn hrir_compensation(&self) -> HrirCompensation {
+        HrirCompensation::from_provenance(&self.provenance)
     }
 }
 
@@ -2041,6 +2048,7 @@ mod tests {
             reason: Some("bad\tpath".into()),
         };
         let json = inspection_entry_json(&entry, false);
+        assert_eq!(entry.hrir_compensation(), HrirCompensation::Unknown);
         assert!(json.contains(&format!(
             "{}{}",
             char::from_u32(0x6d4b).unwrap(),

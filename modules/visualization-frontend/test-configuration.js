@@ -620,6 +620,8 @@ for(const invalid of [
 {
  const headphones=prepare({renderer:'binaural',outputBackend:'asio'},'playback');
  assert.deepEqual(binauralErrors(headphones),[]);
+ assert.equal(headphones.binaural.drrFrComp,0);
+ assert.equal(headphones.binaural.preferenceTiltDbPerOct,0);
  assert.ok(Math.abs(20*Math.log10(headphones.outputProcessing.limiter.ceiling)+1)<1e-12);
  assert.equal(headphones.outputProcessing.limiter.lookaheadFrames,48);
  headphones.outputProcessing.limiter.ceiling=0.99;
@@ -662,6 +664,8 @@ console.log('PASS binaural profile safety, stereo DSP field attribution and defa
   ['externalization',-0.01],['externalization',1.01],['externalization','0.5'],
   ['rt60MidS',0.09],['rt60MidS',0.81],['rt60MidS',false],
   ['drrFrontProtectDb',-1],['drrFrontProtectDb',24.01],['drrFrontProtectDb','3'],
+  ['drrFrComp',-0.01],['drrFrComp',1.01],['drrFrComp','0.5'],
+  ['preferenceTiltDbPerOct',-1.21],['preferenceTiltDbPerOct',0.61],['preferenceTiltDbPerOct','0'],
   ['lfeGainDb',-24.01],['lfeGainDb',10.01],['lfeGainDb',null],
   ['crossfeed.angleDeg',14.9],['crossfeed.angleDeg',45.1],
   ['crossfeed.feedDb',-12.1],['crossfeed.feedDb',0.1],
@@ -683,7 +687,7 @@ console.log('PASS binaural profile safety, stereo DSP field attribution and defa
   config.binaural.roomDimsM=dims;
   assert.equal(binauralErrors(config)[0]?.field,'binaural.roomDimsM');
  }
- for(const [field,value] of [['externalization',0],['externalization',1],['rt60MidS',0.1],['rt60MidS',0.8],['drrFrontProtectDb',0],['drrFrontProtectDb',24],['lfeGainDb',-24],['lfeGainDb',10],['crossfeed.angleDeg',15],['crossfeed.angleDeg',45],['crossfeed.feedDb',-12],['crossfeed.feedDb',0],['crossfeed.lowpassHz',400],['crossfeed.lowpassHz',1500],['crossfeed.itdUs',0],['crossfeed.itdUs',400]]){
+ for(const [field,value] of [['externalization',0],['externalization',1],['rt60MidS',0.1],['rt60MidS',0.8],['drrFrontProtectDb',0],['drrFrontProtectDb',24],['drrFrComp',0],['drrFrComp',1],['preferenceTiltDbPerOct',-1.2],['preferenceTiltDbPerOct',0.6],['lfeGainDb',-24],['lfeGainDb',10],['crossfeed.angleDeg',15],['crossfeed.angleDeg',45],['crossfeed.feedDb',-12],['crossfeed.feedDb',0],['crossfeed.lowpassHz',400],['crossfeed.lowpassHz',1500],['crossfeed.itdUs',0],['crossfeed.itdUs',400]]){
   const config=structuredClone(base);
   const [group,key]=field.split('.');
   if(key)config.binaural[group][key]=value;
@@ -697,6 +701,14 @@ console.log('PASS binaural profile safety, stereo DSP field attribution and defa
   assert.equal(binauralErrors(config)[0]?.code,'BinauralConflictsWithLsac');
  }
  console.log('PASS binaural scalar, room, crossfeed and legacy-conflict validation');
+}
+
+{
+ const base=finish(prepare({renderer:'binaural',outputBackend:'asio'},'playback'));
+ const liveDraft=structuredClone(base);
+ liveDraft.binaural.drrFrComp=0.65;
+ liveDraft.binaural.preferenceTiltDbPerOct=-0.4;
+ assert.equal(hasStructuralChanges(base,liveDraft),false,'DRR room coupling and preference tilt are live-editable');
 }
 
 {

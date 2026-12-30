@@ -153,6 +153,10 @@ impl Transition {
         &mut self,
         exchange: &ProfileExchange,
         engine: &mut Box<b::BinauralEngine>,
+        drr_bits: u32,
+        tilt_bits: u32,
+        drr_plan: b::DrrCompPlan,
+        room_plan: b::RoomPlan,
         last: &mut BinauralSettings,
         discontinuity: bool,
     ) {
@@ -184,7 +188,9 @@ impl Transition {
             if last[0] == 2 && next.words[0] == 2 && self.room == next.room {
                 let mut cfg = super::config(next.words);
                 cfg.block_frames = self.scratch.len() / 2;
-                if engine.update(&cfg)
+                cfg.hybrid.drr_fr_comp = f32::from_bits(drr_bits);
+                cfg.hybrid.preference_tilt_db_per_oct = f32::from_bits(tilt_bits);
+                if engine.update_precomputed(&cfg, drr_plan, room_plan)
                     && matches!(
                         engine.retain_active(&mut next.engine, true),
                         b::ActiveTransfer::UseNew
@@ -269,6 +275,19 @@ impl Transition {
         self.progress = FADE;
         self.warmup = 0;
         self.retire(exchange);
+    }
+
+    pub(super) fn update_fading_drr(
+        &mut self,
+        hybrid: &b::HybridSpatialConfig,
+        drr_plan: b::DrrCompPlan,
+    ) {
+        if !self.fading() {
+            return;
+        }
+        if let Some(old) = self.previous.as_mut() {
+            let _ = old.engine.update_drr_only(hybrid, drr_plan);
+        }
     }
 
     fn retire(&mut self, exchange: &ProfileExchange) {
@@ -454,8 +473,18 @@ fn phase2_profiles_full_retirement_slots_keep_ownership_until_control_reclaims()
     }
     exchange.reclaim();
     allocations::start();
-    s.transition
-        .poll(exchange, &mut s.engine, &mut s.last, false);
+    let drr_plan = s.engine.drr_plan();
+    let room_plan = s.engine.room_plan();
+    s.transition.poll(
+        exchange,
+        &mut s.engine,
+        s.last_drr_fr_comp_bits,
+        s.last_preference_tilt_bits,
+        drr_plan,
+        room_plan,
+        &mut s.last,
+        false,
+    );
     allocations::assert_none();
     assert!(s.transition.previous.is_none());
     assert!(!exchange.retired[0].load(Ordering::Acquire).is_null());

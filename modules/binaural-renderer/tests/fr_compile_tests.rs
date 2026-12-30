@@ -326,6 +326,70 @@ fn realistic_curves_steep_anchor_cut_only_and_shelves_pass_t7() {
 }
 
 #[test]
+fn speaker_shelf_presets_and_legacy_alias_warnings_are_stable() {
+    let directory = output_dir("speaker-presets");
+    let _ = fs::remove_dir_all(&directory);
+    let expected = [
+        (
+            "flat",
+            0.0,
+            125.0,
+            0.0,
+            2_500.0,
+            std::f32::consts::FRAC_1_SQRT_2,
+        ),
+        ("studio-nearfield", 3.5, 160.0, -1.5, 3_000.0, 0.55),
+        ("living-room-speaker", 5.5, 140.0, -2.2, 2_800.0, 0.55),
+        ("cinema-atmos", 6.5, 110.0, -2.5, 2_500.0, 0.60),
+    ];
+    for (preset, bass_db, bass_hz, treble_db, treble_hz, q) in expected {
+        let mut request = compile_request(BK);
+        request.shelf_preset = preset.into();
+        let result = compile_hptf_fr(&request, &directory).unwrap();
+        assert_eq!(
+            result.shelf,
+            nsp_binaural::hptf::ShelfParameters {
+                bass_shelf_db: bass_db,
+                bass_shelf_hz: bass_hz,
+                treble_shelf_db: treble_db,
+                treble_shelf_hz: treble_hz,
+                shelf_q: q,
+            }
+        );
+        assert!(result.warnings.is_empty());
+    }
+    let mut custom = compile_request(BK);
+    custom.shelf_preset = "custom".into();
+    custom.bass_shelf_db = Some(1.0);
+    custom.bass_shelf_hz = Some(150.0);
+    custom.treble_shelf_db = Some(-1.0);
+    custom.treble_shelf_hz = Some(3_500.0);
+    custom.shelf_q = Some(0.7);
+    let custom_result = compile_hptf_fr(&custom, &directory).unwrap();
+    assert_eq!(custom_result.shelf.bass_shelf_db, 1.0);
+    assert_eq!(custom_result.shelf.treble_shelf_hz, 3_500.0);
+
+    for preset in ["dfmod", "harman-oe-2018", "harman-ie-2019"] {
+        let mut request = compile_request(BK);
+        request.shelf_preset = preset.into();
+        let result = compile_hptf_fr(&request, &directory).unwrap();
+        assert!(result.warnings.iter().any(|warning| {
+            warning.contains("deprecated")
+                && warning.contains("flat")
+                && warning.contains("studio-nearfield")
+        }));
+    }
+    let mut unknown = compile_request(BK);
+    unknown.shelf_preset = "headphone-target".into();
+    let error = compile_hptf_fr(&unknown, &directory).unwrap_err();
+    assert_eq!(
+        error.detail,
+        "shelfPreset must be flat, studio-nearfield, living-room-speaker, cinema-atmos, or custom"
+    );
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
 fn json_parser_enforces_nesting_limit_and_one_mib_request_cap() {
     let deep = format!("{}{}", "[".repeat(64), "]".repeat(64));
     assert_eq!(
