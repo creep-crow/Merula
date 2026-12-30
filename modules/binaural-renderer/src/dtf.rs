@@ -13,6 +13,10 @@ use std::{
 
 const MAX_DELAY: f64 = 64.0;
 const OVERSAMPLE: usize = 10;
+/// Relative floor used when inverting the measured common transfer function.
+/// Keeping this explicit makes the conditioning policy inspectable on the
+/// control plane without retaining FFT work buffers in the renderer.
+pub const CTF_FLOOR_RATIO: f32 = 1e-6;
 
 /// Un-inverted diffuse-field common transfer function used to normalize DTFs.
 #[derive(Clone, Debug, PartialEq)]
@@ -24,6 +28,60 @@ pub struct CommonTransferFunction {
     /// Joint binaural power scale. FRAC_1_SQRT_2 is -3.01 dB and keeps
     /// |D_L|^2 + |D_R|^2 at unity after bilateral normalization.
     pub joint_power_scale: f32,
+}
+
+/// Control-plane summary of the CTF inversion guard.  This is derived from
+/// the retained magnitude spectrum and contains no FFT storage or provenance
+/// that could reach `process_block`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CtfConditioning {
+    pub max_magnitude: f32,
+    pub min_magnitude: f32,
+    pub floor_magnitude: f32,
+    pub conditioned_min_magnitude: f32,
+    pub dynamic_range_db: f32,
+}
+
+impl CtfConditioning {
+    pub fn is_valid(self) -> bool {
+        self.max_magnitude.is_finite()
+            && self.min_magnitude.is_finite()
+            && self.floor_magnitude.is_finite()
+            && self.conditioned_min_magnitude.is_finite()
+            && self.max_magnitude > 0.
+            && self.floor_magnitude > 0.
+            && self.conditioned_min_magnitude > 0.
+            && self.dynamic_range_db.is_finite()
+    }
+}
+
+impl CommonTransferFunction {
+    /// Return the deterministic floor and dynamic range used by DFEQ.
+    /// Values below the floor are clipped before inversion in `prepare`.
+    pub fn conditioning(&self) -> CtfConditioning {
+        let mut min_magnitude = f32::INFINITY;
+        let mut max_magnitude = 0.0_f32;
+        for &value in &self.magnitude {
+            if value.is_finite() && value >= 0. {
+                min_magnitude = min_magnitude.min(value);
+                max_magnitude = max_magnitude.max(value);
+            }
+        }
+        let floor_magnitude = max_magnitude * CTF_FLOOR_RATIO;
+        let conditioned_min_magnitude = min_magnitude.max(floor_magnitude);
+        let dynamic_range_db = if max_magnitude > 0. && conditioned_min_magnitude > 0. {
+            20. * (max_magnitude / conditioned_min_magnitude).log10()
+        } else {
+            f32::INFINITY
+        };
+        CtfConditioning {
+            max_magnitude,
+            min_magnitude,
+            floor_magnitude,
+            conditioned_min_magnitude,
+            dynamic_range_db,
+        }
+    }
 }
 
 fn invalid(reason: &str) -> BinauralError {
@@ -367,7 +425,7 @@ pub(crate) fn prepare(
         measured.push(delay);
     }
     let magnitude = common.iter().map(|power| power.sqrt() as f32).collect();
-    let floor = common.iter().copied().fold(0.0, f64::max).sqrt() * 1e-6;
+    let floor = common.iter().copied().fold(0.0, f64::max).sqrt() * f64::from(CTF_FLOOR_RATIO);
     for power in &mut common {
         *power = power.sqrt().max(floor).recip();
     }
@@ -453,6 +511,13 @@ mod tests {
             / (2.0 * f64::from(weights[0] + weights[1])))
         .sqrt() as f32;
         assert!((ctf.magnitude[0] - expected_dc).abs() < 1e-6);
+        let conditioning = ctf.conditioning();
+        assert!(conditioning.is_valid());
+        assert_eq!(
+            conditioning.floor_magnitude,
+            conditioning.max_magnitude * CTF_FLOOR_RATIO
+        );
+        assert!(conditioning.conditioned_min_magnitude >= conditioning.floor_magnitude);
     }
 
     #[test]

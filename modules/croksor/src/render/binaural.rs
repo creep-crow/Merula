@@ -17,7 +17,46 @@ const NEAR_FIELD_DVF: usize = 17;
 // even if several file and mode changes race with a single render callback.
 const BANK_ID: usize = 18;
 const SETTINGS_WORDS: usize = 19;
+const DRR_AND_TILT: usize = SETTINGS_WORDS;
+const DRR_PLAN_START: usize = DRR_AND_TILT + 1;
+const ROOM_PLAN_START: usize = DRR_PLAN_START + b::DRR_COMP_PLAN_WORDS;
+const LIVE_BUNDLE_WORDS: usize = ROOM_PLAN_START + b::ROOM_PLAN_WORDS;
 pub(super) type BinauralSettings = [u64; SETTINGS_WORDS];
+
+fn canonical_f32_bits(value: f32) -> u32 {
+    if value == 0.0 {
+        0.0_f32.to_bits()
+    } else {
+        value.to_bits()
+    }
+}
+
+fn pack_bundle(
+    words: BinauralSettings,
+    drr_bits: u32,
+    tilt_bits: u32,
+    drr_plan: b::DrrCompPlan,
+    room_plan: b::RoomPlan,
+) -> [u64; LIVE_BUNDLE_WORDS] {
+    let mut bundle = [0_u64; LIVE_BUNDLE_WORDS];
+    bundle[..SETTINGS_WORDS].copy_from_slice(&words);
+    bundle[DRR_AND_TILT] = u64::from(drr_bits) | (u64::from(tilt_bits) << 32);
+    bundle[DRR_PLAN_START..ROOM_PLAN_START].copy_from_slice(&drr_plan.words());
+    bundle[ROOM_PLAN_START..LIVE_BUNDLE_WORDS].copy_from_slice(&room_plan.words());
+    bundle
+}
+
+fn unpack_bundle(
+    bundle: [u64; LIVE_BUNDLE_WORDS],
+) -> (BinauralSettings, u32, u32, b::DrrCompPlan, b::RoomPlan) {
+    let words: BinauralSettings = std::array::from_fn(|i| bundle[i]);
+    let packed = bundle[DRR_AND_TILT];
+    let drr_bits = packed as u32;
+    let tilt_bits = (packed >> 32) as u32;
+    let drr_plan = b::DrrCompPlan::from_words(std::array::from_fn(|i| bundle[DRR_PLAN_START + i]));
+    let room_plan = b::RoomPlan::from_words(std::array::from_fn(|i| bundle[ROOM_PLAN_START + i]));
+    (words, drr_bits, tilt_bits, drr_plan, room_plan)
+}
 
 /// Versioned extension entries for the frozen NativeBinauralConfig ABI.
 ///
@@ -35,6 +74,8 @@ pub const TAG_BASE_CONFIG_V4: u32 = 0x8000_0001;
 pub const TAG_BINASPECT_ENABLED: u32 = 0x0000_0002;
 pub const TAG_HPTF_COMPENSATION_POLICY: u32 = 0x8000_0003;
 pub const TAG_LOW_LATENCY_MODE: u32 = 0x8000_0004;
+pub const TAG_DRR_FR_COMP: u32 = 0x8000_0005;
+pub const TAG_PREFERENCE_TILT: u32 = 0x8000_0006;
 const TLV_REQUIRED: u32 = 0x8000_0000;
 const TLV_MAX_ENTRIES: u32 = 64;
 const TLV_MAX_PAYLOAD: u32 = 65_536;
@@ -228,6 +269,7 @@ fn config(w: BinauralSettings) -> b::BinauralConfig {
     h.rt60_mid_s = f(6);
     h.room_dims_m = [f(7), f(8), f(9)];
     h.drr_front_protect_db = f(10);
+    h.preference_tilt_db_per_oct = 0.;
     h.lfe_gain_db = f(11);
     cfg.brir.lfe_gain_db = f(11);
     cfg
@@ -235,6 +277,8 @@ fn config(w: BinauralSettings) -> b::BinauralConfig {
 pub(super) struct BinauralLiveControl {
     pose: Arc<b::AtomicHeadPoseSlot>,
     settings: Snapshot<SETTINGS_WORDS>,
+    bundle: Snapshot<LIVE_BUNDLE_WORDS>,
+    committed_words: Mutex<BinauralSettings>,
     metrics: Snapshot<8>,
     decoder: u64,
     has_room: AtomicBool,
@@ -243,6 +287,8 @@ pub(super) struct BinauralLiveControl {
     pub(super) binaspect_enabled: AtomicBool,
     pub(super) hptf_compensation_policy: AtomicU32,
     pub(super) low_latency_mode: AtomicU32,
+    pub(super) drr_fr_comp_bits: AtomicU32,
+    pub(super) preference_tilt_bits: AtomicU32,
     pub(super) binaspect: Arc<super::binaspect::Control>,
     #[cfg(test)]
     pose_trace: OnceLock<phase2_profiles::PoseTrace>,
@@ -320,6 +366,15 @@ impl BinauralLiveControl {
         &self,
         native: *const NativeBinauralConfig,
     ) -> Result<PreparedHeadphones, ReloadError> {
+        unsafe { self.prepare_reload_with_ext(native, None, None) }
+    }
+
+    pub(super) unsafe fn prepare_reload_with_ext(
+        &self,
+        native: *const NativeBinauralConfig,
+        drr_override: Option<u32>,
+        tilt_override: Option<u32>,
+    ) -> Result<PreparedHeadphones, ReloadError> {
         self.reclaim();
         let n = unsafe { NativeBinauralConfig::read_checked(native) }.ok_or_else(|| {
             ReloadError::new(
@@ -344,10 +399,24 @@ impl BinauralLiveControl {
             // Reserve the sequence before file I/O so a slow completion cannot
             // roll back a newer successfully committed request.
             words[BANK_ID] = ticket;
-            let (engine, room) = unsafe { prepare_engine(&n, &self.pose, self.tracking) }
+            let (mut engine, room) = unsafe { prepare_engine(&n, &self.pose, self.tracking) }
                 .inspect_err(|e| {
                     eprintln!("Binaural reload failed: {}", e.message);
                 })?;
+            let drr_bits =
+                drr_override.unwrap_or_else(|| self.drr_fr_comp_bits.load(Ordering::Acquire));
+            let tilt_bits =
+                tilt_override.unwrap_or_else(|| self.preference_tilt_bits.load(Ordering::Acquire));
+            let mut cfg = config(words);
+            cfg.block_frames = block_size(self.tracking);
+            cfg.hybrid.drr_fr_comp = f32::from_bits(drr_bits);
+            cfg.hybrid.preference_tilt_db_per_oct = f32::from_bits(tilt_bits);
+            if !engine.update(&cfg) {
+                return Err(ReloadError::new(
+                    ERR_INVALID_BINAURAL_CONFIG,
+                    "Invalid DRR compensation state",
+                ));
+            }
             Some(Box::new(Replacement {
                 engine,
                 words,
@@ -386,21 +455,76 @@ impl BinauralLiveControl {
     }
 
     pub(super) fn publish_reload(&self, request: PreparedHeadphones) {
+        self.publish_reload_with_ext(request, None, None);
+    }
+
+    pub(super) fn publish_reload_with_ext(
+        &self,
+        request: PreparedHeadphones,
+        drr_override: Option<u32>,
+        tilt_override: Option<u32>,
+    ) {
         self.profiles.note_edit(request.ticket);
         if let Some(bank) = request.bank {
             self.has_room.store(bank.room.is_some(), Ordering::Release);
             self.profiles.publish(bank);
         }
-        self.publish_settings(request.words);
+        self.publish_state(Some(request.words), drr_override, tilt_override);
     }
 
     pub(super) fn output_edited(&self) {
         self.profiles.invalidate_preparations();
     }
 
-    // Only control-thread writers can contend. The renderer reads once per block.
+    // Only control-thread writers can contend. The renderer reads one coherent
+    // bundle per block so settings, TLV scalars, and precomputed filter plans
+    // can never tear across generations.
+    #[cfg(test)]
     pub(super) fn publish_settings(&self, words: BinauralSettings) {
+        self.publish_state(Some(words), None, None);
+    }
+
+    pub(super) fn publish_state(
+        &self,
+        words_override: Option<BinauralSettings>,
+        drr_override: Option<u32>,
+        tilt_override: Option<u32>,
+    ) {
         self.reclaim();
+        let mut committed = self
+            .committed_words
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(words) = words_override {
+            *committed = words;
+        }
+        let words = *committed;
+        let drr_bits = match drr_override {
+            Some(bits) => {
+                let canonical = canonical_f32_bits(f32::from_bits(bits));
+                self.drr_fr_comp_bits.store(canonical, Ordering::Release);
+                canonical
+            }
+            None => self.drr_fr_comp_bits.load(Ordering::Acquire),
+        };
+        let tilt_bits = match tilt_override {
+            Some(bits) => {
+                let canonical = canonical_f32_bits(f32::from_bits(bits));
+                self.preference_tilt_bits
+                    .store(canonical, Ordering::Release);
+                canonical
+            }
+            None => self.preference_tilt_bits.load(Ordering::Acquire),
+        };
+        let mut cfg = config(words);
+        cfg.hybrid.drr_fr_comp = f32::from_bits(drr_bits);
+        cfg.hybrid.preference_tilt_db_per_oct = f32::from_bits(tilt_bits);
+        let drr_plan = b::prepare_drr_comp(&cfg.hybrid);
+        let room_plan = b::prepare_room(&cfg.hybrid);
+        let bundle = pack_bundle(words, drr_bits, tilt_bits, drr_plan, room_plan);
+        while !self.bundle.publish(bundle) {
+            thread::yield_now();
+        }
         while !self.settings.publish(words) {
             thread::yield_now();
         }
@@ -672,6 +796,8 @@ pub(super) struct Stage {
     planar: Vec<f32>,
     objects: ObjectScratch,
     last: BinauralSettings,
+    last_drr_fr_comp_bits: u32,
+    last_preference_tilt_bits: u32,
     last_hptf_gate: [f32; 2],
     jit_ring: JitSubblockRing,
 }
@@ -732,9 +858,21 @@ impl Stage {
         let pose = Arc::new(b::AtomicHeadPoseSlot::new());
         let (engine, room) =
             unsafe { prepare_engine(&native, &pose, tracking) }.map_err(|e| e.message)?;
+        let initial_drr_plan = b::prepare_drr_comp(&config(last).hybrid);
+        let initial_room_plan = b::prepare_room(&config(last).hybrid);
+        let zero_bits = 0.0_f32.to_bits();
+        let initial_bundle = pack_bundle(
+            last,
+            zero_bits,
+            zero_bits,
+            initial_drr_plan,
+            initial_room_plan,
+        );
         let live = Arc::new(BinauralLiveControl {
             pose,
             settings: Snapshot::new(last),
+            bundle: Snapshot::new(initial_bundle),
+            committed_words: Mutex::new(last),
             metrics: Snapshot::new(NO_METRICS),
             decoder: last[DECODER],
             has_room: AtomicBool::new(!native.brir.is_null()),
@@ -743,10 +881,14 @@ impl Stage {
             binaspect_enabled: AtomicBool::new(false),
             hptf_compensation_policy: AtomicU32::new(0),
             low_latency_mode: AtomicU32::new(0),
+            drr_fr_comp_bits: AtomicU32::new(zero_bits),
+            preference_tilt_bits: AtomicU32::new(zero_bits),
             binaspect: super::binaspect::Control::new(),
             #[cfg(test)]
             pose_trace: OnceLock::new(),
         });
+        let initial_drr_fr_comp_bits = live.drr_fr_comp_bits.load(Ordering::Acquire);
+        let initial_preference_tilt_bits = live.preference_tilt_bits.load(Ordering::Acquire);
         let mut ingest = SceneIngest::new(480, false, !compact);
         ingest.extended_bed = true;
         Ok(Self {
@@ -762,6 +904,8 @@ impl Stage {
             lanes: Default::default(),
             planar: vec![0.; 960],
             last,
+            last_drr_fr_comp_bits: initial_drr_fr_comp_bits,
+            last_preference_tilt_bits: initial_preference_tilt_bits,
             last_hptf_gate: [1., 1.],
             jit_ring: JitSubblockRing::new(),
         })
@@ -780,6 +924,8 @@ impl Stage {
     ) -> Result<Option<&'a [f32]>, String> {
         let (low_latency_mode, frames) = self.prepare_process(out)?;
         let last = &mut self.last;
+        let last_drr_fr_comp_bits = &mut self.last_drr_fr_comp_bits;
+        let last_preference_tilt_bits = &mut self.last_preference_tilt_bits;
         let planar = &mut self.planar[..];
         let engine = &mut self.engine;
         let transition = &mut self.transition;
@@ -798,6 +944,8 @@ impl Stage {
                 frames,
                 policy,
                 last,
+                last_drr_fr_comp_bits,
+                last_preference_tilt_bits,
                 planar,
                 engine,
                 transition,
@@ -840,6 +988,8 @@ impl Stage {
     {
         let (low_latency_mode, frames) = self.prepare_process(out)?;
         let last = &mut self.last;
+        let last_drr_fr_comp_bits = &mut self.last_drr_fr_comp_bits;
+        let last_preference_tilt_bits = &mut self.last_preference_tilt_bits;
         let planar = &mut self.planar[..];
         let engine = &mut self.engine;
         let transition = &mut self.transition;
@@ -858,6 +1008,8 @@ impl Stage {
                 frames,
                 policy,
                 last,
+                last_drr_fr_comp_bits,
+                last_preference_tilt_bits,
                 planar,
                 engine,
                 transition,
@@ -915,6 +1067,8 @@ impl Stage {
         frames: usize,
         policy: u32,
         last: &mut BinauralSettings,
+        last_drr_fr_comp_bits: &mut u32,
+        last_preference_tilt_bits: &mut u32,
         planar: &mut [f32],
         engine: &mut Box<b::BinauralEngine>,
         transition: &mut Transition,
@@ -936,24 +1090,55 @@ impl Stage {
         // Decode first. A malformed packet must neither consume a pending
         // asset nor advance the requested direct-object limit.
         let old_bank = last[BANK_ID];
-        transition.poll(&live.profiles, engine, last, discontinuity);
+        let snapshot = live.bundle.read().map(unpack_bundle);
+        let (poll_drr_bits, poll_tilt_bits, poll_drr_plan, poll_room_plan) = snapshot
+            .map(|(_, drr, tilt, drr_plan, room_plan)| (drr, tilt, drr_plan, room_plan))
+            .unwrap_or_else(|| {
+                (
+                    *last_drr_fr_comp_bits,
+                    *last_preference_tilt_bits,
+                    engine.drr_plan(),
+                    engine.room_plan(),
+                )
+            });
+        transition.poll(
+            &live.profiles,
+            engine,
+            poll_drr_bits,
+            poll_tilt_bits,
+            poll_drr_plan,
+            poll_room_plan,
+            last,
+            discontinuity,
+        );
         let bank_changed = old_bank != last[BANK_ID];
-        let w = live
-            .settings
-            .read()
-            .filter(|w| w[BANK_ID] == last[BANK_ID])
-            .unwrap_or(*last);
-        // K-step throttling is owned by nsp-binaural::Routes and is shared
-        // by tracking and untimed paths. A second stage-local budget would
-        // double-throttle profile edits and desynchronise a crossfade.
-        if w != *last || bank_changed {
+        // Apply settings and precomputed filter plans from one coherent
+        // control-thread generation only when the bundle matches the active
+        // bank. Deferring a mismatched bank prevents pairing one room's
+        // geometry with another generation's precomputed plans.
+        if let Some((w, drr_bits, preference_tilt_bits, drr_plan, room_plan)) = snapshot
+            && w[BANK_ID] == last[BANK_ID]
+            && (w != *last
+                || drr_bits != *last_drr_fr_comp_bits
+                || preference_tilt_bits != *last_preference_tilt_bits
+                || bank_changed)
+        {
+            let drr_changed = drr_bits != *last_drr_fr_comp_bits
+                || preference_tilt_bits != *last_preference_tilt_bits;
             let mut cfg = config(w);
             cfg.block_frames = frames;
-            if engine.update(&cfg) {
+            cfg.hybrid.drr_fr_comp = f32::from_bits(drr_bits);
+            cfg.hybrid.preference_tilt_db_per_oct = f32::from_bits(preference_tilt_bits);
+            if engine.update_precomputed(&cfg, drr_plan, room_plan) {
                 if w[0] != last[0] {
                     transition.retarget_cold(&live.profiles, engine);
                 }
+                if drr_changed {
+                    transition.update_fading_drr(&cfg.hybrid, drr_plan);
+                }
                 *last = w;
+                *last_drr_fr_comp_bits = drr_bits;
+                *last_preference_tilt_bits = preference_tilt_bits;
             }
         }
         let (left, right) = planar.split_at_mut(480);
@@ -1120,11 +1305,11 @@ impl Stage {
 /// reloads. Bit 2 identifies the P1 renderer and v2 headphone configuration.
 /// Bits 3, 4 and 5 enable timed tracking, multichannel rooms and v3 profile
 /// replacement respectively. Bit 6 adds the v4 measured-room decay trim.
-/// Bits 7 through 11 advertise TLV, HpTF, Binaspect v1, low-latency mode,
-/// and Binaspect v2 independently.
+/// Bits 7 through 12 advertise TLV, HpTF, Binaspect v1, low-latency mode,
+/// Binaspect v2, and live DRR FR controls independently.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsp_pipeline_binaural_capabilities() -> u32 {
-    0xfff
+    0x1fff
 }
 
 #[unsafe(no_mangle)]
@@ -1285,6 +1470,8 @@ struct PreparedBinauralExt {
     binaspect_enabled: Option<bool>,
     hptf_compensation_policy: Option<u32>,
     low_latency_mode: Option<u32>,
+    drr_fr_comp_bits: Option<u32>,
+    preference_tilt_bits: Option<u32>,
 }
 
 unsafe fn prepare_binaural_ext(
@@ -1308,6 +1495,8 @@ unsafe fn prepare_binaural_ext(
     let mut binaspect_enabled = None;
     let mut hptf_compensation_policy = None;
     let mut low_latency_mode = None;
+    let mut drr_fr_comp_bits = None;
+    let mut preference_tilt_bits = None;
     let mut seen = [0u32; TLV_MAX_ENTRIES as usize];
     let items = if entry_count == 0 {
         &[][..]
@@ -1365,12 +1554,38 @@ unsafe fn prepare_binaural_ext(
                 }
                 low_latency_mode = Some(value);
             }
+            TAG_DRR_FR_COMP => {
+                if item.len != 4 {
+                    return ERR_INVALID_TLV;
+                }
+                let payload = unsafe { slice::from_raw_parts(item.payload, 4) };
+                let bits = u32::from_le_bytes(payload.try_into().unwrap());
+                let value = f32::from_bits(bits);
+                if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+                    return ERR_INVALID_TLV;
+                }
+                drr_fr_comp_bits = Some(canonical_f32_bits(value));
+            }
+            TAG_PREFERENCE_TILT => {
+                if item.len != 4 {
+                    return ERR_INVALID_TLV;
+                }
+                let payload = unsafe { slice::from_raw_parts(item.payload, 4) };
+                let bits = u32::from_le_bytes(payload.try_into().unwrap());
+                let value = f32::from_bits(bits);
+                if !value.is_finite() || !(-1.2..=0.6).contains(&value) {
+                    return ERR_INVALID_TLV;
+                }
+                preference_tilt_bits = Some(canonical_f32_bits(value));
+            }
             _ if item.tag & TLV_REQUIRED != 0 => return ERR_UNKNOWN_REQUIRED_TLV,
             _ => {}
         }
     }
     let request = match base {
-        Some(base) => match unsafe { live.prepare_reload(base) } {
+        Some(base) => match unsafe {
+            live.prepare_reload_with_ext(base, drr_fr_comp_bits, preference_tilt_bits)
+        } {
             Ok(request) => Some(request),
             Err(e) => return e.code,
         },
@@ -1383,6 +1598,8 @@ unsafe fn prepare_binaural_ext(
         binaspect_enabled,
         hptf_compensation_policy,
         low_latency_mode,
+        drr_fr_comp_bits,
+        preference_tilt_bits,
     });
     unsafe { *out_prepared = Box::into_raw(prepared).cast() };
     0
@@ -1416,11 +1633,23 @@ pub unsafe extern "C" fn nsp_pipeline_commit_binaural_ext_v1(prepared: *mut c_vo
             .output_updates
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        if let Some(request) = &prepared.request
+            && !prepared.live.can_commit(request)
+        {
+            return ERR_INVALID_BINAURAL_CONFIG;
+        }
         if let Some(request) = prepared.request {
-            if !prepared.live.can_commit(&request) {
-                return ERR_INVALID_BINAURAL_CONFIG;
-            }
-            prepared.live.publish_reload(request);
+            prepared.live.publish_reload_with_ext(
+                request,
+                prepared.drr_fr_comp_bits,
+                prepared.preference_tilt_bits,
+            );
+        } else if prepared.drr_fr_comp_bits.is_some() || prepared.preference_tilt_bits.is_some() {
+            prepared.live.publish_state(
+                None,
+                prepared.drr_fr_comp_bits,
+                prepared.preference_tilt_bits,
+            );
         }
         if let Some(enabled) = prepared.binaspect_enabled {
             prepared
@@ -1880,7 +2109,8 @@ mod tests {
     #[test]
     fn capabilities_and_native_layout_match_the_windows_abi() {
         let bits = nsp_pipeline_binaural_capabilities();
-        assert_eq!(bits, 0xfff);
+        assert_eq!(bits, 0x1fff);
+        assert_ne!(bits & (1 << 12), 0);
         assert_eq!(bits & 1, 1, "extended static bed and PCM input");
         assert_eq!(bits & 2, 2, "coordinated v4 output reload");
         assert_eq!(bits & 4, 4, "P1 renderer and v2 headphone configuration");
@@ -1898,6 +2128,247 @@ mod tests {
         assert_eq!(std::mem::offset_of!(b::HeadPose, timestamp_ns), 32);
         assert_eq!(size_of::<NativeBinauralMetrics>(), 40);
         assert_eq!(std::mem::offset_of!(NativeBinauralMetrics, mode), 32);
+    }
+
+    #[test]
+    fn drr_fr_comp_tlv_validates_little_endian_values_and_updates_live_audio() {
+        let pipe = Handle::new(&native(), 0, 0);
+        let live = unsafe { control(pipe.0) }.unwrap();
+        for value in [0.0_f32, 0.35, 1.0] {
+            let payload = value.to_bits().to_le_bytes();
+            let entry = NativeBinauralTlvEntry {
+                tag: TAG_DRR_FR_COMP,
+                len: 4,
+                payload: payload.as_ptr(),
+            };
+            let mut prepared = null_mut();
+            assert_eq!(
+                unsafe {
+                    nsp_pipeline_prepare_binaural_ext_v1(
+                        pipe.0,
+                        std::ptr::from_ref(&entry),
+                        1,
+                        &mut prepared,
+                    )
+                },
+                0
+            );
+            assert_eq!(unsafe { nsp_pipeline_commit_binaural_ext_v1(prepared) }, 0);
+            assert_eq!(
+                live.drr_fr_comp_bits.load(Ordering::Acquire),
+                value.to_bits()
+            );
+        }
+        for value in [-1.2_f32, -0.8, 0.0, 0.6] {
+            let payload = value.to_bits().to_le_bytes();
+            let entry = NativeBinauralTlvEntry {
+                tag: TAG_PREFERENCE_TILT,
+                len: 4,
+                payload: payload.as_ptr(),
+            };
+            let mut prepared = null_mut();
+            assert_eq!(
+                unsafe {
+                    nsp_pipeline_prepare_binaural_ext_v1(
+                        pipe.0,
+                        std::ptr::from_ref(&entry),
+                        1,
+                        &mut prepared,
+                    )
+                },
+                0
+            );
+            assert_eq!(unsafe { nsp_pipeline_commit_binaural_ext_v1(prepared) }, 0);
+            assert_eq!(
+                live.preference_tilt_bits.load(Ordering::Acquire),
+                value.to_bits()
+            );
+        }
+        for value in [f32::NAN, f32::INFINITY, -0.01, 1.01] {
+            let payload = value.to_bits().to_le_bytes();
+            let entry = NativeBinauralTlvEntry {
+                tag: TAG_DRR_FR_COMP,
+                len: 4,
+                payload: payload.as_ptr(),
+            };
+            let mut prepared = null_mut();
+            assert_eq!(
+                unsafe {
+                    nsp_pipeline_prepare_binaural_ext_v1(
+                        pipe.0,
+                        std::ptr::from_ref(&entry),
+                        1,
+                        &mut prepared,
+                    )
+                },
+                ERR_INVALID_TLV
+            );
+            assert!(prepared.is_null());
+        }
+        for value in [f32::NAN, f32::INFINITY, -1.21, 0.61] {
+            let payload = value.to_bits().to_le_bytes();
+            let entry = NativeBinauralTlvEntry {
+                tag: TAG_PREFERENCE_TILT,
+                len: 4,
+                payload: payload.as_ptr(),
+            };
+            let mut prepared = null_mut();
+            assert_eq!(
+                unsafe {
+                    nsp_pipeline_prepare_binaural_ext_v1(
+                        pipe.0,
+                        std::ptr::from_ref(&entry),
+                        1,
+                        &mut prepared,
+                    )
+                },
+                ERR_INVALID_TLV
+            );
+            assert!(prepared.is_null());
+        }
+        let payload = 0.5_f32.to_bits().to_le_bytes();
+        for len in [0, 3, 5] {
+            let entry = NativeBinauralTlvEntry {
+                tag: TAG_DRR_FR_COMP,
+                len,
+                payload: payload.as_ptr(),
+            };
+            let mut prepared = null_mut();
+            assert_eq!(
+                unsafe {
+                    nsp_pipeline_prepare_binaural_ext_v1(
+                        pipe.0,
+                        std::ptr::from_ref(&entry),
+                        1,
+                        &mut prepared,
+                    )
+                },
+                ERR_INVALID_TLV
+            );
+            assert!(prepared.is_null());
+        }
+
+        // Signed -0.0 must canonicalize to +0.0 without spurious bit churn.
+        for (tag, neg_zero) in [
+            (TAG_DRR_FR_COMP, (-0.0_f32).to_bits().to_le_bytes()),
+            (TAG_PREFERENCE_TILT, (-0.0_f32).to_bits().to_le_bytes()),
+        ] {
+            let entry = NativeBinauralTlvEntry {
+                tag,
+                len: 4,
+                payload: neg_zero.as_ptr(),
+            };
+            let mut prepared = null_mut();
+            assert_eq!(
+                unsafe {
+                    nsp_pipeline_prepare_binaural_ext_v1(
+                        pipe.0,
+                        std::ptr::from_ref(&entry),
+                        1,
+                        &mut prepared,
+                    )
+                },
+                0
+            );
+            assert_eq!(unsafe { nsp_pipeline_commit_binaural_ext_v1(prepared) }, 0);
+        }
+        assert_eq!(
+            live.drr_fr_comp_bits.load(Ordering::Acquire),
+            0.0_f32.to_bits()
+        );
+        assert_eq!(
+            live.preference_tilt_bits.load(Ordering::Acquire),
+            0.0_f32.to_bits()
+        );
+
+        // TLV-only publish must coherently update both scalar bits AND the
+        // precomputed DrrCompPlan so the rendered audio actually changes.
+        let mut baseline_stage = unsafe { Stage::new(&native(), false) }.unwrap();
+        let mut stage = unsafe { Stage::new(&native(), false) }.unwrap();
+        let mut tap_base = telemetry::Control::objects(false).producer();
+        let mut tap = telemetry::Control::objects(false).producer();
+        let mut out_base = vec![0.; 960];
+        let mut out = vec![0.; 960];
+        baseline_stage
+            .process(
+                0,
+                &[(0, 1, &impulses(&[(1, 0.25)]), 0)],
+                &mut tap_base,
+                false,
+                None,
+                &mut out_base,
+            )
+            .unwrap();
+        stage
+            .live
+            .publish_state(None, Some(0.5_f32.to_bits()), Some((-0.8_f32).to_bits()));
+        let expected_plan = {
+            let mut cfg = config(stage.last);
+            cfg.hybrid.drr_fr_comp = 0.5;
+            cfg.hybrid.preference_tilt_db_per_oct = -0.8;
+            b::prepare_drr_comp(&cfg.hybrid)
+        };
+        stage
+            .process(
+                0,
+                &[(0, 1, &impulses(&[(1, 0.25)]), 0)],
+                &mut tap,
+                false,
+                None,
+                &mut out,
+            )
+            .unwrap();
+        assert!(out.iter().all(|sample| sample.is_finite()));
+        assert_eq!(stage.last_drr_fr_comp_bits, 0.5_f32.to_bits());
+        assert_eq!(stage.last_preference_tilt_bits, (-0.8_f32).to_bits());
+        assert_eq!(stage.engine.drr_plan(), expected_plan);
+        let diff: f32 = out
+            .iter()
+            .zip(&out_base)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        assert!(
+            diff > 1e-3,
+            "expected audible DRR/tilt change from TLV publish, max diff={diff}"
+        );
+
+        // Combined TAG_BASE_CONFIG_V4 + TAG_DRR_FR_COMP commit must publish
+        // the incoming DRR plan in the same coherent bundle (never stale).
+        let base_cfg = native();
+        let drr_payload = 0.85_f32.to_bits().to_le_bytes();
+        let entries = [
+            NativeBinauralTlvEntry {
+                tag: TAG_BASE_CONFIG_V4,
+                len: size_of::<NativeBinauralConfig>() as u32,
+                payload: std::ptr::from_ref(&base_cfg).cast(),
+            },
+            NativeBinauralTlvEntry {
+                tag: TAG_DRR_FR_COMP,
+                len: 4,
+                payload: drr_payload.as_ptr(),
+            },
+        ];
+        let mut prepared = null_mut();
+        assert_eq!(
+            unsafe {
+                nsp_pipeline_prepare_binaural_ext_v1(
+                    pipe.0,
+                    entries.as_ptr(),
+                    entries.len() as u32,
+                    &mut prepared,
+                )
+            },
+            0
+        );
+        assert_eq!(unsafe { nsp_pipeline_commit_binaural_ext_v1(prepared) }, 0);
+        let (words, drr_bits, tilt_bits, committed_plan, _) =
+            unpack_bundle(live.bundle.read().unwrap());
+        assert_eq!(drr_bits, 0.85_f32.to_bits());
+        assert_eq!(tilt_bits, 0.0_f32.to_bits());
+        let mut expected_cfg = config(words);
+        expected_cfg.hybrid.drr_fr_comp = 0.85;
+        expected_cfg.hybrid.preference_tilt_db_per_oct = 0.0;
+        assert_eq!(committed_plan, b::prepare_drr_comp(&expected_cfg.hybrid));
     }
 
     #[test]

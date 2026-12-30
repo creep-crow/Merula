@@ -21,6 +21,7 @@
     "nsp_packet_render",
     "nsp_pipeline_binaspect_read_v1",
     "nsp_pipeline_binaspect_read_v2",
+    "nsp_pipeline_binaspect_iacc_read_v1",
     "nsp_pipeline_binaural_capabilities",
     "nsp_pipeline_binaural_metrics",
     "nsp_pipeline_commit_binaural_ext_v1",

@@ -967,6 +967,8 @@ function applyValidationError(detail,options={}){
   if(targetPath==='binaural.nearFieldDvf')baseText=t('config.err.binauralDvf');
   if(targetPath==='binaural.decayTrimS')baseText=t('config.err.binauralDecayTrim');
   if(targetPath==='binaural.drrFrontProtectDb')baseText=t('config.err.binauralDrrFrontProtect');
+  if(targetPath==='binaural.drrFrComp')baseText=t('config.err.binauralDrrFrComp');
+  if(targetPath==='binaural.preferenceTiltDbPerOct')baseText=t('config.err.binauralPreferenceTilt');
   if(targetPath==='binaural.roomDimsM'||targetPath?.startsWith('binaural.roomDimsM.'))baseText=t('config.err.binauralRoomDims');
   if(targetPath?.startsWith('binaural.headTracking.')){
    const key=targetPath.split('.').at(-1);
@@ -3047,9 +3049,9 @@ const FR_COMPILER_MAX_BYTES=512*1024;
 const FR_COMPILER_MAX_PAYLOAD_BYTES=1024*1024;
 const FR_SHELF_PRESETS=Object.freeze({
  flat:{bassShelfDb:0,bassShelfHz:125,trebleShelfDb:0,trebleShelfHz:2500,shelfQ:0.7071},
- dfmod:{bassShelfDb:6.4,bassShelfHz:125,trebleShelfDb:-1.4,trebleShelfHz:2500,shelfQ:0.7071},
- 'harman-oe-2018':{bassShelfDb:5.5,bassShelfHz:105,trebleShelfDb:-1.5,trebleShelfHz:2500,shelfQ:0.7071},
- 'harman-ie-2019':{bassShelfDb:9.5,bassShelfHz:105,trebleShelfDb:-1,trebleShelfHz:2500,shelfQ:0.7071}
+ 'studio-nearfield':{bassShelfDb:3.5,bassShelfHz:160,trebleShelfDb:-1.5,trebleShelfHz:3000,shelfQ:0.55},
+ 'living-room-speaker':{bassShelfDb:5.5,bassShelfHz:140,trebleShelfDb:-2.2,trebleShelfHz:2800,shelfQ:0.55},
+ 'cinema-atmos':{bassShelfDb:6.5,bassShelfHz:110,trebleShelfDb:-2.5,trebleShelfHz:2500,shelfQ:0.6}
 });
 const FR_COMPILER_DEFAULTS=Object.freeze({
  curveMode:'raw-5128',leftText:'',leftFilename:'',rightText:'',rightFilename:'',targetText:'',targetFilename:'',targetIsInverse:false,
@@ -3193,7 +3195,7 @@ function renderFrCompiler(container){
  });
  targetClear.addEventListener('click',()=>{targetInput.value='';targetFileState('','');});
  const shelfPreset=makeSelect('shelfPreset','config.fr.shelfPreset',[
-  ['flat',t('config.fr.shelfFlat')],['dfmod',t('config.fr.shelfDfmod')],['harman-oe-2018',t('config.fr.shelfHarmanOe')],['harman-ie-2019',t('config.fr.shelfHarmanIe')],['custom',t('config.fr.shelfCustom')]
+  ['flat',t('config.fr.shelfFlat')],['studio-nearfield',t('config.fr.shelfStudioNearfield')],['living-room-speaker',t('config.fr.shelfLivingRoomSpeaker')],['cinema-atmos',t('config.fr.shelfCinemaAtmos')],['custom',t('config.fr.shelfCustom')]
  ]);
  const shelfGrid=document.createElement('div');shelfGrid.className='fr-compiler-shelf-grid';
  const shelfSpecs=[['bassShelfDb','config.fr.bassShelfDb','-12','12','0.1','dB'],['bassShelfHz','config.fr.bassShelfHz','30','500','1','Hz'],['trebleShelfDb','config.fr.trebleShelfDb','-12','12','0.1','dB'],['trebleShelfHz','config.fr.trebleShelfHz','1000','12000','10','Hz'],['shelfQ','config.fr.shelfQ','0.3','1.5','0.01','']];
@@ -3935,6 +3937,156 @@ function renderLoudnessControls(parent){
  add.addEventListener('click',()=>{if(!enabled)return;loudness.levels.push({splDb:(loudness.levels.at(-1)?.splDb??loudness.referenceSplDb??80)+1,lowDb:0,highDb:0});working.outputProcessing.loudness=loudness;renderRows();markDirty();});
  renderRows();syncDisabled();parent.append(details);return details;
 }
+const DRR_FR_COMP_FACTORS=[1,1,0.85,1.45,1.15,0.85];
+const DRR_FR_COMP_SHELF_Q=0.45;
+const DRR_FR_COMP_SAMPLE_RATE=48000;
+function drrFrCompShelfCoefficients(gainDb,frequency,high){
+ if(gainDb===0)return [1,0,0,0,0];
+ const A=10**(gainDb/40);
+ const omega=2*Math.PI*frequency/DRR_FR_COMP_SAMPLE_RATE;
+ const sin=Math.sin(omega),cos=Math.cos(omega);
+ const alpha=sin/(2*DRR_FR_COMP_SHELF_Q);
+ const twoSqrtAAlpha=2*Math.sqrt(A)*alpha;
+ let b0,b1,b2,a0,a1,a2;
+ if(high){
+  b0=A*((A+1)+(A-1)*cos+twoSqrtAAlpha);
+  b1=-2*A*((A-1)+(A+1)*cos);
+  b2=A*((A+1)+(A-1)*cos-twoSqrtAAlpha);
+  a0=(A+1)-(A-1)*cos+twoSqrtAAlpha;
+  a1=2*((A-1)-(A+1)*cos);
+  a2=(A+1)-(A-1)*cos-twoSqrtAAlpha;
+ }else{
+  b0=A*((A+1)-(A-1)*cos+twoSqrtAAlpha);
+  b1=2*A*((A-1)-(A+1)*cos);
+  b2=A*((A+1)-(A-1)*cos-twoSqrtAAlpha);
+  a0=(A+1)+(A-1)*cos+twoSqrtAAlpha;
+  a1=-2*((A-1)+(A+1)*cos);
+  a2=(A+1)+(A-1)*cos-twoSqrtAAlpha;
+ }
+ return [b0/a0,b1/a0,b2/a0,a1/a0,a2/a0];
+}
+function drrFrCompBiquadPower(coefficients,frequency){
+ const [b0,b1,b2,a1,a2]=coefficients;
+ const omega=2*Math.PI*frequency/DRR_FR_COMP_SAMPLE_RATE;
+ const cos=Math.cos(omega),sin=Math.sin(omega),cos2=Math.cos(2*omega),sin2=Math.sin(2*omega);
+ const numeratorReal=b0+b1*cos+b2*cos2;
+ const numeratorImag=-b1*sin-b2*sin2;
+ const denominatorReal=1+a1*cos+a2*cos2;
+ const denominatorImag=-a1*sin-a2*sin2;
+ const numerator=numeratorReal*numeratorReal+numeratorImag*numeratorImag;
+ const denominator=denominatorReal*denominatorReal+denominatorImag*denominatorImag;
+ return numerator/denominator;
+}
+function drrFrCompPolynomialPower(a,b,c,frequency){
+ const omega=2*Math.PI*frequency/DRR_FR_COMP_SAMPLE_RATE;
+ const cos=Math.cos(omega),sin=Math.sin(omega),cos2=Math.cos(2*omega),sin2=Math.sin(2*omega);
+ const real=a+b*cos+c*cos2;
+ const imag=-b*sin-c*sin2;
+ return real*real+imag*imag;
+}
+function drrFrCompPinkWeight(frequency){
+ const shelf=drrFrCompPolynomialPower(1.53512485958697,-2.69169618940638,1.19839281085285,frequency)
+  /drrFrCompPolynomialPower(1,-1.69065929318241,0.73248077421585,frequency);
+ const highPass=drrFrCompPolynomialPower(1,-2,1,frequency)
+  /drrFrCompPolynomialPower(1,-1.99004745483398,0.99007225036621,frequency);
+ return shelf*highPass/frequency;
+}
+function drrFrCompWetDiPower(frequency,gamma){
+ if(gamma===0)return 1;
+ const low=drrFrCompShelfCoefficients(3.8*gamma,320,false);
+ const high=drrFrCompShelfCoefficients(-5.2*gamma,2800,true);
+ const raw=freq=>drrFrCompBiquadPower(low,freq)*drrFrCompBiquadPower(high,freq);
+ let reference=0;
+ let response=0;
+ for(let i=0;i<128;i++){
+  const gridFreq=20*1000**(i/127);
+  const weight=drrFrCompPinkWeight(gridFreq)*gridFreq;
+  reference+=weight;
+  response+=weight*raw(gridFreq);
+ }
+ return raw(frequency)*reference/response;
+}
+function computeDrrFrCompPreview({w,d,h,rt60MidS,externalization,drrFrontProtectDb,drrFrComp,preferenceTiltDbPerOct}){
+ if(![w,d,h,rt60MidS,externalization,drrFrontProtectDb,drrFrComp,preferenceTiltDbPerOct].every(Number.isFinite)
+   ||w<2.5||w>12||d<2.5||d>12||h<2.5||h>12||rt60MidS<0.1||rt60MidS>0.8||externalization<0||externalization>1
+   ||drrFrontProtectDb<0||drrFrontProtectDb>24||drrFrComp<0||drrFrComp>1
+   ||preferenceTiltDbPerOct<-1.2||preferenceTiltDbPerOct>0.6)return null;
+ const volume=w*d*h;
+ if(!Number.isFinite(volume)||volume<30||volume>250)return null;
+ const surface=2*(w*d+d*h+w*h);
+ const rListen=Math.min(3.5,Math.max(1.2,0.40*Math.sqrt(w*d)));
+ const fSchroeder=Math.min(200,Math.max(105,2000*Math.sqrt(rt60MidS/volume)));
+ if(!Number.isFinite(volume)||!Number.isFinite(surface)||surface<=0||!Number.isFinite(rListen)||!Number.isFinite(fSchroeder))return null;
+ const qMonitor=f=>1+2.55*(f/1000)**0.78;
+ const rtRatio=f=>{
+  const oct=Math.log2(f/1000);
+  return oct<0?1+0.38*(1-Math.exp(0.45*oct)):Math.max(0.45,1-0.105*oct);
+ };
+ const protection=10**(-0.5625*drrFrontProtectDb/10);
+ const mean=0.161*volume/(surface*rt60MidS);
+ const size=[w,h,d];
+ const pPhys=f=>{
+  const alpha=Math.min(0.95,1-Math.exp(-0.161*volume/(surface*rt60MidS*rtRatio(f))));
+  const resistance=surface*alpha/(1-alpha);
+  return 1+(16*Math.PI*rListen*rListen)/(qMonitor(f)*resistance);
+ };
+ const earlyE=f=>{
+  let energy=0;
+  for(let i=0;i<6;i++){
+   const idx=Math.min(256,Math.max(0,Math.round(mean*DRR_FR_COMP_FACTORS[i]*32)));
+   const pressure=Math.exp(-0.5*idx/32);
+   const pole=0.12+0.19*(1-pressure);
+   const omega=2*Math.PI*f/DRR_FR_COMP_SAMPLE_RATE;
+   const h2=(1-pole)**2/(1+pole*pole-2*pole*Math.cos(omega));
+   energy+=2*(pressure*0.265/size[i>>1])**2*h2;
+  }
+  return energy;
+ };
+ const pMerula=(f,gamma)=>1+(earlyE(f)+0.049/(1+(f/8000)**2))*drrFrCompWetDiPower(f,gamma)*externalization*externalization*protection;
+ const gamma=drrFrComp===0?1:drrFrComp;
+ const pPhys63=pPhys(63),pPhys1000=pPhys(1000);
+ const pMerula63=pMerula(63,gamma),pMerula1000=pMerula(1000,gamma);
+ const rawBassDb=10*Math.log10(pPhys63/pPhys1000)-10*Math.log10(pMerula63/pMerula1000);
+ const bassFullDb=5.5*Math.tanh(Math.max(0,rawBassDb)/5.5);
+ const bassDb=gamma*bassFullDb;
+ const wetDi8kDb=10*Math.log10(drrFrCompWetDiPower(8000,gamma)/drrFrCompWetDiPower(1000,gamma));
+ if(![rawBassDb,bassFullDb,bassDb,wetDi8kDb].every(Number.isFinite))return null;
+ return {distance:rListen,fSchroeder,bassDb,wetDi8kDb,preferenceTiltDbPerOct};
+}
+function formatDrrFrCompDb(value){return `${value>=0?'+':''}${value.toFixed(1)}`;}
+function updateDrrFrCompPreview(preview){
+ const read=path=>{
+  const input=findInput(path);
+  if(!input)return Number.NaN;
+  try{return numeric(input.value,false);}catch{return Number.NaN;}
+ };
+ const inputValues=['binaural.drrFrComp','binaural.preferenceTiltDbPerOct','binaural.roomDimsM.0','binaural.roomDimsM.1','binaural.roomDimsM.2','binaural.rt60MidS','binaural.externalization','binaural.drrFrontProtectDb'].map(read);
+ preview.dataset.inputSignature=inputValues.join('|');
+ const drrFrComp=read('binaural.drrFrComp');
+ const result=computeDrrFrCompPreview({
+  w:read('binaural.roomDimsM.0'),d:read('binaural.roomDimsM.1'),h:read('binaural.roomDimsM.2'),
+  rt60MidS:read('binaural.rt60MidS'),externalization:read('binaural.externalization'),
+  drrFrontProtectDb:read('binaural.drrFrontProtectDb'),drrFrComp,preferenceTiltDbPerOct:read('binaural.preferenceTiltDbPerOct'),
+ });
+ if(!result){preview.textContent='';preview.dataset.tone='';return;}
+ const bass=formatDrrFrCompDb(result.bassDb);
+ const wet8k=formatDrrFrCompDb(result.wetDi8kDb);
+ const directMid='0.0';
+ preview.textContent=t(drrFrComp===0?'config.binaural.drrFrCompPreviewOff':'config.binaural.drrFrCompPreviewActive',{
+  fs:result.fSchroeder.toFixed(0),bass,wet8k,directMid,tilt:result.preferenceTiltDbPerOct===0?'':t('config.binaural.preferenceTiltPreview',{tilt:formatDrrFrCompDb(result.preferenceTiltDbPerOct)}),
+ });
+ preview.dataset.tone=drrFrComp===0?'off':'live';
+}
+function bindDrrFrCompPreview(preview){
+ const paths=['binaural.drrFrComp','binaural.preferenceTiltDbPerOct','binaural.roomDimsM.0','binaural.roomDimsM.1','binaural.roomDimsM.2','binaural.rt60MidS','binaural.externalization','binaural.drrFrontProtectDb'];
+ const update=()=>updateDrrFrCompPreview(preview);
+ for(const path of paths){
+  const input=findInput(path);
+  input?.addEventListener('input',update);
+  input?.addEventListener('change',update);
+ }
+ update();
+}
 function render(){
  recenterUi=null;
  midiPickerUi=null;
@@ -4257,6 +4409,12 @@ function render(){
    field(body,'binaural.rt60MidS',t('config.binaural.rt60'));
    field(body,'binaural.lfeGainDb',t('config.binaural.lfe'));
    field(body,'binaural.drrFrontProtectDb',t('config.binaural.drrFrontProtect'));
+   const drrFrComp=field(body,'binaural.drrFrComp',t('config.binaural.drrFrComp'),'number',null,t('config.binaural.drrFrCompNote'));
+   const drrFrCompPreview=document.createElement('small');
+   drrFrCompPreview.className='drr-fr-comp-preview';
+   drrFrCompPreview.setAttribute('aria-live','polite');
+   drrFrComp.parentElement.append(drrFrCompPreview);
+   field(body,'binaural.preferenceTiltDbPerOct',t('config.binaural.preferenceTilt'),'number',null,t('config.binaural.preferenceTiltNote'));
    const roomDimsGroup=document.createElement('div');
    roomDimsGroup.className='room-dims-group';
    roomDimsGroup.setAttribute('role','group');
@@ -4275,6 +4433,7 @@ function render(){
    roomDimsNote.textContent=t('config.binaural.roomDimsNote');
    roomDimsGroup.append(roomDimsTitle,roomDimsFields,roomDimsNote);
    body.append(roomDimsGroup);
+   bindDrrFrCompPreview(drrFrCompPreview);
    const geometryBody=subdisclosure(body.parentElement,'binaural-geometry',t('config.binaural.geometryDisclosure'));
    field(geometryBody,'binaural.headRadiusMm',t('config.binaural.radius'));
    const dvf=field(geometryBody,'binaural.nearFieldDvf',t('config.binaural.dvf'),'checkbox',null,t('config.binaural.dvfNote'));
