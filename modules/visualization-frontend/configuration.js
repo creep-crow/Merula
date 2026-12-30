@@ -3664,7 +3664,10 @@ function renderPersonalL1Compiler(container){
     const response=await getBinauralClient().compilePersonalL1(payload);
    const compiled=response?.result??response;working.outputProcessing??={};working.outputProcessing.headphoneCalibration??={};
    working.outputProcessing.headphoneCalibration.source='personal';working.outputProcessing.headphoneCalibration.firFile=compiled?.firFile??'';working.outputProcessing.headphoneCalibration.digest=compiled?.digest??'';
-   const fir=findInput('outputProcessing.headphoneCalibration.firFile');const digest=findInput('outputProcessing.headphoneCalibration.digest');if(fir)fir.value=working.outputProcessing.headphoneCalibration.firFile;if(digest)digest.value=working.outputProcessing.headphoneCalibration.digest;
+   const sourceControl=findInput('outputProcessing.headphoneCalibration.source');const fir=findInput('outputProcessing.headphoneCalibration.firFile');const digest=findInput('outputProcessing.headphoneCalibration.digest');
+   if(sourceControl){sourceControl.value='personal';sourceControl._fieldEdited=true;if(typeof globalThis.Event==='function'){sourceControl.dispatchEvent?.(new Event('input',{bubbles:true}));sourceControl.dispatchEvent?.(new Event('change',{bubbles:true}));}}
+   if(fir){fir.value=working.outputProcessing.headphoneCalibration.firFile;fir._fieldEdited=true;if(typeof globalThis.Event==='function'){fir.dispatchEvent?.(new Event('input',{bubbles:true}));fir.dispatchEvent?.(new Event('change',{bubbles:true}));}}
+   if(digest){digest.value=working.outputProcessing.headphoneCalibration.digest;digest._fieldEdited=true;if(typeof globalThis.Event==='function'){digest.dispatchEvent?.(new Event('input',{bubbles:true}));digest.dispatchEvent?.(new Event('change',{bubbles:true}));}}
    const formatRms=value=>Number.isFinite(Number(value))?Number(value).toFixed(2):'n/a';
    result.textContent=t('config.l1.result',{sealLeft:compiled?.sealLeakLeft??'n/a',sealRight:compiled?.sealLeakRight??'n/a',left:formatRms(compiled?.loo?.meanLeftRmsDb),right:formatRms(compiled?.loo?.meanRightRmsDb),min:compiled?.gainRangeDb?.minDb??'n/a',max:compiled?.gainRangeDb?.maxDb??'n/a'});markDirty();
   }catch(error){result.textContent=errorGuidance[error?.code]?.key?t(errorGuidance[error.code].key):t('config.l1.failed');}
@@ -4065,17 +4068,20 @@ function render(){
    const wizardHost=document.createElement('div');wizardHost.className='ear-selection-wizard';wizardHost.dataset.section='ear-selection-wizard';wizardHost.hidden=true;body.append(wizardHost);
    const binauralClient=getBinauralClient();
    let wizard=null;
+   const applyHeadProfilePath=path=>{
+    const profile=body.querySelector?.('[data-binaural-profile]');
+    const sofaInput=findInput('binaural.sofaFile');
+    rendererDrafts.profile=path?'user-sofa':'sadie-h7';
+    if(profile){profile.value=rendererDrafts.profile;profile.dispatchEvent?.(new Event('change',{bubbles:true}));}
+    if(sofaInput){sofaInput.value=path??'';sofaInput.disabled=!path;sofaInput._fieldEdited=true;if(sofaInput.parentElement)sofaInput.parentElement.hidden=!path;sofaInput.dispatchEvent?.(new Event('input',{bubbles:true}));sofaInput.dispatchEvent?.(new Event('change',{bubbles:true}));}
+   };
    const applyWizardWinner=winner=>{
     const sofaPath=winner?.sofaPath??null;
     working.binaural.sofaFile=sofaPath;
-    rendererDrafts.profile=sofaPath?'user-sofa':'sadie-h7';
-    const profile=body.querySelector?.('[data-binaural-profile]');
-    const sofaInput=findInput('binaural.sofaFile');
-    if(profile){profile.value=rendererDrafts.profile;profile.dispatchEvent?.(new Event('change',{bubbles:true}));}
-    if(sofaInput){sofaInput.value=sofaPath??'';sofaInput.disabled=!sofaPath;sofaInput._fieldEdited=true;if(sofaInput.parentElement)sofaInput.parentElement.hidden=!sofaPath;sofaInput.dispatchEvent?.(new Event('input',{bubbles:true}));sofaInput.dispatchEvent?.(new Event('change',{bubbles:true}));}
+    applyHeadProfilePath(sofaPath);
     markDirty();
    };
-   mountSofaLibraryPanel(libraryHost,{client:binauralClient,load:true,loadLibraries:loadBinauralLibraries,getConfig:()=>working,onChange:next=>{working=next;markDirty();},onStartWizard:candidates=>{wizardHost.hidden=false;if(!wizard)wizard=mountEarSelectionWizard(wizardHost,{client:binauralClient,candidates,config:working,onApply:winner=>{applyWizardWinner(winner);wizardHost.hidden=true;},onCancel:()=>{wizardHost.hidden=true;}});else{wizard.config=working;wizard.open(candidates);}}});
+   mountSofaLibraryPanel(libraryHost,{client:binauralClient,load:true,loadLibraries:loadBinauralLibraries,getConfig:()=>working,onChange:(next,entry)=>{working=next;const entryRole=String(entry?.role??(entry?.room?'room':'head'));if(entryRole==='room'){const brirInput=findInput('binaural.brirFile');if(brirInput){brirInput.value=next.binaural?.brirFile??entry?.path??'';brirInput._fieldEdited=true;brirInput.dispatchEvent?.(new Event('input',{bubbles:true}));brirInput.dispatchEvent?.(new Event('change',{bubbles:true}));}}else if(working.binaural?.mode==='hybrid'){applyHeadProfilePath(next.binaural?.sofaFile??entry?.path??'');}markDirty();},onStartWizard:candidates=>{wizardHost.hidden=false;if(!wizard)wizard=mountEarSelectionWizard(wizardHost,{client:binauralClient,candidates,config:working,onApply:winner=>{applyWizardWinner(winner);wizardHost.hidden=true;},onCancel:()=>{wizardHost.hidden=true;}});else{wizard.config=working;wizard.open(candidates);}}});
   }
   renderHeadphoneCalibration();
   renderHeadTracking(headphonePanel);

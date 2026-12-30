@@ -749,6 +749,16 @@ def test_binaural_library_routes(host_executable, root):
                     headers,
                 )
                 assert code == 400, code
+                selection_code, _, selection_body = request(
+                    "POST",
+                    "/api/web/binaural/selection/candidates",
+                    "{bad",
+                    headers,
+                )
+                assert selection_code == code, (selection_code, code)
+                assert json.loads(selection_body)["error"] == "InvalidRequest", (
+                    selection_body
+                )
                 code, _, _ = request(
                     "DELETE",
                     f"/api/web/binaural/libraries/{library_id}",

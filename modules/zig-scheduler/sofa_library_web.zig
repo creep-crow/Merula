@@ -574,7 +574,7 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
             return true;
         }
     }
-    if (std.mem.eql(u8, tail, "libraries/candidates") and std.mem.eql(u8, method, "POST")) {
+    if ((std.mem.eql(u8, tail, "libraries/candidates") or std.mem.eql(u8, tail, "selection/candidates")) and std.mem.eql(u8, method, "POST")) {
         var request = u.parse(body) catch {
             try send(stream, 400, .{ .@"error" = "InvalidRequest" });
             return true;

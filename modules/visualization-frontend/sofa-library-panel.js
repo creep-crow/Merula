@@ -56,7 +56,7 @@ export class SofaLibraryPanel {
     const path = entry?.path ?? entry?.sofaPath;
     if (!path) return;
     if (config.binaural) config.binaural[mode === 'brir' || role(entry) === 'room' ? 'brirFile' : 'sofaFile'] = path;
-    this.onChange(config);
+    this.onChange(config, entry);
     this.render();
   }
   render() {

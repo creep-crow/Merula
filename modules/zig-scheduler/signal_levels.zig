@@ -438,13 +438,13 @@ test "public signal route carries bounded source counters only" {
 
 test "headphone calibration serialization omits bypass and emits active calibration" {
     const base = Headphones{ .decoder = "bimagls", .nearFieldDvf = false, .profile = "sadie-h7" };
-    var rendered_base = try std.json.stringifyAlloc(std.testing.allocator, base, .{});
+    const rendered_base = try std.json.stringifyAlloc(std.testing.allocator, base, .{});
     defer std.testing.allocator.free(rendered_base);
     var parsed = try u.parse(rendered_base);
     defer parsed.deinit();
     try std.testing.expect(u.field(parsed.value, "headphoneCalibration") == .null);
     const active = Headphones{ .decoder = "bimagls", .nearFieldDvf = true, .profile = "user-sofa", .headphoneCalibration = .{ .source = "personal", .compensationPolicy = "force-apply", .active = true } };
-    var rendered = try std.json.stringifyAlloc(std.testing.allocator, active, .{});
+    const rendered = try std.json.stringifyAlloc(std.testing.allocator, active, .{});
     defer std.testing.allocator.free(rendered);
     var active_doc = try u.parse(rendered);
     defer active_doc.deinit();
