@@ -2615,8 +2615,8 @@
       "sourcePath": "modules/croksor/src/render/binaspect.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 35208,
-      "sha256": "2df6f29bbe2b7ef5b93c96c13f1c8a34df16033c0224c3b07f2619c50f8f0e37"
+      "bytes": 49836,
+      "sha256": "d7cd2ee93f6cb1fd72a79295c5cee57b1851e1b7114809ab4e15f4b63a9f8e30"
     },
     {
       "path": "modules/croksor/src/render/binaural.rs",
