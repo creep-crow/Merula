@@ -197,25 +197,13 @@ struct RayEntry {
     arrival_idx: u16,
 }
 
-enum EmitArrivals {
-    SteadyCached(u16),
-    BlendCached {
-        from: u16,
-        to: u16,
-    },
-    SteadyDirect([[Arrival; 2]; WALLS]),
-    BlendDirect {
-        from: [[Arrival; 2]; WALLS],
-        to: [[Arrival; 2]; WALLS],
-    },
-}
-
 struct RayTable {
     native_prev: Vec<u16>,
     sparse_prev: HashMap<u32, u16>,
     entries: Vec<RayEntry>,
     prev_arrivals: Vec<[[Arrival; 2]; WALLS]>,
     curr_arrivals: Vec<[[Arrival; 2]; WALLS]>,
+    scratch: [[[Arrival; 2]; WALLS]; 2],
     prev_ctx: SlicePose,
     curr_ctx: SlicePose,
     epoch: u16,
@@ -229,6 +217,7 @@ impl RayTable {
             entries: Vec::with_capacity(MAX_SCENE_OBJECTS),
             prev_arrivals: Vec::with_capacity(ARRIVAL_CACHE_CAPACITY),
             curr_arrivals: Vec::with_capacity(ARRIVAL_CACHE_CAPACITY),
+            scratch: [[[Arrival::default(); 2]; WALLS]; 2],
             prev_ctx: SlicePose::default(),
             curr_ctx: SlicePose::default(),
             epoch: 1,
@@ -313,34 +302,32 @@ impl RayTable {
         Some(Ray::from_slice(context, entry.source))
     }
 
-    fn exchange(&mut self, key: Key, slice: SlicePose, source: Point) -> EmitArrivals {
+    fn exchange(
+        &mut self,
+        key: Key,
+        slice: SlicePose,
+        source: Point,
+    ) -> (Option<&[[Arrival; 2]; WALLS]>, &[[Arrival; 2]; WALLS]) {
         self.curr_ctx = slice;
         let previous_epoch = self.epoch.wrapping_sub(1);
         if let Some(index) = self.find(key.0) {
             let entry = self.entries[index];
             if entry.generation == key.1 && entry.epoch == previous_epoch {
                 if self.prev_ctx == slice && entry.source == source {
-                    if entry.arrival_idx != NONE_SLOT {
-                        let arrivals = self.prev_arrivals[entry.arrival_idx as usize];
-                        let arrival_idx = self.cache_arrivals(arrivals);
-                        let entry = &mut self.entries[index];
-                        entry.epoch = self.epoch;
-                        entry.arrival_idx = arrival_idx;
-                        return if arrival_idx != NONE_SLOT {
-                            EmitArrivals::SteadyCached(arrival_idx)
-                        } else {
-                            EmitArrivals::SteadyDirect(arrivals)
-                        };
-                    }
-                    let arrivals = Ray::from_slice(slice, source).all_images();
+                    let arrivals = if entry.arrival_idx != NONE_SLOT {
+                        self.prev_arrivals[entry.arrival_idx as usize]
+                    } else {
+                        Ray::from_slice(slice, source).all_images()
+                    };
                     let arrival_idx = self.cache_arrivals(arrivals);
                     let entry = &mut self.entries[index];
                     entry.epoch = self.epoch;
                     entry.arrival_idx = arrival_idx;
                     return if arrival_idx != NONE_SLOT {
-                        EmitArrivals::SteadyCached(arrival_idx)
+                        (None, &self.curr_arrivals[arrival_idx as usize])
                     } else {
-                        EmitArrivals::SteadyDirect(arrivals)
+                        self.scratch[1] = arrivals;
+                        (None, &self.scratch[1])
                     };
                 }
                 let to = Ray::from_slice(slice, source).all_images();
@@ -351,18 +338,23 @@ impl RayTable {
                 entry.source = source;
                 entry.epoch = self.epoch;
                 entry.arrival_idx = to_idx;
-                if old_idx != NONE_SLOT && to_idx != NONE_SLOT {
-                    return EmitArrivals::BlendCached {
-                        from: old_idx,
-                        to: to_idx,
-                    };
+                if old_idx == NONE_SLOT {
+                    self.scratch[0] = Ray::from_slice(self.prev_ctx, old_source).all_images();
                 }
-                let from = if old_idx != NONE_SLOT {
-                    self.prev_arrivals[old_idx as usize]
+                if to_idx == NONE_SLOT {
+                    self.scratch[1] = to;
+                }
+                let from_ref = if old_idx != NONE_SLOT {
+                    &self.prev_arrivals[old_idx as usize]
                 } else {
-                    Ray::from_slice(self.prev_ctx, old_source).all_images()
+                    &self.scratch[0]
                 };
-                return EmitArrivals::BlendDirect { from, to };
+                let to_ref = if to_idx != NONE_SLOT {
+                    &self.curr_arrivals[to_idx as usize]
+                } else {
+                    &self.scratch[1]
+                };
+                return (Some(from_ref), to_ref);
             }
             let to = Ray::from_slice(slice, source).all_images();
             let arrival_idx = self.cache_arrivals(to);
@@ -372,9 +364,10 @@ impl RayTable {
             entry.epoch = self.epoch;
             entry.arrival_idx = arrival_idx;
             return if arrival_idx != NONE_SLOT {
-                EmitArrivals::SteadyCached(arrival_idx)
+                (None, &self.curr_arrivals[arrival_idx as usize])
             } else {
-                EmitArrivals::SteadyDirect(to)
+                self.scratch[1] = to;
+                (None, &self.scratch[1])
             };
         }
         let to = Ray::from_slice(slice, source).all_images();
@@ -390,10 +383,11 @@ impl RayTable {
             });
             self.set_index(key.0, idx);
             if arrival_idx != NONE_SLOT {
-                return EmitArrivals::SteadyCached(arrival_idx);
+                return (None, &self.curr_arrivals[arrival_idx as usize]);
             }
         }
-        EmitArrivals::SteadyDirect(to)
+        self.scratch[1] = to;
+        (None, &self.scratch[1])
     }
 
     fn finish(&mut self) {
@@ -469,7 +463,7 @@ impl Tap {
 const PHASES: usize = 3;
 const BASE: f64 = 2. + 2. / PHASES as f64;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Arrival {
     lag: u16,
     index: u16,
@@ -941,17 +935,7 @@ impl Early {
         ramp: [f32; 2],
     ) {
         let source = slice.shape.interior(position);
-        let arrivals = self.rays.exchange(key, slice, source);
-        let (from_ref, to_ref): (Option<&[[Arrival; 2]; WALLS]>, &[[Arrival; 2]; WALLS]) =
-            match &arrivals {
-                EmitArrivals::SteadyCached(idx) => (None, &self.rays.curr_arrivals[*idx as usize]),
-                EmitArrivals::BlendCached { from, to } => (
-                    Some(&self.rays.prev_arrivals[*from as usize]),
-                    &self.rays.curr_arrivals[*to as usize],
-                ),
-                EmitArrivals::SteadyDirect(to) => (None, to),
-                EmitArrivals::BlendDirect { from, to } => (Some(from), to),
-            };
+        let (from_ref, to_ref) = self.rays.exchange(key, slice, source);
         let [start, step] = ramp.map(|x| x / SPATIAL_SCALE);
         let inv = 1. / pcm.len() as f32;
         let mut furthest = 0;
@@ -1174,19 +1158,23 @@ mod ray_table_tests {
         let count = MAX_SCENE_OBJECTS;
         let s0 = slice(0);
         for i in 0..count {
-            assert!(matches!(
-                table.exchange((i as u32, i as u64), s0, source(i)),
-                EmitArrivals::SteadyCached(_) | EmitArrivals::SteadyDirect(_)
-            ));
+            assert!(
+                table
+                    .exchange((i as u32, i as u64), s0, source(i))
+                    .0
+                    .is_none()
+            );
         }
         assert_eq!(table.entries.len(), count);
         table.finish();
         let s1 = slice(1);
         for i in (1..count).step_by(2) {
-            assert!(matches!(
-                table.exchange((i as u32, i as u64), s1, source(i + count)),
-                EmitArrivals::BlendCached { .. } | EmitArrivals::BlendDirect { .. }
-            ));
+            assert!(
+                table
+                    .exchange((i as u32, i as u64), s1, source(i + count))
+                    .0
+                    .is_some()
+            );
         }
         table.finish();
         assert_eq!(table.entries.len(), count / 2);
@@ -1210,37 +1198,22 @@ mod ray_table_tests {
         let s0 = slice(0);
         let s1 = slice(1);
         let sparse_id = NATIVE_SLOTS as u32 + 1234;
-        assert!(matches!(
-            table.exchange((7, 1), s0, source(1)),
-            EmitArrivals::SteadyCached(_)
-        ));
-        assert!(matches!(
-            table.exchange((sparse_id, 10), s0, source(2)),
-            EmitArrivals::SteadyCached(_)
-        ));
+        assert!(table.exchange((7, 1), s0, source(1)).0.is_none());
+        assert!(table.exchange((sparse_id, 10), s0, source(2)).0.is_none());
+        assert_eq!(table.curr_arrivals.len(), 2);
         table.finish();
 
         // Identical pose and source hits the steady cached-arrival path.
-        assert!(matches!(
-            table.exchange((sparse_id, 10), s0, source(2)),
-            EmitArrivals::SteadyCached(_)
-        ));
+        assert!(table.exchange((sparse_id, 10), s0, source(2)).0.is_none());
         // Reused slot_id with bumped generation must not blend from retired source.
-        assert!(matches!(
-            table.exchange((7, 2), s0, source(3)),
-            EmitArrivals::SteadyCached(_)
-        ));
+        assert!(table.exchange((7, 2), s0, source(3)).0.is_none());
+        assert_eq!(table.curr_arrivals.len(), 2);
         table.finish();
 
         // Turning pose blends from cached previous arrivals for both native and sparse slots.
-        assert!(matches!(
-            table.exchange((7, 2), s1, source(3)),
-            EmitArrivals::BlendCached { .. }
-        ));
-        assert!(matches!(
-            table.exchange((sparse_id, 10), s1, source(2)),
-            EmitArrivals::BlendCached { .. }
-        ));
+        assert!(table.exchange((7, 2), s1, source(3)).0.is_some());
+        assert!(table.exchange((sparse_id, 10), s1, source(2)).0.is_some());
+        assert_eq!(table.curr_arrivals.len(), 2);
         table.finish();
         assert_eq!(table.entries.len(), 2);
         table.clear();

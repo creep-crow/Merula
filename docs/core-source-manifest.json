@@ -1518,8 +1518,8 @@
       "path": "modules/binaural-renderer/src/room/early.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "eaf2945dc6e00e44df30059975e138143b95bcdac42fcf5d354c2a13399fd098",
-      "bytes": 43996
+      "sha256": "4869816ba3b2495d9576a948ecaec6d23012dc678caf7978d69efcf2e69c5c4b",
+      "bytes": 42916
     },
     {
       "path": "modules/binaural-renderer/src/room/late.rs",
