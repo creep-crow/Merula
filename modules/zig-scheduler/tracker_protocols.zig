@@ -238,10 +238,6 @@ pub const UsbReader = struct {
     handle: c.HANDLE,
     previous_state: DcbStorage,
     previous_timeouts: c.COMMTIMEOUTS,
-    // ReadFile is only issued after this reader has reached its final address.
-    // The OVERLAPPED and buffer must stay pinned until completion or cancellation.
-    operation: c.OVERLAPPED = std.mem.zeroes(c.OVERLAPPED),
-    pending: bool = false,
     data: [batch_limit]u8 = undefined,
     count: c.DWORD = 0,
     decoder: CcTrackDecoder = .{},
@@ -251,11 +247,9 @@ pub const UsbReader = struct {
         if (serial_port == 0 or serial_port > 4096) return error.InvalidTrackerPort;
         var path_buffer: [24]u8 = undefined;
         const path = try std.fmt.bufPrintZ(&path_buffer, "\\\\.\\COM{d}", .{serial_port});
-        const handle = c.CreateFileA(path.ptr, c.GENERIC_READ | c.GENERIC_WRITE, 0, null, c.OPEN_EXISTING, c.FILE_FLAG_OVERLAPPED, null);
+        const handle = c.CreateFileA(path.ptr, c.GENERIC_READ | c.GENERIC_WRITE, 0, null, c.OPEN_EXISTING, 0, null);
         if (handle == c.INVALID_HANDLE_VALUE) return error.TrackerSerialOpen;
         errdefer _ = c.CloseHandle(handle);
-        const ready = c.CreateEventW(null, c.TRUE, c.FALSE, null) orelse return error.TrackerSerialWait;
-        errdefer _ = c.CloseHandle(ready);
         var state = std.mem.zeroes(DcbStorage);
         state[0] = @sizeOf(DcbStorage);
         var timeouts: c.COMMTIMEOUTS = undefined;
@@ -269,39 +263,29 @@ pub const UsbReader = struct {
         try setCdcLineCoding(&configured);
         if (c.SetCommState(handle, @ptrCast(&configured)) == 0) return error.TrackerSerialConfigure;
         errdefer _ = c.SetCommState(handle, @ptrCast(&state));
-        // Win32 first-byte mode drains a queued burst immediately, otherwise
-        // completes as soon as a byte arrives. Bound the quiet-port wait.
-        var first_byte = std.mem.zeroes(c.COMMTIMEOUTS);
-        first_byte.ReadIntervalTimeout = c.MAXDWORD;
-        first_byte.ReadTotalTimeoutMultiplier = c.MAXDWORD;
-        first_byte.ReadTotalTimeoutConstant = 20;
+        // Synchronous first-byte mode drains any queued burst immediately,
+        // otherwise blocks until the first byte arrives or 20 ms elapses.
+        // Without FILE_FLAG_OVERLAPPED, no overlapped operation can outlive deinit.
+        var first_byte = firstByteTimeouts();
         if (c.SetCommTimeouts(handle, &first_byte) == 0) return error.TrackerSerialTimeouts;
-        var reader = UsbReader{ .handle = handle, .previous_state = state, .previous_timeouts = timeouts };
-        reader.operation.hEvent = ready;
-        return reader;
+        return .{ .handle = handle, .previous_state = state, .previous_timeouts = timeouts };
     }
 
     const batch_limit = 4096;
 
+    fn firstByteTimeouts() c.COMMTIMEOUTS {
+        var timeouts = std.mem.zeroes(c.COMMTIMEOUTS);
+        timeouts.ReadIntervalTimeout = c.MAXDWORD;
+        timeouts.ReadTotalTimeoutMultiplier = c.MAXDWORD;
+        timeouts.ReadTotalTimeoutConstant = 20;
+        return timeouts;
+    }
+
     pub fn wait(self: *UsbReader) !bool {
         self.count = 0;
-        if (!self.pending) {
-            const ready = self.operation.hEvent;
-            self.operation = std.mem.zeroes(c.OVERLAPPED);
-            self.operation.hEvent = ready;
-            if (c.ReadFile(self.handle, &self.data, self.data.len, null, &self.operation) == 0 and
-                c.GetLastError() != c.ERROR_IO_PENDING) return error.TrackerSerialRead;
-            self.pending = true;
-        }
-        switch (c.WaitForSingleObject(self.operation.hEvent, 20)) {
-            c.WAIT_TIMEOUT => return false,
-            c.WAIT_OBJECT_0 => {},
-            else => return error.TrackerSerialWait,
-        }
-        if (c.GetOverlappedResult(self.handle, &self.operation, &self.count, c.FALSE) == 0)
+        if (c.ReadFile(self.handle, &self.data, self.data.len, &self.count, null) == 0)
             return error.TrackerSerialRead;
-        self.pending = false;
-        return true;
+        return self.count > 0;
     }
 
     fn consume(self: *UsbReader, bytes: []const u8, timestamp_ns: u64) ?HeadPose {
@@ -313,16 +297,12 @@ pub const UsbReader = struct {
     }
 
     pub fn read(self: *UsbReader, timestamp_ns: u64) !?HeadPose {
-        if (self.pending) return null;
-        return self.consume(self.data[0..self.count], timestamp_ns);
+        const count = self.count;
+        self.count = 0;
+        return self.consume(self.data[0..count], timestamp_ns);
     }
 
     pub fn deinit(self: *UsbReader) void {
-        if (self.pending) {
-            _ = c.CancelIoEx(self.handle, &self.operation);
-            _ = c.GetOverlappedResult(self.handle, &self.operation, &self.count, c.TRUE);
-        }
-        _ = c.CloseHandle(self.operation.hEvent);
         _ = c.SetCommTimeouts(self.handle, &self.previous_timeouts);
         _ = c.SetCommState(self.handle, @ptrCast(&self.previous_state));
         _ = c.CloseHandle(self.handle);
@@ -541,4 +521,30 @@ test "Win32 parses the CCTrack serial settings without a device" {
     try expectEqual(@as(u32, 1), state[2] & 0x4c01);
     // DCB ByteSize, Parity and StopBits from winbase.h.
     try std.testing.expectEqualSlices(u8, &.{ 8, 0, 0 }, std.mem.asBytes(&state)[18..21]);
+}
+
+test "UsbReader configures synchronous first-byte 20 ms timeouts without overlapped I/O" {
+    const timeouts = UsbReader.firstByteTimeouts();
+    try expectEqual(c.MAXDWORD, timeouts.ReadIntervalTimeout);
+    try expectEqual(c.MAXDWORD, timeouts.ReadTotalTimeoutMultiplier);
+    try expectEqual(@as(c.DWORD, 20), timeouts.ReadTotalTimeoutConstant);
+    try expectEqual(@as(c.DWORD, 0), timeouts.WriteTotalTimeoutMultiplier);
+    try expectEqual(@as(c.DWORD, 0), timeouts.WriteTotalTimeoutConstant);
+    try expect(!@hasField(UsbReader, "operation"));
+
+    var reader = UsbReader{ .handle = null, .previous_state = undefined, .previous_timeouts = undefined };
+    const step = 2500 * std.time.ns_per_us;
+    const start = 10 * std.time.ns_per_s;
+    for (0..7) |i| {
+        const frame = fixtureFrame(@intCast(100_000 + i * 2500), identity);
+        @memcpy(reader.data[0..frame.len], &frame);
+        reader.count = frame.len;
+        const pose = try reader.read(start + i * step);
+        try expect((pose != null) == (i == 6));
+        try expectEqual(@as(c.DWORD, 0), reader.count);
+        if (pose) |got| try expectEqual(start + i * step, got.timestamp_ns);
+    }
+    // Subsequent empty read does not replay the previously buffered frame.
+    try expect((try reader.read(start + 8 * step)) == null);
+    try expectEqual(ProtocolStats{ .received = 7, .stale = 6 }, reader.stats);
 }
