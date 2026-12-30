@@ -241,32 +241,27 @@ def backend_buffering_summary(
             "Computed from runtime WASAPI backend stats JSON supplied via "
             "--backend-stats."
         )
+
+        def require_frame_count(value, name, *, minimum=0):
+            is_integral = (isinstance(value, int) and not isinstance(value, bool)) or (
+                isinstance(value, float) and math.isfinite(value) and value.is_integer()
+            )
+            require(
+                is_integral and value >= minimum,
+                f"runtime WASAPI stats missing valid {name}",
+            )
+            return int(value)
+
         ring_target = raw_stats.get("renderRingTargetFrames")
         lookahead = raw_stats.get("resamplerLookaheadSourceFrames")
         device_buf = raw_stats.get("deviceBufferFrames")
         if device_buf is None:
             device_buf = backend_stats.get("deviceBufferFrames")
-        require(
-            isinstance(ring_target, (int, float))
-            and not isinstance(ring_target, bool)
-            and ring_target >= 0,
-            "runtime WASAPI stats missing valid renderRingTargetFrames",
+        obs_ring = require_frame_count(ring_target, "renderRingTargetFrames", minimum=0)
+        obs_lookahead = require_frame_count(
+            lookahead, "resamplerLookaheadSourceFrames", minimum=0
         )
-        require(
-            isinstance(lookahead, (int, float))
-            and not isinstance(lookahead, bool)
-            and lookahead >= 0,
-            "runtime WASAPI stats missing valid resamplerLookaheadSourceFrames",
-        )
-        require(
-            isinstance(device_buf, (int, float))
-            and not isinstance(device_buf, bool)
-            and device_buf > 0,
-            "runtime WASAPI stats missing valid deviceBufferFrames",
-        )
-        obs_period = int(device_buf)
-        obs_ring = int(ring_target)
-        obs_lookahead = int(lookahead)
+        obs_period = require_frame_count(device_buf, "deviceBufferFrames", minimum=1)
         obs_hw = obs_period * 2
         obs_total = (
             packet_frames

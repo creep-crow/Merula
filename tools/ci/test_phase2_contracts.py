@@ -337,6 +337,104 @@ class Phase2PipelineTests(unittest.TestCase):
                 },
                 "must be 48000 Hz",
             ),
+            (
+                "fractional deviceBufferFrames",
+                {
+                    "mode": "exclusive",
+                    "stats": {
+                        "mode": "exclusive",
+                        "endpointSampleRate": 48_000,
+                        "renderRingTargetFrames": 128,
+                        "resamplerLookaheadSourceFrames": 0,
+                        "deviceBufferFrames": 0.5,
+                    },
+                },
+                "missing valid deviceBufferFrames",
+            ),
+            (
+                "fractional renderRingTargetFrames",
+                {
+                    "mode": "exclusive",
+                    "stats": {
+                        "mode": "exclusive",
+                        "endpointSampleRate": 48_000,
+                        "renderRingTargetFrames": 128.5,
+                        "resamplerLookaheadSourceFrames": 0,
+                        "deviceBufferFrames": 128,
+                    },
+                },
+                "missing valid renderRingTargetFrames",
+            ),
+            (
+                "fractional resamplerLookaheadSourceFrames",
+                {
+                    "mode": "exclusive",
+                    "stats": {
+                        "mode": "exclusive",
+                        "endpointSampleRate": 48_000,
+                        "renderRingTargetFrames": 128,
+                        "resamplerLookaheadSourceFrames": 0.5,
+                        "deviceBufferFrames": 128,
+                    },
+                },
+                "missing valid resamplerLookaheadSourceFrames",
+            ),
+            (
+                "infinite deviceBufferFrames",
+                {
+                    "mode": "exclusive",
+                    "stats": {
+                        "mode": "exclusive",
+                        "endpointSampleRate": 48_000,
+                        "renderRingTargetFrames": 128,
+                        "resamplerLookaheadSourceFrames": 0,
+                        "deviceBufferFrames": float("inf"),
+                    },
+                },
+                "missing valid deviceBufferFrames",
+            ),
+            (
+                "nan renderRingTargetFrames",
+                {
+                    "mode": "exclusive",
+                    "stats": {
+                        "mode": "exclusive",
+                        "endpointSampleRate": 48_000,
+                        "renderRingTargetFrames": float("nan"),
+                        "resamplerLookaheadSourceFrames": 0,
+                        "deviceBufferFrames": 128,
+                    },
+                },
+                "missing valid renderRingTargetFrames",
+            ),
+            (
+                "infinite resamplerLookaheadSourceFrames",
+                {
+                    "mode": "exclusive",
+                    "stats": {
+                        "mode": "exclusive",
+                        "endpointSampleRate": 48_000,
+                        "renderRingTargetFrames": 128,
+                        "resamplerLookaheadSourceFrames": float("inf"),
+                        "deviceBufferFrames": 128,
+                    },
+                },
+                "missing valid resamplerLookaheadSourceFrames",
+            ),
+            (
+                "boolean deviceBufferFrames",
+                {
+                    "mode": "exclusive",
+                    "stats": {
+                        "mode": "exclusive",
+                        "endpointSampleRate": 48_000,
+                        "renderRingTargetFrames": 128,
+                        "resamplerLookaheadSourceFrames": 0,
+                        "deviceBufferFrames": True,
+                    },
+                },
+                "missing valid deviceBufferFrames",
+            ),
         ]
         for label, bad_report, pattern in invalid_reports:
             with (
@@ -351,6 +449,28 @@ class Phase2PipelineTests(unittest.TestCase):
                     enforce_budget=False,
                     backend_stats=bad_report,
                 )
+
+        # Finite integral floats remain accepted and convert cleanly to ints.
+        integral_float_report = {
+            "mode": "exclusive",
+            "stats": {
+                "mode": "exclusive",
+                "endpointSampleRate": 48_000.0,
+                "renderRingTargetFrames": 128.0,
+                "resamplerLookaheadSourceFrames": 0.0,
+                "deviceBufferFrames": 128.0,
+            },
+        }
+        integral_summary = pipeline.backend_buffering_summary(
+            120,
+            48,
+            low_latency_tracked=True,
+            configured_backend="wasapi_exclusive_128f",
+            enforce_budget=True,
+            backend_stats=integral_float_report,
+        )
+        self.assertEqual(integral_summary["measurement_kind"], "runtime_stats")
+        self.assertEqual(integral_summary["configured_max_frames"], 600)
 
         with self.assertRaisesRegex(RuntimeError, "require 48000 Hz"):
             pipeline.backend_buffering_summary(

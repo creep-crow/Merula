@@ -8334,8 +8334,8 @@
       "path": "tools/ci/Measure-Phase2Pipeline.py",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "791da67eae38b5e7713478af4b1122d93c78cf2eb6a6bfbac953a0d92291bc3b",
-      "bytes": 38184
+      "sha256": "825ffae9ddad9ff0b232581297cfd891cce032d8b88d4e30619ec318b478e570",
+      "bytes": 38098
     },
     {
       "path": "tools/ci/Package-Release.py",
@@ -8521,8 +8521,8 @@
       "path": "tools/ci/test_phase2_contracts.py",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "cec070ead7d17305885a2063c68f36c96c91c0cf57d113db749efbbf7d4b2b98",
-      "bytes": 27759
+      "sha256": "0d10192093cff7adeb0579413a03f886e27910ecdf2c4cf0c0f0471e4b780147",
+      "bytes": 32522
     },
     {
       "path": "tools/ci/test_phase2_motion.py",
