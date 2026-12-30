@@ -280,44 +280,46 @@ fn runInspectWithTimeout(argv: []const []const u8) !std.process.Child.RunResult 
         }
     };
 
+    const terminateAndReap = struct {
+        fn call(process: *std.process.Child) void {
+            std.os.windows.TerminateProcess(process.id, 1) catch {};
+            if (process.wait()) |_| {} else |_| {}
+        }
+    }.call;
+
     var stdout_reader = PipeReader{ .file = child.stdout orelse {
-        _ = std.os.windows.TerminateProcess(child.id, 1) catch {};
-        _ = child.wait() catch {};
+        terminateAndReap(&child);
         return error.BinauralInspectFailed;
     }, .max_bytes = 4 * 1024 * 1024 };
     var stderr_reader = PipeReader{ .file = child.stderr orelse {
-        _ = std.os.windows.TerminateProcess(child.id, 1) catch {};
-        _ = child.wait() catch {};
+        terminateAndReap(&child);
         return error.BinauralInspectFailed;
     }, .max_bytes = 1024 * 1024 };
-    var stdout_thread = std.Thread.spawn(.{}, PipeReader.run, .{&stdout_reader}) catch {
-        _ = std.os.windows.TerminateProcess(child.id, 1) catch {};
-        _ = child.wait() catch {};
+    const stdout_thread = std.Thread.spawn(.{}, PipeReader.run, .{&stdout_reader}) catch {
+        terminateAndReap(&child);
         return error.BinauralInspectFailed;
     };
-    var stderr_thread = std.Thread.spawn(.{}, PipeReader.run, .{&stderr_reader}) catch {
-        _ = std.os.windows.TerminateProcess(child.id, 1) catch {};
+    const stderr_thread = std.Thread.spawn(.{}, PipeReader.run, .{&stderr_reader}) catch {
+        terminateAndReap(&child);
         stdout_thread.join();
-        _ = child.wait() catch {};
+        if (stdout_reader.bytes) |bytes| u.a.free(bytes);
         return error.BinauralInspectFailed;
     };
     const wait_result = c.WaitForSingleObject(child.id, 15_000);
     if (wait_result == c.WAIT_TIMEOUT or wait_result == c.WAIT_FAILED) {
-        _ = std.os.windows.TerminateProcess(child.id, 1) catch {};
+        terminateAndReap(&child);
         stdout_thread.join();
         stderr_thread.join();
         if (stdout_reader.bytes) |bytes| u.a.free(bytes);
         if (stderr_reader.bytes) |bytes| u.a.free(bytes);
-        _ = child.wait() catch {};
         return if (wait_result == c.WAIT_TIMEOUT) error.BinauralInspectTimeout else error.BinauralInspectFailed;
     }
     if (wait_result != c.WAIT_OBJECT_0) {
-        _ = std.os.windows.TerminateProcess(child.id, 1) catch {};
+        terminateAndReap(&child);
         stdout_thread.join();
         stderr_thread.join();
         if (stdout_reader.bytes) |bytes| u.a.free(bytes);
         if (stderr_reader.bytes) |bytes| u.a.free(bytes);
-        _ = child.wait() catch {};
         return error.BinauralInspectFailed;
     }
     stdout_thread.join();

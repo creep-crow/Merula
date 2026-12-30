@@ -1257,8 +1257,8 @@
     },
     {
       "path": "modules/binaural-renderer/src/bin/merula_binaural_inspect.rs",
-      "sha256": "46a90c8d0238ce081260372e5ee2f49a72e6bfd1911384bb26b2aab113309a0c",
-      "bytes": 37766,
+      "sha256": "05fab5fb11ad424fcb23adc08fedfe67db074850834da0656f0b8cd20c7609e6",
+      "bytes": 37764,
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -8020,8 +8020,8 @@
     },
     {
       "path": "modules/zig-scheduler/sofa_library_web.zig",
-      "sha256": "6ee45046cd28430fba7fddf1ac3aba201c8d75e6358cb62fe064912285a1199d",
-      "bytes": 51661,
+      "sha256": "0afc2e4bf0bbd23439c02c4c3a799a56638eec131cb025e96bae5e2e32df0d7e",
+      "bytes": 51548,
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
