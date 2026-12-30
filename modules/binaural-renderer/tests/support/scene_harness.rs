@@ -143,7 +143,11 @@ pub fn render_array<const N: usize>(
 }
 
 #[allow(dead_code)]
-pub fn compare(actual: &[[f32; 2]], expected: &[[f64; 2]]) -> f64 {
+pub fn compare_labeled(
+    label: std::fmt::Arguments<'_>,
+    actual: &[[f32; 2]],
+    expected: &[[f64; 2]],
+) -> f64 {
     assert_eq!(actual.len(), expected.len());
     let mut peak = 0_f64;
     for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
@@ -151,7 +155,7 @@ pub fn compare(actual: &[[f32; 2]], expected: &[[f64; 2]]) -> f64 {
             let residual = (f64::from(a[ear]) - b[ear]).abs();
             assert!(
                 residual < MINUS_110_DB,
-                "frame {i} ear {ear}: {} vs {}, residual={residual:e}",
+                "{label} frame {i} ear {ear}: {} vs {}, residual={residual:e}",
                 a[ear],
                 b[ear]
             );
@@ -159,4 +163,9 @@ pub fn compare(actual: &[[f32; 2]], expected: &[[f64; 2]]) -> f64 {
         }
     }
     peak
+}
+
+#[allow(dead_code)]
+pub fn compare(actual: &[[f32; 2]], expected: &[[f64; 2]]) -> f64 {
+    compare_labeled(format_args!("stereo"), actual, expected)
 }

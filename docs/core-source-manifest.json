@@ -1978,10 +1978,10 @@
     },
     {
       "path": "modules/binaural-renderer/tests/support/phase1_h7_columns.rs",
-      "sha256": "8faa7070dbd70b5bb17398d422668ad66a07d65721b43942bbefb799be43859b",
+      "sha256": "a1c21abcc63499658b7941acf05ce10eec2cf65afb42b8ae8a7d88bf73fc217d",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 3586
+      "bytes": 3732
     },
     {
       "path": "modules/binaural-renderer/tests/support/phase1_moving.rs",
@@ -1999,10 +1999,10 @@
     },
     {
       "path": "modules/binaural-renderer/tests/support/scene_harness.rs",
-      "sha256": "7a65b7dfc5b6ae5e004f828d09c4274b163ff221c51c1652668fb5ef635a4175",
+      "sha256": "af36c811b79d635625597a59d915e866b2b242bd8a0b03120840f5b2c0806494",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 3937
+      "bytes": 4153
     },
     {
       "path": "modules/binaural-renderer/vector/Cargo.lock",

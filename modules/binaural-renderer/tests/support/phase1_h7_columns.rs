@@ -70,7 +70,11 @@ fn h7_shared_columns_match_direct_fir_across_carrier_changes() {
                     start += frames;
                 }
                 assert_eq!(start, actual.len());
-                worst = worst.max(scene_harness::compare(&actual, &expected));
+                worst = worst.max(scene_harness::compare_labeled(
+                    format_args!("H7 {n}+32 bank {radius} channel {channel}"),
+                    &actual,
+                    &expected,
+                ));
             }
             eprintln!(
                 "H7 MagLS-PC bank {radius}, {n} ACNs + 32 shared modes: peak residual {worst:e}"
