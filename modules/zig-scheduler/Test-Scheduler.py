@@ -398,11 +398,19 @@ class SchedulerTests(unittest.TestCase):
                     "binaural": {
                         "enabled": True,
                         "lowLatencyMode": "jit",
+                        "headTracking": {"enabled": True, "source": "opentrack"},
                         "sofaLibrary": [
                             {"path": "C:/fixture/ears.sofa", "role": "listener"}
                         ],
                     },
                 }
+            )
+            check(
+                {
+                    **asio,
+                    "binaural": {"enabled": True, "lowLatencyMode": "jit"},
+                },
+                "InvalidBinauralConfig",
             )
             for sample_rate in (44100, 48000, 88200, 96000, 176400, 192000):
                 check({**asio, "sampleRate": sample_rate})

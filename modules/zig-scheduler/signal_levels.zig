@@ -63,6 +63,7 @@ pub const BinaspectQueryV2 = *const fn (?*anyopaque, *BinaspectSnapshotV2) callc
 pub const FLAG_POSE_VALID: u32 = 0x01;
 pub const FLAG_POSE_STALE: u32 = 0x02;
 pub const FLAG_EXT_METRICS: u32 = 0x20;
+const KNOWN_BINASPECT_FLAGS: u32 = FLAG_POSE_VALID | FLAG_POSE_STALE | FLAG_EXT_METRICS;
 
 comptime {
     if (@sizeOf(BinaspectSnapshot) != 2488) @compileError("unexpected Binaspect snapshot size");
@@ -105,7 +106,7 @@ pub const Binaspect = struct {
     }
 
     fn accept(self: *const Binaspect, sequence: u64, flags: u32, frames_analyzed: u64, dropped_blocks: u64, pose_age_us: u64, reserved: u32, valid_ratio_q16: u32, mode: u32, tap_point: u32, quat: [4]f32, pos: [3]f32) bool {
-        if (sequence >= (1 << 53) or frames_analyzed >= (1 << 53) or
+        if ((flags & ~KNOWN_BINASPECT_FLAGS) != 0 or sequence >= (1 << 53) or frames_analyzed >= (1 << 53) or
             dropped_blocks >= (1 << 53) or pose_age_us >= (1 << 53) or reserved != 0 or
             valid_ratio_q16 > 65_535 or mode > 2 or tap_point > 8) return false;
         const pose_state: u8 = @truncate(flags & (FLAG_POSE_VALID | FLAG_POSE_STALE));
@@ -471,4 +472,9 @@ test "binaspect v2 carries metrics and publishes same-sequence pose transitions"
     sample.direct_pose_quat_xyzw = .{ 0, 0, 0, 0 };
     try std.testing.expect(reader.read(&wire) != null);
     try std.testing.expect(reader.read(&wire) == null);
+}
+
+test "binaspect rejects reserved flag bits" {
+    var reader = Binaspect{};
+    try std.testing.expect(!reader.accept(1, 0x04, 4096, 0, 0, 0, 65_535, 0, 0, .{ 0, 0, 0, 1 }, .{ 0, 0, 0 }));
 }

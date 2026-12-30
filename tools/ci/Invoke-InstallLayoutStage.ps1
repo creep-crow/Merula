@@ -9,6 +9,7 @@ param(
     [string[]]$RelativePaths = @(
         'build/nsp-product/merula-scheduler.exe',
         'build/nsp-product/merula-binaural-inspect.exe',
+        'build/nsp-product/libunwind.dll',
         'build/nsp-product/runtime/release/nsp_croksor.dll',
         'build/nsp-product/runtime/release/libunwind.dll',
         'build/nsp-product/receiver/release/nsp_native_receiver.dll',

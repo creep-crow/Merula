@@ -293,10 +293,14 @@ const Bridge = struct {
         // is stable for the lifetime of this bridge. Old DLLs have no meter.
         var levels = signal_levels.Meter{};
         var binaspect = signal_levels.Binaspect{};
-        if (self.dspPipelineCount >= 1) {
+        if (self.dspPipelineCount == 1) {
             if (self.dspPipelines[0]) |sink| {
                 levels.query = sink.lib.lookup(signal_levels.Query, "nsp_pipeline_post_dsp_levels_v1");
                 levels.pipeline = sink.handle;
+            }
+        }
+        if (self.startup_binaural != null and self.dspPipelineCount >= 1) {
+            if (self.dspPipelines[0]) |sink| {
                 // Prefer the extended v2 snapshot while retaining a clean v1
                 // fallback for older render bridges.
                 const capabilities = sink.binauralCapabilities() catch 0;
@@ -490,9 +494,11 @@ const Bridge = struct {
             .dispatch => |request| {
                 if (self.currentBinauralConfig()) |current| {
                     if (@import("desktop_playback.zig").liveBinauralNeedsPreparation(request.parsed.value, current)) {
-                        profiles.start(
+                        profiles.startWithPrevious(
                             request,
                             current,
+                            self.committed_hptf_snapshot,
+                            self.committed_hptf_calibration,
                             self.dspPipelines[0..self.dspPipelineCount],
                             self.dspLabels[0..self.dspChannels],
                             self.dspChannels,
@@ -543,9 +549,16 @@ const Bridge = struct {
         }
         if (background) |result| {
             const batch = try result;
-            return try batch.commit(gain);
+            const applied = try batch.commit(gain);
+            if (batch.takeCommittedHptfSnapshot()) |snapshot| {
+                if (self.committed_hptf_snapshot) |old| if (self.dspPipelines[0]) |pipeline| pipeline.hptfSnapshotDestroy(old);
+                self.committed_hptf_snapshot = snapshot;
+                self.rememberCommittedCalibration(request);
+            }
+            return applied;
         }
-        return try desktop.applyLiveOutputReloadWithPcm(
+        var new_hptf_snapshot: ?*anyopaque = null;
+        const applied = try desktop.applyLiveOutputReloadWithPcmAndHptf(
             self.dspPipelines[0..self.dspPipelineCount],
             request,
             self.dspLabels[0..self.dspChannels],
@@ -553,7 +566,34 @@ const Bridge = struct {
             self.dspConvolutionSupported,
             self.currentBinauralConfig(),
             gain,
+            self.committed_hptf_snapshot,
+            self.committed_hptf_calibration,
+            &new_hptf_snapshot,
         );
+        if (new_hptf_snapshot) |snapshot| {
+            if (self.committed_hptf_snapshot) |old| if (self.dspPipelines[0]) |pipeline| pipeline.hptfSnapshotDestroy(old);
+            self.committed_hptf_snapshot = snapshot;
+            self.rememberCommittedCalibration(request);
+        }
+        return applied;
+    }
+    fn rememberCommittedCalibration(self: *Bridge, request: u.Value) void {
+        const processing = u.field(request, "processing");
+        const value = if (processing == .object) u.field(processing, "headphoneCalibration") else .null;
+        self.committed_hptf_calibration = ownCalibration(std.json.parseFromValueLeaky(binaural.HeadphoneCalibration, a, value, .{}) catch .{});
+        const raw_binaural = u.field(request, "binaural");
+        if (raw_binaural == .object) {
+            if (std.json.parseFromValueLeaky(binaural.Settings, a, raw_binaural, .{})) |settings| {
+                self.committed_low_latency_mode = settings.lowLatencyMode;
+            } else |_| {}
+        }
+    }
+    fn ownCalibration(value: binaural.HeadphoneCalibration) binaural.HeadphoneCalibration {
+        var owned = value;
+        if (value.firFile) |path| owned.firFile = a.dupe(u8, path) catch path;
+        if (value.digest) |digest| owned.digest = a.dupe(u8, digest) catch digest;
+        if (value.reference) |reference| owned.reference = a.dupe(u8, reference) catch reference;
+        return owned;
     }
     fn applyDspReload(self: *Bridge, request: u.Value, revision: u64, now: u64) void {
         self.completeDspReload(request, revision, now, null);
@@ -992,11 +1032,13 @@ fn stopBridgeAndPcm(bridge: anytype, thread: *?std.Thread, pcm: anytype) void {
         bridge.stop.store(true, .release);
         worker.join();
         thread.* = null;
+        if (pcm.*) |*session| session.stopAndFinish();
     }
-    if (pcm.*) |*session| session.stopAndFinish();
-    if (bridge.committed_hptf_snapshot) |snapshot| {
-        if (bridge.dspPipelines[0]) |pipeline| pipeline.hptfSnapshotDestroy(snapshot);
-        bridge.committed_hptf_snapshot = null;
+    if (@hasField(@TypeOf(bridge.*), "committed_hptf_snapshot")) {
+        if (bridge.committed_hptf_snapshot) |snapshot| {
+            if (bridge.dspPipelines[0]) |pipeline| pipeline.hptfSnapshotDestroy(snapshot);
+            bridge.committed_hptf_snapshot = null;
+        }
     }
 }
 
@@ -1390,6 +1432,7 @@ fn runSession(args: []const []const u8, root: []const u8, starting: *?[]const u8
         var startup_wave: ?hptf_loader.HptfWave = null;
         defer if (startup_wave) |*wave| wave.deinit();
         if (bridge.startup_headphone_calibration.source != .bypass) {
+            if (bridge.dspPipelineCount == 0) return error.BinauralPipelineMissing;
             const calibration = bridge.startup_headphone_calibration;
             const fir_path = calibration.firFile orelse return error.HptfFirRequired;
             for (bridge.dspPipelines[0..bridge.dspPipelineCount]) |maybe_pipeline| {
@@ -1428,26 +1471,49 @@ fn runSession(args: []const []const u8, root: []const u8, starting: *?[]const u8
         if (bridge.startup_headphone_calibration.source != .bypass) {
             const calibration = bridge.startup_headphone_calibration;
             const wave = startup_wave orelse return error.HptfFirRequired;
-            var snapshot: ?*anyopaque = null;
-            try bridge.dspPipelines[0].?.hptfSnapshotCreate(wave.left.ptr, wave.right.ptr, wave.taps, &snapshot);
-            errdefer if (snapshot) |value| bridge.dspPipelines[0].?.hptfSnapshotDestroy(value);
+            var hptf_snapshot: ?*anyopaque = null;
+            try bridge.dspPipelines[0].?.hptfSnapshotCreate(wave.left.ptr, wave.right.ptr, wave.taps, &hptf_snapshot);
+            errdefer if (hptf_snapshot) |value| bridge.dspPipelines[0].?.hptfSnapshotDestroy(value);
             var prepared: [4]?*anyopaque = [_]?*anyopaque{null} ** 4;
+            var rollback_snapshot: ?*anyopaque = null;
+            try bridge.dspPipelines[0].?.hptfSnapshotCreate(null, null, 0, &rollback_snapshot);
+            errdefer if (rollback_snapshot) |value| bridge.dspPipelines[0].?.hptfSnapshotDestroy(value);
+            var rollback_prepared: [4]?*anyopaque = [_]?*anyopaque{null} ** 4;
             for (bridge.dspPipelines[0..bridge.dspPipelineCount], 0..) |maybe_pipeline, index| {
                 const pipeline = maybe_pipeline.?;
-                pipeline.hptfSnapshotPrepare(snapshot.?, &prepared[index]) catch |err| {
+                pipeline.hptfSnapshotPrepare(hptf_snapshot.?, &prepared[index]) catch |err| {
                     for (prepared[0..index], 0..) |handle, previous| if (handle) |value| bridge.dspPipelines[previous].?.hptfSnapshotDiscard(value);
+                    return err;
+                };
+                pipeline.hptfSnapshotPrepare(rollback_snapshot.?, &rollback_prepared[index]) catch |err| {
+                    for (prepared[0 .. index + 1], 0..) |handle, previous| if (handle) |value| bridge.dspPipelines[previous].?.hptfSnapshotDiscard(value);
+                    for (rollback_prepared[0..index], 0..) |handle, previous| if (handle) |value| bridge.dspPipelines[previous].?.hptfSnapshotDiscard(value);
                     return err;
                 };
             }
             for (bridge.dspPipelines[0..bridge.dspPipelineCount], 0..) |maybe_pipeline, index| {
                 maybe_pipeline.?.hptfSnapshotCommit(prepared[index].?) catch |err| {
                     for (prepared[index + 1 .. bridge.dspPipelineCount], index + 1..) |handle, next| if (handle) |value| bridge.dspPipelines[next].?.hptfSnapshotDiscard(value);
+                    for (rollback_prepared[0 .. index + 1], 0..) |*handle, previous| if (handle.*) |value| {
+                        bridge.dspPipelines[previous].?.hptfSnapshotCommit(value) catch {};
+                        handle.* = null;
+                    };
+                    for (rollback_prepared[index + 1 .. bridge.dspPipelineCount], index + 1..) |*handle, next| if (handle.*) |value| {
+                        bridge.dspPipelines[next].?.hptfSnapshotDiscard(value);
+                        handle.* = null;
+                    };
                     return err;
                 };
                 prepared[index] = null;
             }
-            bridge.committed_hptf_snapshot = snapshot;
-            bridge.committed_hptf_calibration = calibration;
+            for (rollback_prepared[0..bridge.dspPipelineCount], 0..) |*handle, index| if (handle.*) |value| {
+                bridge.dspPipelines[index].?.hptfSnapshotDiscard(value);
+                handle.* = null;
+            };
+            bridge.dspPipelines[0].?.hptfSnapshotDestroy(rollback_snapshot.?);
+            rollback_snapshot = null;
+            bridge.committed_hptf_snapshot = hptf_snapshot;
+            bridge.committed_hptf_calibration = Bridge.ownCalibration(calibration);
         }
         if (params.headTracking.enabled) {
             for (pipelines) |*pipeline| try bridge.tracking.attach(&pipeline.lib, pipeline.handle);

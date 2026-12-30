@@ -13,6 +13,7 @@ use realfft::{ComplexToReal, RealFftPlanner, RealToComplex, num_complex::Complex
 use std::sync::Arc;
 
 const MAX_HEAD: usize = 64;
+#[cfg(test)]
 const MID: usize = 512;
 const TAIL: usize = 4096;
 
@@ -93,10 +94,8 @@ impl Nupols {
     }
 
     /// Prepare a room using the callback-aligned schedule selected once at
-    /// construction time.  The current realfft kernels retain their stable
-    /// power-of-two execution path while the schedule metadata is carried
-    /// through the room so control-plane code and evidence can report the
-    /// canonical 60/480/3840 choice without inspecting callback state.
+    /// construction time. Both five-smooth and power-of-two schedules execute
+    /// through the active native tier set retained by this object.
     pub fn new_for_block(
         impulses: &[[Vec<f32>; 2]],
         block_frames: usize,
@@ -788,5 +787,62 @@ mod schedule_tests {
             2,
             "both middle inverses must complete in slot 6"
         );
+    }
+
+    #[test]
+    fn five_smooth_middle_inverse_is_staggered_out_of_slot_seven() {
+        let ir = vec![[vec![0.125; 7_680], vec![0.0625; 7_680]]; 2];
+        let tier = Tier::<480>::new(&ir, 960, 7_680, 60).unwrap().unwrap();
+        let slot_seven = &tier.jobs[tier.offsets[7]..tier.offsets[8]];
+        assert!(
+            slot_seven.is_empty(),
+            "five-smooth slot 7 must be a deadline margin"
+        );
+        let slot_six = &tier.jobs[tier.offsets[6]..tier.offsets[7]];
+        assert_eq!(
+            slot_six
+                .iter()
+                .filter(|job| matches!(job, Work::Inverse(_)))
+                .count(),
+            2,
+            "both 480-frame inverses must complete in slot 6"
+        );
+    }
+
+    fn render_impulse(block_frames: usize, ir: &[[Vec<f32>; 2]]) -> Vec<[f32; 2]> {
+        let mut convolver = Nupols::new_for_block(ir, block_frames).unwrap();
+        let input = vec![1.0_f32]
+            .into_iter()
+            .chain(std::iter::repeat(0.0))
+            .take(10_000)
+            .collect::<Vec<_>>();
+        let mut output = Vec::with_capacity(input.len());
+        let mut offset = 0;
+        while offset < input.len() {
+            let end = (offset + block_frames).min(input.len());
+            let mut block = vec![[0.0; 2]; end - offset];
+            assert!(convolver.process(&[&input[offset..end]], &mut block));
+            output.extend(block);
+            offset = end;
+        }
+        output
+    }
+
+    #[test]
+    fn both_schedules_match_direct_convolution_at_partition_boundaries() {
+        let boundary_lags = [0usize, 59, 60, 959, 960, 7679, 7680];
+        let mut left = vec![0.0_f32; 8_000];
+        for (index, lag) in boundary_lags.into_iter().enumerate() {
+            left[lag] = 0.01 * (index as f32 + 1.0);
+        }
+        let ir = [[left, vec![0.0; 8_000]]];
+        let smooth = render_impulse(60, &ir);
+        let power = render_impulse(64, &ir);
+        for (index, lag) in boundary_lags.into_iter().enumerate() {
+            let expected = 0.01 * (index as f32 + 1.0) * SCALE;
+            assert!((smooth[lag][0] - expected).abs() < 2e-4);
+            assert!((power[lag][0] - expected).abs() < 2e-4);
+            assert!((smooth[lag][0] - power[lag][0]).abs() < 2e-4);
+        }
     }
 }

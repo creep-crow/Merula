@@ -350,7 +350,6 @@ pub struct BinauralEngine {
     pose: HeadPose,
     head: assets::SpatialHead,
     bus: hoa_bus::HoaBus,
-    /// Private early-reflection bus.  It is kept separate from Path B so a
     // Only an opt-in bilateral session needs a separate single-bus decoder.
     native_bus: Option<Box<hoa_bus::HoaBus>>,
     front_itd_us_per_m: f32,
@@ -984,16 +983,11 @@ impl BinauralEngine {
                 *x = flush_pcm(*x, (PCM_FLOOR * SPATIAL_SCALE).to_bits()) * (1. / SPATIAL_SCALE);
             }
             if wet {
-                // The isolated early bus is fed with source-scale samples,
-                // then decoded after Path B has returned to output scale.
-                // This keeps dry sessions bit-identical and avoids a second
-                // SPATIAL_SCALE division.
                 for x in self.send.iter_mut().flatten() {
                     *x =
                         flush_pcm(*x, (PCM_FLOOR * SPATIAL_SCALE).to_bits()) * (1. / SPATIAL_SCALE);
                 }
                 self.room.add(&self.send, &mut self.spatial, &self.pose);
-            } else {
             }
         }
         self.protect.advance(scene.frames);

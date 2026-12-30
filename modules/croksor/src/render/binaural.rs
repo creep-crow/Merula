@@ -1277,8 +1277,11 @@ pub unsafe extern "C" fn nsp_hptf_snapshot_prepare(
             .as_ref()
             .and_then(|sink| sink.native.as_ref())
             .is_some();
-        if let Some(live) = existing {
-            if !native_pool && live.validate_update(bank.as_deref()).is_err() {
+        if !native_pool {
+            let Some(live) = existing else {
+                return crate::convolution::ERR_CHANNEL_MISMATCH;
+            };
+            if live.validate_update(bank.as_deref()).is_err() {
                 return crate::convolution::ERR_CHANNEL_MISMATCH;
             }
         }

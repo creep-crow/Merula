@@ -1182,9 +1182,12 @@ def check(symbols, records, rdata=None, *, require_phase2=False):
     print(f"process_block with callees {render_total} B")
     p2_paths = ()
     if phase2:
+        verified_schedules = ", ".join(
+            f"{hop}/{hop * 8}/{hop * 64}" for hop in sorted(tier_sets)
+        )
         print(
             "Verified timed and fixed render entries and NUPOLS realfft "
-            "(64, 512 and 4096 frames, one forward and inverse per tier)."
+            f"({verified_schedules} frames, one forward and inverse per tier)."
         )
         p2_paths = (
             RETAIN,

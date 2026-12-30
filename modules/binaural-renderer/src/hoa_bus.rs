@@ -1334,7 +1334,6 @@ impl EarlyShBus {
     /// Add a world-frame SH sample at a fixed delay.  `sh` is ACN/N3D order 2
     /// with `[W, Y, Z, X, ...]` layout.  Delays outside the bounded ring are
     /// rejected instead of wrapping into a live block.
-    #[cfg(test)]
     pub(crate) fn push(&mut self, delay: usize, sh: [f32; EARLY_SH_PLANES], pcm: &[f32]) {
         if delay >= EARLY_SH_RING_FRAMES || pcm.is_empty() {
             return;
@@ -1356,12 +1355,10 @@ impl EarlyShBus {
     /// Convenience path for the first-order world basis used by `route`.
     /// Higher private-order coefficients remain zero and are available for a
     /// future 3OA fallback without changing the public decoder configuration.
-    #[cfg(test)]
     pub(crate) fn push_foa(&mut self, delay: usize, basis: [f32; 4], pcm: &[f32], gain: f32) {
         self.push_foa_ramped(delay, basis, pcm, [gain, 0.]);
     }
 
-    #[cfg(test)]
     pub(crate) fn push_foa_ramped(
         &mut self,
         delay: usize,
@@ -1419,7 +1416,6 @@ impl EarlyShBus {
         self.active = false;
     }
 
-    #[cfg(test)]
     pub(crate) fn tail_frames(&self) -> usize {
         if self.active { EARLY_SH_RING_FRAMES } else { 0 }
     }
@@ -2201,6 +2197,7 @@ mod tests {
         assert!((out[crate::direct_path::REFERENCE_DELAY][0] - 0.84).abs() < 1e-4);
         assert!((out[crate::direct_path::REFERENCE_DELAY][1] - 0.84).abs() < 1e-4);
         // A second readout must not replay consumed samples.
+        bus.reset();
         bus.begin(&HeadPose::default());
         bus.finish(&mut out);
         assert!(out.iter().all(|frame| frame == &[0.; 2]));

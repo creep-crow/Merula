@@ -384,6 +384,9 @@ fn run_worker(shared: Arc<Shared>) {
     let mut total_frames_pushed = 0u64;
     let mut ring_head_frame = 0u64;
     let mut next_pub_end = ANALYSIS_FRAMES as u64;
+    // The first publication waits for 4,800 frames so window 1 completes one
+    // initial 4,096-sample STFT hop. Steady 100 ms windows average 4.69 hops
+    // each, with four or five complete hops per window.
     let mut total_hops = 0u64;
     let mut valid_hops = 0u64;
     let mut hops_in_window = 0u64;

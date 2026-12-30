@@ -157,6 +157,7 @@ class PackageReleaseTests(unittest.TestCase):
             "build/nsp-product/merula-binaural-inspect.exe",
             PKG.EXPECTED_BINARIES,
         )
+        self.assertIn("build/nsp-product/libunwind.dll", PKG.EXPECTED_BINARIES)
 
     def test_bundled_downmix_preserves_channel_order_and_headroom(self) -> None:
         source = SCRIPT_PATH.parents[2] / "modules/lsac-adapter/build_stereo_filter.py"

@@ -299,6 +299,7 @@ jobs:
           path: |
             build/nsp-product/merula-scheduler.exe
             build/nsp-product/merula-binaural-inspect.exe
+            build/nsp-product/libunwind.dll
             build/nsp-product/web/
             build/nsp-product/profiles/
             build/nsp-product/runtime/release/*.dll

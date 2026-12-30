@@ -476,19 +476,19 @@ pub fn buildStartupExtensionEntries(settings: Settings, calibration: ?HeadphoneC
     if ((capabilities & (1 << 10)) != 0) {
         if (values.len <= count or entries.len <= count) return error.BufferTooSmall;
         values[count] = @intFromEnum(settings.lowLatencyMode);
-        entries[count] = .{ .tag = TlvTags.low_latency_mode, .len = @sizeOf(u32), .payload = std.mem.asBytes(&values[count]).ptr };
+        entries[count] = .{ .tag = TlvTags.low_latency_mode, .len = @sizeOf(u32), .payload = std.mem.asBytes(&values[count]) };
         count += 1;
     }
     if ((capabilities & (1 << 8)) != 0) {
         if (values.len <= count or entries.len <= count) return error.BufferTooSmall;
         values[count] = @intFromEnum(if (calibration) |value| value.compensationPolicy else HptfCompensationPolicy.auto);
-        entries[count] = .{ .tag = TlvTags.hptf_compensation_policy, .len = @sizeOf(u32), .payload = std.mem.asBytes(&values[count]).ptr };
+        entries[count] = .{ .tag = TlvTags.hptf_compensation_policy, .len = @sizeOf(u32), .payload = std.mem.asBytes(&values[count]) };
         count += 1;
     }
     if ((capabilities & ((1 << 9) | (1 << 11))) != 0) {
         if (values.len <= count or entries.len <= count) return error.BufferTooSmall;
         values[count] = 1;
-        entries[count] = .{ .tag = TlvTags.binaspect_enabled, .len = @sizeOf(u32), .payload = std.mem.asBytes(&values[count]).ptr };
+        entries[count] = .{ .tag = TlvTags.binaspect_enabled, .len = @sizeOf(u32), .payload = std.mem.asBytes(&values[count]) };
         count += 1;
     }
     return count;
@@ -534,6 +534,6 @@ test "phase 3 calibration and SOFA library contracts preserve legacy defaults" {
 test "jit low latency requires head tracking" {
     const invalid = Settings{ .lowLatencyMode = .jit };
     try std.testing.expectEqualStrings("binaural.lowLatencyMode", invalid.validationIssue(true).?.field);
-    const valid = Settings{ .lowLatencyMode = .jit, .headTracking = .{ .enabled = true } };
+    const valid = Settings{ .lowLatencyMode = .jit, .headTracking = .{ .enabled = true, .source = .opentrack } };
     try std.testing.expect(valid.validationIssue(true) == null);
 }

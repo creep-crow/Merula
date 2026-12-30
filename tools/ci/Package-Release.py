@@ -22,6 +22,7 @@ ROAR_VERSION = "1.2.1"
 
 EXPECTED_BINARIES = (
     "build/nsp-product/merula-binaural-inspect.exe",
+    "build/nsp-product/libunwind.dll",
     "build/native-hook-managed-v2/nsp_managed_hook_v2.dll",
     "build/native-hook-managed-v2/nsp_hook_control.exe",
     "build/native-capture/nsp_native_capture.dll",

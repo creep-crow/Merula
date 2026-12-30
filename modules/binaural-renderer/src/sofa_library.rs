@@ -813,11 +813,20 @@ fn parse_hptf_wave(bytes: &[u8]) -> Option<(u16, usize)> {
             return None;
         }
         if id == b"fmt " && len >= 16 {
+            if fmt.is_some() {
+                return None;
+            }
             fmt = Some(&bytes[payload..end]);
         } else if id == b"data" {
+            if data.is_some() {
+                return None;
+            }
             data = Some(&bytes[payload..end]);
         }
         pos = next;
+    }
+    if pos != bytes.len {
+        return None;
     }
     let f = fmt?;
     let d = data?;
@@ -850,7 +859,7 @@ fn parse_hptf_wave(bytes: &[u8]) -> Option<(u16, usize)> {
     } else {
         (format, bits)
     };
-    if rate != 48_000 || !(channels == 1 || channels == 2) || valid_bits > bits {
+    if rate != 48_000 || !(channels == 1 || channels == 2) || valid_bits == 0 || valid_bits > bits {
         return None;
     }
     if !((format == 1 && matches!(bits, 16 | 24 | 32)) || (format == 3 && bits == 32)) {
@@ -858,7 +867,13 @@ fn parse_hptf_wave(bytes: &[u8]) -> Option<(u16, usize)> {
     }
     let bytes_per_sample = usize::from(bits / 8);
     let frame_bytes = bytes_per_sample.checked_mul(usize::from(channels))?;
-    if frame_bytes == 0 || d.len() % frame_bytes != 0 {
+    let block_align = u16::from_le_bytes(f[12..14].try_into().ok()?);
+    let byte_rate = u32::from_le_bytes(f[8..12].try_into().ok()?);
+    if frame_bytes == 0
+        || usize::from(block_align) != frame_bytes
+        || byte_rate != rate.checked_mul(u32::try_from(frame_bytes).ok()?)?
+        || !d.len().is_multiple_of(frame_bytes)
+    {
         return None;
     }
     let taps = d.len() / frame_bytes;
@@ -888,10 +903,6 @@ fn parse_hptf_wave(bytes: &[u8]) -> Option<(u16, usize)> {
         }
     }
     Some((channels, taps))
-}
-
-fn valid_hptf_wave(bytes: &[u8]) -> bool {
-    parse_hptf_wave(bytes).is_some()
 }
 
 /// Bounded, root-confined path collection used by the inspection CLI.
@@ -1134,78 +1145,305 @@ fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn json_string_field(bytes: &[u8], key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let text = std::str::from_utf8(bytes).ok()?;
-    let start = text.find(&needle)? + needle.len();
-    let rest = text[start..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    let rest = rest.strip_prefix('"')?;
-    let mut out = String::new();
-    let mut escaped = false;
-    for ch in rest.chars() {
-        if escaped {
-            out.push(match ch {
-                'n' => '\n',
-                'r' => '\r',
-                't' => '\t',
-                c => c,
-            });
-            escaped = false;
-        } else if ch == '\\' {
-            escaped = true;
-        } else if ch == '"' {
-            return Some(out);
-        } else {
-            out.push(ch);
-        }
-    }
-    None
+#[derive(Clone, Debug, PartialEq)]
+enum JsonValue {
+    Null,
+    Bool(bool),
+    Number(f64),
+    String(String),
+    Array(Vec<JsonValue>),
+    Object(Vec<(String, JsonValue)>),
 }
 
-fn validate_libraries_bytes(bytes: &[u8]) -> Result<Vec<String>, String> {
-    let text = std::str::from_utf8(bytes).map_err(|_| "libraries are not UTF-8")?;
-    let revision = json_number_field(bytes, "revision").ok_or("revision must be a number")?;
-    if revision.is_empty() || !text.contains("\"libraries\"") {
-        return Err("invalid libraries structure".into());
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
     }
+
+    fn parse(mut self) -> Result<JsonValue, String> {
+        let value = self.value()?;
+        self.ws();
+        if self.pos == self.bytes.len() {
+            Ok(value)
+        } else {
+            Err("trailing JSON tokens".into())
+        }
+    }
+
+    fn ws(&mut self) {
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn value(&mut self) -> Result<JsonValue, String> {
+        self.ws();
+        match self.bytes.get(self.pos).copied() {
+            Some(b'n') => self.literal(b"null", JsonValue::Null),
+            Some(b't') => self.literal(b"true", JsonValue::Bool(true)),
+            Some(b'f') => self.literal(b"false", JsonValue::Bool(false)),
+            Some(b'"') => Ok(JsonValue::String(self.string()?)),
+            Some(b'[') => self.array(),
+            Some(b'{') => self.object(),
+            Some(b'-' | b'0'..=b'9') => self.number(),
+            _ => Err("invalid JSON value".into()),
+        }
+    }
+
+    fn literal(&mut self, token: &[u8], value: JsonValue) -> Result<JsonValue, String> {
+        if self.bytes.get(self.pos..self.pos + token.len()) == Some(token) {
+            self.pos += token.len();
+            Ok(value)
+        } else {
+            Err("invalid JSON literal".into())
+        }
+    }
+
+    fn string(&mut self) -> Result<String, String> {
+        if self.bytes.get(self.pos) != Some(&b'"') {
+            return Err("JSON string expected".into());
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while let Some(&byte) = self.bytes.get(self.pos) {
+            self.pos += 1;
+            match byte {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    let escaped = *self.bytes.get(self.pos).ok_or("truncated escape")?;
+                    self.pos += 1;
+                    match escaped {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let high = self.hex4()?;
+                            let code = if (0xd800..=0xdbff).contains(&high) {
+                                if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                    return Err("unpaired UTF-16 surrogate".into());
+                                }
+                                self.pos += 2;
+                                let low = self.hex4()?;
+                                if !(0xdc00..=0xdfff).contains(&low) {
+                                    return Err("invalid UTF-16 surrogate pair".into());
+                                }
+                                0x10000 + ((u32::from(high) - 0xd800) << 10) + u32::from(low)
+                                    - 0xdc00
+                            } else if (0xdc00..=0xdfff).contains(&high) {
+                                return Err("unpaired UTF-16 surrogate".into());
+                            } else {
+                                u32::from(high)
+                            };
+                            out.push(char::from_u32(code).ok_or("invalid Unicode escape")?);
+                        }
+                        _ => return Err("invalid JSON escape".into()),
+                    }
+                }
+                0..=0x1f => return Err("control byte in JSON string".into()),
+                _ => {
+                    let tail = std::str::from_utf8(&self.bytes[self.pos - 1..])
+                        .map_err(|_| "invalid UTF-8 in JSON string")?;
+                    let ch = tail.chars().next().ok_or("invalid UTF-8")?;
+                    if ch.len_utf8() > 1 {
+                        self.pos += ch.len_utf8() - 1;
+                    }
+                    out.push(ch);
+                }
+            }
+        }
+        Err("unterminated JSON string".into())
+    }
+
+    fn hex4(&mut self) -> Result<u16, String> {
+        let digits = self
+            .bytes
+            .get(self.pos..self.pos + 4)
+            .ok_or("truncated Unicode escape")?;
+        self.pos += 4;
+        digits.iter().try_fold(0u16, |value, digit| {
+            let nibble = match digit {
+                b'0'..=b'9' => digit - b'0',
+                b'a'..=b'f' => digit - b'a' + 10,
+                b'A'..=b'F' => digit - b'A' + 10,
+                _ => return Err("invalid Unicode escape".into()),
+            };
+            Ok((value << 4) | u16::from(nibble))
+        })
+    }
+
+    fn number(&mut self) -> Result<JsonValue, String> {
+        let start = self.pos;
+        if self.bytes.get(self.pos) == Some(&b'-') {
+            self.pos += 1;
+        }
+        match self.bytes.get(self.pos) {
+            Some(b'0') => self.pos += 1,
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err("invalid JSON number".into()),
+        }
+        if self.bytes.get(self.pos) == Some(&b'.') {
+            self.pos += 1;
+            let before = self.pos;
+            while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                self.pos += 1;
+            }
+            if before == self.pos {
+                return Err("invalid JSON fraction".into());
+            }
+        }
+        if self
+            .bytes
+            .get(self.pos)
+            .is_some_and(|b| *b == b'e' || *b == b'E')
+        {
+            self.pos += 1;
+            if self
+                .bytes
+                .get(self.pos)
+                .is_some_and(|b| *b == b'+' || *b == b'-')
+            {
+                self.pos += 1;
+            }
+            let before = self.pos;
+            while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                self.pos += 1;
+            }
+            if before == self.pos {
+                return Err("invalid JSON exponent".into());
+            }
+        }
+        let text =
+            std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| "invalid number")?;
+        let number = text.parse::<f64>().map_err(|_| "invalid JSON number")?;
+        if number.is_finite() {
+            Ok(JsonValue::Number(number))
+        } else {
+            Err("non-finite JSON number".into())
+        }
+    }
+
+    fn array(&mut self) -> Result<JsonValue, String> {
+        self.pos += 1;
+        let mut values = Vec::new();
+        self.ws();
+        if self.bytes.get(self.pos) == Some(&b']') {
+            self.pos += 1;
+            return Ok(JsonValue::Array(values));
+        }
+        loop {
+            values.push(self.value()?);
+            self.ws();
+            match self.bytes.get(self.pos) {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(JsonValue::Array(values));
+                }
+                _ => return Err("invalid JSON array".into()),
+            }
+        }
+    }
+
+    fn object(&mut self) -> Result<JsonValue, String> {
+        self.pos += 1;
+        let mut values = Vec::new();
+        self.ws();
+        if self.bytes.get(self.pos) == Some(&b'}') {
+            self.pos += 1;
+            return Ok(JsonValue::Object(values));
+        }
+        loop {
+            self.ws();
+            let key = self.string()?;
+            if values.iter().any(|(seen, _)| seen == &key) {
+                return Err("duplicate JSON object key".into());
+            }
+            self.ws();
+            if self.bytes.get(self.pos) != Some(&b':') {
+                return Err("JSON object colon expected".into());
+            }
+            self.pos += 1;
+            values.push((key, self.value()?));
+            self.ws();
+            match self.bytes.get(self.pos) {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(JsonValue::Object(values));
+                }
+                _ => return Err("invalid JSON object".into()),
+            }
+        }
+    }
+}
+
+fn object_value<'a>(value: &'a JsonValue, key: &str) -> Option<&'a JsonValue> {
+    match value {
+        JsonValue::Object(entries) => entries
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value),
+        _ => None,
+    }
+}
+
+fn string_value(value: Option<&JsonValue>) -> Option<&str> {
+    match value {
+        Some(JsonValue::String(value)) => Some(value),
+        _ => None,
+    }
+}
+
+fn validate_libraries_value(value: &JsonValue) -> Result<Vec<String>, String> {
+    let revision = object_value(value, "revision").ok_or("libraries revision is required")?;
+    if !matches!(revision, JsonValue::Number(_)) {
+        return Err("libraries revision must be numeric".into());
+    }
+    let libraries = match object_value(value, "libraries") {
+        Some(JsonValue::Array(values)) => values,
+        _ => return Err("libraries must be an array".into()),
+    };
     let mut paths = Vec::new();
-    let mut cursor = 0;
-    while let Some(offset) = text[cursor..].find("\"id\"") {
-        let begin = cursor + offset;
-        let tail = &text[begin..];
-        let colon = tail.find(':').ok_or("invalid library id")?;
-        let value = tail[colon + 1..].trim_start();
-        if !value.starts_with('"') {
+    for library in libraries {
+        if string_value(object_value(library, "id")).is_none() {
             return Err("library id must be a string".into());
         }
-        cursor = begin + colon + 1;
-        if let Some(path) = json_string_field(tail.as_bytes(), "path") {
-            paths.push(path);
+        if let Some(path) = object_value(library, "path") {
+            paths.push(
+                string_value(Some(path))
+                    .ok_or("library path must be a string")?
+                    .to_owned(),
+            );
         }
-        if cursor >= text.len() {
-            break;
+        if let Some(JsonValue::Array(entries)) = object_value(library, "entries") {
+            for entry in entries {
+                let path = object_value(entry, "path").ok_or("library entry path is required")?;
+                paths.push(
+                    string_value(Some(path))
+                        .ok_or("library entry path must be a string")?
+                        .to_owned(),
+                );
+            }
+        } else if object_value(library, "entries").is_some() {
+            return Err("library entries must be an array".into());
         }
     }
     Ok(paths)
-}
-
-fn json_number_field(bytes: &[u8], key: &str) -> Option<String> {
-    let text = std::str::from_utf8(bytes).ok()?;
-    let needle = format!("\"{key}\"");
-    let start = text.find(&needle)? + needle.len();
-    let rest = text[start..].trim_start().strip_prefix(':')?.trim_start();
-    let end = rest
-        .find(|ch: char| {
-            !ch.is_ascii_digit() && ch != '-' && ch != '+' && ch != '.' && ch != 'e' && ch != 'E'
-        })
-        .unwrap_or(rest.len());
-    let value = &rest[..end];
-    if value.parse::<f64>().ok()?.is_finite() {
-        Some(value.to_owned())
-    } else {
-        None
-    }
 }
 
 pub fn validate_playback_config(config: &Path, libraries: Option<&Path>) -> ValidationReport {
@@ -1223,19 +1461,40 @@ pub fn validate_playback_config(config: &Path, libraries: Option<&Path>) -> Vali
             };
         }
     };
-    let mut referenced = Vec::new();
-    for key in ["sofaFile", "brirFile"] {
-        if let Some(path) = json_string_field(&bytes, key) {
-            referenced.push((key, path));
+    let value = match JsonParser::new(&bytes).parse() {
+        Ok(value) => value,
+        Err(error) => {
+            return ValidationReport {
+                ok: false,
+                checks: vec![ValidationCheck {
+                    name: "config".into(),
+                    ok: false,
+                    detail: error,
+                }],
+            };
         }
+    };
+    if !matches!(value, JsonValue::Object(_)) {
+        return ValidationReport {
+            ok: false,
+            checks: vec![ValidationCheck {
+                name: "config".into(),
+                ok: false,
+                detail: "configuration must be an object".into(),
+            }],
+        };
     }
-    for (name, path) in referenced {
+    let binaural = object_value(&value, "binaural");
+    for (name, path) in ["sofaFile", "brirFile"]
+        .into_iter()
+        .filter_map(|key| string_value(object_value(binaural?, key)).map(|path| (key, path)))
+    {
         let ok = if name == "sofaFile" {
-            inspect_file(Path::new(&path))
-                .map(|entry| entry.accepted)
+            inspect_file(Path::new(path))
+                .map(|entry| entry.accepted && entry.effective_role != SofaRole::Room)
                 .unwrap_or(false)
         } else {
-            ProfileKind::Brir.read(&path).is_ok()
+            ProfileKind::Brir.read(path).is_ok()
         };
         checks.push(ValidationCheck {
             name: name.into(),
@@ -1247,19 +1506,26 @@ pub fn validate_playback_config(config: &Path, libraries: Option<&Path>) -> Vali
             },
         });
     }
-    let source = json_string_field(&bytes, "source").unwrap_or_else(|| "bypass".into());
-    if source == "model-5128" || source == "personal" {
-        let fir = json_string_field(&bytes, "firFile");
-        let digest = json_string_field(&bytes, "digest");
+    let calibration = object_value(&value, "outputProcessing")
+        .and_then(|processing| object_value(processing, "headphoneCalibration"));
+    let source = string_value(object_value(calibration, "source")).unwrap_or("bypass");
+    if !matches!(source, "bypass" | "model-5128" | "personal") {
+        checks.push(ValidationCheck {
+            name: "hptf-source".into(),
+            ok: false,
+            detail: "unknown headphone calibration source".into(),
+        });
+    } else if source == "model-5128" || source == "personal" {
+        let fir = string_value(object_value(calibration, "firFile"));
+        let digest = string_value(object_value(calibration, "digest"));
         let (ok, detail) = if let Some(path) = fir {
             match ProfileKind::HptfFir
-                .read(&path)
+                .read(path)
                 .ok()
                 .and_then(|data| parse_hptf_wave(&data).map(|_| data))
             {
                 Some(data) => {
                     let digest_ok = digest
-                        .as_deref()
                         .is_none_or(|expected| sha256_hex(&data).eq_ignore_ascii_case(expected));
                     (
                         digest_ok,
@@ -1282,7 +1548,9 @@ pub fn validate_playback_config(config: &Path, libraries: Option<&Path>) -> Vali
         });
     }
     if let Some(path) = libraries {
-        match read_limited(path, 16 * 1024 * 1024).and_then(|data| validate_libraries_bytes(&data))
+        match read_limited(path, 16 * 1024 * 1024)
+            .and_then(|data| JsonParser::new(&data).parse().map_err(|e| e.to_string()))
+            .and_then(|value| validate_libraries_value(&value))
         {
             Ok(entries) => {
                 checks.push(ValidationCheck {
@@ -1542,5 +1810,61 @@ mod tests {
         assert!(validate_playback_config(&bypass, None).ok);
         let _ = fs::remove_file(bypass);
         let _ = fs::remove_file(fir);
+    }
+
+    #[test]
+    fn playback_json_parser_is_strict_and_scoped() {
+        assert!(
+            JsonParser::new(br#"{"source":"opentrack","nested":{"source":"model-5128"}}"#)
+                .parse()
+                .is_ok()
+        );
+        assert!(JsonParser::new(br#"{"x":1,"x":2}"#).parse().is_err());
+        let parsed = JsonParser::new(br#"{"path":"C:\u6d4b\\ears.sofa"}"#)
+            .parse()
+            .unwrap();
+        let expected_path = format!("C:{}\\ears.sofa", char::from_u32(0x6d4b).unwrap());
+        assert_eq!(
+            string_value(object_value(&parsed, "path")),
+            Some(expected_path.as_str())
+        );
+        let config = JsonParser::new(
+            br#"{"binaural":{"headTracking":{"source":"opentrack"}},"outputProcessing":{"headphoneCalibration":{"source":"model-5128"}}}"#,
+        )
+        .parse()
+        .unwrap();
+        assert_eq!(
+            string_value(object_value(
+                object_value(
+                    object_value(&config, "outputProcessing").unwrap(),
+                    "headphoneCalibration"
+                )
+                .unwrap(),
+                "source"
+            )),
+            Some("model-5128")
+        );
+        let libraries = JsonParser::new(
+            br#"{"revision":3,"libraries":[{"id":"listener-a","path":"C:\\a.sofa"},{"id":"listener-b","entries":[{"path":"C:\\b.sofa"}]}]}"#,
+        )
+        .parse()
+        .unwrap();
+        assert_eq!(validate_libraries_value(&libraries).unwrap().len(), 2);
+        let null_libraries = JsonParser::new(br#"{"revision":3,"libraries":null}"#)
+            .parse()
+            .unwrap();
+        assert!(validate_libraries_value(&null_libraries).is_err());
+    }
+
+    #[test]
+    fn hptf_wave_rejects_duplicate_chunks_and_zero_valid_bits() {
+        let mut duplicate = hptf_wave(1, 16, 1, &[0, 0, 1, 0], false);
+        duplicate.extend_from_slice(b"data\x04\x00\x00\x00\x00\x00\x00\x00");
+        let riff_len = (duplicate.len() - 8) as u32;
+        duplicate[4..8].copy_from_slice(&riff_len.to_le_bytes());
+        assert!(parse_hptf_wave(&duplicate).is_none());
+        let mut extensible = hptf_wave(1, 24, 1, &[0, 0, 0, 1, 0, 0], true);
+        extensible[38..40].copy_from_slice(&0u16.to_le_bytes());
+        assert!(parse_hptf_wave(&extensible).is_none());
     }
 }

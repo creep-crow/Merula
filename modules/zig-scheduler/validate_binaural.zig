@@ -39,12 +39,26 @@ fn checkAssets(args: []const []const u8, root: []const u8, config_path: []const 
     if (!u.flag(args, "--check-assets")) return;
     const executable = try resolveInspectExecutable(u.option(args, "--inspect-executable"), root);
     defer u.a.free(executable);
-    var argv = [_][]const u8{ executable, "validate-binaural", "--playback-config", config_path, "", "" };
+    var argv = [_][]const u8{ executable, "validate-binaural", "--playback-config", config_path, "", "", "", "" };
     var argc: usize = 4;
     if (u.option(args, "--libraries")) |library_path| {
         argv[4] = "--libraries";
         argv[5] = library_path;
         argc = 6;
+    }
+    if (std.mem.endsWith(u8, executable, ".cmd") or std.mem.endsWith(u8, executable, ".bat")) {
+        argv[0] = "cmd.exe";
+        argv[1] = "/c";
+        argv[2] = executable;
+        argv[3] = "validate-binaural";
+        argv[4] = "--playback-config";
+        argv[5] = config_path;
+        argc = 6;
+        if (u.option(args, "--libraries")) |library_path| {
+            argv[6] = "--libraries";
+            argv[7] = library_path;
+            argc = 8;
+        }
     }
     const result = std.process.Child.run(.{ .allocator = u.a, .argv = argv[0..argc], .max_output_bytes = 4 * 1024 * 1024 }) catch return error.BinauralAssetCheckFailed;
     defer u.a.free(result.stdout);
@@ -62,7 +76,7 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
     defer u.a.free(bytes);
     var raw = try u.parse(bytes);
     defer raw.deinit();
-    var value = raw.value;
+    const value = raw.value;
     if (!std.mem.eql(u8, u.string(u.field(value, "renderer")) catch "", "binaural")) return error.InvalidBinauralRenderer;
     const sample_rate = u.field(value, "sampleRate");
     const effective_rate: u64 = if (sample_rate == .null) 48000 else if (sample_rate == .integer and sample_rate.integer >= 0)
@@ -99,9 +113,7 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
             if (source == .string and !std.mem.eql(u8, source.string, "bypass") and fir_file == .null) return error.InvalidBinauralConfig;
         }
     }
-    const raw_config = try u.json(value);
-    defer u.a.free(raw_config);
-    var parsed = playback.parseConfined(u.a, raw_config, root) catch return error.InvalidBinauralConfig;
+    const parsed = playback.parseConfined(u.a, bytes, root) catch return error.InvalidBinauralConfig;
     defer parsed.deinit();
     const check_assets = u.flag(args, "--check-assets");
     try checkAssets(args, root, path);

@@ -26,9 +26,9 @@ $croksorOptions=@('-TargetDirectory','build/nsp-product/runtime','-Features','ao
 if(-not $SkipCroksorTests){$croksorOptions+='-Test'}
 Build-Step 'modules/croksor/Build.ps1' $croksorOptions
 # The inspection CLI is a standalone Rust binary, but it ships with the
-# product runtime so install-layout validation can use the same canonical
-# SOFA classification code as the renderer.  Keep its release artifact beside
-# nsp_croksor.dll under the runtime release directory.
+# product output so install-layout validation can use the same canonical SOFA
+# classification code as the renderer. Keep the executable and its runtime
+# libunwind.dll together at the canonical product root.
 $savedCargoHome=$env:CARGO_HOME; $savedRustupHome=$env:RUSTUP_HOME; $savedTargetDir=$env:CARGO_TARGET_DIR; $savedPath=$env:PATH
 try {
  $env:CARGO_HOME=Join-Path $root 'work/rust/cargo'
@@ -46,6 +46,7 @@ try {
  $productRoot=Join-Path $root 'build/nsp-product'
  New-Item -ItemType Directory -Force $productRoot | Out-Null
  Copy-Item -LiteralPath $inspectCli -Destination (Join-Path $productRoot 'merula-binaural-inspect.exe') -Force
+ Copy-Item -LiteralPath (Join-Path $llvmBin 'libunwind.dll') -Destination (Join-Path $productRoot 'libunwind.dll') -Force
 } finally {
  $env:CARGO_HOME=$savedCargoHome; $env:RUSTUP_HOME=$savedRustupHome; $env:CARGO_TARGET_DIR=$savedTargetDir; $env:PATH=$savedPath
 }

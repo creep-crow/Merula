@@ -20,9 +20,19 @@ const ScanState = struct {
     results: []const u8,
     summary: []const u8,
     owned: bool = true,
+
+    fn deinit(self: *ScanState) void {
+        if (self.owned) {
+            u.a.free(self.status);
+            u.a.free(self.results);
+            u.a.free(self.summary);
+        }
+        self.* = undefined;
+    }
 };
 var scan_counter = std.atomic.Value(u64).init(0);
 var scan_states: [16]?ScanState = [_]?ScanState{null} ** 16;
+var scan_mutex: std.Thread.Mutex = .{};
 
 fn jsonPath(ctx: RequestContext, name: []const u8) ![]u8 {
     return u.join(&.{ ctx.home, name });
@@ -68,17 +78,28 @@ fn rememberScan(id: u64, status: []const u8, results: []const u8, summary: []con
     errdefer u.a.free(owned_results);
     const owned_summary = try u.a.dupe(u8, summary);
     errdefer u.a.free(owned_summary);
-    if (scan_states[slot]) |old| if (old.owned) {
-        u.a.free(old.status);
-        u.a.free(old.results);
-        u.a.free(old.summary);
-    };
+    scan_mutex.lock();
+    defer scan_mutex.unlock();
+    if (scan_states[slot]) |*old| old.deinit();
     scan_states[slot] = .{ .id = id, .status = owned_status, .results = owned_results, .summary = owned_summary };
 }
 
-fn knownScan(id_text: []const u8) ?ScanState {
+fn knownScan(id_text: []const u8) !?ScanState {
     const id = std.fmt.parseInt(u64, id_text, 10) catch return null;
-    for (scan_states) |entry| if (entry) |state| if (state.id == id) return state;
+    scan_mutex.lock();
+    defer scan_mutex.unlock();
+    for (scan_states) |entry| {
+        if (entry) |state| {
+            if (state.id == id) {
+                const status = try u.a.dupe(u8, state.status);
+                errdefer u.a.free(status);
+                const results = try u.a.dupe(u8, state.results);
+                errdefer u.a.free(results);
+                const summary = try u.a.dupe(u8, state.summary);
+                return .{ .id = state.id, .status = status, .results = results, .summary = summary };
+            }
+        }
+    }
     return null;
 }
 
@@ -313,7 +334,16 @@ fn upsertLibrary(path: []const u8, metadata: []const u8) !u64 {
     defer libraries.deinit();
     const old = u.field(existing.value, "libraries");
     if (old == .array) for (old.array.items) |entry| try libraries.append(entry);
-    try libraries.append(library.value);
+    const incoming_id = u.string(u.field(library.value, "id")) catch return error.InvalidLibraryPatch;
+    var replaced = false;
+    for (libraries.items) |*entry| {
+        if (std.mem.eql(u8, u.string(u.field(entry.*, "id")) catch "", incoming_id)) {
+            entry.* = library.value;
+            replaced = true;
+            break;
+        }
+    }
+    if (!replaced) try libraries.append(library.value);
     const revision = old_revision + 1;
     const output = try u.json(.{ .revision = revision, .libraries = libraries.items });
     defer u.a.free(output);
@@ -369,19 +399,21 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
         if (std.mem.endsWith(u8, rest, "/cancel")) {
             if (std.mem.eql(u8, method, "POST")) {
                 const id_text = rest[0 .. rest.len - "/cancel".len];
-                const state = knownScan(id_text) orelse {
+                var state = (knownScan(id_text) catch null) orelse {
                     try send(stream, 404, .{ .@"error" = "NotFound" });
                     return true;
                 };
+                defer state.deinit();
                 try rememberScan(state.id, "cancelled", state.results, state.summary);
                 try send(stream, 200, .{ .scanId = id_text, .status = "cancelled" });
                 return true;
             }
         } else if (std.mem.eql(u8, method, "GET")) {
-            const state = knownScan(rest) orelse {
+            var state = (knownScan(rest) catch null) orelse {
                 try send(stream, 404, .{ .@"error" = "NotFound" });
                 return true;
             };
+            defer state.deinit();
             try send(stream, 200, .{ .scanId = state.id, .status = state.status, .results = [_]u.Value{}, .summary = .{} });
             return true;
         }
@@ -503,7 +535,8 @@ test "SOFA scan identifiers are monotonic and owned" {
     try rememberScan(first, "complete", "[{\"type\":\"entry\"}]", "{\"type\":\"summary\"}");
     var id_buffer: [32]u8 = undefined;
     const id_text = try std.fmt.bufPrint(&id_buffer, "{d}", .{first});
-    const state = knownScan(id_text) orelse unreachable;
+    var state = (knownScan(id_text) catch null) orelse unreachable;
+    defer state.deinit();
     try std.testing.expectEqualStrings("complete", state.status);
     try std.testing.expectEqualStrings("[{\"type\":\"entry\"}]", state.results);
 }

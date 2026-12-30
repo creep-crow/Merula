@@ -30,6 +30,8 @@ pub fn Queue(comptime Pipeline: type) type {
             request: Request,
             batch: Batch = .{},
             current: hp.Settings,
+            previous_hptf_snapshot: ?*anyopaque = null,
+            previous_calibration: hp.HeadphoneCalibration = .{},
             pipelines: []const ?*Pipeline = &.{},
             labels: []const []const u8 = &.{},
             channels: u32,
@@ -39,7 +41,7 @@ pub fn Queue(comptime Pipeline: type) type {
             done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
             fn run(self: *Job) void {
-                self.batch.prepare(self.pipelines, self.request.parsed.value, self.labels, self.channels, self.convolution, self.current) catch |err| {
+                self.batch.prepareWithPrevious(self.pipelines, self.request.parsed.value, self.labels, self.channels, self.convolution, self.current, self.previous_hptf_snapshot, self.previous_calibration) catch |err| {
                     self.failure = err;
                 };
                 self.done.store(true, .release);
@@ -86,6 +88,20 @@ pub fn Queue(comptime Pipeline: type) type {
             channels: u32,
             convolution: bool,
         ) !void {
+            return self.startWithPrevious(request, current, null, .{}, pipelines, labels, channels, convolution);
+        }
+
+        pub fn startWithPrevious(
+            self: *Self,
+            request: Request,
+            current: hp.Settings,
+            previous_hptf_snapshot: ?*anyopaque,
+            previous_calibration: hp.HeadphoneCalibration,
+            pipelines: []const ?*Pipeline,
+            labels: []const []const u8,
+            channels: u32,
+            convolution: bool,
+        ) !void {
             if (self.active != null) return error.DspReloadBusy;
             const job = try self.allocator.create(Job);
             errdefer self.allocator.destroy(job);
@@ -93,6 +109,8 @@ pub fn Queue(comptime Pipeline: type) type {
                 .allocator = self.allocator,
                 .request = request,
                 .current = current,
+                .previous_hptf_snapshot = previous_hptf_snapshot,
+                .previous_calibration = previous_calibration,
                 .channels = channels,
                 .convolution = convolution,
                 .batch = .{ .arena = std.heap.ArenaAllocator.init(self.allocator) },
@@ -107,6 +125,9 @@ pub fn Queue(comptime Pipeline: type) type {
             if (current.brirFile) |path| job.current.brirFile = try storage.dupe(u8, path);
             job.current.headTracking.oscPath = try storage.dupe(u8, current.headTracking.oscPath);
             if (current.headTracking.midiDevice) |device| job.current.headTracking.midiDevice = try storage.dupe(u8, device);
+            if (previous_calibration.firFile) |path| job.previous_calibration.firFile = try storage.dupe(u8, path);
+            if (previous_calibration.digest) |digest| job.previous_calibration.digest = try storage.dupe(u8, digest);
+            if (previous_calibration.reference) |reference| job.previous_calibration.reference = try storage.dupe(u8, reference);
             job.thread = try std.Thread.spawn(.{}, Job.run, .{job});
             self.active = job;
         }

@@ -255,8 +255,11 @@ fn describePlaybackError(allocator: std.mem.Allocator, err: anyerror, bytes: ?[]
         var raw = u.parse(bytes.?) catch null;
         defer if (raw) |*p| p.deinit();
         if (raw) |p| {
-            if (@import("binaural.zig").Settings.jsonIssue(u.field(p.value, "binaural"))) |issue|
-                return .{ .code = code, .field = issue.field, .expected = issue.expected };
+            const raw_binaural = u.field(p.value, "binaural");
+            if (raw_binaural != .null) {
+                if (@import("binaural.zig").Settings.jsonIssue(raw_binaural)) |issue|
+                    return .{ .code = code, .field = issue.field, .expected = issue.expected };
+            }
             if (u.field(p.value, "outputProcessing") == .object) {
                 if (@import("binaural.zig").HeadphoneCalibration.jsonIssue(u.field(u.field(p.value, "outputProcessing"), "headphoneCalibration"))) |issue|
                     return .{ .code = code, .field = issue.field, .expected = issue.expected };

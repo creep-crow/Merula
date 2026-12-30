@@ -78,6 +78,9 @@ BRIR mode), or `2` (always apply). Unknown required tags fail closed with
 `-110`. Unknown optional tags are skipped after the bounded length and pointer
 checks. Duplicate tags and malformed entries return `-111`.
 
+Tag `0x80000004` selects `lowLatencyMode`. HpTF snapshots accept `taps == 0`
+to clear the current slot or `2..=65,536` taps. A one-tap snapshot is rejected.
+
 HpTF snapshot v1 accepts immutable stereo 48 kHz impulse responses up to 65,536
 taps. A zero-tap snapshot clears the slot. Preparation clones the bank on the
 control thread, and commit publishes it through the same writer handoff used by

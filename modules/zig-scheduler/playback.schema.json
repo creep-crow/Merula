@@ -199,6 +199,24 @@
         "null"
       ],
       "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": { "lowLatencyMode": { "const": "jit" } },
+            "required": ["lowLatencyMode"]
+          },
+          "then": {
+            "properties": {
+              "headTracking": {
+                "type": "object",
+                "properties": { "enabled": { "const": true } },
+                "required": ["enabled"]
+              }
+            },
+            "required": ["headTracking"]
+          }
+        }
+      ],
       "properties": {
         "enabled": {
           "type": "boolean"
