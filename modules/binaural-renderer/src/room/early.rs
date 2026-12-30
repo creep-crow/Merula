@@ -693,22 +693,21 @@ pub(super) struct Finish {
 
 /// Precompute a bounded family of minimum-phase wall absorbers during
 /// construction. Live scalar edits only select a stable member of the bank.
-pub(super) struct Materials(Vec<Finish>);
+/// Keeping the bounded table inline also makes control-side room-plan edits
+/// allocation-free.
+const MATERIAL_COUNT: usize = 257;
+pub(super) struct Materials([Finish; MATERIAL_COUNT]);
 impl Materials {
     pub(super) fn new() -> Self {
-        Self(
-            (0..=256)
-                .map(|i| {
-                    // Eyring's mean energy reflection factor for a diffuse decay.
-                    let exponent = i as f64 / 32.;
-                    let pressure = (-0.5 * exponent).exp() as f32;
-                    Finish {
-                        pressure,
-                        pole: 0.12 + 0.19 * (1. - pressure),
-                    }
-                })
-                .collect(),
-        )
+        Self(std::array::from_fn(|i| {
+            // Eyring's mean energy reflection factor for a diffuse decay.
+            let exponent = i as f64 / 32.;
+            let pressure = (-0.5 * exponent).exp() as f32;
+            Finish {
+                pressure,
+                pole: 0.12 + 0.19 * (1. - pressure),
+            }
+        }))
     }
 
     pub(super) fn select(&self, [x, y, z]: Point, rt60: f32, wall: usize) -> Finish {
@@ -722,7 +721,7 @@ impl Materials {
 
     #[cfg(test)]
     pub(super) fn working_set_bytes(&self) -> usize {
-        self.0.capacity() * std::mem::size_of::<Finish>()
+        std::mem::size_of_val(&self.0)
     }
 }
 

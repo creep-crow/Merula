@@ -1476,8 +1476,8 @@
       "path": "modules/binaural-renderer/src/lib.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "4a5e0ac55df59dfe4dafabef64ce9f28faf7f8589b7614c6aa45dce81db6e8af",
-      "bytes": 43347
+      "sha256": "f2d47bdc64d5bb921ce1f1724af7bc394928c4268616df78e5ed11b7ba02c418",
+      "bytes": 46628
     },
     {
       "path": "modules/binaural-renderer/src/mesh.rs",
@@ -1533,7 +1533,7 @@
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "sha256": "a18146037a018d086841ae23efb0dad1ebc16f4055d29054b3723d9344fe09fb",
-      "bytes": 13604
+      "bytes": 19021
     },
     {
       "path": "modules/binaural-renderer/src/room/alignment.rs",
@@ -1546,8 +1546,8 @@
       "path": "modules/binaural-renderer/src/room/early.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "71e642c3252867bc0f91d3b19dc432e251559d0fe0e64d70bdf91680cc8d060e",
-      "bytes": 46060
+      "sha256": "7eb0b70ed8fd07617b8a06220c3591ad1c855ca5b1b73be7dca6585a592c8a75",
+      "bytes": 47910
     },
     {
       "path": "modules/binaural-renderer/src/room/late.rs",

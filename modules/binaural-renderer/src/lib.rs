@@ -568,9 +568,10 @@ impl BinauralEngine {
     /// Apply scalar settings only. Omitted file paths mean keep the prepared
     /// assets. A different asset requires a new control-thread preparation.
     pub fn update(&mut self, c: &BinauralConfig) -> bool {
-        if (c.hybrid.sofa_path.is_some() && c.hybrid.sofa_path != self.config.hybrid.sofa_path)
-            || (c.brir.brir_path.is_some() && c.brir.brir_path != self.config.brir.brir_path)
-        {
+        // Reject malformed candidates before evaluating control-side plans.
+        // Besides avoiding needless work, this keeps invalid geometry from
+        // reaching room flight-time arithmetic with infinities or NaNs.
+        if !self.can_update(c) {
             return false;
         }
         self.update_scalars_with_plans(
@@ -589,12 +590,24 @@ impl BinauralEngine {
         plan: DrrCompPlan,
         room_plan: RoomPlan,
     ) -> bool {
-        if (c.hybrid.sofa_path.is_some() && c.hybrid.sofa_path != self.config.hybrid.sofa_path)
-            || (c.brir.brir_path.is_some() && c.brir.brir_path != self.config.brir.brir_path)
-        {
+        if !self.can_update(c) {
             return false;
         }
         self.update_scalars_with_plans(c, plan, room_plan)
+    }
+
+    fn can_update(&self, c: &BinauralConfig) -> bool {
+        (c.hybrid.sofa_path.is_none() || c.hybrid.sofa_path == self.config.hybrid.sofa_path)
+            && (c.brir.brir_path.is_none() || c.brir.brir_path == self.config.brir.brir_path)
+            && (c.hybrid.reference || mode2_domain_valid(&c.hybrid))
+            && c.valid()
+            && self.room.accepts(&c.hybrid)
+            && c.block_frames == self.config.block_frames
+            && c.hybrid.decoder == self.config.hybrid.decoder
+            && c.hybrid.reference == self.config.hybrid.reference
+            && (c.mode != BinauralMode::MeasuredControlRoomBrir || self.measured.is_some())
+            && (c.brir.decay_trim_s.is_none()
+                || c.brir.decay_trim_s == self.config.brir.decay_trim_s)
     }
 
     // The owner checked either the supplied names or the prepared assets.
@@ -607,16 +620,7 @@ impl BinauralEngine {
         // Keep this explicit even though `valid` also checks the domain. It
         // prevents a future generalisation of the scalar validator from
         // silently clamping a room update into the supported range.
-        if (!c.hybrid.reference && !mode2_domain_valid(&c.hybrid))
-            || !c.valid()
-            || !self.room.accepts(&c.hybrid)
-            || c.block_frames != self.config.block_frames
-            || c.hybrid.decoder != self.config.hybrid.decoder
-            || c.hybrid.reference != self.config.hybrid.reference
-            || (c.mode == BinauralMode::MeasuredControlRoomBrir && self.measured.is_none())
-            || (c.brir.decay_trim_s.is_some()
-                && c.brir.decay_trim_s != self.config.brir.decay_trim_s)
-        {
+        if !self.can_update(c) {
             return false;
         }
         let previously_active = self.mixer.active();
