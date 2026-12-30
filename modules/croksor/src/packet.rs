@@ -860,6 +860,7 @@ struct Stats {
     input_packets: u64,
     // Return the session's queues to the controller with the final counters.
     retired_ingress: Option<Box<crate::unified_input::Ingress>>,
+    retired_output_consumer: Option<crate::output_pool::FreePoolConsumer>,
     spatial_boundary_timing: Option<[Timing; 4]>,
     processed: u64,
     output_packets: u64,
@@ -981,6 +982,7 @@ impl Stats {
         Self {
             input_packets: 0,
             retired_ingress: None,
+            retired_output_consumer: None,
             spatial_boundary_timing: None,
             processed: 0,
             output_packets: 0,
@@ -1626,6 +1628,10 @@ impl Pipeline {
         let worker = thread::spawn(move || {
             stats.thread_id = unsafe { GetCurrentThreadId() };
             stats.mmcss_requested = renderer_mmcss;
+            // Declare `out_free_rx` before `task` so reverse-declaration drop
+            // order always reverts MMCSS (`RenderTask::drop`) before
+            // `FreePoolConsumer::drop` runs if the worker unwinds.
+            let mut out_free_rx = Some(out_free_rx);
             let mut task = RenderTask {
                 handle: std::ptr::null_mut(),
             };
@@ -1722,6 +1728,8 @@ impl Pipeline {
                         // worker; the capture callback never waits here.
                         let mut block = DeferredBlock::new(
                             out_free_rx
+                                .as_ref()
+                                .unwrap()
                                 .acquire_rt(std::time::Duration::from_millis(1500))
                                 .map_err(RenderBlockError::Acquire)?,
                         );
@@ -1754,7 +1762,7 @@ impl Pipeline {
                             upmixed_bed,
                             &mut object_tap,
                             &mut jit_assemble,
-                            &out_free_rx,
+                            out_free_rx.as_ref().unwrap(),
                             &out_tx,
                             &mut stats.output_packets,
                             &worker_unified_stats,
@@ -1968,12 +1976,15 @@ impl Pipeline {
                 let result = (|| -> Result<(), String> {
                     let tail = engine.finish()?;
                     if !tail.is_empty() && matches!(engine.as_ref(), Backend::Binaural(_)) {
-                        crate::output_pool::limit_binaural_tail(&out_free_rx, out_capacity)?;
+                        crate::output_pool::limit_binaural_tail(
+                            out_free_rx.as_ref().unwrap(),
+                            out_capacity,
+                        )?;
                     }
                     let tail_gate = engine.last_hptf_gate();
                     for chunk in tail.chunks(n as usize * channels) {
                         let mut out = DeferredBlock::new(crate::output_pool::receive_tail_block(
-                            &out_free_rx,
+                            out_free_rx.as_ref().unwrap(),
                             crate::output_pool::TAIL_STALL_TIMEOUT,
                         )?);
                         out.data.resize(chunk.len(), 0.);
@@ -2001,9 +2012,14 @@ impl Pipeline {
             }
             // Hand exclusive consumer ownership to the writer before closing
             // `out_tx` so EOF DSP tail drain never blocks; if the writer
-            // already exited on error, dropping the returned consumer closes
-            // the ring safely.
-            let _ = handoff_tx.send(out_free_rx);
+            // already exited on error (closing `handoff_rx`), retain the
+            // consumer in `stats` rather than dropping `Arc<FreePool>` inline
+            // on a potentially still-MMCSS-active render worker.
+            crate::output_pool::handoff_consumer_or_retain(
+                &handoff_tx,
+                out_free_rx.take().unwrap(),
+                &mut stats.retired_output_consumer,
+            );
             drop(handoff_tx);
             drop(out_tx);
             match writer.join() {
@@ -2081,7 +2097,7 @@ impl Pipeline {
         if let Some(wake) = &self.render_wake {
             wake.notify();
         }
-        let stats = match self.worker.take().unwrap().join() {
+        let mut stats = match self.worker.take().unwrap().join() {
             Ok(s) => *s,
             Err(_) => {
                 let mut s = Stats::new();
@@ -2089,9 +2105,11 @@ impl Pipeline {
                 s
             }
         };
-        // The workers have joined. Reclaim both schedulers, their packet
-        // scratch, any retired output blocks, and the optional upmixer here,
-        // outside the MMCSS worker threads.
+        // The workers have joined. Drop any unaccepted output pool consumer and
+        // reclaim both schedulers, their packet scratch, any retired output
+        // blocks, and the optional upmixer here, outside the MMCSS worker
+        // threads, so the reclaimer thread stops and joins before DLL unload.
+        drop(stats.retired_output_consumer.take());
         crate::output_pool::drain_retired_blocks();
         let ingress_discarded = stats.retired_ingress.map_or(0, |i| i.discarded);
         let writer = stats.writer.unwrap_or_else(WriterStats::new);

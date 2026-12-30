@@ -2530,8 +2530,8 @@
       "path": "modules/croksor/src/output/output_pool.rs",
       "sourcePath": "modules/croksor/src/output/output_pool.rs",
       "sourceSha256": "7b69ac0a07aced95805a9bab76bcf11faec9892009422fcc20aa7bee64ea4a05",
-      "sha256": "320b9a093d33e8f49ed9d60782a0d902fbc101eff07734d0f808e9c9a1e9ce6d",
-      "bytes": 52272
+      "sha256": "d1476bedb49c48c7b1ea7c486e3ce7f32b70bb32432d4521d3df8ff2008e9385",
+      "bytes": 63860
     },
     {
       "path": "modules/croksor/src/output/output_pool/aoip.rs",
@@ -2565,8 +2565,8 @@
       "path": "modules/croksor/src/packet.rs",
       "sourcePath": "modules/croksor/src/packet.rs",
       "sourceSha256": "4468f76c19224b6039b60787adb28e98a81d5e6ffd6b65879f8bb71c4d9ec59a",
-      "sha256": "04008a83974fd7fd2cc4b77ce6bbb7c506303cdd36c3277049f5546c98674514",
-      "bytes": 282973
+      "sha256": "61c16147bedcd53fe3deb899e361cc2cd6548170112798ce19505b9f06dd19f1",
+      "bytes": 284010
     },
     {
       "path": "modules/croksor/src/render/backend.rs",
@@ -2648,10 +2648,10 @@
     },
     {
       "path": "modules/croksor/test_binaural_output.py",
-      "sha256": "8e9797e0aea5cd311121d2e70194d4079529cecc384739ca6cf145dca97c6d86",
+      "sha256": "f58c3923aa8e2e28e54e74ae672cb9e0e5ea2aa2480949fd69c3a684900f7078",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 28855
+      "bytes": 33151
     },
     {
       "path": "modules/croksor/test_harness.py",

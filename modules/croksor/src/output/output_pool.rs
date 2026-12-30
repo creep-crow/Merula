@@ -5,8 +5,9 @@ use std::{
     ffi::c_void,
     fmt, ptr,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
+        mpsc::{SendError, SyncSender},
     },
     time::{Duration, Instant},
 };
@@ -85,8 +86,178 @@ static RETIRED_CONSUMER: Mutex<RetiredConsumer> = Mutex::new(RetiredConsumer {
     tail: (&raw const RETIRED_STUB.0).cast_mut(),
 });
 
-static RECLAIMER_THREAD: OnceLock<std::thread::Thread> = OnceLock::new();
-static RECLAIMER_INIT_LOCK: Mutex<()> = Mutex::new(());
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetModuleHandleExW(flags: u32, address: *const c_void, module: *mut *mut c_void) -> i32;
+    fn FreeLibrary(module: *mut c_void) -> i32;
+    fn FreeLibraryAndExitThread(module: *mut c_void, exit_code: u32) -> !;
+}
+
+struct ActiveReclaimer {
+    handle: std::thread::JoinHandle<()>,
+    thread_id: std::thread::ThreadId,
+    thread_box: Box<std::thread::Thread>,
+    stop: Arc<AtomicBool>,
+    module_handle: *mut c_void,
+}
+
+// SAFETY: `ActiveReclaimer` is only accessed under `ReclaimerController::state`
+// or moved to the single thread joining it; `module_handle` is a process-global
+// Windows `HMODULE` (or null on non-Windows).
+unsafe impl Send for ActiveReclaimer {}
+
+struct ReclaimerState {
+    active: Option<ActiveReclaimer>,
+}
+
+struct ReclaimerController {
+    active_pools: AtomicUsize,
+    in_flight_defer: AtomicUsize,
+    thread_ptr: AtomicPtr<std::thread::Thread>,
+    state: Mutex<ReclaimerState>,
+}
+
+impl ReclaimerController {
+    const fn new() -> Self {
+        Self {
+            active_pools: AtomicUsize::new(0),
+            in_flight_defer: AtomicUsize::new(0),
+            thread_ptr: AtomicPtr::new(ptr::null_mut()),
+            state: Mutex::new(ReclaimerState { active: None }),
+        }
+    }
+
+    fn acquire_pool(&'static self) -> Result<(), String> {
+        self.acquire_pool_with(|| spawn_reclaimer_for(self))
+    }
+
+    fn acquire_pool_with<F>(&self, spawn: F) -> Result<(), String>
+    where
+        F: FnOnce() -> std::io::Result<ActiveReclaimer>,
+    {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.active_pools.fetch_add(1, Ordering::AcqRel);
+        if state.active.is_some() {
+            return Ok(());
+        }
+        match spawn() {
+            Ok(active) => {
+                self.thread_ptr.store(
+                    ptr::from_ref(active.thread_box.as_ref()).cast_mut(),
+                    Ordering::Release,
+                );
+                state.active = Some(active);
+                Ok(())
+            }
+            Err(err) => {
+                self.active_pools.fetch_sub(1, Ordering::AcqRel);
+                Err(format!(
+                    "Failed to start output pool reclaimer thread: {err}"
+                ))
+            }
+        }
+    }
+
+    fn release_pool(&self) {
+        if self.active_pools.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.stop_if_idle();
+        }
+    }
+
+    fn stop_if_idle(&self) {
+        if self.active_pools.load(Ordering::Acquire) != 0 {
+            return;
+        }
+        let active = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if self.active_pools.load(Ordering::Acquire) != 0 {
+                return;
+            }
+            let Some(active) = state.active.as_ref() else {
+                return;
+            };
+            // If `FreePool::drop` is running on the reclaimer thread itself,
+            // do not self-join; `reclaimer_loop` will observe `active_pools == 0`
+            // on its next iteration and self-exit cleanly.
+            if active.thread_id == std::thread::current().id() {
+                return;
+            }
+            while self.in_flight_defer.load(Ordering::Acquire) != 0 {
+                std::thread::yield_now();
+            }
+            let active = state.active.take().unwrap();
+            self.thread_ptr.store(ptr::null_mut(), Ordering::Release);
+            active.stop.store(true, Ordering::Release);
+            active.thread_box.unpark();
+            active
+        };
+        let _ = active.handle.join();
+        drop(active.thread_box);
+        #[cfg(windows)]
+        if !active.module_handle.is_null() {
+            // SAFETY: `module_handle` was acquired with `GetModuleHandleExW`
+            // (incrementing the DLL refcount without `PIN`) and the reclaimer
+            // thread has already joined.
+            unsafe { FreeLibrary(active.module_handle) };
+        }
+        #[cfg(not(windows))]
+        let _ = active.module_handle;
+    }
+
+    fn try_self_exit(&self, my_stop: &Arc<AtomicBool>) -> Option<*mut c_void> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if my_stop.load(Ordering::Acquire) {
+            return None;
+        }
+        if self.active_pools.load(Ordering::Acquire) != 0
+            || self.in_flight_defer.load(Ordering::Acquire) != 0
+        {
+            return None;
+        }
+        let active = state.active.take()?;
+        self.thread_ptr.store(ptr::null_mut(), Ordering::Release);
+        let module = active.module_handle;
+        // Detach `JoinHandle` and free `thread_box` before dropping `state` and
+        // potentially calling `FreeLibraryAndExitThread`.
+        drop(active.handle);
+        drop(active.thread_box);
+        drop(state);
+        Some(module)
+    }
+
+    #[inline]
+    fn wake_rt(&self) {
+        let ptr = self.thread_ptr.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            // SAFETY: Caller holds `in_flight_defer >= 1`, and both
+            // `stop_if_idle` and `try_self_exit` wait for `in_flight_defer == 0`
+            // (after `active_pools == 0`) before storing null and dropping
+            // `thread_box`.
+            unsafe { (*ptr).unpark() };
+        }
+    }
+
+    #[cfg(test)]
+    fn active_thread_id(&self) -> Option<std::thread::ThreadId> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.active.as_ref().map(|active| active.thread_id)
+    }
+}
+
+static RECLAIMER: ReclaimerController = ReclaimerController::new();
 
 /// Wait-free Vyukov MPSC intrusive enqueue: a single unconditional `swap` on
 /// `RETIRED_HEAD` followed by a `Release` link store on `(*prev).next`.
@@ -151,9 +322,9 @@ impl RetiredConsumer {
     }
 }
 
-fn reclaimer_loop() {
+fn reclaimer_loop(my_stop: Arc<AtomicBool>, controller: &'static ReclaimerController) {
     let mut inconsistent_spins = 0usize;
-    loop {
+    let exit_module: *mut c_void = loop {
         let (drained, inconsistent) = drain_retired_blocks_inner();
         if drained > 0 {
             inconsistent_spins = 0;
@@ -169,74 +340,122 @@ fn reclaimer_loop() {
             continue;
         }
         inconsistent_spins = 0;
+        if my_stop.load(Ordering::Acquire) {
+            break ptr::null_mut();
+        }
+        if controller.active_pools.load(Ordering::Acquire) == 0
+            && controller.in_flight_defer.load(Ordering::Acquire) == 0
+        {
+            if let Some(module) = controller.try_self_exit(&my_stop) {
+                break module;
+            }
+            if my_stop.load(Ordering::Acquire) {
+                break ptr::null_mut();
+            }
+            continue;
+        }
         std::thread::park_timeout(RECLAIMER_POLL_INTERVAL);
+    };
+    // Drop all local heap-owning values before `FreeLibraryAndExitThread`.
+    drop(my_stop);
+    #[cfg(windows)]
+    if !exit_module.is_null() {
+        // SAFETY: `exit_module` was acquired via `GetModuleHandleExW` (without
+        // `PIN`) and transferred exclusively to this detached thread by
+        // `try_self_exit`. All local values with `Drop` have already been
+        // dropped.
+        unsafe { FreeLibraryAndExitThread(exit_module, 0) };
     }
+    #[cfg(not(windows))]
+    let _ = exit_module;
 }
 
-fn ensure_reclaimer_started_with<F>(
-    slot: &OnceLock<std::thread::Thread>,
-    init_lock: &Mutex<()>,
-    spawn: F,
-) -> std::io::Result<()>
-where
-    F: FnOnce() -> std::io::Result<std::thread::Thread>,
-{
-    if slot.get().is_some() {
-        return Ok(());
-    }
-    let _guard = init_lock
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if slot.get().is_some() {
-        return Ok(());
-    }
-    let thread = spawn()?;
-    let _ = slot.set(thread);
-    Ok(())
-}
+fn spawn_reclaimer_for(
+    controller: &'static ReclaimerController,
+) -> std::io::Result<ActiveReclaimer> {
+    #[cfg(windows)]
+    let module_handle = {
+        let mut handle: *mut c_void = ptr::null_mut();
+        // `GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS` (0x4) without `PIN` (0x1)
+        // or `UNCHANGED_REFCOUNT` (0x2) increments the DLL reference count so
+        // `nsp_croksor.dll` cannot be unmapped while the reclaimer thread is
+        // still executing its epilogue.
+        let ok = unsafe {
+            GetModuleHandleExW(
+                0x4,
+                (reclaimer_loop as *const ()) as *const c_void,
+                &mut handle,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        handle
+    };
+    #[cfg(not(windows))]
+    let module_handle: *mut c_void = ptr::null_mut();
 
-/// Ensures the persistent non-RT reclaimer daemon thread is running.
-/// Called on non-RT [`FreePool::new`] so the thread is already live before any
-/// [`Block`] can be constructed or retired from an MMCSS real-time thread.
-/// Transient thread-spawn failures are not cached and are propagated to the
-/// caller so pool/pipeline creation fails closed and subsequent calls can retry.
-fn ensure_reclaimer_started() -> Result<(), String> {
-    ensure_reclaimer_started_with(&RECLAIMER_THREAD, &RECLAIMER_INIT_LOCK, || {
-        std::thread::Builder::new()
-            .name("croksor-pool-reclaimer".to_string())
-            .spawn(reclaimer_loop)
-            .map(|handle| handle.thread().clone())
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_for_thread = Arc::clone(&stop);
+    let handle = match std::thread::Builder::new()
+        .name("croksor-pool-reclaimer".to_string())
+        .spawn(move || reclaimer_loop(stop_for_thread, controller))
+    {
+        Ok(handle) => handle,
+        Err(err) => {
+            #[cfg(windows)]
+            if !module_handle.is_null() {
+                unsafe { FreeLibrary(module_handle) };
+            }
+            return Err(err);
+        }
+    };
+    let thread_id = handle.thread().id();
+    let thread_box = Box::new(handle.thread().clone());
+    Ok(ActiveReclaimer {
+        handle,
+        thread_id,
+        thread_box,
+        stop,
+        module_handle,
     })
-    .map_err(|err| format!("Failed to start output pool reclaimer thread: {err}"))
 }
 
 /// Defers deallocation of `block` off real-time (MMCSS) threads via a wait-free,
-/// ABA-free Vyukov intrusive MPSC stub-node queue and wakes the persistent
+/// ABA-free Vyukov intrusive MPSC stub-node queue and wakes the lifecycle-managed
 /// non-RT reclaimer thread. Never retries in a CAS loop, never allocates, never
 /// locks, never overflows, and never drops `Block`/`Vec`/`Arc` inline on the caller.
 pub(crate) fn defer_drop_rt(block: Box<Block>) {
+    RECLAIMER.in_flight_defer.fetch_add(1, Ordering::AcqRel);
     let node = Box::into_raw(block).cast::<RetiredNode>();
     let was_stub = push_retired_node(node);
     RETIRED_DEFERRED.fetch_add(1, Ordering::Relaxed);
-    if was_stub && let Some(reclaimer) = RECLAIMER_THREAD.get() {
-        reclaimer.unpark();
+    if was_stub {
+        RECLAIMER.wake_rt();
     }
+    RECLAIMER.in_flight_defer.fetch_sub(1, Ordering::Release);
 }
 
 fn drain_retired_blocks_inner() -> (usize, bool) {
-    let mut consumer = RETIRED_CONSUMER
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut drained = 0;
     let mut inconsistent_retries = 0usize;
     const MAX_INCONSISTENT_RETRIES: usize = 16;
     loop {
-        match consumer.try_pop() {
+        let popped = {
+            let mut consumer = RETIRED_CONSUMER
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            consumer.try_pop()
+        };
+        match popped {
             PopRetired::Node(raw) => {
                 inconsistent_retries = 0;
                 // SAFETY: `try_pop` only returns non-stub `Block` pointers after
                 // observing a non-null `next` with `Acquire` ordering, guaranteeing
                 // no producer can touch `raw` again and granting exclusive ownership.
+                // Drop outside `RETIRED_CONSUMER` so `FreePool::drop` ->
+                // `ReclaimerController::stop_if_idle` can never deadlock with the
+                // reclaimer thread waiting on `RETIRED_CONSUMER`.
                 drop(unsafe { Box::from_raw(raw) });
                 drained += 1;
             }
@@ -254,9 +473,10 @@ fn drain_retired_blocks_inner() -> (usize, bool) {
 }
 
 /// Reclaims any blocks currently queued on the wait-free retirement queue.
-/// Invoked automatically by the persistent non-RT reclaimer thread and also
-/// called eagerly on non-RT lifecycle boundaries (pool creation and
-/// post-MMCSS-revert exit paths). Must never be called on an active MMCSS thread.
+/// Invoked automatically by the lifecycle-managed non-RT reclaimer thread and
+/// also called eagerly on non-RT lifecycle boundaries (pool creation and
+/// post-join control-thread teardown). Must never be called on an active MMCSS
+/// thread.
 pub fn drain_retired_blocks() -> usize {
     drain_retired_blocks_inner().0
 }
@@ -272,6 +492,15 @@ pub struct FreePool {
     pop_count: CachePadded<AtomicUsize>,
     closed: CachePadded<AtomicBool>,
     slots: Box<[AtomicPtr<Block>]>,
+    registered_with_reclaimer: bool,
+}
+
+impl Drop for FreePool {
+    fn drop(&mut self) {
+        if self.registered_with_reclaimer {
+            RECLAIMER.release_pool();
+        }
+    }
 }
 
 // SAFETY: `FreePool` transfers owned `Box<Block>` pointers across threads
@@ -368,15 +597,17 @@ impl PublishError {
 
 impl FreePool {
     /// Creates a bounded lock-free free-list with exact `capacity` (`>= 1`).
-    /// Fails closed if the persistent non-RT reclaimer thread cannot start,
-    /// guaranteeing every live [`FreePool`] has an active off-RT reclaimer.
+    /// Fails closed if the lifecycle-managed non-RT reclaimer thread cannot
+    /// start, guaranteeing every live [`FreePool`] has an active off-RT
+    /// reclaimer that stops and joins cleanly once all pools and blocks drop.
     pub fn new(capacity: usize) -> Result<(Arc<Self>, FreePoolConsumer), String> {
-        Self::new_with_reclaimer(capacity, ensure_reclaimer_started)
+        Self::new_with_reclaimer(capacity, || RECLAIMER.acquire_pool(), true)
     }
 
     fn new_with_reclaimer<F>(
         capacity: usize,
         start_reclaimer: F,
+        registered_with_reclaimer: bool,
     ) -> Result<(Arc<Self>, FreePoolConsumer), String>
     where
         F: FnOnce() -> Result<(), String>,
@@ -392,6 +623,7 @@ impl FreePool {
             pop_count: CachePadded(AtomicUsize::new(0)),
             closed: CachePadded(AtomicBool::new(false)),
             slots: slots.into_boxed_slice(),
+            registered_with_reclaimer,
         });
         let consumer = FreePoolConsumer {
             pool: Arc::clone(&pool),
@@ -577,6 +809,21 @@ impl Drop for FreePoolConsumer {
                 defer_drop_rt(unsafe { Box::from_raw(prev) });
             }
         }
+    }
+}
+
+/// Hands `consumer` off to the writer thread over `handoff_tx`, or retains it
+/// in `retained_consumer` when the handoff receiver is already closed (for
+/// example when the writer exited on error while the render worker's MMCSS
+/// revert failed) so the final `Arc<FreePool>` is never dropped inline on a
+/// still-MMCSS-active thread.
+pub(crate) fn handoff_consumer_or_retain(
+    handoff_tx: &SyncSender<FreePoolConsumer>,
+    consumer: FreePoolConsumer,
+    retained_consumer: &mut Option<FreePoolConsumer>,
+) {
+    if let Err(SendError(consumer)) = handoff_tx.send(consumer) {
+        *retained_consumer = Some(consumer);
     }
 }
 
@@ -1183,11 +1430,11 @@ mod tail_tests {
         tx.try_push(Box::new(Block::new(2, vec![1.0; 4], Arc::clone(&tx))))
             .unwrap();
 
-        let reclaimer = RECLAIMER_THREAD
-            .get()
-            .expect("persistent non-RT reclaimer thread must be running");
+        let reclaimer_id = RECLAIMER
+            .active_thread_id()
+            .expect("lifecycle-managed non-RT reclaimer thread must be running");
         assert_ne!(
-            reclaimer.id(),
+            reclaimer_id,
             std::thread::current().id(),
             "reclaimer must run on a separate non-RT thread"
         );
@@ -1355,48 +1602,129 @@ mod tail_tests {
 
     #[test]
     fn reclaimer_initializer_retries_after_transient_spawn_failure() {
-        let slot: OnceLock<std::thread::Thread> = OnceLock::new();
-        let lock = Mutex::new(());
+        static TEST_RECLAIMER: ReclaimerController = ReclaimerController::new();
 
-        let err = ensure_reclaimer_started_with(&slot, &lock, || {
-            Err(std::io::Error::other("transient thread spawn failure"))
-        })
-        .unwrap_err();
+        let err = TEST_RECLAIMER
+            .acquire_pool_with(|| Err(std::io::Error::other("transient thread spawn failure")))
+            .unwrap_err();
         assert!(
-            err.to_string().contains("transient thread spawn failure"),
+            err.contains("transient thread spawn failure"),
             "transient spawn failure must propagate error"
         );
         assert!(
-            slot.get().is_none(),
-            "transient spawn failure must not permanently cache None"
+            TEST_RECLAIMER.active_thread_id().is_none(),
+            "transient spawn failure must not permanently cache an inactive state"
         );
-
-        ensure_reclaimer_started_with(&slot, &lock, || Ok(std::thread::current()))
-            .expect("subsequent attempt must retry and publish the reclaimer thread");
         assert_eq!(
-            slot.get().map(|t| t.id()),
-            Some(std::thread::current().id())
+            TEST_RECLAIMER.active_pools.load(Ordering::Acquire),
+            0,
+            "failed startup must roll back active_pools count"
         );
 
-        ensure_reclaimer_started_with(&slot, &lock, || {
-            panic!("fast path must not re-invoke spawn once initialized")
-        })
-        .expect("initialized slot must take the lock-free fast path");
+        TEST_RECLAIMER
+            .acquire_pool()
+            .expect("subsequent attempt must retry and start the reclaimer thread");
+        let first_id = TEST_RECLAIMER
+            .active_thread_id()
+            .expect("reclaimer thread must be active while a pool is registered");
+        assert_ne!(first_id, std::thread::current().id());
+
+        TEST_RECLAIMER
+            .acquire_pool_with(|| panic!("fast path must not re-invoke spawn once active"))
+            .expect("second pool must reuse the active reclaimer");
+        TEST_RECLAIMER.release_pool();
+        assert_eq!(
+            TEST_RECLAIMER.active_thread_id(),
+            Some(first_id),
+            "reclaimer must remain running while another pool is still active"
+        );
+
+        // Dropping the last pool stops and joins the reclaimer synchronously.
+        TEST_RECLAIMER.release_pool();
+        assert!(
+            TEST_RECLAIMER.active_thread_id().is_none(),
+            "reclaimer must stop and join when the last pool drops"
+        );
+
+        // A subsequent session cleanly starts a fresh reclaimer thread.
+        TEST_RECLAIMER
+            .acquire_pool()
+            .expect("subsequent pool must restart a fresh reclaimer thread");
+        assert!(TEST_RECLAIMER.active_thread_id().is_some());
+        TEST_RECLAIMER.release_pool();
+        assert!(TEST_RECLAIMER.active_thread_id().is_none());
     }
 
     #[test]
     fn free_pool_new_fails_closed_when_reclaimer_startup_fails() {
-        let err = FreePool::new_with_reclaimer(2, || {
-            Err("Failed to start output pool reclaimer thread: resource unavailable".to_string())
-        })
+        let err = FreePool::new_with_reclaimer(
+            2,
+            || {
+                Err(
+                    "Failed to start output pool reclaimer thread: resource unavailable"
+                        .to_string(),
+                )
+            },
+            false,
+        )
         .unwrap_err();
         assert!(
             err.contains("Failed to start output pool reclaimer thread"),
             "FreePool::new must fail closed when reclaimer thread startup fails, got: {err}"
         );
 
-        let (pool, consumer) = FreePool::new_with_reclaimer(2, || Ok(())).unwrap();
+        let (pool, consumer) = FreePool::new_with_reclaimer(2, || Ok(()), false).unwrap();
         drop(pool);
         assert_eq!(consumer.try_pop().unwrap_err(), PopError::Closed);
+    }
+
+    #[test]
+    fn failed_handoff_on_mmcss_revert_failure_retains_consumer_off_rt() {
+        let (tx, consumer) = FreePool::new(2).unwrap();
+        let weak = Arc::downgrade(&tx);
+        drop(tx);
+        assert_eq!(
+            weak.strong_count(),
+            1,
+            "consumer must hold the final Arc<FreePool> reference"
+        );
+
+        let (handoff_tx, handoff_rx) = sync_channel::<FreePoolConsumer>(1);
+        // Writer already exited on error, closing the handoff receiver.
+        drop(handoff_rx);
+
+        // Simulate a render worker whose AvRevertMmThreadCharacteristics call
+        // failed (so MMCSS remains active during shutdown handoff).
+        let worker = std::thread::spawn(move || {
+            let mmcss_revert_succeeded = false;
+            let mut retained_consumer: Option<FreePoolConsumer> = None;
+            handoff_consumer_or_retain(&handoff_tx, consumer, &mut retained_consumer);
+            assert!(
+                !mmcss_revert_succeeded,
+                "test simulates failed MMCSS revert"
+            );
+            assert!(
+                retained_consumer.is_some(),
+                "failed handoff must retain FreePoolConsumer instead of dropping it inline"
+            );
+            retained_consumer
+        });
+
+        let retained = worker.join().unwrap();
+        assert_eq!(
+            weak.strong_count(),
+            1,
+            "final Arc<FreePool> must stay alive until control-thread teardown"
+        );
+
+        // Control thread drops the retained consumer and drains retired blocks.
+        drop(retained);
+        drain_retired_blocks();
+        wait_for_reclaim(&weak, Duration::from_secs(2));
+        assert_eq!(
+            weak.strong_count(),
+            0,
+            "FreePool must be reclaimed once dropped on the non-RT control thread"
+        );
     }
 }
