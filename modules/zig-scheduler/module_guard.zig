@@ -1191,7 +1191,7 @@ pub fn resolveConfinedFileNoReparse(allocator: std.mem.Allocator, root_dir: []co
         win.FILE_SHARE_READ | win.FILE_SHARE_WRITE | win.FILE_SHARE_DELETE,
         null,
         win.OPEN_EXISTING,
-        win.FILE_ATTRIBUTE_NORMAL,
+        win.FILE_ATTRIBUTE_NORMAL | win.FILE_FLAG_BACKUP_SEMANTICS,
         lex_root,
     );
     defer _ = win.CloseHandle(file_handle);

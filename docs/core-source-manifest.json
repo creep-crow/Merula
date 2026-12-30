@@ -7732,7 +7732,7 @@
     },
     {
       "path": "modules/zig-scheduler/module_guard.zig",
-      "sha256": "cb176d420bee21c5340684cb7241ad68fbbb64131789ddda085f12671afa5b71",
+      "sha256": "8f74462c49eafe7f4462229ea6d712710f304311aadedfe2a6b04c670cee2a2c",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 81693
