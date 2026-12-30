@@ -115,3 +115,62 @@ assert.equal(isLibraryEntryAccepted({role: 'rejected', reason: 'invalid SOFA'}),
 assert.equal(libraryEntryStatusLabel({role: 'human_hrtf', duplicate: false}), 'accepted');
 assert.equal(libraryEntryStatusLabel({role: 'rejected', reason: 'invalid SOFA'}), 'rejected (invalid SOFA)');
 console.log('SOFA inspect-sofa entry normalization tests passed');
+
+const catalogRequests = [];
+let pollCount = 0;
+const catalogClient = new SofaLibraryClient({
+  token: 'catalog-tok',
+  fetchImpl: async (url, options) => {
+    catalogRequests.push({url, options});
+    if (url.endsWith('/catalog')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          defaultRoot: 'C:/Users/demo/AppData/Local/Merula/sofa-libraries',
+          packs: [
+            {id: 'sonicom-chinese-east-asian-48k', name: 'Extended SONICOM (Chinese & East Asian 48 kHz)', subjectCount: 51, sampleRateHz: 48000, approxSizeMb: 137, license: 'Research / mixed', commercialSafe: false, recommendedForChinese: true, installed: false, installedFiles: 0},
+            {id: 'sadie2-v2-2-human-48k', name: 'SADIE II v2-2 (18 Human 48 kHz)', subjectCount: 18, sampleRateHz: 48000, approxSizeMb: 170, license: 'Apache-2.0', commercialSafe: true, recommendedForChinese: false, installed: false, installedFiles: 0},
+          ],
+        }),
+      };
+    }
+    if (url.endsWith('/catalog/download')) {
+      return {ok: true, status: 200, json: async () => ({downloadId: '9001', packId: JSON.parse(options.body).packId, status: 'downloading'})};
+    }
+    if (url.endsWith('/catalog/download/9001')) {
+      pollCount += 1;
+      if (pollCount === 1) return {ok: true, status: 200, json: async () => ({downloadId: '9001', status: 'downloading', completed: 25, total: 51, currentFile: 'P0200_FreeFieldComp_48kHz.sofa'})};
+      return {ok: true, status: 200, json: async () => ({downloadId: '9001', status: 'complete', completed: 51, total: 51, currentFile: '', libraryId: 'sonicom-chinese-east-asian-48k'})};
+    }
+    if (url.endsWith('/catalog/download/9001/cancel')) {
+      return {ok: true, status: 200, json: async () => ({downloadId: '9001', status: 'cancelling'})};
+    }
+    return {ok: true, status: 200, json: async () => ({libraries: []})};
+  },
+});
+const catalogPanel = new SofaLibraryPanel({container: null, client: catalogClient});
+await catalogPanel.refresh(true);
+assert.equal(catalogPanel.catalogPacks.length, 2);
+const unacked = await catalogPanel.downloadSelectedCatalog({packIds: ['sonicom-chinese-east-asian-48k'], acknowledgeLicense: false});
+assert.deepEqual(unacked, []);
+const downloaded = await catalogPanel.downloadSelectedCatalog({
+  packIds: ['sonicom-chinese-east-asian-48k'],
+  destination: '"D:\\custom\\sofas"',
+  autoScan: true,
+  acknowledgeLicense: true,
+  intervalMs: 1,
+});
+assert.equal(downloaded.length, 1);
+assert.equal(downloaded[0].status, 'complete');
+const startReq = catalogRequests.find(r => r.url.endsWith('/catalog/download'));
+assert.deepEqual(JSON.parse(startReq.options.body), {
+  packId: 'sonicom-chinese-east-asian-48k',
+  destination: 'D:\\custom\\sofas/sonicom-chinese-east-asian-48k',
+  name: 'Extended SONICOM (Chinese & East Asian 48 kHz)',
+  autoScan: true,
+  acknowledgeLicense: true,
+});
+const cancelRes = await catalogClient.cancelCatalogDownload('9001');
+assert.equal(cancelRes.status, 'cancelling');
+console.log('SOFA catalog download and progress contract tests passed');

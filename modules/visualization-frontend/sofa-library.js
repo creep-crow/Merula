@@ -101,6 +101,31 @@ export class SofaLibraryClient {
     });
   }
   libraries() { return this.request('/libraries'); }
+  catalog() { return this.request('/catalog'); }
+  startCatalogDownload({packId, destination = '', name = '', autoScan = true, acknowledgeLicense = false} = {}) {
+    const body = {
+      packId: String(packId ?? ''),
+      ...(String(destination ?? '').trim() ? {destination: String(destination).trim()} : {}),
+      ...(String(name ?? '').trim() ? {name: String(name).trim()} : {}),
+      autoScan: Boolean(autoScan),
+      acknowledgeLicense: Boolean(acknowledgeLicense),
+    };
+    return this.request('/catalog/download', {method: 'POST', body: JSON.stringify(body)});
+  }
+  catalogDownloadStatus(id) { return this.request(`/catalog/download/${encodeLibraryId(id)}`); }
+  cancelCatalogDownload(id) { return this.request(`/catalog/download/${encodeLibraryId(id)}/cancel`, {method: 'POST'}); }
+  async waitCatalogDownload(id, {onProgress, signal, intervalMs = 600} = {}) {
+    while (true) {
+      if (signal?.aborted) {
+        await this.cancelCatalogDownload(id).catch(() => {});
+        throw Object.assign(new Error('Download cancelled'), {name: 'AbortError'});
+      }
+      const state = await this.catalogDownloadStatus(id);
+      onProgress?.(state);
+      if (['complete', 'completed', 'done', 'cancelled', 'error', 'failed'].includes(String(state?.status).toLowerCase())) return state;
+      await new Promise(resolve => setTimeout(resolve, intervalMs));
+    }
+  }
   get(id) { return this.request(`/libraries/${encodeLibraryId(id)}`); }
   async scan(inputs, options = {}) {
     const entries = (Array.isArray(inputs) ? inputs : [inputs]).map(normalizeImportEntry);
