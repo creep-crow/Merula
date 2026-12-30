@@ -6712,8 +6712,8 @@
       "path": "modules/visualization-frontend/app.js",
       "sourcePath": "modules/visualization-frontend/app.js",
       "sourceSha256": "2f22ff5906e4be5f2fc2f93c811aed6cc9337278901456ed196aed15f573ed2a",
-      "sha256": "ee646b2c14e1ccb5604b7647225acc18eb2b14deb7db52e9a2e93a5f491f2062",
-      "bytes": 136952
+      "sha256": "f034b036b20e8ddb7dfd4ebc6819f51917695ca1506d1eaf37d400f8023aff49",
+      "bytes": 142424
     },
     {
       "path": "modules/visualization-frontend/assets/README.md",
@@ -7370,8 +7370,8 @@
     {
       "path": "modules/visualization-frontend/test-render-performance.js",
       "sourcePath": "modules/visualization-frontend/test-render-performance.js",
-      "sha256": "eb2bca3d34adfe9bc40fae819e2f8d8896f5e9c753dd35db85d06a1bf6233dfe",
-      "bytes": 30930
+      "sha256": "0effe682bf8428393c05530c58bf1e381e215c19bde4f2fba994f3bf4f84a10a",
+      "bytes": 37335
     },
     {
       "path": "modules/visualization-frontend/test-sofa-library.js",
@@ -7461,8 +7461,8 @@
       "path": "modules/visualization-frontend/test-weak-field.js",
       "sourcePath": "modules/visualization-frontend/test-weak-field.js",
       "sourceSha256": "5cc3a0f683df8c80131bff249755d34bd6c8c4f1e82436dcbd44360284356119",
-      "sha256": "cac065bb52a59f4a7eaf2fc0e1f7b437ab1bf019eaa8efaa3b10e3e53e677581",
-      "bytes": 16599
+      "sha256": "606af6b05866c45cc17b3947035850ec3980ef3eb957ad14e082a9b8a6902de8",
+      "bytes": 26704
     },
     {
       "path": "modules/visualization-frontend/tokens.css",
@@ -7510,8 +7510,8 @@
       "path": "modules/visualization-frontend/weak-field.js",
       "sourcePath": "modules/visualization-frontend/weak-field.js",
       "sourceSha256": "9cca6ff55d32af3a7a5d448c7eedd3385670f56a44901b2b600e120cf7450703",
-      "sha256": "535359dd1e9414452af413ccd0727c094f37e4f543498e9088ee86f9b463e968",
-      "bytes": 19686
+      "sha256": "6c60dafeb92e7917a26ecdc03f7ee4c15cc45b4120910f177583d71aac0946b7",
+      "bytes": 41934
     },
     {
       "path": "modules/zig-scheduler/Build.ps1",
