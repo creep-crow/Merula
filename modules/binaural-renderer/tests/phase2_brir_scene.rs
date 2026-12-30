@@ -496,7 +496,7 @@ fn dense_direction_reduction_preserves_all_available_bed_positions() {
     }
     let p = PreparedBrir::from_emitters(emitters, None).unwrap();
     let room = BrirRoom::new(p, N).unwrap();
-    assert_eq!(room.responses().len(), 32);
+    assert_eq!(room.responses().len(), nsp_binaural::nupols::MAX_CHANNELS);
     for i in 0..21 {
         assert!(room.responses().contains(&(0, i)));
     }
@@ -532,7 +532,7 @@ fn dense_room_selection_preserves_headings_and_is_independent_of_file_order() {
     };
     let ids = selected(false);
     assert_eq!(ids, selected(true));
-    assert_eq!(ids.len(), 32);
+    assert_eq!(ids.len(), nsp_binaural::nupols::MAX_CHANNELS);
     for pose in 0..2 {
         assert!(ids.iter().any(|&(m, _)| m == pose));
     }

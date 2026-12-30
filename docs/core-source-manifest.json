@@ -1861,8 +1861,8 @@
       "path": "modules/binaural-renderer/tests/phase2_brir_scene.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "c9383f297ba435cc02dab66476a2a453ea52236e2b49b05ecd3040f17fe00d5a",
-      "bytes": 29016
+      "sha256": "cd0b4e665b1cc404d8eca1912f2bb061978b42d424f6d5b720a669a2a7dce531",
+      "bytes": 29080
     },
     {
       "path": "modules/binaural-renderer/tests/phase2_early.rs",
