@@ -12,7 +12,7 @@ import {bindCalibrationBrush} from './calibration-brush.js';
 import {isRevisionConflict} from './output-drafts.js';
 import {mountSofaLibraryPanel} from './sofa-library-panel.js';
 import {mountEarSelectionWizard} from './ear-selection-wizard.js';
-import SofaLibraryClient from './sofa-library.js';
+import SofaLibraryClient,{isLibraryEntryAccepted,normalizeLibraryEntryRole} from './sofa-library.js';
 await uiReady;
 export function isOutputDraftRevisionConflict(response){return isRevisionConflict(response);}
 const $=id=>document.getElementById(id);
@@ -3869,7 +3869,7 @@ function renderLibraryQuickPick(container,targetPath,roleFilter){
   markDirty();
  });
  loadBinauralLibraries().then(result=>{
-  const rows=(result?.libraries??[]).flatMap(library=>Array.isArray(library?.results)?library.results:[]).filter(row=>String(row?.status??'').toLowerCase()==='accepted'&&String(row?.role??(row?.room?'room':'head'))===roleFilter);
+  const rows=(result?.libraries??[]).flatMap(library=>Array.isArray(library?.results)?library.results:[]).filter(row=>isLibraryEntryAccepted(row)&&normalizeLibraryEntryRole(row)===roleFilter);
   for(const row of rows){const option=document.createElement('option');option.value=String(row.path??'');option.textContent=String(row.path??'');if(option.value)select.append(option);}
  }).catch(()=>{});
  return select;
@@ -4474,7 +4474,7 @@ function render(){
     applyHeadProfilePath(sofaPath);
     markDirty();
    };
-   mountSofaLibraryPanel(libraryHost,{client:binauralClient,load:true,loadLibraries:loadBinauralLibraries,getConfig:()=>working,onChange:(next,entry)=>{working=next;const entryRole=String(entry?.role??(entry?.room?'room':'head'));if(entryRole==='room'){const brirInput=findInput('binaural.brirFile');if(brirInput){brirInput.value=next.binaural?.brirFile??entry?.path??'';brirInput._fieldEdited=true;brirInput.dispatchEvent?.(new Event('input',{bubbles:true}));brirInput.dispatchEvent?.(new Event('change',{bubbles:true}));}}else if(working.binaural?.mode==='hybrid'){applyHeadProfilePath(next.binaural?.sofaFile??entry?.path??'');}markDirty();},onStartWizard:candidates=>{wizardHost.hidden=false;if(!wizard)wizard=mountEarSelectionWizard(wizardHost,{client:binauralClient,candidates,config:working,onApply:winner=>{applyWizardWinner(winner);wizardHost.hidden=true;},onCancel:()=>{wizardHost.hidden=true;}});else{wizard.config=working;wizard.open(candidates);}}});
+   mountSofaLibraryPanel(libraryHost,{client:binauralClient,load:true,loadLibraries:loadBinauralLibraries,getConfig:()=>working,onChange:(next,entry)=>{working=next;const entryRole=normalizeLibraryEntryRole(entry);if(entryRole==='room'){const brirInput=findInput('binaural.brirFile');if(brirInput){brirInput.value=next.binaural?.brirFile??entry?.path??'';brirInput._fieldEdited=true;brirInput.dispatchEvent?.(new Event('input',{bubbles:true}));brirInput.dispatchEvent?.(new Event('change',{bubbles:true}));}}else if(working.binaural?.mode==='hybrid'){applyHeadProfilePath(next.binaural?.sofaFile??entry?.path??'');}markDirty();},onStartWizard:candidates=>{wizardHost.hidden=false;if(!wizard)wizard=mountEarSelectionWizard(wizardHost,{client:binauralClient,candidates,config:working,onApply:winner=>{applyWizardWinner(winner);wizardHost.hidden=true;},onCancel:()=>{wizardHost.hidden=true;}});else{wizard.config=working;wizard.open(candidates);}}});
   }
   renderHeadphoneCalibration();
   renderHeadTracking(headphonePanel);
