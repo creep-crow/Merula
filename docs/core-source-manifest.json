@@ -7034,8 +7034,8 @@
       "path": "modules/visualization-frontend/navigation-core.js",
       "sourcePath": "modules/visualization-frontend/navigation-core.js",
       "sourceSha256": "aeb91d6f571fc821a7abefc2ee45a3cec927c1aed7898ad82fa9e0d001c02cee",
-      "sha256": "612551e99fbdf53d9e57141e8986faa4610f5dd02ecc9db9eca33f75c4545898",
-      "bytes": 9423
+      "sha256": "7c91351c2a26f0765752cadc07b3e04088848c403a53c1dc3b2832ff5c2d7519",
+      "bytes": 13404
     },
     {
       "path": "modules/visualization-frontend/navigation-forecast.js",
@@ -7069,8 +7069,8 @@
       "path": "modules/visualization-frontend/navigation.js",
       "sourcePath": "modules/visualization-frontend/navigation.js",
       "sourceSha256": "0a3223dd77ea3ac2ae42606d063ac45e6f74abc9416e0da303e41ef2719a2eb3",
-      "sha256": "71d00007da0bb731a35b51eaf6344a20645651580574605fc4709755d346c8a0",
-      "bytes": 19066
+      "sha256": "1dc59858721cafb3be6b874cb0e8d0567a6c73d8368a9920213289eafe8c7c0f",
+      "bytes": 20774
     },
     {
       "path": "modules/visualization-frontend/numeric.css",
@@ -7329,8 +7329,8 @@
       "path": "modules/visualization-frontend/test-navigation.js",
       "sourcePath": "modules/visualization-frontend/test-navigation.js",
       "sourceSha256": "71a463c5f6b61f4e872aae5b1aabff4cc8c2b6c3f2f0ebce00fa119bd784f228",
-      "sha256": "71a463c5f6b61f4e872aae5b1aabff4cc8c2b6c3f2f0ebce00fa119bd784f228",
-      "bytes": 5238
+      "sha256": "4e57720920154e4b4df23860eb17240fb87ded27e310e2c8e614f6c58a8f550f",
+      "bytes": 7162
     },
     {
       "path": "modules/visualization-frontend/test-numeric.js",
@@ -7357,8 +7357,8 @@
       "path": "modules/visualization-frontend/test-registration.js",
       "sourcePath": "modules/visualization-frontend/test-registration.js",
       "sourceSha256": "e6b0df6fc99931629ccdea317c8fa91c51d6bee310b222144e00d2105f24bbf6",
-      "sha256": "c30e7c61e259cd3d348c2f6ca27a79a45438d050d77922d994cc268d3a4f2489",
-      "bytes": 14956
+      "sha256": "ea2d9e2fc58d2e9bf9fb5f160b70e83189e51cfaef0aea704e7414fe665ca9e7",
+      "bytes": 17081
     },
     {
       "path": "modules/visualization-frontend/test-render-performance.js",
