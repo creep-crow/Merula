@@ -2089,6 +2089,7 @@ fn status(ctx: Context, stream: std.net.Stream) !void {
         .fsa = .{ .known = known, .stale = !known or c.GetTickCount64() -| snapshot.observedMs > 10000, .pid = snapshot.pid, .mode = snapshot.mode, .availableModes = snapshot.available, .locked = snapshot.locked != 0, .starting = snapshot.starting != 0, .nspCode = snapshot.nspCode, .endpoint = endpoint, .message = message },
         .backend = if (observed) |value| value.value else @as(u.Value, .null),
         .activeConfigurationRevision = active_revision,
+        .binauralPreview = if (obs_val) |value| u.field(value, "binauralPreview") else @as(u.Value, .null),
         .pendingConfigurationRevision = pending_revision,
         .dspReloadError = dsp_reload_error,
         .profileRollback = if (rollback) |*r| Revisions{ .failed = &r.failed, .restored = &r.restored } else null,
@@ -2282,19 +2283,22 @@ fn handle(ctx: Context, stream: std.net.Stream) !void {
         if (!is_get and size != 0 and !json_type) return send(stream, 415, .{ .@"error" = "ContentTypeRequired" });
         const is_compile_fr = std.mem.eql(u8, method, "POST") and
             std.mem.eql(u8, route_path, "/api/web/binaural/calibration/compile-fr");
-        if (is_compile_fr and size > http_request.max_large_body_bytes) {
+        const is_compile_personal_l1 = std.mem.eql(u8, method, "POST") and
+            std.mem.eql(u8, route_path, "/api/web/binaural/calibration/compile-personal-l1");
+        const is_large_compile = is_compile_fr or is_compile_personal_l1;
+        if (is_large_compile and size > http_request.max_large_body_bytes) {
             discardRequestBodyBounded(&io, head.prefetched, size);
             return send(stream, 413, .{ .@"error" = "BodyTooLarge" });
         }
-        if (size > http_request.max_body_bytes and !is_compile_fr)
+        if (size > http_request.max_body_bytes and !is_large_compile)
             return send(stream, 413, .{ .@"error" = "BodyTooLarge" });
         var large_body: ?[]u8 = null;
         defer if (large_body) |bytes| a.free(bytes);
-        const body: []const u8 = if (size == 0) "" else if (is_compile_fr and size > http_request.max_body_bytes) blk: {
+        const body: []const u8 = if (size == 0) "" else if (is_large_compile and size > http_request.max_body_bytes) blk: {
             large_body = try http_request.readBodyAllocBounded(a, &io, head.prefetched, size, http_request.max_large_body_bytes);
             break :blk large_body.?;
         } else try http_request.readBodyInto(&io, &buffer, head, size);
-        const routed = sofa_library_web.dispatch(.{ .home = ctx.home, .root = ctx.root }, stream, method, route_path, body) catch |err| {
+        const routed = sofa_library_web.dispatch(.{ .home = ctx.home, .root = ctx.root, .backend_runtime_dir = ctx.backend_runtime_dir, .fallback_web_dir = ctx.fallback_web_dir, .allow_runtime_fallback = ctx.allow_runtime_fallback }, stream, method, route_path, body) catch |err| {
             return send(stream, 500, .{ .@"error" = @errorName(err), .domain = "binaural-library" });
         };
         if (routed) return;

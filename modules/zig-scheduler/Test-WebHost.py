@@ -834,6 +834,27 @@ def test_binaural_library_routes(host_executable, root):
                     request("GET", "/api/web/binaural/libraries", headers=headers)[1]
                 )
                 library_id = libraries["libraries"][0]["id"]
+                code, payload, _ = request(
+                    "GET", f"/api/web/binaural/libraries/{library_id}", headers=headers
+                )
+                assert code == 200 and json.loads(payload)["id"] == library_id
+                code, _, _ = request(
+                    "GET", "/api/web/binaural/libraries/missing-id", headers=headers
+                )
+                assert code == 404
+                prior_revision = libraries["revision"]
+                code, payload, _ = request(
+                    "POST",
+                    f"/api/web/binaural/libraries/{library_id}/rescan",
+                    "{}",
+                    headers,
+                )
+                assert code == 200, payload
+                rescanned = json.loads(payload)["library"]
+                assert (
+                    rescanned["id"] == library_id
+                    and rescanned["revision"] > prior_revision
+                )
                 stale_patch = json.dumps({"expectedRevision": 0, "name": "stale"})
                 code, _, _ = request(
                     "PATCH",
@@ -849,6 +870,22 @@ def test_binaural_library_routes(host_executable, root):
                     headers,
                 )
                 assert code == 400, code
+                for payload in (
+                    {"rounds": [{"sofaPath": "C:\\private\\x.sofa"}]},
+                    {"rounds": [{"value": "/home/private/x.wav"}]},
+                ):
+                    code, response_body, _ = request(
+                        "POST",
+                        "/api/web/binaural/selection/summary",
+                        json.dumps(payload),
+                        headers,
+                    )
+                    assert code == 400, code
+                    assert json.loads(response_body)["error"] == "PiiNotAllowed"
+                code, _, _ = request(
+                    "POST", "/api/web/binaural/selection/summary", "{bad", headers
+                )
+                assert code == 400, code
                 code, _, _ = request(
                     "POST",
                     "/api/web/binaural/selection/summary",
@@ -856,6 +893,30 @@ def test_binaural_library_routes(host_executable, root):
                     headers,
                 )
                 assert code == 200, code
+                code, _, _ = request(
+                    "POST",
+                    "/api/web/binaural/libraries/candidates",
+                    "{bad",
+                    headers,
+                )
+                assert code == 400, code
+                selection_code, selection_body, _ = request(
+                    "POST",
+                    "/api/web/binaural/selection/candidates",
+                    "{bad",
+                    headers,
+                )
+                assert selection_code == code, (selection_code, code)
+                assert json.loads(selection_body)["error"] == "InvalidRequest", (
+                    selection_body
+                )
+                code, _, _ = request(
+                    "DELETE",
+                    f"/api/web/binaural/libraries/{library_id}",
+                    json.dumps({"revision": 0}),
+                    headers,
+                )
+                assert code == 409, code
                 code, _, _ = request(
                     "DELETE",
                     f"/api/web/binaural/libraries/{library_id}",
