@@ -695,6 +695,11 @@ console.log('PASS binaural profile safety, stereo DSP field attribution and defa
 
 {
  const base=prepare({renderer:'binaural',outputBackend:'asio'},'playback');
+ assert.equal(Object.hasOwn(base.binaural,'sofaLibrary'),false);
+ const invalidSofaLibrary=structuredClone(base);
+ invalidSofaLibrary.binaural.sofaLibrary=null;
+ assert.equal(binauralErrors(invalidSofaLibrary)[0]?.field,'binaural.sofaLibrary');
+ assert.equal(binauralErrors(invalidSofaLibrary)[0]?.code,'InvalidBinauralConfig');
  assert.equal(base.binaural.decayTrimS,null);
  const limited=structuredClone(base);
  limited.binaural.decayTrimS=0.23;
@@ -717,6 +722,7 @@ console.log('PASS measured decay trim preserves null and zero and rejects invali
 
 {
  const defaults=prepare({renderer:'binaural'},'playback');
+ assert.equal(Object.hasOwn(defaults.binaural,'sofaLibrary'),false);
  assert.equal(defaults.binaural.decoder,'bimagls');
  assert.equal(defaults.binaural.nearFieldDvf,true);
  assert.equal(defaults.binaural.sofaFile,null);
@@ -751,6 +757,7 @@ console.log('PASS measured decay trim preserves null and zero and rejects invali
  const drafts={};
  const speakers=prepare({...original,sampleRate:88200},'playback');
  const headphones=switchRenderer({...structuredClone(speakers),renderer:'binaural'},speakers,drafts);
+ assert.equal(Object.hasOwn(headphones.binaural,'sofaLibrary'),false);
  assert.equal(headphones.sampleRate,88200,'supported speaker rates remain valid binaural requests');
  headphones.sampleRate=44100;
  const shared={...headphones,outputBackend:'wasapi',wasapi:{mode:'shared'}};

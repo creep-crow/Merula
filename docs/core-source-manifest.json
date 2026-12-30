@@ -26,7 +26,7 @@
     },
     {
       "path": ".github/workflows/windows-release.yml",
-      "sha256": "165e6eb5fc437a00b93b91643c796938056854d8a114a55cea2d6f2245340dbb",
+      "sha256": "7fb2f1abc5bdb1d204caa026afbbb5e460a01768c2e9a6c3818bd583cc3b59b8",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 12563
@@ -6873,8 +6873,8 @@
       "path": "modules/visualization-frontend/configuration-model.js",
       "sourcePath": "modules/visualization-frontend/configuration-model.js",
       "sourceSha256": "3000996c39c9d8f35cded181654ec78c5a5de47b1cde2506109e588919b1ecbd",
-      "sha256": "32dd0dde4989dba9d22a957c9612001ae94c57b86e8a6721b1a77173f77b8fac",
-      "bytes": 49143
+      "sha256": "6ce39d9ea6f49edc56468f0e5e8f9c8731ea34783eba96a8a312db7eebae7ea2",
+      "bytes": 49273
     },
     {
       "path": "modules/visualization-frontend/configuration-nav.css",
@@ -6908,8 +6908,8 @@
       "path": "modules/visualization-frontend/configuration.js",
       "sourcePath": "modules/visualization-frontend/configuration.js",
       "sourceSha256": "90a6948b7e941d4d10972d22d6b4ede5aa7ddd71da4dfdbf415fbc45c1a412f5",
-      "sha256": "b4e68f08fa4fe82be2e991e73d8e870fab860802a6d660b49a5200b451271ecb",
-      "bytes": 300246
+      "sha256": "373c7c36b0916e6931306e3351eb726f52598bb83cb9fd1833ee166492697636",
+      "bytes": 300317
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -7240,15 +7240,15 @@
       "path": "modules/visualization-frontend/test-configuration-page.js",
       "sourcePath": "modules/visualization-frontend/test-configuration-page.js",
       "sourceSha256": "37b60370ecf58bfc3f9dfc5c7398ec3fdcfc925ec4ec272e1514cb19be83fdd6",
-      "sha256": "9f9299d872bf9cceaa2da67fef2ce212944ae9353672f56be77d0b523e3dea7b",
-      "bytes": 449700
+      "sha256": "a5fd9ec892498b0fab850badffc67bed26200e3ccba4d3f67f1008add6879653",
+      "bytes": 450228
     },
     {
       "path": "modules/visualization-frontend/test-configuration.js",
       "sourcePath": "modules/visualization-frontend/test-configuration.js",
       "sourceSha256": "9a8e7c2f0f03d2b0177d93a5805616ff3459cffbec44d225e679f3773e6d7909",
-      "sha256": "a606141d98dedb56d21df48f7be8b268fc8ad7c40fe8d71b9c41d66bc470f19a",
-      "bytes": 50317
+      "sha256": "5e901840b9203352e9cc4e70808cb257989c19a6ac2c79acc137d1c257a35334",
+      "bytes": 50793
     },
     {
       "path": "modules/visualization-frontend/test-contrast.js",

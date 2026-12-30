@@ -5912,9 +5912,13 @@ function collect(options){
    if(!input._fieldEdited&&(input._initialConfigured===undefined||input._initialConfigured===null))continue;
    try{
     const text=String(input.value).trim();
-    const parsed=text===''?null:JSON.parse(text);
-    if(parsed!==null&&!Array.isArray(parsed))throw Error(t('config.error.invalidResponse'));
-    setPath(value,input.dataset.path,parsed);
+    if(text===''){
+     if(value.binaural)delete value.binaural.sofaLibrary;
+    }else{
+     const parsed=JSON.parse(text);
+     if(!Array.isArray(parsed))throw Error(t('config.error.invalidResponse'));
+     setPath(value,input.dataset.path,parsed);
+    }
    }catch(error){
     error.field=input.dataset.path;
     errors.push(error);

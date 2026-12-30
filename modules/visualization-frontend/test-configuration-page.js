@@ -1959,6 +1959,16 @@ try{
   assert.equal(input('channelOrder').children.find(o=>o.value==='dvs-speakers').disabled,true);
   assert.ok(Math.abs(20*Math.log10(Number(input('outputProcessing.limiter.ceiling').value))+1)<1e-12);
   assert.equal(input('binaural.mode').value,'hybrid');
+  assert.equal(input('binaural.sofaLibrary').value,'');
+  change('binaural.sofaLibrary','[]');
+  element('toJson').onclick();
+  const configuredSofaLibrary=JSON.parse(element('rawConfig').value);
+  assert.deepEqual(configuredSofaLibrary.binaural.sofaLibrary,[]);
+  change('binaural.sofaLibrary','');
+  element('toJson').onclick();
+  const clearedSofaLibrary=JSON.parse(element('rawConfig').value);
+  assert.equal(Object.hasOwn(clearedSofaLibrary.binaural,'sofaLibrary'),false);
+  validatePlayback(clearedSofaLibrary);
   // Hybrid mode progressive disclosure: room & loudness at top level, expert geometry collapsed, SOFA only under profiles.
   assert.ok(input('binaural.equalLoudnessMatch')&&input('binaural.externalization')&&input('binaural.rt60MidS')&&input('binaural.lfeGainDb'));
   assert.ok(input('binaural.sofaFile'));

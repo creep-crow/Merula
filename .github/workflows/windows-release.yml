@@ -28,7 +28,7 @@ jobs:
   build-and-package:
     needs: static-lint
     runs-on: windows-2022
-    timeout-minutes: 60
+    timeout-minutes: 90
     outputs:
       release_bundle_name: ${{ steps.package-release.outputs.bundle_name }}
       release_bundle_id: ${{ steps.upload-release-bundle.outputs.artifact-id }}
