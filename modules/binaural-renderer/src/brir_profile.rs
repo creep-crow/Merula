@@ -29,6 +29,83 @@ pub const IMPULCIFER_BEDS: [BedChannel; 7] = [
     BedChannel::SideRight,
 ];
 
+/// Number of samples included in the direct-arrival energy window for the
+/// passive DRR diagnostic. Five milliseconds covers the measured direct pulse
+/// and its fractional-delay guard while keeping the first early reflections in
+/// the reverberant bucket.
+pub const DEFAULT_DRR_DIRECT_WINDOW_FRAMES: usize = 240;
+
+/// Control-thread estimate of direct-to-reverberant energy.
+///
+/// The estimate is derived from immutable prepared BRIR samples and is never
+/// consulted by the renderer. `direct_power` and `reverberant_power` are sums
+/// over both ears and all emitters. `drr_db` is finite and clamped for safe
+/// telemetry serialization. A profile with no measurable energy has
+/// `valid == false`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DrrTelemetry {
+    pub direct_power: f64,
+    pub reverberant_power: f64,
+    pub drr_db: f32,
+    pub direct_window_frames: u32,
+    pub valid: bool,
+}
+
+impl DrrTelemetry {
+    fn from_power(direct_power: f64, reverberant_power: f64, direct_window_frames: usize) -> Self {
+        let valid =
+            direct_power.is_finite() && reverberant_power.is_finite() && direct_power > 1e-24;
+        let drr_db = if valid {
+            (10. * (direct_power / reverberant_power.max(1e-24)).log10()).clamp(-120., 120.) as f32
+        } else {
+            0.
+        };
+        Self {
+            direct_power: if direct_power.is_finite() {
+                direct_power.max(0.)
+            } else {
+                0.
+            },
+            reverberant_power: if reverberant_power.is_finite() {
+                reverberant_power.max(0.)
+            } else {
+                0.
+            },
+            drr_db,
+            direct_window_frames: direct_window_frames.min(u32::MAX as usize) as u32,
+            valid,
+        }
+    }
+}
+
+/// Estimate DRR for one stereo response without modifying it.
+pub fn estimate_drr(
+    ears: &[Vec<f32>; 2],
+    onset: usize,
+    direct_window_frames: usize,
+) -> DrrTelemetry {
+    let window = direct_window_frames.max(1);
+    let mut direct = 0.;
+    let mut reverberant = 0.;
+    for ear in ears {
+        let start = onset.min(ear.len());
+        let end = start.saturating_add(window).min(ear.len());
+        for &sample in &ear[start..end] {
+            let x = f64::from(sample);
+            if x.is_finite() {
+                direct += x * x;
+            }
+        }
+        for &sample in &ear[end..] {
+            let x = f64::from(sample);
+            if x.is_finite() {
+                reverberant += x * x;
+            }
+        }
+    }
+    DrrTelemetry::from_power(direct, reverberant, window)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReferencePlane {
     FreeField,
@@ -241,6 +318,32 @@ impl PreparedBrir {
             // A caller may extend or reorder a synthetic speaker set.
             _ => column_arrival(&entry.ir),
         }
+    }
+
+    /// Return a passive DRR estimate for the complete prepared profile.
+    ///
+    /// This walks the already-loaded response on the control/background side.
+    /// It has no connection to the audio callback and does not alter the
+    /// response or any renderer state. Per-emitter onset markers are retained
+    /// so a directional set with different propagation times is not biased by
+    /// the earliest column in the file.
+    pub fn drr_telemetry(&self) -> DrrTelemetry {
+        self.drr_telemetry_with_window(DEFAULT_DRR_DIRECT_WINDOW_FRAMES)
+    }
+
+    /// As [`PreparedBrir::drr_telemetry`], with an explicit direct-arrival
+    /// window useful for offline validation fixtures.
+    pub fn drr_telemetry_with_window(&self, direct_window_frames: usize) -> DrrTelemetry {
+        let window = direct_window_frames.max(1);
+        let mut direct = 0.;
+        let mut reverberant = 0.;
+        for (index, emitter) in self.emitters.iter().enumerate() {
+            let onset = self.column_onset(index).unwrap_or(self.onset);
+            let estimate = estimate_drr(&emitter.ir, onset, window);
+            direct += estimate.direct_power;
+            reverberant += estimate.reverberant_power;
+        }
+        DrrTelemetry::from_power(direct, reverberant, window)
     }
 
     pub fn load(path: &str, decay_trim_s: Option<f32>) -> Result<Self> {
@@ -508,5 +611,50 @@ mod tests {
             classify_provenance(&Provenance::default()),
             BrirCompensation::Unknown
         );
+    }
+
+    #[test]
+    fn passive_drr_uses_a_read_only_direct_arrival_window() {
+        let ears = [
+            {
+                let mut samples = vec![0.; 32];
+                samples[2] = 1.;
+                samples[20] = 0.5;
+                samples
+            },
+            {
+                let mut samples = vec![0.; 32];
+                samples[3] = 1.;
+                samples[20] = 0.5;
+                samples
+            },
+        ];
+        let before = ears.clone();
+        let telemetry = estimate_drr(&ears, 2, 8);
+        assert!(telemetry.valid);
+        assert!((telemetry.drr_db - 6.0206).abs() < 0.01);
+        assert_eq!(ears, before);
+        assert_eq!(telemetry.direct_window_frames, 8);
+    }
+
+    #[test]
+    fn passive_drr_marks_silence_invalid_and_clamps_anechoic_profiles() {
+        let silence = [vec![0.; 16], vec![0.; 16]];
+        assert!(!estimate_drr(&silence, 0, 8).valid);
+        let impulse = [
+            {
+                let mut samples = vec![0.; 16];
+                samples[0] = 1.;
+                samples
+            },
+            {
+                let mut samples = vec![0.; 16];
+                samples[0] = 1.;
+                samples
+            },
+        ];
+        let telemetry = estimate_drr(&impulse, 0, 8);
+        assert!(telemetry.valid);
+        assert_eq!(telemetry.drr_db, 120.);
     }
 }

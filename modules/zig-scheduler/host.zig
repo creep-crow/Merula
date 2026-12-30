@@ -1465,13 +1465,17 @@ fn runSession(args: []const []const u8, root: []const u8, starting: *?[]const u8
             }
             startup_wave = try hptf_loader.loadWavSecure(a, fir_path, calibration.digest);
         }
-        var extension_values: [4][3]u32 = undefined;
-        var extension_entries: [4][3]binaural.TlvEntry = undefined;
+        var extension_values: [4][5]u32 = undefined;
+        var extension_entries: [4][5]binaural.TlvEntry = undefined;
         var extension_counts: [4]usize = [_]usize{0} ** 4;
         var extension_prepared: [4]?*anyopaque = [_]?*anyopaque{null} ** 4;
         for (bridge.dspPipelines[0..bridge.dspPipelineCount], 0..) |maybe_pipeline, index| {
             const pipeline = maybe_pipeline orelse return error.BinauralPipelineMissing;
             const capabilities = pipeline.binauralCapabilities() catch 0;
+            if ((capabilities & (@as(u32, 1) << 12)) == 0 and (params.drrFrComp != 0 or params.preferenceTiltDbPerOct != 0)) {
+                for (extension_prepared[0..index], 0..) |prepared, previous| if (prepared) |value| bridge.dspPipelines[previous].?.discardBinauralExtension(value);
+                return error.BinauralExtensionUnavailable;
+            }
             extension_counts[index] = try binaural.buildStartupExtensionEntries(params, bridge.startup_headphone_calibration, capabilities, extension_values[index][0..], extension_entries[index][0..]);
             if (extension_counts[index] != 0) {
                 extension_prepared[index] = pipeline.prepareBinauralExtension(extension_entries[index][0..extension_counts[index]]) catch |err| {

@@ -167,10 +167,13 @@ for hop, tier in ALL_TIERS.items():
     REALFFT_LAYOUTS[tier + "forward"] = ((2 * hop, hop + 1),)
     REALFFT_LAYOUTS[tier + "inverse"] = ((hop + 1, 2 * hop),)
 REGISTER = r"%r(?:[89]|1[0-5]|ax|bx|cx|dx|si|di|bp)"
+UPDATE_METHODS = (ENGINE + "update", ENGINE + "update_precomputed")
 ROOM_SLOTS = {
     ENGINE + "reset": ("0x18",),
     ENGINE + "retire_inactive": ("0x18",),
     ENGINE + "update": ("0x18",),
+    ENGINE + "update_precomputed": ("0x18",),
+    ENGINE + "update_scalars_with_plans": ("0x18",),
     ENGINE + "tail_frames": ("0x20",),
     BLOCK: ("0x18", "0x28"),
     RENDER_AT: ("0x18", "0x28"),
@@ -1196,7 +1199,7 @@ def check(symbols, records, rdata=None, *, require_phase2=False):
                 "missing SH rotation operations",
             )
     require(
-        any(symbols[i].name == ENGINE + "update" for i in frames),
+        any(logical_name(symbols[i].name) in UPDATE_METHODS for i in frames),
         "missing hot path to BinauralEngine::update",
     )
     # The MIMO block transforms both inputs and both ears. Count static

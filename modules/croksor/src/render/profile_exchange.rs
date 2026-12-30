@@ -151,11 +151,14 @@ impl Transition {
     #[inline(never)]
     pub(super) fn poll(
         &mut self,
-        exchange: &ProfileExchange,
+        live: &super::BinauralLiveControl,
         engine: &mut Box<b::BinauralEngine>,
+        last_drr_bits: u32,
+        last_tilt_bits: u32,
         last: &mut BinauralSettings,
         discontinuity: bool,
     ) {
+        let exchange = &live.profiles;
         self.meter = None;
         if discontinuity {
             // A whole-scene reset discards both histories. The old renderer
@@ -182,9 +185,25 @@ impl Transition {
             // its convolver into the newly prepared bank (possibly a new
             // dormant head). Leave the audible bank and both clocks intact.
             if last[0] == 2 && next.words[0] == 2 && self.room == next.room {
+                let (drr_bits, tilt_bits, drr_plan, room_plan) = live
+                    .bundle
+                    .read()
+                    .map(super::unpack_bundle)
+                    .filter(|(w, ..)| w[super::BANK_ID] == next.words[super::BANK_ID])
+                    .map(|(_, drr, tilt, drr_plan, room_plan)| (drr, tilt, drr_plan, room_plan))
+                    .unwrap_or_else(|| {
+                        (
+                            last_drr_bits,
+                            last_tilt_bits,
+                            engine.drr_plan(),
+                            engine.room_plan(),
+                        )
+                    });
                 let mut cfg = super::config(next.words);
                 cfg.block_frames = self.scratch.len() / 2;
-                if engine.update(&cfg)
+                cfg.hybrid.drr_fr_comp = f32::from_bits(drr_bits);
+                cfg.hybrid.preference_tilt_db_per_oct = f32::from_bits(tilt_bits);
+                if engine.update_precomputed(&cfg, drr_plan, room_plan)
                     && matches!(
                         engine.retain_active(&mut next.engine, true),
                         b::ActiveTransfer::UseNew
@@ -269,6 +288,19 @@ impl Transition {
         self.progress = FADE;
         self.warmup = 0;
         self.retire(exchange);
+    }
+
+    pub(super) fn update_fading_drr(
+        &mut self,
+        hybrid: &b::HybridSpatialConfig,
+        drr_plan: b::DrrCompPlan,
+    ) {
+        if !self.fading() {
+            return;
+        }
+        if let Some(old) = self.previous.as_mut() {
+            let _ = old.engine.update_drr_only(hybrid, drr_plan);
+        }
     }
 
     fn retire(&mut self, exchange: &ProfileExchange) {
@@ -454,8 +486,14 @@ fn phase2_profiles_full_retirement_slots_keep_ownership_until_control_reclaims()
     }
     exchange.reclaim();
     allocations::start();
-    s.transition
-        .poll(exchange, &mut s.engine, &mut s.last, false);
+    s.transition.poll(
+        &s.live,
+        &mut s.engine,
+        s.last_drr_fr_comp_bits,
+        s.last_preference_tilt_bits,
+        &mut s.last,
+        false,
+    );
     allocations::assert_none();
     assert!(s.transition.previous.is_none());
     assert!(!exchange.retired[0].load(Ordering::Acquire).is_null());

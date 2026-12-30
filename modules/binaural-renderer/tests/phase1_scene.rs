@@ -1141,6 +1141,8 @@ fn g2_no_heap_activity_on_full_h7_render_or_live_parameter_edits() {
             cfg.hybrid.head_radius_m = [0.070, 0.082, 0.0875, 0.096, 0.110][(b / 7) % 5];
             cfg.hybrid.near_field_dvf = b % 17 < 11;
             cfg.hybrid.externalization = if b % 43 < 20 { 0.4 } else { 0. };
+            cfg.hybrid.drr_fr_comp = [0., 0.25, 0.5, 0.75, 1.][(b / 31) % 5];
+            cfg.hybrid.preference_tilt_db_per_oct = [-1.2, -0.8, 0., 0.6][(b / 47) % 4];
             assert!(e.update(&cfg));
             let (s, c) = (0.015 * b as f32).sin_cos();
             assert!(slot.publish(HeadPose {
