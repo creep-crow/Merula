@@ -17,6 +17,7 @@ use crate::{
 };
 use projection::{Pan, Projection};
 use std::{
+    collections::HashMap,
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     sync::{Arc, Condvar, Mutex},
     thread::{self, JoinHandle},
@@ -28,9 +29,12 @@ fn invalid(reason: impl std::fmt::Display) -> BinauralError {
 
 // Slew from the last direction over at most one 400 Hz pose interval.
 const SLEW: usize = crate::POSE_STEP_FRAMES;
-// The route set is bounded by the validated scene limit. Keep it in a fixed
-// open-addressed table so a callback never reaches HashMap::reserve_rehash.
-const ROUTE_TABLE_CAPACITY: usize = 2048;
+// Ingress slots (< 4096) and bed channels use direct array indexing; higher
+// public u31 IDs fall back to a preallocated sparse HashMap.
+const ROUTE_SLOTS: usize = MAX_SCENE_OBJECTS + MAX_BED_CHANNELS;
+const BED_BIT: u32 = 1 << 31;
+const NATIVE_SLOTS: usize = 4096;
+const _: () = assert!(ROUTE_SLOTS < u16::MAX as usize);
 
 /// The early partition ends at 50 ms on the fixed 48 kHz source timeline.
 /// Late diffuse energy is orientation-invariant in Mode 3 and is therefore
@@ -177,102 +181,99 @@ impl Drop for LateSpscWorker {
 }
 
 #[derive(Clone, Copy)]
-struct RouteSlot {
+struct RouteEntry {
     id: u32,
     generation: u64,
     pan: Pan,
-    occupied: bool,
 }
 
-impl RouteSlot {
-    const EMPTY: Self = Self {
-        id: 0,
-        generation: 0,
-        pan: Pan {
-            weights: [(0, 0.); 4],
-            len: 0,
-        },
-        occupied: false,
-    };
+/// Direct-indexed route table for ingress slots (< 4096) and bed channels,
+/// with a preallocated sparse `HashMap` fallback for higher u31 IDs.
+struct RouteIndex {
+    native: Box<[u16]>,
+    sparse: HashMap<u32, u16>,
+    entries: Vec<RouteEntry>,
 }
 
-struct Routes {
-    slots: Box<[RouteSlot; ROUTE_TABLE_CAPACITY]>,
-    touched: Box<[u16; ROUTE_TABLE_CAPACITY]>,
-    len: usize,
-}
-
-impl Routes {
+impl RouteIndex {
     fn new() -> Self {
         Self {
-            slots: Box::new([RouteSlot::EMPTY; ROUTE_TABLE_CAPACITY]),
-            touched: Box::new([0; ROUTE_TABLE_CAPACITY]),
-            len: 0,
+            native: vec![u16::MAX; NATIVE_SLOTS + 32].into_boxed_slice(),
+            sparse: HashMap::with_capacity(ROUTE_SLOTS),
+            entries: Vec::with_capacity(ROUTE_SLOTS),
         }
     }
 
     #[inline]
-    fn hash(id: u32) -> usize {
-        // A multiplicative mix keeps the public u31 id space well distributed
-        // without depending on a process-randomized hasher.
-        let x = id.wrapping_mul(0x9e37_79b9);
-        (x ^ (x >> 16)) as usize & (ROUTE_TABLE_CAPACITY - 1)
+    fn address(id: u32) -> Option<usize> {
+        if id < NATIVE_SLOTS as u32 {
+            Some(id as usize)
+        } else if id & BED_BIT != 0 {
+            Some(NATIVE_SLOTS + id.trailing_zeros() as usize)
+        } else {
+            None
+        }
     }
 
+    #[inline]
     fn find_index(&self, id: u32) -> Option<usize> {
-        let mut index = Self::hash(id);
-        for _ in 0..ROUTE_TABLE_CAPACITY {
-            let slot = self.slots[index];
-            if !slot.occupied {
-                return None;
-            }
-            if slot.id == id {
-                return Some(index);
-            }
-            index = (index + 1) & (ROUTE_TABLE_CAPACITY - 1);
-        }
-        None
+        let index = if let Some(n) = Self::address(id) {
+            self.native[n]
+        } else {
+            *self.sparse.get(&id)?
+        };
+        (index != u16::MAX).then_some(index as usize)
     }
 
     fn clear(&mut self) {
-        for &index in &self.touched[..self.len] {
-            self.slots[index as usize].occupied = false;
+        for entry in &self.entries {
+            if let Some(n) = Self::address(entry.id) {
+                self.native[n] = u16::MAX;
+            }
         }
-        self.len = 0;
+        if !self.sparse.is_empty() {
+            self.sparse.clear();
+        }
+        self.entries.clear();
     }
 
+    #[inline]
     fn insert(&mut self, id: u32, generation: u64, pan: Pan) -> Option<(u64, Pan)> {
-        let mut index = Self::hash(id);
-        for _ in 0..ROUTE_TABLE_CAPACITY {
-            let slot = &mut self.slots[index];
-            if !slot.occupied {
-                if self.len == ROUTE_TABLE_CAPACITY {
-                    return None;
-                }
-                slot.id = id;
-                slot.generation = generation;
-                slot.pan = pan;
-                slot.occupied = true;
-                self.touched[self.len] = index as u16;
-                self.len += 1;
-                return None;
-            }
-            if slot.id == id {
-                let old = (slot.generation, slot.pan);
-                slot.generation = generation;
-                slot.pan = pan;
-                return Some(old);
-            }
-            index = (index + 1) & (ROUTE_TABLE_CAPACITY - 1);
+        if let Some(index) = self.find_index(id) {
+            let entry = &mut self.entries[index];
+            let old = (entry.generation, entry.pan);
+            entry.generation = generation;
+            entry.pan = pan;
+            return Some(old);
         }
+        if self.entries.len() == ROUTE_SLOTS {
+            return Some((0, pan));
+        }
+        let index = self.entries.len() as u16;
+        if let Some(n) = Self::address(id) {
+            self.native[n] = index;
+        } else {
+            self.sparse.insert(id, index);
+        }
+        self.entries.push(RouteEntry {
+            id,
+            generation,
+            pan,
+        });
         None
     }
 
+    #[inline]
     fn get(&self, id: u32) -> Option<(u64, Pan)> {
         self.find_index(id).map(|index| {
-            let slot = self.slots[index];
-            (slot.generation, slot.pan)
+            let entry = self.entries[index];
+            (entry.generation, entry.pan)
         })
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
     }
 }
 
@@ -286,9 +287,9 @@ pub struct BrirRoom {
     planes: Vec<Vec<f32>>,
     late_output: Vec<[f32; 2]>,
     late_hold: Vec<[f32; 2]>,
-    routes: Routes,
-    next: Routes,
-    ramp: Vec<[f32; 2]>,
+    routes: RouteIndex,
+    next: RouteIndex,
+    ramp: [Vec<f32>; 2],
     trim: f32,
     onset: usize,
     compensation: BrirCompensation,
@@ -328,9 +329,9 @@ impl BrirRoom {
             planes,
             late_output: vec![[0.; 2]; block_frames],
             late_hold: vec![[0.; 2]; block_frames],
-            routes: Routes::new(),
-            next: Routes::new(),
-            ramp: vec![[0.; 2]; SLEW],
+            routes: RouteIndex::new(),
+            next: RouteIndex::new(),
+            ramp: [vec![0.; SLEW], vec![0.; SLEW]],
             trim,
             onset,
             compensation,
@@ -467,17 +468,80 @@ impl BrirRoom {
                 }
             }
         }
-        if scene.discontinuity {
+        self.finish_scene(n, scene.discontinuity, pose, output, false)
+    }
+
+    /// Process a scene already validated by `BinauralEngine::validate`.
+    /// Skips duplicate PCM/metadata checks and fuses `Nupols` range guards
+    /// into its scaling pass.
+    #[inline(never)]
+    pub(crate) fn process_validated_scene(
+        &mut self,
+        scene: &SceneFrame<'_>,
+        pose: &HeadPose,
+        output: &mut [[f32; 2]],
+    ) -> bool {
+        let n = scene.frames;
+        if !(1..=self.block_frames()).contains(&n) || output.len() != n {
+            return false;
+        }
+        self.next.clear();
+        for plane in &mut self.planes {
+            plane[..n].fill(0.);
+        }
+        for o in scene.objects {
+            let target = self.projection.pan(pose, pose.translated(o.raw_xyz_m));
+            if !self.add(
+                o.slot_id,
+                o.generation,
+                target,
+                o.pcm,
+                o.gain,
+                scene.discontinuity,
+            ) {
+                return false;
+            }
+        }
+        for b in scene.beds {
+            if b.channel != BedChannel::LowFrequency {
+                let target = self.projection.pan(pose, self.projection.bed(b.channel));
+                if !self.add(bed_id(b.channel), 0, target, b.pcm, 1., scene.discontinuity) {
+                    return false;
+                }
+            }
+        }
+        self.finish_scene(n, scene.discontinuity, pose, output, true)
+    }
+
+    #[inline(always)]
+    fn finish_scene(
+        &mut self,
+        n: usize,
+        discontinuity: bool,
+        pose: &HeadPose,
+        output: &mut [[f32; 2]],
+        fused: bool,
+    ) -> bool {
+        if discontinuity {
             self.early_filters.reset();
             self.late_filters.reset();
             self.projection.reset();
         }
         self.projection.distribute(pose, &mut self.planes, n);
-        let early_ok = self.early_filters.process_planar(&self.planes, output);
+        let early_ok = if fused {
+            self.early_filters
+                .process_planar_fused(&self.planes, output)
+        } else {
+            self.early_filters.process_planar(&self.planes, output)
+        };
         self.late_output[..n].fill([0.; 2]);
-        let late_ok = self
-            .late_filters
-            .process_planar(&self.planes, &mut self.late_output[..n]);
+        let late_ok = if fused {
+            self.late_filters
+                .process_planar_fused(&self.planes, &mut self.late_output[..n])
+        } else {
+            self.late_filters
+                .process_planar(&self.planes, &mut self.late_output[..n])
+        };
         if !early_ok {
             self.reset();
             return false;
@@ -543,33 +607,59 @@ impl BrirRoom {
         {
             // The same speaker may occur in both bases. Account for its
             // cross term to keep the projected source at unit power.
-            let dot = previous.similarity(&target);
+            let one_minus_dot = 1. - previous.similarity(&target);
             start = pcm.len().min(SLEW);
-            for (i, pair) in self.ramp[..start].iter_mut().enumerate() {
-                let t = (i + 1) as f32 / start as f32;
-                let s = 1. - t;
-                let norm = (1. - 2. * s * t * (1. - dot)).sqrt();
-                let x = flush_pcm(pcm[i], floor) * gain / norm;
-                *pair = [s * x, t * x];
+            let inv_start = 1. / start as f32;
+            let [ramp_prev, ramp_next] = &mut self.ramp;
+            let prev_dst = &mut ramp_prev[..start - 1];
+            let next_dst = &mut ramp_next[..start - 1];
+            let src = &pcm[..start - 1];
+            if one_minus_dot <= 0.05 {
+                // For u = 2*s*t*(1 - dot) <= 0.025, the cubic Taylor series for
+                // (1 - u)^(-1/2) stays within ~1.1e-7 (< 2.2e-7 power error).
+                for i in 0..start - 1 {
+                    let t = (i + 1) as f32 * inv_start;
+                    let s = 1. - t;
+                    let u = 2. * s * t * one_minus_dot;
+                    let inv_norm = 1. + u * (0.5 + u * (0.375 + u * 0.3125));
+                    let x = flush_pcm(src[i], floor) * gain * inv_norm;
+                    prev_dst[i] = s * x;
+                    next_dst[i] = t * x;
+                }
+            } else {
+                for i in 0..start - 1 {
+                    let t = (i + 1) as f32 * inv_start;
+                    let s = 1. - t;
+                    let norm = (1. - 2. * s * t * one_minus_dot).sqrt();
+                    let x = flush_pcm(src[i], floor) * gain / norm;
+                    prev_dst[i] = s * x;
+                    next_dst[i] = t * x;
+                }
             }
+            // Exact endpoint at t = 1.0, s = 0.0 regardless of start * inv_start rounding.
+            ramp_prev[start - 1] = 0.;
+            ramp_next[start - 1] = flush_pcm(pcm[start - 1], floor) * gain;
             for (i, pan) in [previous, target].iter().enumerate() {
+                let ramp = &self.ramp[i][..start];
                 for &(row, w) in &pan.weights[..pan.len] {
                     if w > 0. {
                         let dst = &mut self.planes[row][..start];
-                        for (v, b) in dst.iter_mut().zip(&self.ramp) {
-                            *v += w * b[i];
+                        for (v, &b) in dst.iter_mut().zip(ramp) {
+                            *v += w * b;
                         }
                     }
                 }
             }
         }
-        for &(row, w) in &target.weights[..target.len] {
-            if w > 0. {
-                let scale = audible_gain(gain * w);
-                let threshold = pcm_threshold(scale);
-                let dst = &mut self.planes[row][start..pcm.len()];
-                for (v, &x) in dst.iter_mut().zip(&pcm[start..]) {
-                    *v += scale * flush_pcm(x, threshold);
+        if start < pcm.len() {
+            for &(row, w) in &target.weights[..target.len] {
+                if w > 0. {
+                    let scale = audible_gain(gain * w);
+                    let threshold = pcm_threshold(scale);
+                    let dst = &mut self.planes[row][start..pcm.len()];
+                    for (v, &x) in dst.iter_mut().zip(&pcm[start..]) {
+                        *v += scale * flush_pcm(x, threshold);
+                    }
                 }
             }
         }
@@ -616,23 +706,34 @@ mod route_table_tests {
     }
 
     #[test]
-    fn fixed_route_table_survives_supported_scene_and_collisions() {
-        let mut routes = Routes::new();
+    fn route_index_handles_native_beds_sparse_ids_and_duplicates() {
+        let mut routes = RouteIndex::new();
         for id in 0..MAX_SCENE_OBJECTS as u32 {
-            assert!(
-                routes
-                    .insert(id.wrapping_mul(2049), id as u64, pan(id as usize))
-                    .is_none()
-            );
+            let slot = if id % 2 == 0 {
+                id
+            } else {
+                (NATIVE_SLOTS as u32) + id.wrapping_mul(2049)
+            };
+            assert!(routes.insert(slot, id as u64, pan(id as usize)).is_none());
         }
-        assert_eq!(routes.len, MAX_SCENE_OBJECTS);
+        let bed = bed_id(BedChannel::FrontLeft);
+        assert!(routes.insert(bed, 0, pan(0)).is_none());
+        assert!(routes.insert(bed, 1, pan(1)).is_some());
+        assert_eq!(routes.len(), MAX_SCENE_OBJECTS + 1);
         for id in 0..MAX_SCENE_OBJECTS as u32 {
-            let got = routes.get(id.wrapping_mul(2049)).unwrap();
+            let slot = if id % 2 == 0 {
+                id
+            } else {
+                (NATIVE_SLOTS as u32) + id.wrapping_mul(2049)
+            };
+            let got = routes.get(slot).unwrap();
             assert_eq!(got.0, id as u64);
             assert_eq!(got.1.weights[0].0, id as usize);
         }
+        assert_eq!(routes.get(bed).unwrap().0, 1);
         routes.clear();
-        assert_eq!(routes.len, 0);
+        assert_eq!(routes.len(), 0);
         assert!(routes.get(0).is_none());
+        assert!(routes.get(bed).is_none());
     }
 }

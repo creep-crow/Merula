@@ -1266,7 +1266,7 @@
       "path": "modules/binaural-renderer/src/brir.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "dd8c412a70ecd3f1a9243b4fb3e8fcda69cf2c4aa4dcf9862a536d8e423d5169",
+      "sha256": "c7a421f4e40b6550f2b4fb60344eb2ebf68178ec27e8f1b69ff7812dd93ae6fa",
       "bytes": 21942
     },
     {
@@ -1448,7 +1448,7 @@
       "path": "modules/binaural-renderer/src/lib.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "a17ad69cd81eb847631231207e715c696f729db3c9af5be0cc0434a7615b6efa",
+      "sha256": "c5545e447474f2226edfb0ccfd28515bbd20d9762c763e0674abf4f9e23f5f1d",
       "bytes": 43347
     },
     {
@@ -1476,7 +1476,7 @@
       "path": "modules/binaural-renderer/src/nupols.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "37b3ce1f96d226b6f4280129b78ef043cbf6ecd3c575b394a74caa5dbe8e368e",
+      "sha256": "c3e7a10374fd94b26c0b73f9790bdbeb2059175da498722e7244dba607c1e084",
       "bytes": 31563
     },
     {
@@ -1861,7 +1861,7 @@
       "path": "modules/binaural-renderer/tests/phase2_brir_scene.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "cd0b4e665b1cc404d8eca1912f2bb061978b42d424f6d5b720a669a2a7dce531",
+      "sha256": "063209c48686499e65bd89dc9ede4ea8304ad8552492edabd5e43e61a2131f63",
       "bytes": 29080
     },
     {
@@ -1896,7 +1896,7 @@
       "path": "modules/binaural-renderer/tests/phase2_nupols.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "ce0a56f385bf8b3bc1f78b1b88806d3dd114ffcf7122664b07bc225a82cbc3b9",
+      "sha256": "9354dd9b40af8f1b515b7845151517656f4e94db61050b5335a06664371bc9d6",
       "bytes": 19186
     },
     {
@@ -8276,7 +8276,7 @@
     },
     {
       "path": "tools/ci/Check-BinauralStack.py",
-      "sha256": "ec48afe6f49babd9754ed1b75f83c8bb6f0c5d1433f24c6be4136dc48511e4c8",
+      "sha256": "4c705b0f2bb420e74e1fcd5783cba4074fd7f0687618c557f0daab165a689fae",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 60937
@@ -8470,7 +8470,7 @@
     },
     {
       "path": "tools/ci/test_binaural_stack.py",
-      "sha256": "0a9a2c924757d435214b3e908f13b4a1270abadb4e54a01bf6b4468e2810e652",
+      "sha256": "cc8f764a278d693dc0da0e0b6cad2ee59d25fd13ee6383ed17eb4292b0d4e696",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 67974
