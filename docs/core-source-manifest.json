@@ -481,15 +481,15 @@
       "path": "docs/binaural/ARCHITECTURE.md",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "81a58f2683b1d055318b4b7c6fa7254407b53d8ce868ad40cb988824fd9f8f2b",
-      "bytes": 65731
+      "sha256": "395aafd5f836d6affb43f053cd27a92a0bdb280f3b690cbba99f64f8cf15d6b6",
+      "bytes": 65512
     },
     {
       "path": "docs/binaural/FOUNDATION-HANDOFF.md",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "51a37ba66bd2b7d8d028166fc893cc137f40aaf9c18ceff8b12dd5155a12b064",
-      "bytes": 67792
+      "sha256": "259f373bcb8179792a2b943549ba212ff607e1e2a0166cae5dadbe738b5d8627",
+      "bytes": 67652
     },
     {
       "path": "docs/binaural/PHASE0-AUDIT-AND-SOTA-UPGRADE.md",
@@ -8285,8 +8285,8 @@
       "path": "tools/ci/Check-Phase2Motion.py",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "5a757f7e67405e8ce4e7845f7c2891c883bc5dff4a2e0d1555e6f8ad0bf61bf2",
-      "bytes": 5753
+      "sha256": "7105cdcf0307171d9dcac02850066c1886eac88d70af48e975153c990bbbbcda",
+      "bytes": 6185
     },
     {
       "path": "tools/ci/Invoke-InstallLayoutStage.ps1",
@@ -8521,8 +8521,8 @@
       "path": "tools/ci/test_phase2_motion.py",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "426d01be70fb3843e8b6a51e85f68b3f2b783f8985609c2edc6702987effab19",
-      "bytes": 2861
+      "sha256": "d04ed8b5ecb765654089c2efb1b994a98c86ddf72bf85cd24eea74090b9c1278",
+      "bytes": 7511
     },
     {
       "path": "tools/ci/test_toolchain_paths.py",
