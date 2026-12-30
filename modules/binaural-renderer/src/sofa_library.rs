@@ -932,11 +932,22 @@ pub fn collect_inspection_paths(
     let canonical_root = fs::canonicalize(root).map_err(|e| e.to_string())?;
     let mut paths = Vec::new();
     match mode {
-        "files" => paths.push(input.to_path_buf()),
-        "directory" => collect_sofa_files(input, &mut paths)?,
+        "files" => {
+            if is_reparse_or_symlink(input)? {
+                return Err("symlink or reparse point is not allowed".into());
+            }
+            paths.push(input.to_path_buf());
+        }
+        "directory" => {
+            let mut visited_dirs = 0;
+            collect_sofa_files_bounded(input, &mut paths, &mut visited_dirs, 0)?;
+        }
         "manifest" => {
-            let raw = fs::read(input).map_err(|e| e.to_string())?;
-            if raw.len() as u64 > max_bytes {
+            if is_reparse_or_symlink(input)? {
+                return Err("symlink or reparse point is not allowed".into());
+            }
+            let raw = read_limited(input, max_bytes.min(1_048_576))?;
+            if raw.len() as u64 > 1_048_576 {
                 return Err("manifest byte limit exceeded".into());
             }
             for line in String::from_utf8_lossy(&raw).lines() {
@@ -970,16 +981,61 @@ pub fn collect_inspection_paths(
     Ok(paths)
 }
 
-fn collect_sofa_files(dir: &Path, paths: &mut Vec<PathBuf>) -> Result<(), String> {
+const MAX_SCAN_FILES: usize = 512;
+const MAX_SCAN_DIRS: usize = 256;
+const MAX_SCAN_DEPTH: usize = 8;
+
+fn is_reparse_or_symlink(path: &Path) -> Result<bool, String> {
+    let metadata = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if metadata.file_type().is_symlink() {
+        return Ok(true);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x0400 != 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn collect_sofa_files_bounded(
+    dir: &Path,
+    paths: &mut Vec<PathBuf>,
+    visited_dirs: &mut usize,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > MAX_SCAN_DEPTH {
+        return Err("directory depth limit exceeded".into());
+    }
+    if *visited_dirs >= MAX_SCAN_DIRS {
+        return Err("directory visit limit exceeded".into());
+    }
+    if is_reparse_or_symlink(dir)? {
+        if depth == 0 {
+            return Err("root directory cannot be a symlink or reparse point".into());
+        }
+        return Ok(());
+    }
+    *visited_dirs += 1;
     for item in fs::read_dir(dir).map_err(|e| e.to_string())? {
         let path = item.map_err(|e| e.to_string())?.path();
-        if path.is_dir() {
-            collect_sofa_files(&path, paths)?;
-        } else if path
-            .extension()
-            .and_then(|x| x.to_str())
-            .is_some_and(|x| x.eq_ignore_ascii_case("sofa"))
+        let metadata = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if metadata.is_dir() {
+            collect_sofa_files_bounded(&path, paths, visited_dirs, depth + 1)?;
+        } else if metadata.is_file()
+            && path
+                .extension()
+                .and_then(|x| x.to_str())
+                .is_some_and(|x| x.eq_ignore_ascii_case("sofa"))
         {
+            if paths.len() >= MAX_SCAN_FILES {
+                return Err("file count limit exceeded".into());
+            }
             paths.push(path);
         }
     }
@@ -1051,63 +1107,245 @@ pub fn inspection_entry_json(entry: &SofaLibraryEntry, duplicate: bool) -> Strin
     )
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct CandidateOptions {
+    pub manifest_path: Option<PathBuf>,
+    pub max_candidates: usize,
+    pub current_path: Option<PathBuf>,
+    pub library_id: Option<String>,
+    pub approved_roots: Vec<PathBuf>,
+}
+
+fn candidate_string(value: Option<&JsonValue>) -> Option<&str> {
+    match value {
+        Some(JsonValue::String(text)) => Some(text),
+        _ => None,
+    }
+}
+
+fn manifest_arrays(value: &JsonValue) -> Vec<&JsonValue> {
+    let mut libraries = Vec::new();
+    if let Some(array) = object_value(value, "libraries").and_then(|v| match v {
+        JsonValue::Array(items) => Some(items),
+        _ => None,
+    }) {
+        libraries.extend(array);
+    } else if let JsonValue::Array(items) = value {
+        libraries.extend(items);
+    } else {
+        libraries.push(value);
+    }
+    libraries
+}
+
+fn path_is_unc(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    text.starts_with("\\\\") || text.starts_with("//")
+}
+
+fn confined_candidate_path(
+    raw: &str,
+    declared_root: &Path,
+    approved_roots: &[PathBuf],
+) -> Result<Option<PathBuf>, String> {
+    let candidate = PathBuf::from(raw);
+    if path_is_unc(&candidate) {
+        return Ok(None);
+    }
+    let joined = if candidate.is_absolute() {
+        candidate
+    } else {
+        declared_root.join(candidate)
+    };
+    if is_reparse_or_symlink(&joined).unwrap_or(true) {
+        return Ok(None);
+    }
+    let canonical = match fs::canonicalize(&joined) {
+        Ok(path) => path,
+        Err(_) => return Ok(None),
+    };
+    let allowed = approved_roots.iter().any(|root| {
+        fs::canonicalize(root)
+            .ok()
+            .is_some_and(|approved| canonical.starts_with(approved))
+    });
+    if !allowed {
+        return Ok(None);
+    }
+    Ok(Some(strip_verbatim(canonical)))
+}
+
+fn collect_manifest_paths(
+    library: &JsonValue,
+    manifest_parent: &Path,
+    approved: &[PathBuf],
+) -> Result<Vec<PathBuf>, String> {
+    if matches!(
+        object_value(library, "enabled"),
+        Some(JsonValue::Bool(false))
+    ) {
+        return Ok(Vec::new());
+    }
+    let declared_root = candidate_string(object_value(library, "root"))
+        .or_else(|| candidate_string(object_value(library, "path")))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| manifest_parent.to_path_buf());
+    let declared_root = if declared_root.is_absolute() {
+        declared_root
+    } else {
+        manifest_parent.join(declared_root)
+    };
+    let mut paths = Vec::new();
+    for key in ["results", "entries", "inputs"] {
+        let Some(JsonValue::Array(items)) = object_value(library, key) else {
+            continue;
+        };
+        for item in items {
+            let raw = match item {
+                JsonValue::String(text) => Some(text.as_str()),
+                JsonValue::Object(_) => candidate_string(object_value(item, "path"))
+                    .or_else(|| candidate_string(object_value(item, "sofaPath"))),
+                _ => None,
+            };
+            if let Some(raw) = raw
+                && let Some(path) = confined_candidate_path(raw, &declared_root, approved)?
+            {
+                paths.push(path);
+            }
+        }
+    }
+    Ok(paths)
+}
+
+pub fn build_candidates_json_with_options(
+    contents: &str,
+    options: &CandidateOptions,
+) -> Result<String, String> {
+    let value = parse_json_bounded(contents)?;
+    let manifest_parent = options
+        .manifest_path
+        .as_deref()
+        .and_then(Path::parent)
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut approved = options.approved_roots.clone();
+    if approved.is_empty() {
+        approved.push(manifest_parent.to_path_buf());
+    }
+    let mut paths = Vec::new();
+    for library in manifest_arrays(&value) {
+        if options
+            .library_id
+            .as_deref()
+            .is_some_and(|id| candidate_string(object_value(library, "id")) != Some(id))
+        {
+            continue;
+        }
+        paths.extend(collect_manifest_paths(library, manifest_parent, &approved)?);
+    }
+    paths.sort();
+    paths.dedup();
+    let current_path = if let Some(path) = options.current_path.as_deref() {
+        if is_reparse_or_symlink(path)? {
+            return Err("current path is a symlink or reparse point".into());
+        }
+        let canonical = strip_verbatim(fs::canonicalize(path).map_err(|e| e.to_string())?);
+        if !approved.is_empty()
+            && !approved.iter().any(|root| {
+                fs::canonicalize(root)
+                    .ok()
+                    .map(strip_verbatim)
+                    .is_some_and(|base| canonical.starts_with(base))
+            })
+        {
+            return Err("current path escapes approved roots".into());
+        }
+        Some(canonical)
+    } else {
+        None
+    };
+    let current_sha = options
+        .current_path
+        .as_deref()
+        .and_then(|path| inspect_file(path).ok())
+        .map(|entry| entry.sha256_hex);
+    let mut entries = Vec::new();
+    for path in paths {
+        if let Ok(entry) = inspect_file(&path)
+            && entry.accepted
+            && current_path
+                .as_deref()
+                .is_none_or(|current| current != Path::new(&entry.path))
+            && current_sha
+                .as_deref()
+                .is_none_or(|sha| sha != entry.sha256_hex.as_str())
+        {
+            entries.push(entry);
+        }
+    }
+    let max = options.max_candidates.clamp(2, 12);
+    let plan = cluster_candidates(&entries, max, current_sha.as_deref());
+    let control_path = current_path.clone();
+    let mut out = String::from("{\"plan\":\"");
+    let reason = match &plan {
+        ClusterPlan::Bypassed { reason } => {
+            out.push_str("bypassed\",\"reason\":\"");
+            reason.clone()
+        }
+        ClusterPlan::Clustered { .. } => {
+            out.push_str("clustered\",\"reason\":null");
+            String::new()
+        }
+    };
+    if !reason.is_empty() {
+        out.push_str(&json_escape(&reason));
+    }
+    if matches!(plan, ClusterPlan::Bypassed { .. }) {
+        out.push('"');
+    }
+    out.push_str(",\"control\":{\"kind\":\"");
+    out.push_str(if control_path.is_some() {
+        "current"
+    } else {
+        "builtin-h7"
+    });
+    out.push_str("\",\"clusterId\":\"control\",\"sofaPath\":");
+    if let Some(path) = control_path {
+        out.push_str(&format!("\"{}\"", json_escape(&path.display().to_string())));
+    } else {
+        out.push_str("null");
+    }
+    out.push_str(",\"label\":\"Control\"},\"candidates\":[");
+    if let ClusterPlan::Clustered { candidates } = plan {
+        for (index, candidate) in candidates.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            let entry = &candidate.entry;
+            out.push_str(&format!(
+                "{{\"sha256\":\"{}\",\"path\":\"{}\",\"subjectId\":\"{}\",\"clusterId\":\"cluster-{}\",\"eligibleElevation\":{},\"horizontalRingOnly\":{}}}",
+                entry.sha256_hex, json_escape(&entry.path), json_escape(&entry.subject_id),
+                index, candidate.eligible_elevation, candidate.horizontal_ring_only
+            ));
+        }
+    }
+    out.push_str("]}");
+    Ok(out)
+}
+
 pub fn build_candidates_json(
     contents: &str,
     max: usize,
     current: Option<&str>,
 ) -> Result<String, String> {
-    let mut paths = Vec::new();
-    for line in contents.lines() {
-        let trimmed = line.trim();
-        if let Some(marker) = trimmed.find("\"path\"")
-            && let Some(start) = trimmed[marker + 6..].find('"')
-        {
-            let start = marker + 6 + start + 1;
-            if let Some(end) = trimmed[start..].find('"') {
-                paths.push(trimmed[start..start + end].replace("\\\\", "\\"));
-            }
-        } else if trimmed.starts_with('"') {
-            let value = trimmed.trim_matches(|ch| ch == '"' || ch == ',' || ch == ' ');
-            if !value.is_empty() {
-                paths.push(value.replace("\\\\", "\\"));
-            }
-        }
-    }
-    let mut entries = Vec::new();
-    for path in paths {
-        if let Ok(entry) = inspect_file(Path::new(&path))
-            && entry.accepted
-            && current.is_none_or(|value| value != entry.sha256_hex)
-        {
-            entries.push(entry);
-        }
-    }
-    match cluster_candidates(&entries, max, current) {
-        ClusterPlan::Bypassed { reason } => Ok(format!(
-            "{{\"plan\":\"bypassed\",\"reason\":\"{}\",\"candidates\":[]}}",
-            json_escape(&reason)
-        )),
-        ClusterPlan::Clustered { candidates } => {
-            let mut out = String::from("{\"plan\":\"clustered\",\"reason\":null,\"candidates\":[");
-            for (index, candidate) in candidates.iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
-                let entry = &candidate.entry;
-                out.push_str(&format!(
-                    "{{\"sha256\":\"{}\",\"path\":\"{}\",\"subjectId\":\"{}\",\"clusterId\":{},\"eligibleElevation\":{},\"horizontalRingOnly\":{}}}",
-                    entry.sha256_hex,
-                    json_escape(&entry.path),
-                    json_escape(&entry.subject_id),
-                    candidate.cluster_id,
-                    candidate.eligible_elevation,
-                    candidate.horizontal_ring_only
-                ));
-            }
-            out.push_str("]}");
-            Ok(out)
-        }
-    }
+    build_candidates_json_with_options(
+        contents,
+        &CandidateOptions {
+            max_candidates: max,
+            current_path: current.map(PathBuf::from),
+            ..CandidateOptions::default()
+        },
+    )
 }
 
 pub fn validate_binaural_json(
@@ -1155,10 +1393,10 @@ fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-enum JsonValue {
+pub enum JsonValue {
     Null,
-    Bool,
-    Number,
+    Bool(bool),
+    Number(f64),
     String(String),
     Array(Vec<JsonValue>),
     Object(Vec<(String, JsonValue)>),
@@ -1167,16 +1405,30 @@ enum JsonValue {
 struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    nodes: usize,
 }
 
-const JSON_MAX_DEPTH: usize = 64;
+const JSON_MAX_DEPTH: usize = 32;
+const JSON_MAX_NODES: usize = 65_536;
+const JSON_MAX_OBJECT_MEMBERS: usize = 256;
+const JSON_MAX_ARRAY_ELEMENTS: usize = 1_024;
+const JSON_MAX_STRING_BYTES: usize = 65_536;
+pub const JSON_MAX_INPUT_BYTES: usize = 1_048_576;
 
 impl<'a> JsonParser<'a> {
     fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, pos: 0 }
+        Self {
+            bytes,
+            pos: 0,
+            nodes: 0,
+        }
     }
 
     fn parse(mut self) -> Result<JsonValue, String> {
+        if self.bytes.len() > JSON_MAX_INPUT_BYTES {
+            return Err("JSON input byte limit exceeded".into());
+        }
+        std::str::from_utf8(self.bytes).map_err(|_| "JSON input is not UTF-8")?;
         let value = self.value(0)?;
         self.ws();
         if self.pos == self.bytes.len() {
@@ -1196,11 +1448,18 @@ impl<'a> JsonParser<'a> {
         if depth >= JSON_MAX_DEPTH {
             return Err("JSON nesting depth exceeded".into());
         }
+        self.nodes = self
+            .nodes
+            .checked_add(1)
+            .ok_or("JSON node count overflow")?;
+        if self.nodes > JSON_MAX_NODES {
+            return Err("JSON node count exceeded".into());
+        }
         self.ws();
         match self.bytes.get(self.pos).copied() {
             Some(b'n') => self.literal(b"null", JsonValue::Null),
-            Some(b't') => self.literal(b"true", JsonValue::Bool),
-            Some(b'f') => self.literal(b"false", JsonValue::Bool),
+            Some(b't') => self.literal(b"true", JsonValue::Bool(true)),
+            Some(b'f') => self.literal(b"false", JsonValue::Bool(false)),
             Some(b'"') => Ok(JsonValue::String(self.string()?)),
             Some(b'[') => self.array(depth),
             Some(b'{') => self.object(depth),
@@ -1231,15 +1490,15 @@ impl<'a> JsonParser<'a> {
                 b'\\' => {
                     let escaped = *self.bytes.get(self.pos).ok_or("truncated escape")?;
                     self.pos += 1;
-                    match escaped {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{0008}'),
-                        b'f' => out.push('\u{000c}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
+                    let ch = match escaped {
+                        b'"' => '"',
+                        b'\\' => '\\',
+                        b'/' => '/',
+                        b'b' => '\u{0008}',
+                        b'f' => '\u{000c}',
+                        b'n' => '\n',
+                        b'r' => '\r',
+                        b't' => '\t',
                         b'u' => {
                             let high = self.hex4()?;
                             let code = if (0xd800..=0xdbff).contains(&high) {
@@ -1258,21 +1517,38 @@ impl<'a> JsonParser<'a> {
                             } else {
                                 u32::from(high)
                             };
-                            out.push(char::from_u32(code).ok_or("invalid Unicode escape")?);
+                            char::from_u32(code).ok_or("invalid Unicode escape")?
                         }
                         _ => return Err("invalid JSON escape".into()),
-                    }
-                }
-                0..=0x1f => return Err("control byte in JSON string".into()),
-                _ => {
-                    let tail = std::str::from_utf8(&self.bytes[self.pos - 1..])
-                        .map_err(|_| "invalid UTF-8 in JSON string")?;
-                    let ch = tail.chars().next().ok_or("invalid UTF-8")?;
-                    if ch.len_utf8() > 1 {
-                        self.pos += ch.len_utf8() - 1;
-                    }
+                    };
                     out.push(ch);
                 }
+                0..=0x1f => return Err("control byte in JSON string".into()),
+                b if b < 0x80 => out.push(char::from(b)),
+                first => {
+                    let width = if first & 0xe0 == 0xc0 {
+                        2
+                    } else if first & 0xf0 == 0xe0 {
+                        3
+                    } else if first & 0xf8 == 0xf0 {
+                        4
+                    } else {
+                        return Err("invalid UTF-8 in JSON string".into());
+                    };
+                    let start = self.pos - 1;
+                    let end = start + width;
+                    let ch =
+                        std::str::from_utf8(self.bytes.get(start..end).ok_or("truncated UTF-8")?)
+                            .map_err(|_| "invalid UTF-8 in JSON string")?
+                            .chars()
+                            .next()
+                            .ok_or("invalid UTF-8")?;
+                    self.pos = end;
+                    out.push(ch);
+                }
+            }
+            if out.len() > JSON_MAX_STRING_BYTES {
+                return Err("JSON string byte limit exceeded".into());
             }
         }
         Err("unterminated JSON string".into())
@@ -1345,7 +1621,7 @@ impl<'a> JsonParser<'a> {
             std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| "invalid number")?;
         let number = text.parse::<f64>().map_err(|_| "invalid JSON number")?;
         if number.is_finite() {
-            Ok(JsonValue::Number)
+            Ok(JsonValue::Number(number))
         } else {
             Err("non-finite JSON number".into())
         }
@@ -1360,6 +1636,9 @@ impl<'a> JsonParser<'a> {
             return Ok(JsonValue::Array(values));
         }
         loop {
+            if values.len() >= JSON_MAX_ARRAY_ELEMENTS {
+                return Err("JSON array element limit exceeded".into());
+            }
             values.push(self.value(depth + 1)?);
             self.ws();
             match self.bytes.get(self.pos) {
@@ -1382,9 +1661,12 @@ impl<'a> JsonParser<'a> {
             return Ok(JsonValue::Object(values));
         }
         loop {
+            if values.len() >= JSON_MAX_OBJECT_MEMBERS {
+                return Err("JSON object member limit exceeded".into());
+            }
             self.ws();
             let key = self.string()?;
-            if values.iter().any(|(seen, _)| seen == &key) {
+            if values.iter().any(|(seen, _)| *seen == key) {
                 return Err("duplicate JSON object key".into());
             }
             self.ws();
@@ -1406,12 +1688,40 @@ impl<'a> JsonParser<'a> {
     }
 }
 
+/// Parse an untrusted JSON document with the bounded limits used by the
+/// inspection and calibration protocols.
+pub fn parse_json_bounded(input: &str) -> Result<JsonValue, String> {
+    JsonParser::new(input.as_bytes()).parse()
+}
+
 fn object_value<'a>(value: &'a JsonValue, key: &str) -> Option<&'a JsonValue> {
     match value {
         JsonValue::Object(entries) => entries
             .iter()
             .find(|(name, _)| name == key)
             .map(|(_, value)| value),
+        _ => None,
+    }
+}
+
+pub fn json_object_field<'a>(value: &'a JsonValue, key: &str) -> Option<&'a JsonValue> {
+    object_value(value, key)
+}
+
+pub fn json_string(value: Option<&JsonValue>) -> Option<&str> {
+    string_value(value)
+}
+
+pub fn json_number(value: Option<&JsonValue>) -> Option<f64> {
+    match value {
+        Some(JsonValue::Number(number)) => Some(*number),
+        _ => None,
+    }
+}
+
+pub fn json_bool(value: Option<&JsonValue>) -> Option<bool> {
+    match value {
+        Some(JsonValue::Bool(value)) => Some(*value),
         _ => None,
     }
 }
@@ -1425,7 +1735,7 @@ fn string_value(value: Option<&JsonValue>) -> Option<&str> {
 
 fn validate_libraries_value(value: &JsonValue) -> Result<Vec<String>, String> {
     let revision = object_value(value, "revision").ok_or("libraries revision is required")?;
-    if !matches!(revision, JsonValue::Number) {
+    if !matches!(revision, JsonValue::Number(_)) {
         return Err("libraries revision must be numeric".into());
     }
     let libraries = match object_value(value, "libraries") {
@@ -2266,5 +2576,31 @@ mod tests {
             cluster_candidates(&with_disjoint, 2, None),
             ClusterPlan::Bypassed { reason } if reason == "insufficient shared measured-cell coverage"
         ));
+    }
+
+    #[test]
+    fn bounded_json_preserves_typed_scalars_and_rejects_limits() {
+        let value = parse_json_bounded(r#"{"flag":false,"number":1.25}"#).unwrap();
+        assert_eq!(json_bool(json_object_field(&value, "flag")), Some(false));
+        assert_eq!(json_number(json_object_field(&value, "number")), Some(1.25));
+        assert!(parse_json_bounded(&format!("{}{}", "[".repeat(33), "]".repeat(33))).is_err());
+        assert!(
+            parse_json_bounded(&format!("\"{}\"", "x".repeat(JSON_MAX_STRING_BYTES + 1))).is_err()
+        );
+        assert!(
+            parse_json_bounded(&format!(
+                "[{}]",
+                vec!["0"; JSON_MAX_ARRAY_ELEMENTS + 1].join(",")
+            ))
+            .is_err()
+        );
+        assert!(parse_json_bounded(&" ".repeat(JSON_MAX_INPUT_BYTES + 1)).is_err());
+    }
+
+    #[test]
+    fn bounded_json_rejects_non_finite_and_duplicate_keys() {
+        assert!(parse_json_bounded(r#"{"x":NaN}"#).is_err());
+        assert!(parse_json_bounded(r#"{"x":1e999}"#).is_err());
+        assert!(parse_json_bounded(r#"{"x":1,"x":2}"#).is_err());
     }
 }

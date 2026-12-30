@@ -1942,6 +1942,14 @@ try{
  convChLInput.listeners.input();
  input('outputBackend').value='wasapi';input('outputBackend').listeners.change();
  assert.equal(convEnable(),undefined,'FIR convolution controls hidden on WASAPI (LSAC isolated)');
+  const loudnessToggle=element('fields').querySelector('[data-loudness-enabled]');
+  assert.ok(loudnessToggle,'Loudness uses a local UI toggle');
+  assert.equal(input('outputProcessing.loudness.enabled'),undefined,'Loudness enabled is never a schema data-path');
+  loudnessToggle.checked=true;loudnessToggle.listeners.change();
+  element('toJson').onclick();
+  const loudnessJson=JSON.parse(element('rawConfig').value).outputProcessing.loudness;
+  assert.deepEqual(Object.keys(loudnessJson).sort(),['levels','referenceSplDb'],'Loudness JSON contains only schema fields');
+  assert.equal(loudnessJson.levels.length,2,'Loudness enable creates the two safe default levels');
  input('outputBackend').value='aoip';input('outputBackend').listeners.change();
  assert.ok(convEnable(),'FIR convolution controls render on AoIP');
  // Exercise the actual form and serializer for both headphone output paths.
@@ -2079,6 +2087,8 @@ try{
   assert.equal(input('binaural.crossfeed.feedDb'),undefined);
   assert.equal(input('binaural.crossfeed.lowpassHz'),undefined);
   assert.equal(input('binaural.crossfeed.itdUs'),undefined);
+  assert.ok(input('outputProcessing.headphoneCalibration.source'));
+  assert.ok(element('fields').querySelector('[data-section="headphone-calibration"]'));
   const geometryDetails=element('fields').querySelector('[data-section="binaural-geometry"]');
   assert.ok(geometryDetails&&geometryDetails.open===false,'Acoustic geometry inner disclosure starts collapsed in hybrid mode');
   assert.ok(input('binaural.headRadiusMm')&&input('binaural.maxDirectObjects')&&input('binaural.hoaOrder'));
@@ -2117,6 +2127,8 @@ try{
   assert.equal(input('binaural.decoder'),undefined);
   assert.equal(input('binaural.nearFieldDvf'),undefined);
   assert.equal(profile(),null);
+  assert.ok(input('outputProcessing.headphoneCalibration.source'),'HpTF calibration remains available in crossfeed mode');
+  assert.ok(element('fields').querySelector('[data-section="headphone-calibration"]'));
   // Edit crossfeed numbers, switch to hybrid and back, and confirm values are retained.
   input('binaural.crossfeed.angleDeg').value='35';
   input('binaural.crossfeed.feedDb').value='-6';
@@ -2145,6 +2157,7 @@ try{
   assert.equal(input('binaural.headRadiusMm'),undefined);
   assert.equal(input('binaural.sofaFile'),undefined);
   assert.equal(input('binaural.crossfeed.angleDeg'),undefined);
+  assert.ok(input('outputProcessing.headphoneCalibration.source'),'HpTF calibration remains available in BRIR mode');
   await submit();
   assert.equal(saves,before);
   assert.equal(focusedElement,input('binaural.brirFile'));
