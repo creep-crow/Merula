@@ -288,6 +288,27 @@ pub const Headphones = struct {
     decoder: []const u8,
     nearFieldDvf: bool,
     profile: []const u8,
+    headphoneCalibration: ?HeadphoneCalibrationReport = null,
+
+    pub fn jsonStringify(self: Headphones, stream: anytype) !void {
+        try stream.beginObject();
+        try stream.objectField("decoder");
+        try stream.write(self.decoder);
+        try stream.objectField("nearFieldDvf");
+        try stream.write(self.nearFieldDvf);
+        try stream.objectField("profile");
+        try stream.write(self.profile);
+        if (self.headphoneCalibration) |calibration| {
+            try stream.objectField("headphoneCalibration");
+            try stream.write(calibration);
+        }
+        try stream.endObject();
+    }
+};
+pub const HeadphoneCalibrationReport = struct {
+    source: []const u8,
+    compensationPolicy: []const u8,
+    active: bool,
 };
 pub const Route = struct {
     version: u32 = 1,
@@ -413,6 +434,21 @@ test "public signal route carries bounded source counters only" {
     const detailed_status = u.field(detailed.value, "headTracking");
     try std.testing.expectEqual(@as(usize, 9), detailed_status.object.count());
     try std.testing.expectEqualStrings("udpPortInUse", try u.string(u.field(detailed_status, "faultDetail")));
+}
+
+test "headphone calibration serialization omits bypass and emits active calibration" {
+    const base = Headphones{ .decoder = "bimagls", .nearFieldDvf = false, .profile = "sadie-h7" };
+    var rendered_base = try std.json.stringifyAlloc(std.testing.allocator, base, .{});
+    defer std.testing.allocator.free(rendered_base);
+    var parsed = try u.parse(rendered_base);
+    defer parsed.deinit();
+    try std.testing.expect(u.field(parsed.value, "headphoneCalibration") == .null);
+    const active = Headphones{ .decoder = "bimagls", .nearFieldDvf = true, .profile = "user-sofa", .headphoneCalibration = .{ .source = "personal", .compensationPolicy = "force-apply", .active = true } };
+    var rendered = try std.json.stringifyAlloc(std.testing.allocator, active, .{});
+    defer std.testing.allocator.free(rendered);
+    var active_doc = try u.parse(rendered);
+    defer active_doc.deinit();
+    try std.testing.expect(u.field(active_doc.value, "headphoneCalibration") == .object);
 }
 
 test "binaspect wire framing validates pose and sequence watermark" {

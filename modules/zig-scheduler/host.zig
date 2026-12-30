@@ -577,14 +577,27 @@ const Bridge = struct {
         }
         return applied;
     }
+    fn freeCalibration(value: *binaural.HeadphoneCalibration) void {
+        if (value.firFile) |v| a.free(v);
+        if (value.digest) |v| a.free(v);
+        if (value.reference) |v| a.free(v);
+        value.* = .{};
+    }
     fn rememberCommittedCalibration(self: *Bridge, request: u.Value) void {
         const processing = u.field(request, "processing");
         const value = if (processing == .object) u.field(processing, "headphoneCalibration") else .null;
-        self.committed_hptf_calibration = ownCalibration(std.json.parseFromValueLeaky(binaural.HeadphoneCalibration, a, value, .{}) catch .{});
+        self.freeCalibration(&self.committed_hptf_calibration);
+        if (std.json.parseFromValue(binaural.HeadphoneCalibration, a, value, .{})) |parsed_value| {
+            var parsed = parsed_value;
+            defer parsed.deinit();
+            self.committed_hptf_calibration = ownCalibration(parsed.value);
+        } else |_| self.committed_hptf_calibration = .{};
         const raw_binaural = u.field(request, "binaural");
         if (raw_binaural == .object) {
-            if (std.json.parseFromValueLeaky(binaural.Settings, a, raw_binaural, .{})) |settings| {
-                self.committed_low_latency_mode = settings.lowLatencyMode;
+            if (std.json.parseFromValue(binaural.Settings, a, raw_binaural, .{})) |parsed_value| {
+                var parsed = parsed_value;
+                defer parsed.deinit();
+                self.committed_low_latency_mode = parsed.value.lowLatencyMode;
             } else |_| {}
         }
     }
@@ -671,10 +684,16 @@ const Bridge = struct {
     fn currentBinauralSettings(self: *const Bridge) ?BinauralSettingsReport {
         const settings = self.currentBinauralConfig() orelse return null;
         // Report the committed profile category. Never publish a local path.
+        const calibration = self.committed_hptf_calibration;
         return .{
             .decoder = @tagName(settings.decoder),
             .nearFieldDvf = settings.nearFieldDvf,
             .profile = if (settings.sofaFile == null) "sadie-h7" else "user-sofa",
+            .headphoneCalibration = if (calibration.source == .bypass) null else .{
+                .source = @tagName(calibration.source),
+                .compensationPolicy = @tagName(calibration.compensationPolicy),
+                .active = calibration.source != .bypass and !(settings.mode == .brir and calibration.compensationPolicy == .@"bypass-on-brir"),
+            },
         };
     }
     fn currentBinauralMetrics(self: *Bridge) ?binaural.Metrics {
