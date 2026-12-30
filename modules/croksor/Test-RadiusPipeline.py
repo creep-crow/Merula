@@ -17,6 +17,7 @@ from _test_harness import (
     add_llvm_dll_directory,
     build_croksor,
     build_zig_env,
+    finish_pipeline_report,
     load_croksor_library,
     prepend_llvm_to_path,
     resolve_llvm_bin,
@@ -82,11 +83,7 @@ def run(name, positions, scaled, reference=1.0, legacy=False):
                 np.ctypeslib.as_array(buf).reshape(12, 480).T.copy().tobytes()
             )
             assert lib.nsp_pipeline_submit(pipe, seq, 1, packet, len(packet)) == 0, name
-        size = lib.nsp_pipeline_finish(pipe, None, 0)
-        assert 0 < size < 1024 * 1024
-        report = C.create_string_buffer(size)
-        assert lib.nsp_pipeline_finish(pipe, report, size) == size
-        summary = json.loads(report.value)
+        summary = finish_pipeline_report(lib, pipe)
         (RUN / (name + ".json")).write_text(
             json.dumps(summary, indent=2), encoding="utf-8"
         )

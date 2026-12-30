@@ -56,6 +56,7 @@ def fixture(
     inline_tiers=False,
     inline_early_read=False,
     tier_hops=(64, 512, 4096),
+    validated_brir=False,
 ):
     # A tiny Windows x64 call graph with two mutually exclusive dispatches.
     # No Windows binaries or build tools are needed by Linux CI.
@@ -275,11 +276,22 @@ def fixture(
                 step = add(tier + "add", step)
             calls.append(step)
         render = add(
-            stack.NUPOLS_PLANAR if inline_tiers else stack.NUPOLS_RENDER, *calls
+            (stack.NUPOLS_PLANAR_FUSED if validated_brir else stack.NUPOLS_PLANAR)
+            if inline_tiers
+            else stack.NUPOLS_RENDER,
+            *calls,
         )
         if outlined_room and not inline_tiers:
-            render = add(stack.NUPOLS_PLANAR, render)
-        methods[body][1].append(add(stack.BRIR_RENDER, render))
+            render = add(
+                stack.NUPOLS_PLANAR_FUSED if validated_brir else stack.NUPOLS_PLANAR,
+                render,
+            )
+        methods[body][1].append(
+            add(
+                stack.BRIR_VALIDATED_RENDER if validated_brir else stack.BRIR_RENDER,
+                render,
+            )
+        )
     if copy_size is not None:
         methods.append((stack.INVERSE, ["*0x40(%rcx)"]))
     assembly = []
@@ -1496,3 +1508,18 @@ class BinauralStackTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "room-DSP admission chain"):
             self.run_gate(symbols, records, rdata)
+
+    def test_validated_brir_and_fused_nupols_paths_are_checked(self):
+        for outlined_room, inline_tiers in (
+            (False, False),
+            (True, False),
+            (False, True),
+        ):
+            symbols, records, rdata = fixture(
+                phase2=True,
+                outlined_room=outlined_room,
+                inline_tiers=inline_tiers,
+                tier_hops=(60, 480, 3840),
+                validated_brir=True,
+            )
+            self.assertLess(self.run_gate(symbols, records, rdata), stack.LIMIT)

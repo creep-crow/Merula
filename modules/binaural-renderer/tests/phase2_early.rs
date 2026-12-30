@@ -1,8 +1,8 @@
 //! Public-output checks of the first reflection from every wall. All
 //! expected values are derived from fixture geometry in metres and seconds.
 use nsp_binaural::{
-    ActiveTransfer, AtomicHeadPoseSlot, BinauralConfig, BinauralEngine, HeadPose, ObjectSlice,
-    SceneFrame,
+    ActiveTransfer, AtomicHeadPoseSlot, BedChannel, BedSlice, BinauralConfig, BinauralEngine,
+    HeadPose, ObjectSlice, SceneFrame,
     brir_profile::{BrirEmitter, PreparedBrir},
     room::{AlignmentReport, MixingDecision, RoomAlignment, RoomReference, WallAbsorption},
 };
@@ -922,4 +922,111 @@ fn cached_early_geometry_matches_across_static_turning_generation_and_sparse_slo
             }
         }
     }
+}
+
+#[test]
+fn full_cardinality_sparse_direct_objects_and_beds_are_allocation_free() {
+    const N: usize = 120;
+    const DIRECT_OBJECTS: usize = 64;
+    let mut cfg = BinauralConfig::reference();
+    cfg.block_frames = N;
+    cfg.hybrid.max_direct_objects = DIRECT_OBJECTS;
+    cfg.hybrid.room_dims_m = DIMS;
+    cfg.hybrid.externalization = 0.85;
+    cfg.hybrid.drr_front_protect_db = 0.;
+    cfg.equal_loudness_match = false;
+
+    let pose_slot = Arc::new(AtomicHeadPoseSlot::default());
+    let mut engine = BinauralEngine::new(cfg, pose_slot.clone()).unwrap();
+
+    let obj_pcm: Vec<[f32; N]> = (0..DIRECT_OBJECTS)
+        .map(|k| {
+            let phase = (k as f32 + 1.) * 0.07;
+            std::array::from_fn(|i| 0.02 * (i as f32 * 0.11 + phase).sin())
+        })
+        .collect();
+    let bed_pcm: Vec<[f32; N]> = (0..BedChannel::ALL.len())
+        .map(|k| {
+            let phase = (k as f32 + 1.) * 0.13;
+            std::array::from_fn(|i| 0.015 * (i as f32 * 0.09 + phase).cos())
+        })
+        .collect();
+    let beds: Vec<BedSlice<'_>> = BedChannel::ALL
+        .iter()
+        .enumerate()
+        .map(|(k, &channel)| BedSlice {
+            channel,
+            pcm: &bed_pcm[k],
+        })
+        .collect();
+    let make_objects = |base_slot: u32, generation: u64| -> Vec<ObjectSlice<'_>> {
+        (0..DIRECT_OBJECTS)
+            .map(|k| {
+                let angle = k as f64 * (std::f64::consts::TAU / DIRECT_OBJECTS as f64);
+                ObjectSlice {
+                    slot_id: base_slot + k as u32,
+                    generation,
+                    raw_xyz_m: [
+                        1.4 * angle.cos(),
+                        0.25 * (angle * 2.).sin(),
+                        -1.4 * angle.sin(),
+                    ],
+                    gain: 0.75,
+                    pcm: &obj_pcm[k],
+                }
+            })
+            .collect()
+    };
+    let batch_a = make_objects(5_000, 1);
+    let batch_b = make_objects(12_000, 2);
+
+    let mut l = [0.; N];
+    let mut r = [0.; N];
+    let mut energy = 0.0_f64;
+
+    allocations::start();
+    for block in 0..16 {
+        let yaw = if (4..12).contains(&block) {
+            (block - 3) as f64 * 0.09
+        } else {
+            0.
+        };
+        let (s, c) = (0.5 * yaw).sin_cos();
+        let pose = HeadPose {
+            quat_xyzw: [0., 0., s as f32, c as f32],
+            pos_xyz_m: [0.05 * s as f32, 0.03 * c as f32, 0.],
+            flags: 3,
+            timestamp_ns: 2_000_000_000 + block as u64 * 2_500_000,
+        };
+        assert!(pose_slot.publish(pose));
+        // Switch completely between two disjoint sets of 64 sparse IDs mid-stream
+        // while all 22 bed channels remain active, stressing sparse insert + retire.
+        let objects = if block < 8 { &batch_a } else { &batch_b };
+        let scene = SceneFrame {
+            seq: block as u64,
+            frames: N,
+            discontinuity: false,
+            beds: &beds,
+            lfe: None,
+            objects,
+        };
+        engine
+            .process_block_timed(
+                &scene,
+                &mut l,
+                &mut r,
+                pose.timestamp_ns + 50_000,
+                2_500_000,
+            )
+            .unwrap();
+        for i in 0..N {
+            assert!(l[i].is_finite() && r[i].is_finite());
+            energy += f64::from(l[i]).powi(2) + f64::from(r[i]).powi(2);
+        }
+    }
+    allocations::assert_none();
+    assert!(
+        energy > 1e-4,
+        "expected audible wet output, got energy {energy}"
+    );
 }

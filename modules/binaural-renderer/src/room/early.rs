@@ -7,7 +7,6 @@ use crate::{
     HeadPose, HybridSpatialConfig, MAX_SCENE_OBJECTS, SAMPLE_RATE_HZ, SPATIAL_SCALE,
     direct_path::REFERENCE_DELAY,
 };
-use std::collections::HashMap;
 
 const WALLS: usize = 6;
 const FRAMES_PER_M: f64 = SAMPLE_RATE_HZ as f64 / 343.;
@@ -47,12 +46,13 @@ const BED_BIAS: f64 = 0.8;
 const SIDES: [f64; 2] = [1., -1.];
 type Point = [f64; 3];
 type Key = (u32, u64);
-const NATIVE_SLOTS: usize = 4096;
-const SPARSE_INITIAL_CAPACITY: usize = 64;
+const BUCKET_SLOTS: usize = 2048;
+const BUCKET_MASK: usize = BUCKET_SLOTS - 1;
 const ARRIVAL_CACHE_CAPACITY: usize = 64;
 const NONE_SLOT: u16 = u16::MAX;
 const _: () = assert!(ARRIVAL_CACHE_CAPACITY <= MAX_SCENE_OBJECTS);
 const _: () = assert!(MAX_SCENE_OBJECTS < u16::MAX as usize);
+const _: () = assert!(BUCKET_SLOTS.is_power_of_two() && BUCKET_SLOTS > MAX_SCENE_OBJECTS);
 
 fn axis(wall: usize) -> (usize, f64) {
     (wall / 2, SIDES[wall % 2])
@@ -185,9 +185,10 @@ impl Ray {
     }
 }
 
-// Scene validation bounds the number of live rays. Direct indexing for
-// native slot IDs (< 4096) with a preallocated sparse fallback keeps route
-// lookup, arrival reuse, and retirement allocation-free on the callback.
+// Scene validation bounds the number of live rays. A fixed-capacity
+// open-addressed index (`BUCKET_SLOTS > MAX_SCENE_OBJECTS`) over compact
+// `entries` keeps route lookup, arrival reuse, and backward-shift retirement
+// strictly allocation-free on the audio callback for any u32 slot ID.
 #[derive(Clone, Copy)]
 struct RayEntry {
     generation: u64,
@@ -198,8 +199,7 @@ struct RayEntry {
 }
 
 struct RayTable {
-    native_prev: Vec<u16>,
-    sparse_prev: HashMap<u32, u16>,
+    buckets: Vec<u16>,
     entries: Vec<RayEntry>,
     prev_arrivals: Vec<[[Arrival; 2]; WALLS]>,
     curr_arrivals: Vec<[[Arrival; 2]; WALLS]>,
@@ -212,8 +212,7 @@ struct RayTable {
 impl RayTable {
     fn new() -> Self {
         Self {
-            native_prev: vec![NONE_SLOT; NATIVE_SLOTS],
-            sparse_prev: HashMap::with_capacity(SPARSE_INITIAL_CAPACITY),
+            buckets: vec![NONE_SLOT; BUCKET_SLOTS],
             entries: Vec::with_capacity(MAX_SCENE_OBJECTS),
             prev_arrivals: Vec::with_capacity(ARRIVAL_CACHE_CAPACITY),
             curr_arrivals: Vec::with_capacity(ARRIVAL_CACHE_CAPACITY),
@@ -226,39 +225,78 @@ impl RayTable {
 
     #[cfg(test)]
     fn working_set_bytes(&self) -> usize {
-        self.native_prev.capacity() * std::mem::size_of::<u16>()
-            + self.sparse_prev.capacity() * (std::mem::size_of::<(u32, u16)>() + 1)
+        self.buckets.capacity() * std::mem::size_of::<u16>()
             + self.entries.capacity() * std::mem::size_of::<RayEntry>()
             + (self.prev_arrivals.capacity() + self.curr_arrivals.capacity())
                 * std::mem::size_of::<[[Arrival; 2]; WALLS]>()
     }
 
     #[inline]
+    fn hash(slot_id: u32) -> usize {
+        (slot_id.wrapping_mul(0x9E37_79B1) as usize) & BUCKET_MASK
+    }
+
+    #[inline]
     fn find(&self, slot_id: u32) -> Option<usize> {
-        let index = if (slot_id as usize) < NATIVE_SLOTS {
-            self.native_prev[slot_id as usize]
-        } else {
-            *self.sparse_prev.get(&slot_id)?
-        };
-        (index != NONE_SLOT).then_some(index as usize)
-    }
-
-    #[inline]
-    fn set_index(&mut self, slot_id: u32, index: u16) {
-        if (slot_id as usize) < NATIVE_SLOTS {
-            self.native_prev[slot_id as usize] = index;
-        } else {
-            self.sparse_prev.insert(slot_id, index);
+        if self.entries.is_empty() {
+            return None;
+        }
+        let mut b = Self::hash(slot_id);
+        loop {
+            let idx = self.buckets[b];
+            if idx == NONE_SLOT {
+                return None;
+            }
+            if self.entries[idx as usize].slot_id == slot_id {
+                return Some(idx as usize);
+            }
+            b = (b + 1) & BUCKET_MASK;
         }
     }
 
     #[inline]
-    fn remove_index(&mut self, slot_id: u32) {
-        if (slot_id as usize) < NATIVE_SLOTS {
-            self.native_prev[slot_id as usize] = NONE_SLOT;
-        } else {
-            self.sparse_prev.remove(&slot_id);
+    fn insert_bucket(&mut self, slot_id: u32, index: u16) {
+        let mut b = Self::hash(slot_id);
+        while self.buckets[b] != NONE_SLOT {
+            b = (b + 1) & BUCKET_MASK;
         }
+        self.buckets[b] = index;
+    }
+
+    #[inline]
+    fn remove_bucket(&mut self, slot_id: u32) {
+        let mut b = Self::hash(slot_id);
+        loop {
+            let idx = self.buckets[b];
+            if idx == NONE_SLOT {
+                return;
+            }
+            if self.entries[idx as usize].slot_id == slot_id {
+                break;
+            }
+            b = (b + 1) & BUCKET_MASK;
+        }
+        let mut hole = b;
+        let mut j = (hole + 1) & BUCKET_MASK;
+        while self.buckets[j] != NONE_SLOT {
+            let home = Self::hash(self.entries[self.buckets[j] as usize].slot_id);
+            if (hole.wrapping_sub(home) & BUCKET_MASK) < (j.wrapping_sub(home) & BUCKET_MASK) {
+                self.buckets[hole] = self.buckets[j];
+                hole = j;
+            }
+            j = (j + 1) & BUCKET_MASK;
+        }
+        self.buckets[hole] = NONE_SLOT;
+    }
+
+    #[inline]
+    fn repoint_bucket(&mut self, slot_id: u32, old_index: u16, new_index: u16) {
+        let mut b = Self::hash(slot_id);
+        while self.buckets[b] != old_index {
+            debug_assert_ne!(self.buckets[b], NONE_SLOT);
+            b = (b + 1) & BUCKET_MASK;
+        }
+        self.buckets[b] = new_index;
     }
 
     #[inline]
@@ -273,13 +311,10 @@ impl RayTable {
     }
 
     fn clear(&mut self) {
-        for entry in &self.entries {
-            if (entry.slot_id as usize) < NATIVE_SLOTS {
-                self.native_prev[entry.slot_id as usize] = NONE_SLOT;
-            }
+        if !self.entries.is_empty() {
+            self.buckets.fill(NONE_SLOT);
+            self.entries.clear();
         }
-        self.sparse_prev.clear();
-        self.entries.clear();
         self.prev_arrivals.clear();
         self.curr_arrivals.clear();
         self.prev_ctx = SlicePose::default();
@@ -381,7 +416,7 @@ impl RayTable {
                 epoch: self.epoch,
                 arrival_idx,
             });
-            self.set_index(key.0, idx);
+            self.insert_bucket(key.0, idx);
             if arrival_idx != NONE_SLOT {
                 return (None, &self.curr_arrivals[arrival_idx as usize]);
             }
@@ -395,11 +430,12 @@ impl RayTable {
         while i < self.entries.len() {
             if self.entries[i].epoch != self.epoch {
                 let retired_slot = self.entries[i].slot_id;
-                self.remove_index(retired_slot);
+                self.remove_bucket(retired_slot);
                 self.entries.swap_remove(i);
                 if i < self.entries.len() {
                     let moved_slot = self.entries[i].slot_id;
-                    self.set_index(moved_slot, i as u16);
+                    let old_index = self.entries.len() as u16;
+                    self.repoint_bucket(moved_slot, old_index, i as u16);
                 }
             } else {
                 i += 1;
@@ -1188,8 +1224,7 @@ mod ray_table_tests {
         }
         table.clear();
         assert_eq!(table.entries.len(), 0);
-        assert!(table.sparse_prev.is_empty());
-        assert!(table.native_prev.iter().all(|&x| x == NONE_SLOT));
+        assert!(table.buckets.iter().all(|&x| x == NONE_SLOT));
     }
 
     #[test]
@@ -1197,7 +1232,7 @@ mod ray_table_tests {
         let mut table = RayTable::new();
         let s0 = slice(0);
         let s1 = slice(1);
-        let sparse_id = NATIVE_SLOTS as u32 + 1234;
+        let sparse_id = 4096 + 1234;
         assert!(table.exchange((7, 1), s0, source(1)).0.is_none());
         assert!(table.exchange((sparse_id, 10), s0, source(2)).0.is_none());
         assert_eq!(table.curr_arrivals.len(), 2);
@@ -1218,7 +1253,72 @@ mod ray_table_tests {
         assert_eq!(table.entries.len(), 2);
         table.clear();
         assert_eq!(table.entries.len(), 0);
-        assert!(table.sparse_prev.is_empty());
-        assert!(table.native_prev.iter().all(|&x| x == NONE_SLOT));
+        assert!(table.buckets.iter().all(|&x| x == NONE_SLOT));
+    }
+
+    #[test]
+    fn fixed_ray_table_handles_max_sparse_keys_and_churn() {
+        let mut table = RayTable::new();
+        let count = MAX_SCENE_OBJECTS;
+        let base = 4096_u32 + 10_000;
+        let s0 = slice(0);
+        let s1 = slice(1);
+        let s2 = slice(2);
+
+        for i in 0..count {
+            assert!(
+                table
+                    .exchange((base + i as u32, i as u64), s0, source(i))
+                    .0
+                    .is_none()
+            );
+        }
+        assert_eq!(table.entries.len(), count);
+        table.finish();
+
+        // Retire even keys and keep odd keys, exercising backward-shift deletion.
+        for i in (1..count).step_by(2) {
+            assert!(
+                table
+                    .exchange((base + i as u32, i as u64), s1, source(i + count))
+                    .0
+                    .is_some()
+            );
+        }
+        table.finish();
+        assert_eq!(table.entries.len(), count / 2);
+
+        // Re-populate up to full MAX_SCENE_OBJECTS with fresh sparse IDs alongside surviving odd keys.
+        for i in (1..count).step_by(2) {
+            assert!(
+                table
+                    .exchange((base + i as u32, i as u64), s2, source(i + count))
+                    .0
+                    .is_some()
+            );
+        }
+        let fresh_base = base + count as u32 * 2;
+        for i in 0..(count - count / 2) {
+            assert!(
+                table
+                    .exchange((fresh_base + i as u32, 1), s2, source(i))
+                    .0
+                    .is_none()
+            );
+        }
+        table.finish();
+        assert_eq!(table.entries.len(), count);
+        for i in (1..count).step_by(2) {
+            assert_eq!(
+                table.get((base + i as u32, i as u64)).unwrap().source,
+                source(i + count)
+            );
+        }
+        for i in (0..count).step_by(2) {
+            assert!(table.get((base + i as u32, i as u64)).is_none());
+        }
+        table.clear();
+        assert_eq!(table.entries.len(), 0);
+        assert!(table.buckets.iter().all(|&x| x == NONE_SLOT));
     }
 }

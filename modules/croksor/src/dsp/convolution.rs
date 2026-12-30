@@ -1620,53 +1620,67 @@ impl StereoMatrixConvolver {
         self.fft_tail_out_r.fill(0.0);
     }
 
+    #[inline(always)]
+    fn process_head_frame(
+        &mut self,
+        in_l: f32,
+        in_r: f32,
+        pos: &mut usize,
+        head_len: [usize; 4],
+        use_avx2: bool,
+    ) -> [f32; 2] {
+        let [len_ll, len_lr, len_rl, len_rr] = head_len;
+        let cur = *pos;
+        self.head_ring_l[cur] = in_l;
+        self.head_ring_l[cur + PART_SIZE] = in_l;
+        self.head_ring_r[cur] = in_r;
+        self.head_ring_r[cur + PART_SIZE] = in_r;
+
+        let base = cur + PART_SIZE + 1;
+        let start_ll = base - len_ll;
+        let start_lr = base - len_lr;
+        let start_rl = base - len_rl;
+        let start_rr = base - len_rr;
+
+        let ll = dot_product(
+            &self.head_ring_l[start_ll..start_ll + len_ll],
+            &self.head_taps_rev[0][..len_ll],
+            use_avx2,
+        );
+        let lr = dot_product(
+            &self.head_ring_l[start_lr..start_lr + len_lr],
+            &self.head_taps_rev[1][..len_lr],
+            use_avx2,
+        );
+        let rl = dot_product(
+            &self.head_ring_r[start_rl..start_rl + len_rl],
+            &self.head_taps_rev[2][..len_rl],
+            use_avx2,
+        );
+        let rr = dot_product(
+            &self.head_ring_r[start_rr..start_rr + len_rr],
+            &self.head_taps_rev[3][..len_rr],
+            use_avx2,
+        );
+
+        *pos = (cur + 1) & (PART_SIZE - 1);
+        [ll + rl, lr + rr]
+    }
+
     /// Processes an arbitrary-length slice of stereo `[L, R]` frames in place with
     /// zero heap allocations, zero deallocations, zero file I/O, and zero locks.
     #[inline]
     pub fn process_stereo(&mut self, stereo: &mut [[f32; 2]]) {
-        let [len_ll, len_lr, len_rl, len_rr] = self.head_len;
+        let head_len = self.head_len;
         let use_avx2 = self.use_avx2;
         let mut pos = self.head_pos;
 
         if self.num_fft_parts == 0 {
             for [l, r] in stereo {
-                let in_l = *l;
-                let in_r = *r;
-                self.head_ring_l[pos] = in_l;
-                self.head_ring_l[pos + PART_SIZE] = in_l;
-                self.head_ring_r[pos] = in_r;
-                self.head_ring_r[pos + PART_SIZE] = in_r;
-
-                let base = pos + PART_SIZE + 1;
-                let start_ll = base - len_ll;
-                let start_lr = base - len_lr;
-                let start_rl = base - len_rl;
-                let start_rr = base - len_rr;
-
-                let ll = dot_product(
-                    &self.head_ring_l[start_ll..start_ll + len_ll],
-                    &self.head_taps_rev[0][..len_ll],
-                    use_avx2,
-                );
-                let lr = dot_product(
-                    &self.head_ring_l[start_lr..start_lr + len_lr],
-                    &self.head_taps_rev[1][..len_lr],
-                    use_avx2,
-                );
-                let rl = dot_product(
-                    &self.head_ring_r[start_rl..start_rl + len_rl],
-                    &self.head_taps_rev[2][..len_rl],
-                    use_avx2,
-                );
-                let rr = dot_product(
-                    &self.head_ring_r[start_rr..start_rr + len_rr],
-                    &self.head_taps_rev[3][..len_rr],
-                    use_avx2,
-                );
-
-                *l = ll + rl;
-                *r = lr + rr;
-                pos = (pos + 1) & (PART_SIZE - 1);
+                let [head_l, head_r] =
+                    self.process_head_frame(*l, *r, &mut pos, head_len, use_avx2);
+                *l = head_l;
+                *r = head_r;
             }
             self.head_pos = pos;
             return;
@@ -1675,43 +1689,12 @@ impl StereoMatrixConvolver {
         for [l, r] in stereo {
             let in_l = *l;
             let in_r = *r;
-            self.head_ring_l[pos] = in_l;
-            self.head_ring_l[pos + PART_SIZE] = in_l;
-            self.head_ring_r[pos] = in_r;
-            self.head_ring_r[pos + PART_SIZE] = in_r;
-
-            let base = pos + PART_SIZE + 1;
-            let start_ll = base - len_ll;
-            let start_lr = base - len_lr;
-            let start_rl = base - len_rl;
-            let start_rr = base - len_rr;
-
-            let ll = dot_product(
-                &self.head_ring_l[start_ll..start_ll + len_ll],
-                &self.head_taps_rev[0][..len_ll],
-                use_avx2,
-            );
-            let lr = dot_product(
-                &self.head_ring_l[start_lr..start_lr + len_lr],
-                &self.head_taps_rev[1][..len_lr],
-                use_avx2,
-            );
-            let rl = dot_product(
-                &self.head_ring_r[start_rl..start_rl + len_rl],
-                &self.head_taps_rev[2][..len_rl],
-                use_avx2,
-            );
-            let rr = dot_product(
-                &self.head_ring_r[start_rr..start_rr + len_rr],
-                &self.head_taps_rev[3][..len_rr],
-                use_avx2,
-            );
-
-            pos = (pos + 1) & (PART_SIZE - 1);
+            let [head_l, head_r] =
+                self.process_head_frame(in_l, in_r, &mut pos, head_len, use_avx2);
 
             let bp = self.block_pos;
-            *l = (ll + rl) + self.fft_tail_out_l[bp];
-            *r = (lr + rr) + self.fft_tail_out_r[bp];
+            *l = head_l + self.fft_tail_out_l[bp];
+            *r = head_r + self.fft_tail_out_r[bp];
 
             self.curr_block_l[bp] = in_l;
             self.curr_block_r[bp] = in_r;

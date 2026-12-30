@@ -53,9 +53,11 @@ POSE_SAMPLE = "<nsp_binaural::pose::timeline::PoseTimeline>::sample"
 EARLY = "<nsp_binaural::room::early::Early>::"
 ROOM = "<nsp_binaural::room::Room>::"
 BRIR_RENDER = "<nsp_binaural::brir::BrirRoom>::process_scene"
+BRIR_VALIDATED_RENDER = "<nsp_binaural::brir::BrirRoom>::process_validated_scene"
 NUPOLS = "<nsp_binaural::nupols::Nupols>::"
 NUPOLS_RENDER = NUPOLS + "render::<alloc::vec::Vec<f32>>"
 NUPOLS_PLANAR = NUPOLS + "process_planar"
+NUPOLS_PLANAR_FUSED = NUPOLS + "process_planar_fused"
 PLANAR_VECTOR = NUPOLS + "render<alloc::vec::Vec<f32>>"
 SLICE_VECTOR = NUPOLS + "render<&[f32]>"
 TIERS = {hop: f"<nsp_binaural::nupols::Tier<{hop}>>::" for hop in (64, 512, 4096)}
@@ -76,8 +78,10 @@ P2_ANCHORS = {
     EARLY + "emit",
     EARLY + "read",
     BRIR_RENDER,
+    BRIR_VALIDATED_RENDER,
     NUPOLS_RENDER,
     NUPOLS_PLANAR,
+    NUPOLS_PLANAR_FUSED,
     *(
         tier + op
         for tier in ALL_TIERS.values()
@@ -308,7 +312,7 @@ def check_vector_paths(graph, names, tiers=None):
     if RENDER_AT in names.values():
         # LLVM writes type arguments without the turbofish separator
         # inside the demangled closure owner.
-        paths[PLANAR_VECTOR] = {NUPOLS_RENDER, NUPOLS_PLANAR}
+        paths[PLANAR_VECTOR] = {NUPOLS_RENDER, NUPOLS_PLANAR, NUPOLS_PLANAR_FUSED}
         paths[EARLY + "emit"] = {EARLY + "emit"}
         for tier in tiers.values():
             owner = tier + "execute"
@@ -1031,12 +1035,22 @@ def check(symbols, records, rdata=None, *, require_phase2=False):
             wrappers[ROOM + "add", EARLY + "read"] = (
                 "<nsp_binaural::room::Bank>::sample"
             )
-        # The generic render loop can be inlined into process_planar.
+        # The generic render loop can be inlined into process_planar(_fused).
         # Similarly, each tier can inline execute into its own add method.
         # In both cases check the inner calls on the actual owning frame.
-        planar = NUPOLS_RENDER if NUPOLS_RENDER in names.values() else NUPOLS_PLANAR
+        brir_render = (
+            BRIR_VALIDATED_RENDER
+            if BRIR_VALIDATED_RENDER in names.values()
+            else BRIR_RENDER
+        )
+        planar_wrapper = (
+            NUPOLS_PLANAR_FUSED
+            if NUPOLS_PLANAR_FUSED in names.values()
+            else NUPOLS_PLANAR
+        )
+        planar = NUPOLS_RENDER if NUPOLS_RENDER in names.values() else planar_wrapper
         if planar == NUPOLS_RENDER:
-            wrappers[BRIR_RENDER, planar] = NUPOLS_PLANAR
+            wrappers[brir_render, planar] = planar_wrapper
         tier_owners = {}
         for tier in tier_sets.values():
             if tier + "execute" in names.values():
@@ -1151,11 +1165,11 @@ def check(symbols, records, rdata=None, *, require_phase2=False):
         expected_paths[RENDER_FRAME] = {BLOCK, TIMED}
         expected_paths[BLOCK] = {RENDER_AT}
         expected_paths[TIMED] = {RENDER_AT}
-        expected_paths[RENDER_AT].update({BRIR_RENDER, ROOM + "add", POSE_SAMPLE})
+        expected_paths[RENDER_AT].update({brir_render, ROOM + "add", POSE_SAMPLE})
         expected_paths[ENGINE + "route"].add(EARLY + "emit")
         if early_read_present:
             expected_paths[ROOM + "add"] = {EARLY + "read"}
-        expected_paths[BRIR_RENDER] = {planar}
+        expected_paths[brir_render] = {planar}
         expected_paths[planar] = set(tier_owners.values())
         for tier, owner in tier_owners.items():
             expected_paths[owner] = {tier + "forward", tier + "inverse"}
@@ -1251,7 +1265,7 @@ def check(symbols, records, rdata=None, *, require_phase2=False):
             EARLY + "emit",
             ROOM + "add",
             *((EARLY + "read",) if early_read_present else ()),
-            BRIR_RENDER,
+            brir_render,
             planar,
             *tier_owners.values(),
         )
