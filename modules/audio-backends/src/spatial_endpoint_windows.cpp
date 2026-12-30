@@ -8,6 +8,7 @@
 #include <wrl/client.h>
 #include <wrl/wrappers/corewrappers.h>
 
+#include <algorithm>
 #include <atomic>
 #include <utility>
 
@@ -85,24 +86,6 @@ ComPtr<DeviceConfiguration> openConfiguration(const std::wstring& endpoint) {
   return config;
 }
 
-std::optional<UINT32> objectCount(const std::wstring& endpoint) {
-#ifdef NSP_SPATIAL_ENDPOINT_TEST
-  return testObjectCount(endpoint);
-#else
-  ComPtr<IMMDeviceEnumerator> enumerator;
-  ComPtr<IMMDevice> device;
-  ComPtr<ISpatialAudioClient> client;
-  UINT32 count = 0;
-  if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                              IID_PPV_ARGS(enumerator.GetAddressOf()))) || !enumerator.Get() ||
-      FAILED(enumerator->GetDevice(endpoint.c_str(), device.GetAddressOf())) || !device.Get() ||
-      FAILED(device->Activate(__uuidof(ISpatialAudioClient), CLSCTX_ALL, nullptr,
-                              reinterpret_cast<void**>(client.GetAddressOf()))) || !client.Get() ||
-      FAILED(client->GetMaxDynamicObjectCount(&count))) return std::nullopt;
-  return count;
-#endif
-}
-
 class WindowsProvider final : public SpatialEndpointProvider {
  public:
   explicit WindowsProvider(const std::wstring& endpoint) : endpoint_(endpoint) {
@@ -119,6 +102,8 @@ class WindowsProvider final : public SpatialEndpointProvider {
     }
   }
   HANDLE event() const noexcept { return signal_->event; }
+  bool subscribed() const noexcept { return subscribed_; }
+  std::uint64_t formatGeneration() const noexcept { return formatGeneration_; }
   bool read(std::wstring_view endpoint, SpatialEndpointReading& out) const override {
     if (endpoint != endpoint_ || endpoint.empty()) return false;
     if (!config_.Get()) config_ = openConfiguration(endpoint_);
@@ -137,29 +122,72 @@ class WindowsProvider final : public SpatialEndpointProvider {
       }
     }
     // Activating ISpatialAudioClient can itself raise ConfigurationChanged.
-    // Cache even a failed count query. A missing WinRT format (fallback) is
-    // distinct from a successful empty format (spatial audio off).
-    if (!observed_ || lastFormat_ != out.activeSpatialAudioFormat) {
-      lastObjectCount_ = objectCount(endpoint_);
+    // Do not reset event() here: a real ConfigurationChanged arriving during
+    // objectCount() must wake the monitor, while a self-triggered event with an
+    // unchanged format and cached count will perform one lightweight format
+    // check without re-activating ISpatialAudioClient. Retry objectCount() when
+    // no count is cached yet (including after a prior failure). A missing WinRT
+    // format (fallback) is distinct from a successful empty format (spatial
+    // audio off).
+    const bool formatChanged = !observed_ || lastFormat_ != out.activeSpatialAudioFormat;
+    if (formatChanged || !lastObjectCount_ || !subscribed_) {
+      lastObjectCount_ = objectCount();
       lastFormat_ = out.activeSpatialAudioFormat;
       observed_ = true;
+      if (formatChanged) ++formatGeneration_;
     }
     out.maxDynamicObjectCount = lastObjectCount_;
     return out.activeSpatialAudioFormat || out.maxDynamicObjectCount;
   }
 
  private:
+  std::optional<UINT32> objectCount() const {
+#ifdef NSP_SPATIAL_ENDPOINT_TEST
+    return testObjectCount(endpoint_);
+#else
+    if (!enumerator_.Get() &&
+        (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                 IID_PPV_ARGS(enumerator_.GetAddressOf()))) ||
+         !enumerator_.Get())) {
+      resetDevice();
+      return std::nullopt;
+    }
+    if (!device_.Get() &&
+        (FAILED(enumerator_->GetDevice(endpoint_.c_str(), device_.GetAddressOf())) ||
+         !device_.Get())) {
+      resetDevice();
+      return std::nullopt;
+    }
+    ComPtr<ISpatialAudioClient> client;
+    UINT32 count = 0;
+    if (FAILED(device_->Activate(__uuidof(ISpatialAudioClient), CLSCTX_ALL, nullptr,
+                                 reinterpret_cast<void**>(client.GetAddressOf()))) ||
+        !client.Get() || FAILED(client->GetMaxDynamicObjectCount(&count))) {
+      resetDevice();
+      return std::nullopt;
+    }
+    return count;
+#endif
+  }
+  void resetDevice() const noexcept {
+    device_.Reset();
+    enumerator_.Reset();
+  }
   void disconnect() const noexcept {
     if (subscribed_) config_->remove_ConfigurationChanged(token_);
     subscribed_ = false;
     config_.Reset();
+    resetDevice();
   }
   const std::wstring& endpoint_;
   ComPtr<ChangeSignal> signal_;
   mutable ComPtr<DeviceConfiguration> config_;
+  mutable ComPtr<IMMDeviceEnumerator> enumerator_;
+  mutable ComPtr<IMMDevice> device_;
   mutable EventRegistrationToken token_{};
   mutable bool subscribed_ = false;
   mutable bool observed_ = false;
+  mutable std::uint64_t formatGeneration_ = 0;
   mutable std::optional<std::wstring> lastFormat_;
   mutable std::optional<UINT32> lastObjectCount_;
 };
@@ -198,18 +226,29 @@ struct MonitorState {
       guard.setOutputPolicy(true, false, false);
       const auto generation = guard.select(endpoint);
       const HANDLE events[] = {stop, provider.event()};
+      constexpr DWORD kBaseCoalesceMs = 75;
+      constexpr DWORD kMaxBackoffMs = 1000;
+      DWORD coalesceMs = kBaseCoalesceMs;
+      std::uint64_t lastFormatGen = 0;
       for (;;) {
         guard.refresh(provider, generation);
         latest.store(observe(guard.status()), std::memory_order_release);
-        const DWORD result = WaitForMultipleObjects(events[1] ? 2 : 1, events, FALSE, 2000);
+        const auto currentFormatGen = provider.formatGeneration();
+        if (currentFormatGen != lastFormatGen) {
+          lastFormatGen = currentFormatGen;
+          coalesceMs = kBaseCoalesceMs;
+        }
+        const DWORD timeout = (events[1] && provider.subscribed()) ? INFINITE : 2000;
+        const DWORD result = WaitForMultipleObjects(events[1] ? 2 : 1, events, FALSE, timeout);
         if (result == WAIT_TIMEOUT) continue;
         if (result == WAIT_FAILED)
           latest.store({}, std::memory_order_release);
         if (result != WAIT_OBJECT_0 + 1) break;
-        // Merge a burst into one read of the newest format. Never discard
-        // a real change because it arrived alongside our own activation.
-        if (WaitForSingleObject(stop, 75) != WAIT_TIMEOUT) break;
+        // Merge a burst into one read of the newest format, and back off
+        // across consecutive wakes that observe no format change.
+        if (WaitForSingleObject(stop, coalesceMs) != WAIT_TIMEOUT) break;
         ResetEvent(events[1]);
+        coalesceMs = (std::min)(coalesceMs * 2, kMaxBackoffMs);
       }
     } catch (...) {
       latest.store({}, std::memory_order_release);
