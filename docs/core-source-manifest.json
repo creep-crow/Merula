@@ -2558,8 +2558,8 @@
       "path": "modules/croksor/src/packet.rs",
       "sourcePath": "modules/croksor/src/packet.rs",
       "sourceSha256": "4468f76c19224b6039b60787adb28e98a81d5e6ffd6b65879f8bb71c4d9ec59a",
-      "sha256": "c43b9d76c690acb2da9ed5783db705e3c0642bc3898604036c80d9b46722764e",
-      "bytes": 269388
+      "sha256": "45fd6cbb6e25f49ca8e10a8679aeb560aa05f1b3dc54dc45132ceb277210e081",
+      "bytes": 269179
     },
     {
       "path": "modules/croksor/src/render/backend.rs",
@@ -2580,8 +2580,8 @@
       "path": "modules/croksor/src/render/binaural.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "8e658aef44b174f21386c68ad6a2da96bb7a1c7d9f48eff71341bb851e02d78a",
-      "bytes": 96012
+      "sha256": "6c21cb03942a0273a701af88f64ea73f75c004f997e96d40d540e5abdf1ad806",
+      "bytes": 96128
     },
     {
       "path": "modules/croksor/src/render/layouts.rs",

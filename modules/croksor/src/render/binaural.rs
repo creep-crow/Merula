@@ -599,6 +599,12 @@ where
         (self.0)(subblock, pcm, gate)
     }
 }
+#[cold]
+#[inline(never)]
+fn format_render_error(error: impl std::fmt::Debug) -> String {
+    format!("Binaural render: {error:?}")
+}
+
 impl Stage {
     unsafe fn new(native: *const NativeBinauralConfig, compact: bool) -> Result<Self, String> {
         let native = unsafe { NativeBinauralConfig::read_checked(native) }
@@ -875,7 +881,7 @@ impl Stage {
                     timing,
                     policy,
                 )
-                .map_err(|e| format!("Binaural render: {e:?}"))?;
+                .map_err(format_render_error)?;
             let gate = transition.last_hptf_gate();
             if frames == JIT_SUBBLOCK_FRAMES && low_latency_mode != 1 {
                 let subblock = start / JIT_SUBBLOCK_FRAMES;
