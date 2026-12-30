@@ -4,6 +4,11 @@
 use super::Head;
 use crate::hoa_fir::StereoFir;
 
+mod scene_harness {
+    include!("scene_harness.rs");
+    use crate as nsp_binaural;
+}
+
 #[test]
 fn h7_shared_columns_match_direct_fir_across_carrier_changes() {
     let h7 = Head::builtin().unwrap();
@@ -65,16 +70,7 @@ fn h7_shared_columns_match_direct_fir_across_carrier_changes() {
                     start += frames;
                 }
                 assert_eq!(start, actual.len());
-                for (i, (y, target)) in actual.iter().zip(&expected).enumerate() {
-                    for ear in 0..2 {
-                        let error = (f64::from(y[ear]) - target[ear]).abs();
-                        assert!(
-                            error < 3.162_277_660_168_379e-6,
-                            "H7 {n}+32 bank {radius} channel {channel} frame {i} ear {ear}: error {error:e}"
-                        );
-                        worst = worst.max(error);
-                    }
-                }
+                worst = worst.max(scene_harness::compare(&actual, &expected));
             }
             eprintln!(
                 "H7 MagLS-PC bank {radius}, {n} ACNs + 32 shared modes: peak residual {worst:e}"
