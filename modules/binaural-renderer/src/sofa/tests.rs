@@ -783,6 +783,32 @@ fn equal_direction_measurements_at_distinct_distances_are_ambiguous() {
     refused(bytes, "multiple distances");
 }
 
+#[test]
+fn hrir_compensation_classification_is_explicit_and_conservative() {
+    let comment = |value: &str| Provenance {
+        comment: Some(value.to_owned()),
+        ..Default::default()
+    };
+    assert_eq!(
+        HrirCompensation::from_provenance(&comment("raw, uncompensated HRIR")),
+        HrirCompensation::Uncompensated
+    );
+    assert_eq!(
+        HrirCompensation::from_provenance(&comment("diffuse-field compensated")),
+        HrirCompensation::DiffuseField
+    );
+    assert_eq!(
+        HrirCompensation::from_provenance(&comment("headphone EQ applied")),
+        HrirCompensation::HeadphoneEq
+    );
+    assert_eq!(
+        HrirCompensation::from_provenance(&comment("no headphone EQ, blocked ear")),
+        HrirCompensation::Unknown
+    );
+    assert!(!HrirCompensation::DiffuseField.permits_dfeq());
+    assert!(HrirCompensation::Uncompensated.permits_dfeq());
+}
+
 /// Reproduce the radius-slope consistency check over the official v2-2
 /// 48 kHz human subjects. No file enumeration or network access.
 #[test]

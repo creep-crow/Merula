@@ -613,7 +613,10 @@ impl BinauralEngine {
         }
         if next != self.room.correction {
             self.room.correction = next;
-            self.room.configure(&self.config.hybrid);
+            self.room.configure_precomputed(
+                &self.config.hybrid,
+                super::prepare_room(&self.config.hybrid),
+            );
             let power = next.map_or_else(super::reference_power, |a| a.power);
             self.mixer
                 .set_room_power(&self.config, power, self.room.active);
