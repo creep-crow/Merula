@@ -1467,7 +1467,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/mixer.rs",
-      "sha256": "40d7a7f846580ce7b5055a65c563927e7fe221c55b77ad10601702b3a19d4f76",
+      "sha256": "ce94361899a9ba3f42c04c049ff5e32f411ffe166c71e9b218ab397f4ebe112d",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 16154
@@ -1868,7 +1868,7 @@
       "path": "modules/binaural-renderer/tests/phase2_early.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "cfff15c3e4c463388f7120609268ba65ac139bbf3d335efc7f11fa91493779da",
+      "sha256": "853556a13900fafffaec7c176e32a0e6c10ec09c816179af65fb836532285720",
       "bytes": 32979
     },
     {
