@@ -106,9 +106,10 @@ fn inspect_sofa(args: &[String]) -> i32 {
     let mut rejected = 0usize;
     let mut duplicates = 0usize;
     let mut seen = std::collections::BTreeSet::new();
-    for path in paths {
+    let inspected = sofa_library::inspect_paths_parallel(&paths, false);
+    for (path, outcome) in paths.into_iter().zip(inspected) {
         scanned += 1;
-        match sofa_library::inspect_file(&path) {
+        match outcome {
             Ok(entry) => {
                 let key = (entry.effective_role.as_str(), entry.sha256_hex.clone());
                 let duplicate = !seen.insert(key);
