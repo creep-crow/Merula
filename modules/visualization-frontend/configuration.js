@@ -932,6 +932,8 @@ function applyValidationError(detail,options={}){
   if(targetPath==='binaural.decoder')baseText=t('config.err.binauralDecoder');
   if(targetPath==='binaural.nearFieldDvf')baseText=t('config.err.binauralDvf');
   if(targetPath==='binaural.decayTrimS')baseText=t('config.err.binauralDecayTrim');
+  if(targetPath==='binaural.drrFrontProtectDb')baseText=t('config.err.binauralDrrFrontProtect');
+  if(targetPath==='binaural.roomDimsM'||targetPath?.startsWith('binaural.roomDimsM.'))baseText=t('config.err.binauralRoomDims');
   if(targetPath?.startsWith('binaural.headTracking.')){
    const key=targetPath.split('.').at(-1);
    if(Object.hasOwn(trackerLabels,key))baseText=t(trackerLabels[key][1]);
@@ -943,7 +945,8 @@ function applyValidationError(detail,options={}){
  const fullText=eqText??(guide?baseText:baseText+expectedText);
  message(fullText,true,options);
  const disabledGain=['pcmCapture.stereoGainDb','pcmCapture.allowPaddedStereo'].includes(targetPath)&&findInput(targetPath)?.disabled;
- const jsonOnly=disabledGain||code==='BinauralRequiresStereoDsp'||(!findInput(targetPath)&&/^(?:binaural(?:\.|$)|lsac\.|notebookFilterFile|notebookVirtualBass|outputProcessing\.loudness|outputLayout$)/.test(targetPath));
+ const roomDimsTarget=targetPath==='binaural.roomDimsM'?findInput('binaural.roomDimsM.0'):null;
+ const jsonOnly=disabledGain||code==='BinauralRequiresStereoDsp'||(!findInput(targetPath)&&!roomDimsTarget&&/^(?:binaural(?:\.|$)|lsac\.|notebookFilterFile|notebookVirtualBass|outputProcessing\.loudness|outputLayout$)/.test(targetPath));
  if(code==='InvalidJson'||code==='DuplicateField'||code==='SyntaxError'||code==='UnknownField'||(code==='LossyNumber'&&!targetPath)||jsonOnly){
   const fullJson=$('fullJsonDetails');
   if(fullJson)fullJson.open=true;
@@ -963,8 +966,16 @@ function applyValidationError(detail,options={}){
    if(extraTarget.parentElement?.dataset)extraTarget.parentElement.dataset.invalid='true';
   }
  }
+ if(roomDimsTarget){
+  for(const axisPath of ['binaural.roomDimsM.1','binaural.roomDimsM.2']){
+   const axisTarget=findInput(axisPath);
+   if(!axisTarget)continue;
+   axisTarget.setAttribute('aria-invalid','true');
+   if(axisTarget.parentElement?.dataset)axisTarget.parentElement.dataset.invalid='true';
+  }
+ }
  eqController?.syncScopeErrorIndicators?.(allInvalidPaths);
- const target=findInput(targetPath);
+ const target=findInput(targetPath)||roomDimsTarget;
  if(!target)return;
  target.setAttribute('aria-invalid','true');
  const errId=fieldErrorId(targetPath);
@@ -3885,6 +3896,25 @@ function render(){
    field(body,'binaural.externalization',t('config.binaural.depth'));
    field(body,'binaural.rt60MidS',t('config.binaural.rt60'));
    field(body,'binaural.lfeGainDb',t('config.binaural.lfe'));
+   field(body,'binaural.drrFrontProtectDb',t('config.binaural.drrFrontProtect'));
+   const roomDimsGroup=document.createElement('div');
+   roomDimsGroup.className='room-dims-group';
+   roomDimsGroup.setAttribute('role','group');
+   const roomDimsTitle=document.createElement('div');
+   roomDimsTitle.className='room-dims-title';
+   roomDimsTitle.id='binaural-room-dims-title';
+   roomDimsTitle.textContent=t('config.binaural.roomDims');
+   roomDimsGroup.setAttribute('aria-labelledby',roomDimsTitle.id);
+   const roomDimsFields=document.createElement('div');
+   roomDimsFields.className='room-dims-fields';
+   for(const [index,key] of [[0,'config.binaural.roomWidth'],[1,'config.binaural.roomDepth'],[2,'config.binaural.roomHeight']]){
+    field(roomDimsFields,`binaural.roomDimsM.${index}`,t(key));
+   }
+   const roomDimsNote=document.createElement('p');
+   roomDimsNote.className='room-dims-note';
+   roomDimsNote.textContent=t('config.binaural.roomDimsNote');
+   roomDimsGroup.append(roomDimsTitle,roomDimsFields,roomDimsNote);
+   body.append(roomDimsGroup);
    const geometryBody=subdisclosure(body.parentElement,'binaural-geometry',t('config.binaural.geometryDisclosure'));
    field(geometryBody,'binaural.headRadiusMm',t('config.binaural.radius'));
    const dvf=field(geometryBody,'binaural.nearFieldDvf',t('config.binaural.dvf'),'checkbox',null,t('config.binaural.dvfNote'));
@@ -3894,9 +3924,6 @@ function render(){
    }
    field(geometryBody,'binaural.maxDirectObjects',t('config.binaural.objects'),'integer');
    field(geometryBody,'binaural.hoaOrder',t('config.binaural.order'),'integer',[3,4]);
-   for(const [index,key] of [[0,'config.binaural.roomLength'],[1,'config.binaural.roomWidth'],[2,'config.binaural.roomHeight']])
-    field(geometryBody,`binaural.roomDimsM.${index}`,t(key),'number');
-   field(geometryBody,'binaural.drrFrontProtectDb',t('config.binaural.drrFrontProtect'),'number');
    field(geometryBody,'binaural.lowLatencyMode',t('config.binaural.lowLatencyMode'),'text',[
     {value:'auto',label:t('config.binaural.lowLatencyAuto')},{value:'standard',label:t('config.binaural.lowLatencyStandard')},{value:'jit',label:t('config.binaural.lowLatencyJit')}
    ]);
@@ -6196,7 +6223,12 @@ function collect(options){
   if(path==='unifiedPrimaryPolicy'&&input.value==='legacy'&&value.unifiedPrimaryPolicy===undefined)continue;
   try{
    const nextVal=kind==='checkbox'?input.checked:kind==='toggle'?isButtonPressed(input):unitKind?resolveUnitRawValue(input,unitKind):(kind==='integer'||kind==='number'?numeric(input.value,kind==='integer')-Number(input.dataset.offset??0):input.value);
-   setPath(value,path,nextVal);
+   if(path.startsWith('binaural.roomDimsM.')){
+    const index=Number(path.slice('binaural.roomDimsM.'.length));
+    value.binaural??={};
+    if(!Array.isArray(value.binaural.roomDimsM))value.binaural.roomDimsM=[];
+    value.binaural.roomDimsM[index]=nextVal;
+   }else setPath(value,path,nextVal);
   }catch(error){
    // Skip a partial numeric edit only as its source is being left. The
    // preceding valid draft in working remains available on the next visit.

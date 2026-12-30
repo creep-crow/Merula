@@ -389,11 +389,21 @@ export function binauralErrors(value){
   boundedNumber('lfeGainDb',-24,10,'-24..10');
   if(settings.roomDimsM!==undefined){
    if(!Array.isArray(settings.roomDimsM)||settings.roomDimsM.length!==3){
-    problem('binaural.roomDimsM','InvalidBinauralConfig','three values in 1..30 m');
+    problem('binaural.roomDimsM','InvalidBinauralConfig','three values in 2.5..12 m, volume 30..250 m³');
    }else{
+    let axesValid=true;
     settings.roomDimsM.forEach((dimension,index)=>{
-     if(!Number.isFinite(dimension)||dimension<1||dimension>30)problem(`binaural.roomDimsM.${index}`,'InvalidBinauralConfig','1..30');
+     if(!Number.isFinite(dimension)||dimension<2.5||dimension>12){
+      axesValid=false;
+      problem(`binaural.roomDimsM.${index}`,'InvalidBinauralConfig','2.5..12');
+     }
     });
+    if(axesValid){
+     const volume=settings.roomDimsM[0]*settings.roomDimsM[1]*settings.roomDimsM[2];
+     if(!Number.isFinite(volume)||volume<30||volume>250){
+      problem('binaural.roomDimsM','InvalidBinauralConfig','volume 30..250 m³');
+     }
+    }
    }
   }
   if(settings.lowLatencyMode!==undefined&&!['auto','standard','jit'].includes(settings.lowLatencyMode))

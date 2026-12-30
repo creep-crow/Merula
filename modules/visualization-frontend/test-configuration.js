@@ -662,17 +662,17 @@ console.log('PASS binaural profile safety, stereo DSP field attribution and defa
   ['crossfeed.lowpassHz',399],['crossfeed.lowpassHz',1501],
   ['crossfeed.itdUs',-1],['crossfeed.itdUs',401],
  ])check(field,invalid);
- for(const [index,value] of [[0,0.99],[1,30.01],[2,NaN]]){
+ for(const [index,value] of [[0,1],[0,2.49],[1,12.01],[2,NaN]]){
   const config=structuredClone(base);
   config.binaural.roomDimsM[index]=value;
   assert.equal(binauralErrors(config)[0]?.field,`binaural.roomDimsM.${index}`);
  }
- for(const dims of [[1,1,1],[30,30,30]]){
+ for(const dims of [[2.5,4,3],[10,5,5],[2.5,12,3]]){
   const config=structuredClone(base);
   config.binaural.roomDimsM=dims;
   assert.deepEqual(binauralErrors(config),[]);
  }
- for(const dims of [[1,2],[1,2,3,4],{},'1,2,3']){
+ for(const dims of [[3,3,3],[2.5,2.5,2.5],[10,10,3],[12,12,12],[1,2],[1,2,3,4],{},'1,2,3']){
   const config=structuredClone(base);
   config.binaural.roomDimsM=dims;
   assert.equal(binauralErrors(config)[0]?.field,'binaural.roomDimsM');

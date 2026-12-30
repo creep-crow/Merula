@@ -534,6 +534,34 @@ class SchedulerTests(unittest.TestCase):
                         {**base, "binaural": {"headRadiusMm": radius}},
                         None if 70 <= radius <= 110 else "InvalidBinauralConfig",
                     )
+                for dims in ([4.2, 5, 2.8], [2.5, 4, 3], [10, 5, 5]):
+                    check({**base, "binaural": {"roomDimsM": dims}})
+                for bad_axis in ([2.49, 5, 2.8], [12.01, 5, 2.8]):
+                    check(
+                        {**base, "binaural": {"roomDimsM": bad_axis}},
+                        "InvalidBinauralConfig",
+                    )
+                # Draft 2020-12 enforces structural per-axis bounds (2.5-12 m) only;
+                # total volume (30-250 m^3) is enforced semantically by Settings.validationIssue().
+                for bad_volume in ([3, 3, 3], [10, 10, 3]):
+                    volume_config = {**base, "binaural": {"roomDimsM": bad_volume}}
+                    self.assertEqual(
+                        [e.message for e in validator.iter_errors(volume_config)],
+                        [],
+                        volume_config,
+                    )
+                    path.write_text(json.dumps(volume_config), encoding="utf-8")
+                    volume_result = cli(
+                        fixture / "home",
+                        "validate-playback",
+                        "--playback-config",
+                        str(path),
+                        encoding="utf-8",
+                    )
+                    self.assertNotEqual(volume_result.returncode, 0, volume_config)
+                    self.assertIn(
+                        "InvalidBinauralConfig", volume_result.stderr, volume_config
+                    )
                 room = {"mode": "brir", "brirFile": "D:/听音室/Studio.sOfA"}
                 measured = check({**base, "binaural": room})["playback"]["binaural"]
                 self.assertEqual(measured["brirFile"], room["brirFile"])
