@@ -304,7 +304,7 @@ struct AsioRenderer::Impl {
         // less than a millisecond. Reserve at least 8 ms of device frames,
         // rounded to whole callbacks. A reset can change both factors.
         minimumPeriods = route.lowLatencyJit
-            ? 1U
+            ? 2U
             : (route.sourceChannels == 2 && rate > 48000.
                 ? static_cast<unsigned>(std::ceil(rate / (125. * bufferFrames))) : 0U);
         const std::size_t ringCapacity = batchFrames * std::max(4U, minimumPeriods);
@@ -501,10 +501,18 @@ struct AsioRenderer::Impl {
         SetEvent(wake.Get());
     }
     unsigned SoftwarePeriods() const noexcept {
-        if (config.lowLatencyJit) return std::max(1U, minimumPeriods);
+        if (config.lowLatencyJit) return std::max(2U, minimumPeriods);
         return std::max(clockSync ? 3U : 2U, minimumPeriods);
     }
+    bool IsLowLatencyUnityBypass() const noexcept {
+        return config.lowLatencyJit &&
+            std::abs(rate - 48000.0) <= 0.1 &&
+            PhaseStep() == kSourceStep &&
+            phaseError == 0.0 &&
+            std::floor(SourceFrame()) == SourceFrame();
+    }
     bool UsesSinc() const {
+        if (IsLowLatencyUnityBypass()) return false;
         return clockSync || std::abs(rate - 48000.0) > 0.1 || std::floor(SourceFrame()) != SourceFrame();
     }
     double PhaseStep() const noexcept {
@@ -561,7 +569,7 @@ struct AsioRenderer::Impl {
             std::min(producerPositions.size(), static_cast<std::size_t>(ring->Free())));
         if (maxBatch == 0) return;
         const bool finishing = inputComplete.load(std::memory_order_relaxed);
-        const bool alwaysSinc = clockSync || std::abs(rate - 48000.0) > 0.1;
+        const bool alwaysSinc = (!config.lowLatencyJit && clockSync) || std::abs(rate - 48000.0) > 0.1;
         const double sincRadius = static_cast<double>(HighQualitySincSession::Lookahead(step));
         const double queueEnd = static_cast<double>(queue.EndFrame());
         const double queueEndPhase = queueEnd * kSourceStep;
@@ -791,19 +799,18 @@ void AsioRenderer::DiscardConsumed(InterleavedPcmQueue& queue) const {
     // window, without adding it to the active format's playback latency.
     const auto& p = *impl_;
     const double lowestRate = p.config.reopenOnReset ? (p.config.binauralRate ? 44100. : 8000.) : p.rate;
-    const unsigned history = p.config.reopenOnReset || p.UsesSinc()
+    const unsigned history = p.config.reopenOnReset || p.clockSync || p.UsesSinc()
         ? HighQualitySinc::Radius(p.MaximumResampleStep(lowestRate)) + 2 : 0;
     queue.DiscardBefore(std::max(0., p.ConsumedFrame() - history));
 }
 std::uint64_t AsioRenderer::BufferedFrames(const InterleavedPcmQueue& queue) const {return queue.FramesAvailable(impl_->ConsumedFrame());}
 std::uint64_t AsioRenderer::MinimumFramesAvailable(const InterleavedPcmQueue& queue) const { return queue.FramesAvailable(impl_->SourceFrame()); }
 std::uint32_t AsioRenderer::MaximumBufferFrames() const {
-    const double maxStep = impl_->MaximumResampleStep(impl_->rate);
+    const bool unityBypass = impl_->IsLowLatencyUnityBypass();
+    const double maxStep = unityBypass ? 1.0 : impl_->MaximumResampleStep(impl_->rate);
     const std::uint32_t lookahead = impl_->UsesSinc() ? HighQualitySinc::Radius(maxStep) + 2 : 0;
-    const auto reserve = impl_->config.lowLatencyJit
-        ? 0U
-        : static_cast<std::uint32_t>(
-            std::ceil(impl_->bufferFrames * impl_->SoftwarePeriods() * maxStep));
+    const auto reserve = static_cast<std::uint32_t>(
+        std::ceil(impl_->bufferFrames * impl_->SoftwarePeriods() * maxStep));
     return (std::max)(std::uint32_t(1), reserve + lookahead);
 }
 double AsioRenderer::PeriodMilliseconds() const {return impl_->bufferFrames*1000.0/impl_->rate;}

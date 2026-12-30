@@ -625,6 +625,9 @@ impl Stage {
             jit_ring: JitSubblockRing::new(),
         })
     }
+    pub(super) fn jit_direct_handoff_active(&self) -> bool {
+        self.live.low_latency_mode.load(Ordering::Acquire) == 2 && self.live.tracking.is_some()
+    }
     pub(super) fn process<'a>(
         &'a mut self,
         seq: u64,
@@ -634,6 +637,29 @@ impl Stage {
         upmix: Option<&[f32]>,
         out: &mut [f32],
     ) -> Result<Option<&'a [f32]>, String> {
+        self.process_with_subblock_handoff(
+            seq,
+            sources,
+            tap,
+            unified,
+            upmix,
+            out,
+            None::<fn(usize, &[f32], [f32; 2]) -> Result<(), String>>,
+        )
+    }
+    pub(super) fn process_with_subblock_handoff<'a, F>(
+        &'a mut self,
+        seq: u64,
+        sources: &[(usize, usize, &[u8], u64)],
+        tap: &mut telemetry::Producer,
+        unified: bool,
+        upmix: Option<&[f32]>,
+        out: &mut [f32],
+        mut on_subblock: Option<F>,
+    ) -> Result<Option<&'a [f32]>, String>
+    where
+        F: FnMut(usize, &[f32], [f32; 2]) -> Result<(), String>,
+    {
         if out.len() != 960 {
             return err("Expected 480 stereo frames");
         }
@@ -732,17 +758,23 @@ impl Stage {
                         policy,
                     )
                     .map_err(|e| format!("Binaural render: {e:?}"))?;
+                let gate = transition.last_hptf_gate();
                 if frames == JIT_SUBBLOCK_FRAMES && low_latency_mode != 1 {
+                    let subblock = start / JIT_SUBBLOCK_FRAMES;
                     jit_ring.push(
                         seq,
-                        start / JIT_SUBBLOCK_FRAMES,
+                        subblock,
                         qpc_ns(),
-                        transition.last_hptf_gate(),
+                        gate,
                         &left[start..end],
                         &right[start..end],
                     );
+                    if low_latency_mode == 2
+                        && let Some(handoff) = on_subblock.as_mut()
+                    {
+                        handoff(subblock, &jit_ring.payload[subblock], gate)?;
+                    }
                 }
-                let gate = transition.last_hptf_gate();
                 if start == 0 {
                     gate_start = gate;
                 }

@@ -24,6 +24,12 @@ from time import perf_counter_ns as qpc
 
 ROOT = Path(__file__).resolve().parents[2]
 N = 480
+LOW_LATENCY_PACKET_FRAMES = 120
+BINAURAL_COMMON_DELAY_FRAMES = 48
+SAMPLE_RATE_HZ = 48_000
+BACKEND_LATENCY_BUDGET_MS = 15.0
+TAG_LOW_LATENCY_MODE = 0x8000_0004
+LOW_LATENCY_MODE_JIT = 2
 PERIOD = 10_000_000
 STEP = PERIOD // 4
 DLL = ROOT / "build/nsp-product/runtime/release/nsp_croksor.dll"
@@ -42,6 +48,133 @@ class Head(C.Structure):
         ("stamp", C.c_uint64),
         ("flags", C.c_uint32),
     ]
+
+
+class BinauralTlvEntry(C.Structure):
+    _fields_ = [
+        ("tag", C.c_uint32),
+        ("len", C.c_uint32),
+        ("payload", C.c_void_p),
+    ]
+
+
+def backend_buffering_summary(
+    packet_frames,
+    limiter_lookahead_frames,
+    *,
+    low_latency_tracked=True,
+    configured_backend="wasapi_exclusive_128f",
+    sample_rate_hz=SAMPLE_RATE_HZ,
+    budget_ms=BACKEND_LATENCY_BUDGET_MS,
+    enforce_budget=False,
+):
+    """Compute backend-inclusive fixed buffering latency floors at 48 kHz.
+
+    Covers WASAPI Exclusive 128f, ASIO 128f, and ASIO 64f alongside the
+    in-process memory sink. Fails when ``enforce_budget`` is true and the
+    configured low-latency tracked path exceeds ``budget_ms`` (15.0 ms).
+    """
+    require(packet_frames > 0, "packet_frames must be positive")
+    require(limiter_lookahead_frames >= 0, "limiter_lookahead_frames must be >= 0")
+    require(sample_rate_hz > 0, "sample_rate_hz must be positive")
+
+    def frames_to_ms(frames):
+        return round(frames * 1000.0 / sample_rate_hz, 4)
+
+    wasapi_period = 128
+    wasapi_ring_target = wasapi_period if low_latency_tracked else 1024
+    wasapi_resampler_lookahead = 0 if low_latency_tracked else 0
+    wasapi_hw_double_buffer = wasapi_period * 2
+    wasapi_total = (
+        packet_frames
+        + BINAURAL_COMMON_DELAY_FRAMES
+        + limiter_lookahead_frames
+        + wasapi_resampler_lookahead
+        + wasapi_ring_target
+        + wasapi_hw_double_buffer
+    )
+
+    def asio_entry(period_frames):
+        software_periods = 2 if low_latency_tracked else 3
+        resampler_lookahead = 0 if low_latency_tracked else 146
+        software_min_frames = period_frames * software_periods + resampler_lookahead
+        primed_frames = math.ceil(software_min_frames / packet_frames) * packet_frames
+        driver_min = period_frames
+        driver_max = period_frames * 2
+        min_total = (
+            primed_frames
+            + BINAURAL_COMMON_DELAY_FRAMES
+            + limiter_lookahead_frames
+            + driver_min
+        )
+        max_total = (
+            primed_frames
+            + BINAURAL_COMMON_DELAY_FRAMES
+            + limiter_lookahead_frames
+            + driver_max
+        )
+        return {
+            "period_frames": period_frames,
+            "software_periods": software_periods,
+            "resampler_lookahead_frames": resampler_lookahead,
+            "software_min_frames": software_min_frames,
+            "primed_frames": primed_frames,
+            "binaural_delay_frames": BINAURAL_COMMON_DELAY_FRAMES,
+            "limiter_lookahead_frames": limiter_lookahead_frames,
+            "driver_output_latency_min_frames": driver_min,
+            "driver_output_latency_max_frames": driver_max,
+            "min_total_frames": min_total,
+            "max_total_frames": max_total,
+            "min_total_ms": frames_to_ms(min_total),
+            "max_total_ms": frames_to_ms(max_total),
+            "within_budget": (max_total * 1000.0 / sample_rate_hz) <= budget_ms,
+        }
+
+    backends = {
+        "wasapi_exclusive_128f": {
+            "period_frames": wasapi_period,
+            "packet_frames": packet_frames,
+            "binaural_delay_frames": BINAURAL_COMMON_DELAY_FRAMES,
+            "limiter_lookahead_frames": limiter_lookahead_frames,
+            "resampler_lookahead_frames": wasapi_resampler_lookahead,
+            "ring_target_frames": wasapi_ring_target,
+            "hardware_double_buffer_frames": wasapi_hw_double_buffer,
+            "min_total_frames": wasapi_total,
+            "max_total_frames": wasapi_total,
+            "min_total_ms": frames_to_ms(wasapi_total),
+            "max_total_ms": frames_to_ms(wasapi_total),
+            "within_budget": (wasapi_total * 1000.0 / sample_rate_hz) <= budget_ms,
+        },
+        "asio_128f": asio_entry(128),
+        "asio_64f": asio_entry(64),
+    }
+    require(
+        configured_backend in backends,
+        f"unknown configured backend: {configured_backend}",
+    )
+    selected = backends[configured_backend]
+    selected_max_ms = selected["max_total_frames"] * 1000.0 / sample_rate_hz
+    summary = {
+        "sample_rate_hz": sample_rate_hz,
+        "low_latency_tracked": bool(low_latency_tracked),
+        "packet_frames": packet_frames,
+        "budget_ms": budget_ms,
+        "configured_backend": configured_backend,
+        "configured_max_frames": selected["max_total_frames"],
+        "configured_max_ms": frames_to_ms(selected["max_total_frames"]),
+        "within_budget": selected_max_ms <= budget_ms,
+        "backends": backends,
+    }
+    if enforce_budget:
+        require(
+            summary["within_budget"],
+            (
+                f"configured backend {configured_backend} buffering latency "
+                f"{selected_max_ms:.2f} ms ({selected['max_total_frames']} frames) "
+                f"exceeds {budget_ms:.2f} ms budget"
+            ),
+        )
+    return summary
 
 
 def sha(file):
@@ -181,6 +314,16 @@ def run(args, out, result):
     lib = abi.HeadphoneOutputTests.dll
     lib.nsp_pipeline_set_head_pose.argtypes = [C.c_void_p, C.POINTER(Head)]
     lib.nsp_pipeline_set_head_pose.restype = C.c_int
+    if args.low_latency_tracked:
+        lib.nsp_pipeline_prepare_binaural_ext.argtypes = [
+            C.c_void_p,
+            C.POINTER(BinauralTlvEntry),
+            C.c_uint32,
+            C.POINTER(C.c_void_p),
+        ]
+        lib.nsp_pipeline_prepare_binaural_ext.restype = C.c_int
+        lib.nsp_pipeline_commit_binaural_ext.argtypes = [C.c_void_p]
+        lib.nsp_pipeline_commit_binaural_ext.restype = C.c_int
     fixture = runpy.run_path(str(ROOT / "tools/ci/Measure-Phase2Loudness.py"))[
         "room_fixture"
     ]
@@ -222,6 +365,8 @@ def run(args, out, result):
     scalar = {mode: cfg(2, mode) for mode in range(3)}
     callbacks, callback_errors, submissions, poses, metrics = [], [], [], [], []
     last_input = threading.Event()
+    subblocks_per_block = 4 if args.low_latency_tracked else 1
+    expected_callbacks = total * subblocks_per_block
 
     @abi.PUBLISH
     def sink(_ctx, first, data, frames, channels, tail, token, release):
@@ -236,7 +381,7 @@ def run(args, out, result):
             callback_errors.append(str(exc))
         finally:
             release(token)
-            if len(callbacks) >= total:
+            if len(callbacks) >= expected_callbacks:
                 last_input.set()
         # The lease was already returned; the Rust caller must not destroy it twice.
         return 0
@@ -280,6 +425,16 @@ def run(args, out, result):
             == 0,
             "bind native memory pool failed",
         )
+        if args.low_latency_tracked:
+            mode_val = C.c_uint32(LOW_LATENCY_MODE_JIT)
+            tlv = BinauralTlvEntry(TAG_LOW_LATENCY_MODE, 4, C.addressof(mode_val))
+            ext_prepared = C.c_void_p()
+            rc = lib.nsp_pipeline_prepare_binaural_ext(
+                pipe, C.byref(tlv), 1, C.byref(ext_prepared)
+            )
+            require(rc == 0 and ext_prepared, f"low-latency TLV prepare failed {rc}")
+            rc = lib.nsp_pipeline_commit_binaural_ext(ext_prepared)
+            require(rc == 0, f"low-latency TLV commit failed {rc}")
         rc = lib.nsp_pipeline_prepare_output_reload(
             pipe, C.byref(swap), None, C.byref(prepared)
         )
@@ -370,8 +525,13 @@ def run(args, out, result):
 def analyze(args, result, native, callbacks, poses, submissions, metrics, lookahead):
     """Check the captured timeline after releasing all native resources."""
     total = args.warmup + args.blocks
+    low_latency_tracked = bool(getattr(args, "low_latency_tracked", False))
+    configured_backend = getattr(args, "backend", "wasapi_exclusive_128f")
+    subblocks_per_block = 4 if low_latency_tracked else 1
+    expected_callbacks = total * subblocks_per_block
+    expected_frames = LOW_LATENCY_PACKET_FRAMES if low_latency_tracked else N
     require(len(submissions) == total and len(poses) == 4 * total, "Incomplete input")
-    require(len(callbacks) >= total, "Insufficient audio callbacks")
+    require(len(callbacks) >= expected_callbacks, "Insufficient audio callbacks")
     errors = result["errors"]
 
     def check(condition, detail):
@@ -399,14 +559,9 @@ def analyze(args, result, native, callbacks, poses, submissions, metrics, lookah
         "incomplete input mapping",
     )
     check(
-        all(
-            t["count"] == total
-            for t in (
-                native["queueWaitMs"],
-                native["renderStartToReadyMs"],
-                native["fullTiming"]["writerQueueMs"],
-            )
-        ),
+        native["queueWaitMs"]["count"] == total
+        and native["renderStartToReadyMs"]["count"] == total
+        and native["fullTiming"]["writerQueueMs"]["count"] == expected_callbacks,
         "missing native queue evidence",
     )
     raw_hash = hashlib.sha256()
@@ -415,7 +570,7 @@ def analyze(args, result, native, callbacks, poses, submissions, metrics, lookah
     for idx, (_, first, frames, tail, data) in enumerate(callbacks):
         if (
             first != cursor
-            or (idx < total and (frames != N or tail))
+            or (idx < expected_callbacks and (frames != expected_frames or tail))
             or (dsp_tail and not tail)
         ):
             discontinuities.append(idx)
@@ -425,7 +580,7 @@ def analyze(args, result, native, callbacks, poses, submissions, metrics, lookah
         samples = memoryview(data).cast("f")
         require(all(map(math.isfinite, samples)), f"invalid PCM in callback {idx}")
         peak = max(map(abs, samples))
-        if idx < total:
+        if idx < expected_callbacks:
             active_peak = max(active_peak, peak)
             if any(max(map(abs, samples[ear::2])) < 1e-8 for ear in range(2)):
                 silent.append(idx)
@@ -489,7 +644,30 @@ def analyze(args, result, native, callbacks, poses, submissions, metrics, lookah
         "hybrid scene not observed",
     )
     active = range(args.warmup, total)
-    schedule = stats([callbacks[i][0] - submissions[i][1] for i in active])
+    block_cb_indices = [(i + 1) * subblocks_per_block - 1 for i in active]
+    schedule = stats(
+        [
+            callbacks[cb][0] - submissions[i][1]
+            for i, cb in zip(active, block_cb_indices)
+        ]
+    )
+    try:
+        backend_latency = backend_buffering_summary(
+            expected_frames,
+            lookahead,
+            low_latency_tracked=low_latency_tracked,
+            configured_backend=configured_backend,
+            enforce_budget=low_latency_tracked,
+        )
+    except RuntimeError as exc:
+        check(False, str(exc))
+        backend_latency = backend_buffering_summary(
+            expected_frames,
+            lookahead,
+            low_latency_tracked=low_latency_tracked,
+            configured_backend=configured_backend,
+            enforce_budget=False,
+        )
     result.update(
         native_passed=native["passed"],
         renderer_scheduling=native["rendererScheduling"],
@@ -507,6 +685,7 @@ def analyze(args, result, native, callbacks, poses, submissions, metrics, lookah
         active_peak=active_peak,
         renderer_tail_peak=renderer_tail_peak,
         callback_count=len(callbacks),
+        callback_frames=expected_frames,
         silent_blocks=len(silent),
         gaps=len(discontinuities),
         total_frames=cursor,
@@ -523,8 +702,14 @@ def analyze(args, result, native, callbacks, poses, submissions, metrics, lookah
         matched_pose_ages=matched,
         distinct_unambiguous_poses=len(unique),
         pose_age_us=pose_age,
+        backend_buffering_latency=backend_latency,
         start_delay=stats([submissions[i][2] - submissions[i][1] for i in active]),
-        submit_to_callback=stats([callbacks[i][0] - submissions[i][2] for i in active]),
+        submit_to_callback=stats(
+            [
+                callbacks[cb][0] - submissions[i][2]
+                for i, cb in zip(active, block_cb_indices)
+            ]
+        ),
         target_start_to_callback=schedule,
         all_observed_periods_met=schedule["ge_10ms"] == 0,
     )
@@ -554,6 +739,20 @@ def main():
         action="store_true",
         help="Require every measured input to reach the Python sink before its 10 ms deadline",
     )
+    parser.add_argument(
+        "--low-latency-tracked",
+        action="store_true",
+        help=(
+            "Enable 120-frame direct JIT handoff and fail if the configured "
+            "backend-inclusive buffering latency exceeds 15 ms"
+        ),
+    )
+    parser.add_argument(
+        "--backend",
+        choices=("wasapi_exclusive_128f", "asio_128f", "asio_64f"),
+        default="wasapi_exclusive_128f",
+        help="Target backend for backend-inclusive buffering latency reporting",
+    )
     args = parser.parse_args()
     if not (
         48 <= args.blocks <= 8192
@@ -574,6 +773,8 @@ def main():
         warmup=args.warmup,
         objects=args.objects,
         strict_period=args.strict_period,
+        low_latency_tracked=args.low_latency_tracked,
+        backend=args.backend,
         dll_sha256=sha(DLL),
         script_sha256=sha(Path(__file__)),
         manifest_sha256=sha(ROOT / "docs/core-source-manifest.json"),
@@ -608,6 +809,7 @@ def main():
                 "enqueued",
                 "consumed",
                 "target_start_to_callback",
+                "backend_buffering_latency",
                 "errors",
             )
         }

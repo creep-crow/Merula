@@ -76,11 +76,14 @@ const OpenApi = struct {
     const Open = *const fn ([*:0]const u16) callconv(.C) ?*anyopaque;
     const OpenV2 = *const fn ([*:0]const u16, u32, u32) callconv(.C) ?*anyopaque;
     const OpenV3 = *const fn ([*:0]const u16, u32, u32, u32) callconv(.C) ?*anyopaque;
+    const OpenV4 = *const fn ([*:0]const u16, u32, u32, u32, u32) callconv(.C) ?*anyopaque;
     const LastError = *const fn () callconv(.C) i32;
+    const flag_low_latency_tracked: u32 = 1;
 
     shared: Open,
     v2: ?OpenV2,
     v3: ?OpenV3,
+    v4: ?OpenV4 = null,
     last_error: ?LastError,
 
     fn open(self: OpenApi, endpoint: [*:0]const u16, config: *const playback.Config) !*anyopaque {
@@ -90,9 +93,13 @@ const OpenApi = struct {
         const binaural = config.binauralEnabled();
         if (config.sampleRate != 48000 and (!binaural or (config.sampleRate != 44100 and config.sampleRate != 96000)))
             return error.WasapiSampleRateUnsupported;
+        const low_latency_tracked = binaural and exclusive and config.sampleRate == 48000 and
+            (if (config.binaural) |b| b.lowLatencyMode == .jit and b.headTracking.enabled else false);
         // Only old 48 kHz profiles can use a pre-v3 DLL. Never retry a failed
-        // v3 negotiation with a less restrictive format or a different mode.
-        const handle = if (binaural and self.v3 != null)
+        // v3/v4 negotiation with a less restrictive format or a different mode.
+        const handle = if (low_latency_tracked and self.v4 != null)
+            self.v4.?(endpoint, 1, sink.periodFrames, 48000, flag_low_latency_tracked)
+        else if (binaural and self.v3 != null)
             self.v3.?(endpoint, @intFromBool(exclusive), sink.periodFrames, @intFromFloat(config.requestedDeviceSampleRate() orelse 0))
         else if (config.sampleRate != 48000)
             return error.WasapiSampleRateUnsupported
@@ -146,6 +153,7 @@ pub const Session = struct {
             .shared = try u.symbol(OpenApi.Open, &lib, "nsp_wasapi_open"),
             .v2 = lib.lookup(OpenApi.OpenV2, "nsp_wasapi_open_v2"),
             .v3 = lib.lookup(OpenApi.OpenV3, "nsp_wasapi_open_v3"),
+            .v4 = lib.lookup(OpenApi.OpenV4, "nsp_wasapi_open_v4"),
             .last_error = lib.lookup(OpenApi.LastError, "nsp_wasapi_last_open_error"),
         };
         const close = try u.symbol(*const fn (?*anyopaque) callconv(.C) void, &lib, "nsp_wasapi_close");

@@ -1284,6 +1284,10 @@ fn runSession(args: []const []const u8, root: []const u8, starting: *?[]const u8
         if (source >= pipelines.len) return error.InvalidAsioStream;
         audio_source = source;
         config.binaural = headphones;
+        config.low_latency_jit = headphones and (if (desktop) |settings|
+            if (settings.value.binaural) |b| b.lowLatencyMode == .jit and b.headTracking.enabled else false
+        else
+            false);
         audio_config = config;
         audio_report = .{
             .device_layout = device_layout,

@@ -92,6 +92,83 @@ class Phase2PipelineTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             pipeline.pose_age_summary([1_000, pipeline.POSE_AGE_MAX_US + 1])
 
+    def test_backend_buffering_summary_reports_low_latency_tracked_floors_and_gates_15ms(
+        self,
+    ):
+        summary = pipeline.backend_buffering_summary(
+            120,
+            48,
+            low_latency_tracked=True,
+            configured_backend="wasapi_exclusive_128f",
+            enforce_budget=True,
+        )
+        self.assertTrue(summary["within_budget"])
+        self.assertEqual(summary["configured_max_frames"], 600)
+        self.assertEqual(summary["configured_max_ms"], 12.5)
+
+        wasapi = summary["backends"]["wasapi_exclusive_128f"]
+        self.assertEqual(wasapi["ring_target_frames"], 128)
+        self.assertEqual(wasapi["resampler_lookahead_frames"], 0)
+        self.assertEqual(wasapi["max_total_frames"], 600)
+        self.assertTrue(wasapi["within_budget"])
+
+        asio128 = summary["backends"]["asio_128f"]
+        self.assertEqual(asio128["software_periods"], 2)
+        self.assertEqual(asio128["resampler_lookahead_frames"], 0)
+        self.assertEqual(asio128["software_min_frames"], 256)
+        self.assertEqual(asio128["primed_frames"], 360)
+        self.assertEqual(asio128["min_total_frames"], 584)
+        self.assertEqual(asio128["max_total_frames"], 712)
+        self.assertTrue(asio128["within_budget"])
+
+        asio64 = summary["backends"]["asio_64f"]
+        self.assertEqual(asio64["software_periods"], 2)
+        self.assertEqual(asio64["resampler_lookahead_frames"], 0)
+        self.assertEqual(asio64["software_min_frames"], 128)
+        self.assertEqual(asio64["primed_frames"], 240)
+        self.assertEqual(asio64["min_total_frames"], 400)
+        self.assertEqual(asio64["max_total_frames"], 464)
+        self.assertTrue(asio64["within_budget"])
+
+        # Each low-latency tracked backend passes the 15.0 ms gate.
+        for backend in ("wasapi_exclusive_128f", "asio_128f", "asio_64f"):
+            checked = pipeline.backend_buffering_summary(
+                120,
+                48,
+                low_latency_tracked=True,
+                configured_backend=backend,
+                enforce_budget=True,
+            )
+            self.assertTrue(checked["within_budget"])
+
+        # Standard 480-frame / non-low-latency configuration exceeds 15.0 ms and fails when enforced.
+        standard = pipeline.backend_buffering_summary(
+            480,
+            48,
+            low_latency_tracked=False,
+            configured_backend="wasapi_exclusive_128f",
+            enforce_budget=False,
+        )
+        self.assertFalse(standard["within_budget"])
+        self.assertGreater(standard["configured_max_ms"], 15.0)
+        with self.assertRaises(RuntimeError):
+            pipeline.backend_buffering_summary(
+                480,
+                48,
+                low_latency_tracked=False,
+                configured_backend="wasapi_exclusive_128f",
+                enforce_budget=True,
+            )
+        # Even in low-latency mode, an oversized limiter lookahead exceeding 15 ms fails.
+        with self.assertRaises(RuntimeError):
+            pipeline.backend_buffering_summary(
+                120,
+                192,
+                low_latency_tracked=True,
+                configured_backend="wasapi_exclusive_128f",
+                enforce_budget=True,
+            )
+
 
 class Phase2EvidenceTests(unittest.TestCase):
     G8 = {

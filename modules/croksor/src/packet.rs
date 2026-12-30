@@ -1164,9 +1164,14 @@ impl Pipeline {
                 .send(Vec::with_capacity(SLOTS * (32 + n as usize * 4)))
                 .unwrap();
         }
-        let (out_tx, out_rx) = mpsc::sync_channel::<OutputPacket>(capacity);
-        let (out_free_tx, out_free_rx) = mpsc::sync_channel(capacity + 1);
-        for _ in 0..capacity + 1 {
+        let out_capacity = if live_binaural.is_some() {
+            capacity.saturating_mul(4)
+        } else {
+            capacity
+        };
+        let (out_tx, out_rx) = mpsc::sync_channel::<OutputPacket>(out_capacity);
+        let (out_free_tx, out_free_rx) = mpsc::sync_channel(out_capacity + 1);
+        for _ in 0..out_capacity + 1 {
             out_free_tx
                 .send(Box::new(crate::output_pool::Block {
                     channels,
@@ -1223,6 +1228,7 @@ impl Pipeline {
         let mut engine = Box::new(engine);
         let mut ingress = unified.then(|| Box::new(crate::unified_input::Ingress::new(joint)));
         let mut packets = Box::new(std::array::from_fn(|_| None));
+        let mut jit_assemble = vec![0.0_f32; n as usize * channels].into_boxed_slice();
         let mut stats = Box::new(Stats::new());
         stats.spatial_boundary_timing = unified.then(|| std::array::from_fn(|_| Timing::new()));
         let writer_stats = WriterStats::new();
@@ -1443,29 +1449,101 @@ impl Pipeline {
                 stats.input_packets += packets.iter().flatten().count() as u64;
                 let result = (|| -> Result<(), String> {
                     let pool_begin = unified.then(Instant::now);
-                    let mut out = out_free_rx.lock().unwrap()
-                        // The independent writer may still be registering MMCSS
-                        // at preroll. A transient empty pool is backpressure,
-                        // not malformed PCM. Bound the wait on this renderer
-                        // worker; the capture callback never waits here.
-                        .recv_timeout(std::time::Duration::from_millis(1500))
-                        .map_err(|_| format!("Writer buffer pool stalled for 1500ms (leases released {}, recycle failures {})",crate::output_pool::RELEASED.load(Ordering::Relaxed),crate::output_pool::RECYCLE_FAILED.load(Ordering::Relaxed)))?;
-                    if let Some(begin) = pool_begin {
-                        worker_unified_stats.output_pool_acquire_max_ns.fetch_max(
-                            begin.elapsed().as_nanos().min(u64::MAX as u128) as u64,
-                            Ordering::Relaxed,
-                        );
-                    }
-                    out.data.resize(n as usize * channels, 0.);
+                    let jit_direct = engine.is_binaural_jit_active();
+                    let mut out = if jit_direct {
+                        None
+                    } else {
+                        let mut block = out_free_rx.lock().unwrap()
+                            // The independent writer may still be registering MMCSS
+                            // at preroll. A transient empty pool is backpressure,
+                            // not malformed PCM. Bound the wait on this renderer
+                            // worker; the capture callback never waits here.
+                            .recv_timeout(std::time::Duration::from_millis(1500))
+                            .map_err(|_| format!("Writer buffer pool stalled for 1500ms (leases released {}, recycle failures {})",crate::output_pool::RELEASED.load(Ordering::Relaxed),crate::output_pool::RECYCLE_FAILED.load(Ordering::Relaxed)))?;
+                        if let Some(begin) = pool_begin {
+                            worker_unified_stats.output_pool_acquire_max_ns.fetch_max(
+                                begin.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                                Ordering::Relaxed,
+                            );
+                        }
+                        block.data.resize(n as usize * channels, 0.);
+                        Some(block)
+                    };
                     let mut upmixed_bed = None;
-                    let planar = if let Some(ingress) = &mut ingress {
+                    let planar = if jit_direct {
+                        let handoff = |_: usize,
+                                       pcm: &[f32],
+                                       gate: [f32; 2]|
+                         -> Result<(), String> {
+                            let sub_begin = unified.then(Instant::now);
+                            let mut sub = out_free_rx.lock().unwrap()
+                                .recv_timeout(std::time::Duration::from_millis(1500))
+                                .map_err(|_| format!("Writer buffer pool stalled for 1500ms (leases released {}, recycle failures {})",crate::output_pool::RELEASED.load(Ordering::Relaxed),crate::output_pool::RECYCLE_FAILED.load(Ordering::Relaxed)))?;
+                            if let Some(begin) = sub_begin {
+                                worker_unified_stats.output_pool_acquire_max_ns.fetch_max(
+                                    begin.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                                    Ordering::Relaxed,
+                                );
+                            }
+                            sub.data.resize(pcm.len(), 0.);
+                            sub.data.copy_from_slice(pcm);
+                            let sub_render_ns = if capture_ns != 0 { qpc_ns() } else { 0 };
+                            out_tx
+                                .try_send(OutputPacket {
+                                    data: sub,
+                                    sequence,
+                                    capture_ns,
+                                    render_ns: sub_render_ns,
+                                    hptf_gate: gate,
+                                    queued: Instant::now(),
+                                })
+                                .map_err(|_| "Writer queue full or failed".to_string())
+                        };
+                        if let Some(ingress) = &mut ingress {
+                            let pcm = packets[crate::unified_input::PCM].as_ref();
+                            upmixed_bed = pcm.and_then(|packet| ingress.upmixed_bed(packet));
+                            let result = engine.process_binaural_jit_unified(
+                                sequence,
+                                &packets,
+                                &mut object_tap,
+                                &mut jit_assemble,
+                                upmixed_bed,
+                                handoff,
+                            )?;
+                            if upmixed_bed.is_some() {
+                                worker_unified_stats.upmixed.fetch_add(1, Ordering::Relaxed);
+                                if packets[..crate::unified_input::PCM]
+                                    .iter()
+                                    .any(Option::is_some)
+                                {
+                                    worker_unified_stats
+                                        .upmixed_with_spatial
+                                        .fetch_add(1, Ordering::Relaxed);
+                                }
+                            } else if pcm.is_some_and(|packet| packet.upmix_eligible) {
+                                worker_unified_stats
+                                    .upmix_fallback
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                            result
+                        } else {
+                            engine.process_binaural_jit(
+                                sequence,
+                                first.count,
+                                &first.data,
+                                &mut object_tap,
+                                &mut jit_assemble,
+                                handoff,
+                            )?
+                        }
+                    } else if let Some(ingress) = &mut ingress {
                         let pcm = packets[crate::unified_input::PCM].as_ref();
                         upmixed_bed = pcm.and_then(|packet| ingress.upmixed_bed(packet));
                         let result = engine.process_unified(
                             sequence,
                             &packets,
                             &mut object_tap,
-                            &mut out.data,
+                            &mut out.as_mut().unwrap().data,
                             upmixed_bed,
                         )?;
                         if upmixed_bed.is_some() {
@@ -1490,7 +1568,7 @@ impl Pipeline {
                             first.count,
                             &first.data,
                             &mut object_tap,
-                            &mut out.data,
+                            &mut out.as_mut().unwrap().data,
                         )?
                     };
                     stats
@@ -1505,9 +1583,12 @@ impl Pipeline {
                         );
                     }
                     let render_ns = if capture_ns != 0 { qpc_ns() } else { 0 };
+                    let rendered_samples = out
+                        .as_ref()
+                        .map_or(jit_assemble.len(), |block| block.data.len());
                     worker_progress
                         .render_bytes
-                        .fetch_add(out.data.len() as u64 * 4, Ordering::Release);
+                        .fetch_add(rendered_samples as u64 * 4, Ordering::Release);
                     if capture_ns != 0 {
                         stats
                             .capture_render
@@ -1519,8 +1600,8 @@ impl Pipeline {
                         let publish_begin = Instant::now();
                         if let Some(pcm) = planar {
                             tap.publish_with_upmix(sequence, pcm, upmixed_bed);
-                        } else {
-                            tap.publish_interleaved(sequence, &out.data);
+                        } else if let Some(block) = out.as_ref() {
+                            tap.publish_interleaved(sequence, &block.data);
                         }
                         stats
                             .telemetry_publish
@@ -1531,16 +1612,18 @@ impl Pipeline {
                                 .add(qpc_ns().saturating_sub(capture_ns));
                         }
                     }
-                    out_tx
-                        .try_send(OutputPacket {
-                            data: out,
-                            sequence,
-                            capture_ns,
-                            render_ns,
-                            hptf_gate: engine.last_hptf_gate(),
-                            queued: Instant::now(),
-                        })
-                        .map_err(|_| "Writer queue full or failed".to_string())?;
+                    if let Some(out) = out {
+                        out_tx
+                            .try_send(OutputPacket {
+                                data: out,
+                                sequence,
+                                capture_ns,
+                                render_ns,
+                                hptf_gate: engine.last_hptf_gate(),
+                                queued: Instant::now(),
+                            })
+                            .map_err(|_| "Writer queue full or failed".to_string())?;
+                    }
                     Ok(())
                 })();
                 let (truncated_records, truncated_blocks) = engine.object_tap_truncation();
@@ -1636,7 +1719,7 @@ impl Pipeline {
                     let tail = engine.finish()?;
                     let pool = out_free_rx.lock().unwrap();
                     if !tail.is_empty() && matches!(engine.as_ref(), Backend::Binaural(_)) {
-                        crate::output_pool::limit_binaural_tail(&pool, capacity)?;
+                        crate::output_pool::limit_binaural_tail(&pool, out_capacity)?;
                     }
                     let tail_gate = engine.last_hptf_gate();
                     for chunk in tail.chunks(n as usize * channels) {
