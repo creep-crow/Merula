@@ -9617,8 +9617,8 @@
     },
     {
       "path": "modules/zig-scheduler/sofa_library_web.zig",
-      "sha256": "794cb3e9e26fa64b498103710d2002e6cf4591b99f18e2ba2d69893e42f735a0",
-      "bytes": 102809,
+      "sha256": "bfb115f81a79a40b027e24f191889f9dde7aa78f0ea0069eec3008a34118e3d9",
+      "bytes": 105863,
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },

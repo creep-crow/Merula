@@ -73,6 +73,11 @@ const ScanState = struct {
     }
 };
 
+const ActiveChild = struct {
+    id: std.process.Child.Id,
+    job: if (builtin.os.tag == .windows) ?u.c.HANDLE else void = if (builtin.os.tag == .windows) null else {},
+};
+
 const ScanRecord = struct {
     id: u64,
     status: []u8,
@@ -83,7 +88,7 @@ const ScanRecord = struct {
     changed: bool = false,
     error_code: ?[]u8 = null,
     cancel_requested: bool = false,
-    active_child: ?std.process.Child.Id = null,
+    active_child: ?ActiveChild = null,
     created_seq: u64 = 0,
 
     fn deinit(self: *ScanRecord) void {
@@ -466,11 +471,35 @@ fn isScanCancelled(id: u64) bool {
     return scan_states[slot].?.cancel_requested;
 }
 
-fn terminateChildProcess(child_id: std.process.Child.Id) void {
+fn createKillOnCloseJob(child_id: std.process.Child.Id) if (builtin.os.tag == .windows) ?u.c.HANDLE else void {
+    if (builtin.os.tag != .windows) return {};
+    const job = u.c.CreateJobObjectW(null, null) orelse return null;
+    var info = std.mem.zeroes(u.c.JOBOBJECT_EXTENDED_LIMIT_INFORMATION);
+    info.BasicLimitInformation.LimitFlags = u.c.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (u.c.SetInformationJobObject(
+        job,
+        u.c.JobObjectExtendedLimitInformation,
+        &info,
+        @sizeOf(u.c.JOBOBJECT_EXTENDED_LIMIT_INFORMATION),
+    ) == 0) {
+        _ = u.c.CloseHandle(job);
+        return null;
+    }
+    if (u.c.AssignProcessToJobObject(job, @ptrCast(child_id)) == 0) {
+        _ = u.c.CloseHandle(job);
+        return null;
+    }
+    return job;
+}
+
+fn terminateChildProcess(active: ActiveChild) void {
     if (builtin.os.tag == .windows) {
-        _ = u.c.TerminateProcess(@ptrCast(child_id), 1);
+        if (active.job) |job| {
+            _ = u.c.TerminateJobObject(job, 1);
+        }
+        _ = u.c.TerminateProcess(@ptrCast(active.id), 1);
     } else {
-        std.posix.kill(child_id, std.posix.SIG.KILL) catch {};
+        std.posix.kill(active.id, std.posix.SIG.KILL) catch {};
     }
 }
 
@@ -692,6 +721,7 @@ const PipeCollector = struct {
     file: std.fs.File,
     allocator: std.mem.Allocator,
     max_bytes: usize,
+    stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     output: []u8 = &.{},
     failed: bool = false,
 
@@ -700,7 +730,22 @@ const PipeCollector = struct {
         errdefer list.deinit();
         var scratch: [4096]u8 = undefined;
         while (true) {
+            if (self.stop.load(.acquire)) break;
+            if (builtin.os.tag != .windows) {
+                var fds = [_]std.posix.pollfd{.{
+                    .fd = self.file.handle,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const ready = std.posix.poll(&fds, 20) catch {
+                    if (self.stop.load(.acquire)) break;
+                    self.failed = true;
+                    return;
+                };
+                if (ready == 0) continue;
+            }
             const n = self.file.read(&scratch) catch {
+                if (self.stop.load(.acquire)) break;
                 self.failed = true;
                 return;
             };
@@ -720,13 +765,13 @@ const PipeCollector = struct {
     }
 };
 
-fn attachScanChild(scan_id: u64, child_id: std.process.Child.Id) bool {
+fn attachScanChild(scan_id: u64, active: ActiveChild) bool {
     scan_mutex.lock();
     defer scan_mutex.unlock();
     const slot = findScanSlotLocked(scan_id) orelse return false;
     const record = &scan_states[slot].?;
     if (record.cancel_requested) return false;
-    record.active_child = child_id;
+    record.active_child = active;
     return true;
 }
 
@@ -797,10 +842,15 @@ fn runChildBoundedWithCancel(
     child.stdout_behavior = .Pipe;
     child.stderr_behavior = .Pipe;
     try child.spawn();
+    const child_job = createKillOnCloseJob(child.id);
+    defer if (builtin.os.tag == .windows) {
+        if (child_job) |job| _ = u.c.CloseHandle(job);
+    };
+    const active_child = ActiveChild{ .id = child.id, .job = child_job };
 
     if (cancel_scan_id) |scan_id_val| {
-        if (!attachScanChild(scan_id_val, child.id)) {
-            terminateChildProcess(child.id);
+        if (!attachScanChild(scan_id_val, active_child)) {
+            terminateChildProcess(active_child);
             _ = child.wait() catch {};
             return error.ChildCancelled;
         }
@@ -818,13 +868,15 @@ fn runChildBoundedWithCancel(
     };
     const stdout_thread = std.Thread.spawn(.{}, PipeCollector.run, .{&stdout_collector}) catch |err| {
         if (cancel_scan_id) |scan_id_val| _ = clearScanChildAndCheckCancelled(scan_id_val);
-        terminateChildProcess(child.id);
+        terminateChildProcess(active_child);
         _ = child.wait() catch {};
         return err;
     };
     const stderr_thread = std.Thread.spawn(.{}, PipeCollector.run, .{&stderr_collector}) catch |err| {
         if (cancel_scan_id) |scan_id_val| _ = clearScanChildAndCheckCancelled(scan_id_val);
-        terminateChildProcess(child.id);
+        terminateChildProcess(active_child);
+        stdout_collector.stop.store(true, .release);
+        if (builtin.os.tag == .windows) _ = u.c.CancelIoEx(@ptrCast(child.stdout.?.handle), null);
         stdout_thread.join();
         _ = child.wait() catch {};
         if (stdout_collector.output.len != 0) allocator.free(stdout_collector.output);
@@ -849,11 +901,11 @@ fn runChildBoundedWithCancel(
             }
             if (wait_res == u.c.WAIT_TIMEOUT and !cancelled) {
                 timed_out = true;
-                _ = u.c.TerminateProcess(@ptrCast(child.id), 1);
+                terminateChildProcess(active_child);
             }
         } else if (wait_res == u.c.WAIT_TIMEOUT) {
             timed_out = true;
-            _ = u.c.TerminateProcess(@ptrCast(child.id), 1);
+            terminateChildProcess(active_child);
         }
     } else {
         const deadline_ns: i128 = std.time.nanoTimestamp() + @as(i128, timeout_ms) * std.time.ns_per_ms;
@@ -905,6 +957,15 @@ fn runChildBoundedWithCancel(
                 const sleep_ns: u64 = @intCast(@min(remaining_ns, 5 * std.time.ns_per_ms));
                 if (sleep_ns > 0) std.time.sleep(sleep_ns);
             }
+        }
+    }
+
+    if (timed_out or cancelled) {
+        stdout_collector.stop.store(true, .release);
+        stderr_collector.stop.store(true, .release);
+        if (builtin.os.tag == .windows) {
+            _ = u.c.CancelIoEx(@ptrCast(child.stdout.?.handle), null);
+            _ = u.c.CancelIoEx(@ptrCast(child.stderr.?.handle), null);
         }
     }
 
@@ -2065,9 +2126,21 @@ fn writeMockScript(dir: std.fs.Dir, name: []const u8, content: []const u8) ![]u8
 test "runChildBounded terminates stalled subprocess after timeout_ms" {
     const start_ms = std.time.milliTimestamp();
     const argv: []const []const u8 = if (builtin.os.tag == .windows)
-        &.{ "cmd.exe", "/c", "ping", "-n", "15", "127.0.0.1" }
+        &.{ "ping.exe", "-n", "15", "127.0.0.1" }
     else
         &.{ "/bin/sleep", "15" };
+    const result = runChildBounded(u.a, argv, 64 * 1024, 150);
+    const elapsed_ms = std.time.milliTimestamp() - start_ms;
+    try std.testing.expectError(error.ChildTimedOut, result);
+    try std.testing.expect(elapsed_ms >= 100 and elapsed_ms < 5000);
+}
+
+test "runChildBounded terminates shell-wrapped grandchild subprocess without pipe hang" {
+    const start_ms = std.time.milliTimestamp();
+    const argv: []const []const u8 = if (builtin.os.tag == .windows)
+        &.{ "cmd.exe", "/c", "ping", "-n", "8", "127.0.0.1" }
+    else
+        &.{ "/bin/sh", "-c", "/bin/sleep 6" };
     const result = runChildBounded(u.a, argv, 64 * 1024, 150);
     const elapsed_ms = std.time.milliTimestamp() - start_ms;
     try std.testing.expectError(error.ChildTimedOut, result);
