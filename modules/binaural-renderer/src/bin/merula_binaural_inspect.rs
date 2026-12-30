@@ -285,7 +285,7 @@ fn write_wav_f32_stereo(
     ));
     let mut file = fs::File::create(&temp).map_err(|e| e.to_string())?;
     file.write_all(&bytes).map_err(|e| e.to_string())?;
-    file.sync_all().ok();
+    let _ = file.sync_all();
     fs::rename(&temp, path).map_err(|e| e.to_string())?;
     Ok(bytes)
 }
@@ -336,7 +336,7 @@ fn write_wav_i16_stereo(
     ));
     let mut file = fs::File::create(&temp).map_err(|e| e.to_string())?;
     file.write_all(&bytes).map_err(|e| e.to_string())?;
-    file.sync_all().ok();
+    let _ = file.sync_all();
     fs::rename(&temp, path).map_err(|e| e.to_string())
 }
 

@@ -266,20 +266,73 @@ fn runInspectWithTimeout(argv: []const []const u8) !std.process.Child.RunResult 
     child.stdout_behavior = .Pipe;
     child.stderr_behavior = .Pipe;
     try child.spawn();
+    const PipeReader = struct {
+        file: std.fs.File,
+        max_bytes: usize,
+        bytes: ?[]u8 = null,
+        failed: bool = false,
+
+        fn run(self: *@This()) void {
+            self.bytes = self.file.readToEndAlloc(u.a, self.max_bytes) catch {
+                self.failed = true;
+                return;
+            };
+        }
+    };
+
+    var stdout_reader = PipeReader{ .file = child.stdout orelse {
+        _ = std.os.windows.TerminateProcess(child.id, 1) catch {};
+        _ = child.wait() catch {};
+        return error.BinauralInspectFailed;
+    }, .max_bytes = 4 * 1024 * 1024 };
+    var stderr_reader = PipeReader{ .file = child.stderr orelse {
+        _ = std.os.windows.TerminateProcess(child.id, 1) catch {};
+        _ = child.wait() catch {};
+        return error.BinauralInspectFailed;
+    }, .max_bytes = 1024 * 1024 };
+    var stdout_thread = std.Thread.spawn(.{}, PipeReader.run, .{&stdout_reader}) catch {
+        _ = std.os.windows.TerminateProcess(child.id, 1) catch {};
+        _ = child.wait() catch {};
+        return error.BinauralInspectFailed;
+    };
+    var stderr_thread = std.Thread.spawn(.{}, PipeReader.run, .{&stderr_reader}) catch {
+        _ = std.os.windows.TerminateProcess(child.id, 1) catch {};
+        stdout_thread.join();
+        _ = child.wait() catch {};
+        return error.BinauralInspectFailed;
+    };
     const wait_result = c.WaitForSingleObject(child.id, 15_000);
-    if (wait_result == c.WAIT_TIMEOUT) {
-        _ = child.kill() catch {};
-        return error.BinauralInspectTimeout;
+    if (wait_result == c.WAIT_TIMEOUT or wait_result == c.WAIT_FAILED) {
+        _ = std.os.windows.TerminateProcess(child.id, 1) catch {};
+        stdout_thread.join();
+        stderr_thread.join();
+        if (stdout_reader.bytes) |bytes| u.a.free(bytes);
+        if (stderr_reader.bytes) |bytes| u.a.free(bytes);
+        _ = child.wait() catch {};
+        return if (wait_result == c.WAIT_TIMEOUT) error.BinauralInspectTimeout else error.BinauralInspectFailed;
     }
-    if (wait_result == c.WAIT_FAILED) {
-        _ = child.kill() catch {};
+    if (wait_result != c.WAIT_OBJECT_0) {
+        _ = std.os.windows.TerminateProcess(child.id, 1) catch {};
+        stdout_thread.join();
+        stderr_thread.join();
+        if (stdout_reader.bytes) |bytes| u.a.free(bytes);
+        if (stderr_reader.bytes) |bytes| u.a.free(bytes);
+        _ = child.wait() catch {};
         return error.BinauralInspectFailed;
     }
-    const term = child.wait() catch return error.BinauralInspectFailed;
-    const stdout = child.stdout.?.readToEndAlloc(u.a, 4 * 1024 * 1024) catch return error.BinauralInspectFailed;
-    errdefer u.a.free(stdout);
-    const stderr = child.stderr.?.readToEndAlloc(u.a, 4 * 1024 * 1024) catch return error.BinauralInspectFailed;
-    return .{ .term = term, .stdout = stdout, .stderr = stderr };
+    stdout_thread.join();
+    stderr_thread.join();
+    const term = child.wait() catch {
+        if (stdout_reader.bytes) |bytes| u.a.free(bytes);
+        if (stderr_reader.bytes) |bytes| u.a.free(bytes);
+        return error.BinauralInspectFailed;
+    };
+    if (stdout_reader.failed or stderr_reader.failed or stdout_reader.bytes == null or stderr_reader.bytes == null) {
+        if (stdout_reader.bytes) |bytes| u.a.free(bytes);
+        if (stderr_reader.bytes) |bytes| u.a.free(bytes);
+        return error.BinauralInspectFailed;
+    }
+    return .{ .term = term, .stdout = stdout_reader.bytes.?, .stderr = stderr_reader.bytes.? };
 }
 
 fn inspect(ctx: RequestContext, command: []const u8, body: []const u8) !?[]u8 {
@@ -998,7 +1051,7 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
         const combined = try u.json(entries.items);
         defer u.a.free(combined);
         const count = entries.items.len;
-        try writeLocked(history_path, combined);
+        try u.write(history_path, combined);
         try send(stream, 200, .{ .saved = true, .count = count });
         return true;
     }

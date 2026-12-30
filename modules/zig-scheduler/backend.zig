@@ -2393,7 +2393,7 @@ pub const Controller = struct {
                 preview.applied = true;
                 if (applied.is_restore) self.clearBinauralPreview();
             }
-            applied.owner.deinit();
+            if (applied.transient_preview) applied.owner.deinit();
             return true;
         }
         return false;
@@ -2462,6 +2462,7 @@ pub const Controller = struct {
                     }
                 }
             }
+            session.pendingDspRequestRevision = null;
             return;
         }
         if (ack_applied and ack_err == null and consistent and ack_cfg_rev != null and self.promoteReload(ack_rev, ack_cfg_rev.?, applied_gain)) {
@@ -3612,7 +3613,7 @@ pub const Controller = struct {
                 .is_restore = if (transient_preview) u.yes(u.field(value, "isRestore")) else false,
             });
             next_owner = null;
-            self.session.?.pendingConfigurationRevision = config_revision;
+            if (!transient_preview) self.session.?.pendingConfigurationRevision = config_revision;
             self.session.?.pendingDspRequestRevision = revision;
             self.session.?.dspReloadError = null;
             if (!transient_preview) self.reload_save_pending = true;

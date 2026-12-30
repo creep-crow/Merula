@@ -1257,8 +1257,8 @@
     },
     {
       "path": "modules/binaural-renderer/src/bin/merula_binaural_inspect.rs",
-      "sha256": "0c8188acd5d7243ea2000cabbc2c20799000a32299b2075026feded9120121ce",
-      "bytes": 37760,
+      "sha256": "46a90c8d0238ce081260372e5ee2f49a72e6bfd1911384bb26b2aab113309a0c",
+      "bytes": 37766,
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -7622,8 +7622,8 @@
       "path": "modules/zig-scheduler/backend.zig",
       "sourcePath": "modules/zig-scheduler/backend.zig",
       "sourceSha256": "f1bdce7f54ec0f9fa9bb3dd06e7d0b109caf5192a04a833059e59b8de06003a6",
-      "sha256": "23a9df9cc62864d36953e47d57870af4dc7b410bfb26c493bfd245eb2da3e1f3",
-      "bytes": 301172
+      "sha256": "8fe4cb68ae85adf088b6d2aae3369897670ea276b81e5eb09a11f8f1ce827135",
+      "bytes": 301281
     },
     {
       "path": "modules/zig-scheduler/binaural.zig",
@@ -8020,8 +8020,8 @@
     },
     {
       "path": "modules/zig-scheduler/sofa_library_web.zig",
-      "sha256": "b2bd8ba9e76493de6e153c041a3f84b3d3a083078d9f6fff6494e6488951c709",
-      "bytes": 49468,
+      "sha256": "6ee45046cd28430fba7fddf1ac3aba201c8d75e6358cb62fe064912285a1199d",
+      "bytes": 51661,
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
