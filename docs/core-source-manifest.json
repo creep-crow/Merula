@@ -910,7 +910,7 @@
       "path": "modules/audio-backends/src/spatial_endpoint_windows.cpp",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "bf7dd0d828bfe9ab9d6af876f8746eeee737d938e776dfdbe32d046d0a967f43",
+      "sha256": "8e77fb88c1b95736c0218ef7eacd503b0c4a391818e81759bd995770b9669fdc",
       "bytes": 11115
     },
     {
@@ -966,7 +966,7 @@
       "path": "modules/audio-backends/src/wasapi_pool.cpp",
       "sourcePath": "modules/audio-backends/src/wasapi_pool.cpp",
       "sourceSha256": "8d1251cb50ddde40d9e634aab36d6f5d0a13833753ec2b008bc590abb060012b",
-      "sha256": "9faef464631ac48330150d96b0abc6d13f16e759b0a86d48060499ed3493c315",
+      "sha256": "7637756874bae973ff8005e6c06e86e1c3dd40acc121cdb64ed2defe30514479",
       "size": 50978,
       "bytes": 74522
     },
@@ -1057,7 +1057,7 @@
       "path": "modules/audio-backends/tests/spatial_endpoint_windows_tests.cpp",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "1a59cb36521f7bf89ff48cec4bc2b2da0c46ca89a186e24faa6026f41acaf8a8",
+      "sha256": "5716a6dd23ef2a95e8430f426ca5cf9b14f485d95d7d0139caae61b67f11778c",
       "bytes": 10673
     },
     {
