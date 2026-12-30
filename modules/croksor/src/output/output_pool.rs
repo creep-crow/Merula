@@ -656,7 +656,16 @@ impl Sink {
 #[cfg(test)]
 mod tail_tests {
     use super::*;
-    use std::sync::mpsc::sync_channel;
+    use std::sync::{Mutex, Weak, mpsc::sync_channel};
+
+    static GLOBAL_COUNTER_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn wait_for_reclaim(weak: &Weak<FreePool>, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while weak.strong_count() > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 
     #[test]
     fn binaural_tail_only_retires_blocks_above_device_capacity() {
@@ -746,6 +755,9 @@ mod tail_tests {
 
     #[test]
     fn full_ring_release_increments_recycle_failed_without_leaking() {
+        let _guard = GLOBAL_COUNTER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (tx, pool) = FreePool::new(1);
         tx.try_push(Box::new(Block::new(2, vec![1.0; 8], Arc::clone(&tx))))
             .unwrap();
@@ -814,6 +826,9 @@ mod tail_tests {
 
     #[test]
     fn late_release_after_consumer_drop_is_safe_and_leak_free() {
+        let _guard = GLOBAL_COUNTER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (tx, pool) = FreePool::new(2);
         let weak = Arc::downgrade(&tx);
         let b1 = Box::new(Block::new(2, vec![1.0; 8], Arc::clone(&tx)));
@@ -837,6 +852,7 @@ mod tail_tests {
             "closed-pool release must defer reclamation off the RT path"
         );
         drain_retired_blocks();
+        wait_for_reclaim(&weak, Duration::from_secs(2));
         assert_eq!(weak.strong_count(), 0);
     }
 
@@ -928,6 +944,7 @@ mod tail_tests {
         resume.wait();
         p1.join().unwrap();
         drain_retired_blocks();
+        wait_for_reclaim(&weak, Duration::from_secs(2));
         assert_eq!(weak.strong_count(), 0);
     }
 
@@ -987,6 +1004,9 @@ mod tail_tests {
 
     #[test]
     fn burst_over_128_retired_blocks_never_drops_inline_and_reclaims_automatically() {
+        let _guard = GLOBAL_COUNTER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         const BURST: usize = 256;
 
         let (tx, pool) = FreePool::new(1);
@@ -1030,10 +1050,7 @@ mod tail_tests {
 
         // Do NOT call `drain_retired_blocks()` manually: the persistent non-RT
         // reclaimer must reclaim all 256 blocks and drop the `Arc<FreePool>`.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while weak.strong_count() > 0 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        wait_for_reclaim(&weak, Duration::from_secs(2));
         assert_eq!(
             weak.strong_count(),
             0,
@@ -1043,6 +1060,9 @@ mod tail_tests {
 
     #[test]
     fn late_release_after_final_lifecycle_drain_reclaims_without_manual_drain() {
+        let _guard = GLOBAL_COUNTER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (tx, pool) = FreePool::new(2);
         let weak = Arc::downgrade(&tx);
         let b1 = Box::new(Block::new(2, vec![1.0; 8], Arc::clone(&tx)));
@@ -1068,10 +1088,7 @@ mod tail_tests {
 
         // Do NOT call `drain_retired_blocks()` manually: the persistent non-RT
         // reclaimer must automatically reclaim both the block and `Arc<FreePool>`.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while weak.strong_count() > 0 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        wait_for_reclaim(&weak, Duration::from_secs(2));
         assert_eq!(
             weak.strong_count(),
             0,
