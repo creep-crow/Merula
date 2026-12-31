@@ -793,7 +793,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/dtf.rs",
-      "sha256": "8ffc1c6205efeff0daffb904a2aa543c6a39cef0afee296bdd7c416f52a8be0c"
+      "sha256": "2db588bcb1afd9f447f8766b0faefa7b01c308ab8c6da1558a92bb54fc02d555"
     },
     {
       "path": "modules/binaural-renderer/src/dvf.rs",
@@ -945,7 +945,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/sofa.rs",
-      "sha256": "d6c77c909e7a4ef7081c078b13e0eddfb73e91b1861db5be4bf04bf9b201b67c"
+      "sha256": "6cadc7e78be5b350541cac13e11921d189d4fbc3fbb20e54cf1ed9e95c811a65"
     },
     {
       "path": "modules/binaural-renderer/src/sofa/container.rs",
@@ -961,7 +961,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/sofa/tests.rs",
-      "sha256": "35423879a1f0976d2d9b764d946c655679d8ee6ee192ae0a3d2e324c8209f07e"
+      "sha256": "dae84d9ca9253bee1ac804536e2d3843277445a5773f7764c57857e385653dc9"
     },
     {
       "path": "modules/binaural-renderer/src/sofa_library.rs",
@@ -981,7 +981,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/upsample.rs",
-      "sha256": "408fa3c1b252cac3a90b9b304dc0cac025548d13413a18f116a73e779b355aab"
+      "sha256": "8f8359cbed887e5b158bc69086ed4d152fa3e46f4af509e43d83ec57da1f3150"
     },
     {
       "path": "modules/binaural-renderer/src/wav.rs",
