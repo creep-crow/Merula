@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {EAR_DIRECTION_OPTIONS,EarSelection,mulberry32} from './ear-selection.js';
 import {EarSelectionWizard} from './ear-selection-wizard.js';
+import {getLanguage, setLanguage} from './i18n.js';
 assert.deepEqual(EAR_DIRECTION_OPTIONS.map(option => option.value), [
   'front-left', 'front', 'front-right', 'left', 'right',
   'back-left', 'back', 'back-right', 'elevated-front', 'elevated-back', 'below',
@@ -129,6 +130,56 @@ earWizard.unmount();
 assert.equal(added, 1);
 assert.equal(removed, 1);
 delete globalThis.window;
+
+// Verify renderReveal localizes target and perceived direction slugs in EN and ZH
+const savedLang = getLanguage();
+const savedDoc = globalThis.document;
+try {
+  const createElement = tag => ({
+    tagName: tag.toUpperCase(),
+    textContent: '',
+    children: [],
+    attrs: {},
+    dataset: {},
+    append(...items) { for (const item of items) if (item && typeof item === 'object') this.children.push(item); },
+    replaceChildren(...items) { this.children = []; this.append(...items); },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    addEventListener() {},
+  });
+  globalThis.document = {createElement};
+  const collect = node => [node.textContent, ...node.children.map(collect)].filter(Boolean).join(' ');
+  const revealFixture = {
+    decision: 'keep-current',
+    localizationScores: {'cluster-0': 1},
+    timbreScores: {'cluster-0': 1},
+    holdoutConsistent: true,
+    rounds: [
+      {index: 0, phase: 'localization', options: [{clusterId: 'cluster-0', slot: 'A'}], target: {region: 'front-left'}, answer: {selectedClusterId: 'cluster-0', perceivedDirection: {region: 'elevated-back'}}},
+    ],
+  };
+  setLanguage('en');
+  const enContainer = createElement('div');
+  new EarSelectionWizard({container: enContainer}).renderReveal(revealFixture);
+  const enText = collect(enContainer);
+  assert.ok(enText.includes('Front left') && enText.includes('Elevated back'));
+  assert.ok(!enText.includes('front-left') && !enText.includes('elevated-back'));
+
+  setLanguage('zh');
+  const zhContainer = createElement('div');
+  const zhWizard = new EarSelectionWizard({container: zhContainer});
+  zhWizard.view = 'setup';
+  zhWizard.render();
+  assert.ok(collect(zhContainer).includes('耳廓/HRTF 盲测'));
+  assert.ok(!collect(zhContainer).includes('耳机选择'));
+  zhContainer.replaceChildren();
+  zhWizard.renderReveal(revealFixture);
+  const zhText = collect(zhContainer);
+  assert.ok(zhText.includes('前左') && zhText.includes('后上'));
+  assert.ok(!zhText.includes('front-left') && !zhText.includes('elevated-back'));
+} finally {
+  setLanguage(savedLang);
+  globalThis.document = savedDoc;
+}
 console.log('PASS wizard candidate playback, direction capture, and key-handler cleanup');
 
 // 6-candidate noiseless convergence across 100 seeds (default 7 rounds and 8 rounds)
