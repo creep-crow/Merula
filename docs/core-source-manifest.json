@@ -4017,7 +4017,8 @@
     },
     {
       "path": "modules/visualization-frontend/ear-selection-wizard.js",
-      "sha256": "94f2221952afcab52221822cc552602777c755b29f25469d8308be22d7243e55"
+      "sha256": "d00f51ce0feca768fa3888bac6f6505ad743fe37839a5a40af93ed65a530e791",
+      "bytes": 18103
     },
     {
       "path": "modules/visualization-frontend/ear-selection.js",
@@ -4221,7 +4222,8 @@
     },
     {
       "path": "modules/visualization-frontend/test-ear-selection.js",
-      "sha256": "81a8e952def0a84bc1c12e302c825702c9abf2144b400ca90970ac0ec91f4957"
+      "sha256": "350b8d8b221a7a48bf1b3c266ee13b7ee465775eeba2f0672b93f01f46e58916",
+      "bytes": 21467
     },
     {
       "path": "modules/visualization-frontend/test-eq-probe.js",

@@ -36,6 +36,7 @@ export class EarSelectionWizard {
     this.previewNotice = '';
     this.playError = '';
     this.playBusySlot = null;
+    this.playRequestId = 0;
     this.serverCandidatesAttempted = Boolean(candidatesFromServer);
     this.mounted = false;
     this.view = 'setup';
@@ -72,6 +73,7 @@ export class EarSelectionWizard {
     this.eventWindow = null;
     this.mounted = false;
     this.previewGeneration += 1;
+    this.playBusySlot = null;
     this.audioSource?.stop?.();
     this.audioSource = null;
     try { void this.audioContext?.close?.()?.catch?.(() => {}); } catch { /* ignore audio context close errors */ }
@@ -85,6 +87,7 @@ export class EarSelectionWizard {
     this.view = 'setup';
     this.previewNotice = '';
     this.playError = '';
+    this.playBusySlot = null;
     if (this.container) this.container.hidden = false;
     if (!this.mounted) this.mount();
     else this.render();
@@ -178,6 +181,8 @@ export class EarSelectionWizard {
     return false;
   }
   async handlePlay(slot) {
+    const requestId = ++this.playRequestId;
+    const generation = this.previewGeneration + (this.round ? 1 : 0);
     this.playBusySlot = slot;
     this.playError = '';
     const button = this.container?.querySelector?.(`[data-ear-wizard-slot="${slot}"]`);
@@ -185,11 +190,21 @@ export class EarSelectionWizard {
     if (button) button.disabled = true;
     this.renderPlayStatus();
     try { await this.play(slot); }
-    catch (error) { this.playError = errorText(error); }
+    catch (error) {
+      if (this.playRequestId === requestId && this.previewGeneration === generation) {
+        this.playError = errorText(error);
+      }
+    }
     finally {
-      this.playBusySlot = null;
-      if (button) { button.disabled = false; button.setAttribute('aria-busy', 'false'); }
-      this.renderPlayStatus();
+      const isCurrent = this.playRequestId === requestId && this.previewGeneration === generation;
+      if (button && (isCurrent || this.playBusySlot !== slot)) {
+        button.disabled = false;
+        button.setAttribute('aria-busy', 'false');
+      }
+      if (isCurrent) {
+        this.playBusySlot = null;
+        this.renderPlayStatus();
+      }
     }
   }
   renderPlayStatus() {

@@ -389,6 +389,70 @@ console.log('PASS wizard candidate playback, direction capture, and key-handler 
     unmountWizard.audioContext = {};
     unmountWizard.unmount();
     assert.equal(unmountWizard.audioContext, null);
+
+    // 7. handlePlay() generation guards preserve active slot busy state and suppress stale errors
+    const uiFetchB = deferred();
+    let uiFetchRejectA;
+    const uiFetchAPromise = new Promise((_, reject) => { uiFetchRejectA = reject; });
+    startedBuffers.length = 0;
+    decodeGates = [];
+    let uiCall = 0;
+    const uiHost = makeNode('div');
+    const uiWizard = new EarSelectionWizard({
+      container: uiHost,
+      candidates: [{clusterId: 'c0', sofaPath: 'D:/a.sofa'}, {clusterId: 'c1', sofaPath: 'D:/b.sofa'}],
+      candidatesFromServer: true,
+      client: {
+        auditionAudio: payload => {
+          uiCall += 1;
+          if (uiCall === 1) return uiFetchAPromise;
+          return uiFetchB.promise.then(() => ({slot: uiCall, sofaPath: payload.sofaPath}));
+        },
+      },
+    }).mount();
+    await uiWizard.start(6, 'wav');
+    const btnA = uiHost.querySelector('[data-ear-wizard-slot="0"]');
+    const btnB = uiHost.querySelector('[data-ear-wizard-slot="1"]');
+    const statusEl = uiHost.querySelector('[data-ear-wizard-status]');
+    const handleA = uiWizard.handlePlay(0);
+    const handleB = uiWizard.handlePlay(1);
+    // Slot A fails while Slot B is still in flight
+    uiFetchRejectA(new Error('StaleSlotFailure'));
+    await handleA;
+    assert.equal(uiWizard.playBusySlot, 1, 'Stale slot A settling must not clear slot B busy state');
+    assert.equal(uiWizard.playError, '', 'Stale slot A error must not overwrite status for active slot B');
+    assert.equal(btnA.disabled, false, 'Stale slot A button is re-enabled');
+    assert.equal(btnA.attrs['aria-busy'], 'false');
+    assert.equal(btnB.disabled, true, 'Active slot B button stays disabled');
+    assert.equal(btnB.attrs['aria-busy'], 'true');
+    assert.ok(statusEl.textContent.length > 0 && statusEl.dataset.tone === 'live', 'Status stays live for active slot B');
+    // Now slot B finishes
+    uiFetchB.resolve();
+    await handleB;
+    assert.equal(uiWizard.playBusySlot, null, 'Active slot B clears busy state when settled');
+    assert.equal(btnB.disabled, false);
+    assert.equal(btnB.attrs['aria-busy'], 'false');
+    assert.equal(statusEl.textContent, '', 'Status clears after active slot B settles');
+    assert.equal(startedBuffers.length, 1);
+    assert.equal(startedBuffers[0].slot, 2);
+    uiWizard.unmount();
+
+    // Unmounting mid-flight clears playBusySlot and suppresses stale error from rejected request
+    let unmountReject;
+    const unmountErrHost = makeNode('div');
+    const unmountErrWizard = new EarSelectionWizard({
+      container: unmountErrHost,
+      candidates: [{clusterId: 'c0', sofaPath: 'D:/a.sofa'}, {clusterId: 'c1', sofaPath: 'D:/b.sofa'}],
+      candidatesFromServer: true,
+      client: {auditionAudio: () => new Promise((_, reject) => { unmountReject = reject; })},
+    }).mount();
+    await unmountErrWizard.start(6, 'wav');
+    const pendingHandle = unmountErrWizard.handlePlay(0);
+    unmountErrWizard.unmount();
+    assert.equal(unmountErrWizard.playBusySlot, null);
+    unmountReject(new Error('AbortedAfterUnmount'));
+    await pendingHandle;
+    assert.equal(unmountErrWizard.playError, '', 'Post-unmount rejection does not set playError');
   } finally {
     process.off('unhandledRejection', onUnhandled);
     if (priorDocument === undefined) delete globalThis.document; else globalThis.document = priorDocument;
