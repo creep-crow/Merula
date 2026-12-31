@@ -3,6 +3,8 @@
 .ear-selection-wizard {
   grid-column: 1 / -1;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
   gap: 0.75rem;
   border-top: 1px solid var(--border-hairline);
   padding-block: 0.75rem;
@@ -99,6 +101,7 @@
 .sofa-library-controls {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+  min-width: 0;
   gap: 0.5rem;
   align-items: end;
 }
@@ -106,6 +109,8 @@
 .ear-wizard-setup select,
 .ear-wizard-answer,
 .ear-selection-wizard select {
+  min-width: 0;
+  width: 100%;
   min-height: 44px;
   border: 1px solid var(--border-control);
   background: var(--bg-well);
@@ -115,16 +120,25 @@
 .sofa-library-list,
 .sofa-library-entries {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
   gap: 0.5rem;
 }
 .sofa-library-row {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
   gap: 0.4rem;
   border-top: 1px solid var(--border-hairline);
   padding-block: 0.7rem;
 }
 .sofa-library-row h4,
-.sofa-library-row p { margin: 0; }
+.sofa-library-row p {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
 .sofa-library-entries {
   list-style: none;
   margin: 0;
@@ -133,11 +147,19 @@
 .sofa-library-entries li {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
+  min-width: 0;
   gap: 0.5rem;
   align-items: center;
   border-top: 1px solid var(--border-hairline);
   padding-block: 0.45rem;
   font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.sofa-library-entry-path {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .sofa-library-panel button,
 .ear-selection-wizard button {
@@ -157,6 +179,8 @@
 .ear-selection-wizard select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .sofa-catalog-disclosure {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
   gap: 0.6rem;
   border-top: 1px solid var(--border-hairline);
   padding-top: 0.7rem;
@@ -164,24 +188,34 @@
 .sofa-catalog-disclosure > summary {
   cursor: pointer;
   font-weight: 600;
+  min-width: 0;
   min-height: 44px;
   display: flex;
   align-items: center;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .sofa-catalog-hint,
 .sofa-catalog-meta,
 .sofa-catalog-license,
 .sofa-catalog-status {
   margin: 0;
+  min-width: 0;
   color: var(--ink-secondary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .sofa-catalog-list,
 .sofa-catalog-options {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
   gap: 0.55rem;
 }
 .sofa-catalog-row {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
   gap: 0.25rem;
   border-top: 1px solid var(--border-hairline);
   padding-top: 0.55rem;
@@ -191,18 +225,31 @@
 .sofa-catalog-check {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
+  min-width: 0;
   gap: 0.5rem;
   align-items: start;
   cursor: pointer;
 }
+.sofa-catalog-choice span,
+.sofa-catalog-check span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
 .sofa-catalog-name {
   font-weight: 600;
   color: var(--ink-primary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .sofa-catalog-link {
   color: var(--accent);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .sofa-catalog-options input[type='text'] {
+  min-width: 0;
+  width: 100%;
   min-height: 44px;
   border: 1px solid var(--border-control);
   background: var(--bg-well);
@@ -212,6 +259,7 @@
 .sofa-catalog-controls {
   display: flex;
   flex-wrap: wrap;
+  min-width: 0;
   gap: 0.5rem;
 }
 .sofa-catalog-progress {
@@ -221,6 +269,9 @@
 .sofa-catalog-status[data-tone='error'],
 .sofa-library-error {
   color: var(--danger);
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .ear-wizard-recommendation {
   border: 1px solid var(--accent);
@@ -258,7 +309,21 @@
   .ear-wizard-rounds { display: block; overflow-x: auto; }
 }
 @media (max-width: 767px) {
-  .sofa-library-entries li { grid-template-columns: 1fr; }
+  .sofa-library-entries li { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 640px) {
+  .sofa-library-import {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .sofa-library-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: stretch;
+  }
+  .sofa-library-controls > button {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
 }
 @media (prefers-reduced-motion: reduce) {
   .sofa-library-panel button,
