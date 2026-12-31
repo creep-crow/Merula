@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {SofaLibraryClient, isLibraryEntryAccepted, libraryEntryStatusLabel, normalizeImportEntry, normalizeLibraryEntryRole, summarizeScanResults} from './sofa-library.js';
+import {SofaLibraryClient, isLibraryEntryAccepted, libraryEntryRoleLabel, libraryEntryStatusLabel, normalizeImportEntry, normalizeLibraryEntryRole, summarizeScanResults} from './sofa-library.js';
 import {SofaLibraryPanel, isLibraryRoleApplicableForMode} from './sofa-library-panel.js';
+import {getLanguage, setLanguage} from './i18n.js';
 
 assert.deepEqual(normalizeImportEntry('C:/耳机/test.sofa'), {path: 'C:/耳机/test.sofa', kind: 'file'});
 assert.deepEqual(normalizeImportEntry({path: 'C:/rooms', directory: true}), {path: 'C:/rooms', kind: 'directory', size: undefined});
@@ -127,8 +128,23 @@ assert.equal(isLibraryEntryAccepted({role: 'human_hrtf', duplicate: false, reaso
 assert.equal(isLibraryEntryAccepted({role: 'room_brir', duplicate: false, reason: null}), true);
 assert.equal(isLibraryEntryAccepted({role: 'human_hrtf', duplicate: true, reason: null}), false);
 assert.equal(isLibraryEntryAccepted({role: 'rejected', reason: 'invalid SOFA'}), false);
-assert.equal(libraryEntryStatusLabel({role: 'human_hrtf', duplicate: false}), 'accepted');
-assert.equal(libraryEntryStatusLabel({role: 'rejected', reason: 'invalid SOFA'}), 'rejected (invalid SOFA)');
+const prevLang = getLanguage();
+try {
+  setLanguage('en');
+  assert.equal(libraryEntryRoleLabel({role: 'human_hrtf'}), 'Head profile');
+  assert.equal(libraryEntryRoleLabel({role: 'room_brir'}), 'Room BRIR');
+  assert.equal(libraryEntryStatusLabel({role: 'human_hrtf', duplicate: false}), 'Accepted');
+  assert.equal(libraryEntryStatusLabel({role: 'human_hrtf', duplicate: true}), 'Duplicate');
+  assert.equal(libraryEntryStatusLabel({role: 'rejected', reason: 'invalid SOFA'}), 'Rejected (invalid SOFA)');
+  setLanguage('zh');
+  assert.equal(libraryEntryRoleLabel({role: 'human_hrtf'}), '头模档案');
+  assert.equal(libraryEntryRoleLabel({role: 'room_brir'}), '房间 BRIR');
+  assert.equal(libraryEntryStatusLabel({role: 'human_hrtf', duplicate: false}), '已接受');
+  assert.equal(libraryEntryStatusLabel({role: 'human_hrtf', duplicate: true}), '重复');
+  assert.equal(libraryEntryStatusLabel({role: 'rejected', reason: 'invalid SOFA'}), '已拒绝（invalid SOFA）');
+} finally {
+  setLanguage(prevLang);
+}
 console.log('SOFA inspect-sofa entry normalization tests passed');
 
 const catalogRequests = [];
@@ -188,6 +204,29 @@ assert.deepEqual(JSON.parse(startReq.options.body), {
 });
 const cancelRes = await catalogClient.cancelCatalogDownload('9001');
 assert.equal(cancelRes.status, 'cancelling');
+
+// Verify all 7 backend catalog download error codes produce localized guidance in EN and ZH
+const prevErrLang = getLanguage();
+try {
+  for (const locale of ['en', 'zh']) {
+    setLanguage(locale);
+    for (const code of ['PowerShellUnavailable', 'DownloadSpawnFailed', 'CatalogDownloadFailed', 'ScanRequestBuildFailed', 'BinauralInspectTimeout', 'LibrarySaveFailed', 'BinauralInspectFailed']) {
+      const errPanel = new SofaLibraryPanel({
+        container: null,
+        client: {
+          startCatalogDownload: async () => ({downloadId: 'err-1', status: 'downloading'}),
+          waitCatalogDownload: async () => ({downloadId: 'err-1', status: 'failed', error: code}),
+          libraries: async () => ({libraries: []}),
+        },
+      });
+      await assert.rejects(() => errPanel.downloadSelectedCatalog({packIds: ['sonicom-chinese-east-asian-48k'], acknowledgeLicense: true, intervalMs: 1}));
+      assert.equal(errPanel.downloadStatusTone, 'error');
+      assert.ok(errPanel.downloadStatusText.length > 0 && !errPanel.downloadStatusText.includes(code), `${locale} download error must localize ${code}`);
+    }
+  }
+} finally {
+  setLanguage(prevErrLang);
+}
 console.log('SOFA catalog download and progress contract tests passed');
 
 // Client AbortSignal and timeout handling in request(), scan(), and rescan()
