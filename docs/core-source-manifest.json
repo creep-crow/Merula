@@ -4221,7 +4221,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-ear-selection.js",
-      "sha256": "67b4ec6f7b14c57b4fdf1a2d780731ce9bc6df45787f5e7ad5c812092932a51f"
+      "sha256": "6f9dc12223a16ca8d16687cf1e226f2effba0c24c12caeb3c04ac31de4271da4"
     },
     {
       "path": "modules/visualization-frontend/test-eq-probe.js",

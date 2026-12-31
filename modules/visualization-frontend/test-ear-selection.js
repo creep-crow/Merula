@@ -618,4 +618,3 @@ console.log('PASS live-preview cancel restores backend profile exactly once');
   delete globalThis.window;
 }
 console.log('PASS grouped reveal score columns and disabled Apply on keep-current');
-
