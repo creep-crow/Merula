@@ -4506,7 +4506,7 @@ function render(){
    let wizard=null;
    let wizardWindow=null;
    const closeWizardWindow=()=>{
-    if(wizardWindow&&!wizardWindow.closed){try{wizardWindow.close();}catch{/* popup may already be gone */}}
+    if(wizardWindow&&!wizardWindow.closed){try{wizardWindow.onbeforeunload=null;wizardWindow.close();}catch{/* popup may already be gone */}}
     wizardWindow=null;
     wizardHost.hidden=true;
    };
@@ -4537,7 +4537,7 @@ function render(){
      wizardHost.hidden=true;
      wizard?.unmount?.();
      wizard=mountEarSelectionWizard(host,{client:binauralClient,candidates,config:working,onApply:winner=>{applyWizardWinner(winner);closeWizardWindow();},onCancel:()=>{closeWizardWindow();}});
-     popup.onbeforeunload=()=>{wizard?.unmount?.();wizardWindow=null;};
+     popup.onbeforeunload=()=>{const active=wizard;wizardWindow=null;if(active?.mounted)void active.cancel?.();};
      popup.focus?.();
     }catch{
      try{popup.close();}catch{/* ignore popup cleanup failures */}
