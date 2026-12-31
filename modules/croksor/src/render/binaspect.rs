@@ -13,6 +13,8 @@ use std::time::Duration;
 pub const BLOCK_SAMPLES: usize = 960;
 const SLOTS: usize = 16;
 const ANALYSIS_SIZE: usize = 4096;
+const RING_CAP: usize = ANALYSIS_SIZE * 2;
+const RING_MASK: usize = RING_CAP - 1;
 const HOP_SIZE: usize = 1024;
 const ANALYSIS_FRAMES: usize = 4800;
 const RMS_GATE: f64 = 0.017_782_794_100_389_23;
@@ -21,6 +23,8 @@ pub const FLAG_POSE_STALE: u32 = 0x02;
 pub const FLAG_EXT_METRICS: u32 = 0x20;
 
 const _: () = assert!(SLOTS.is_power_of_two());
+const _: () = assert!(ANALYSIS_SIZE.is_power_of_two());
+const _: () = assert!(RING_CAP.is_power_of_two());
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -413,11 +417,255 @@ fn normalize_quaternion(mut quat: [f32; 4]) -> [f32; 4] {
     quat
 }
 
+struct StereoRing {
+    left: [f32; RING_CAP],
+    right: [f32; RING_CAP],
+    read_pos: usize,
+    buffered: usize,
+}
+
+impl StereoRing {
+    fn new() -> Self {
+        Self {
+            left: [0.0_f32; RING_CAP],
+            right: [0.0_f32; RING_CAP],
+            read_pos: 0,
+            buffered: 0,
+        }
+    }
+
+    fn push_interleaved(&mut self, interleaved: &[f32]) -> usize {
+        let pairs = interleaved.as_chunks::<2>().0;
+        let frames = pairs.len();
+        if frames >= RING_CAP {
+            let tail = &pairs[frames - RING_CAP..];
+            self.read_pos = 0;
+            for ((dst_l, dst_r), &[l, r]) in
+                self.left.iter_mut().zip(self.right.iter_mut()).zip(tail)
+            {
+                *dst_l = l;
+                *dst_r = r;
+            }
+            self.buffered = RING_CAP;
+            return frames;
+        }
+        if self.buffered + frames > RING_CAP {
+            let keep = RING_CAP - frames;
+            let drop = self.buffered - keep;
+            self.read_pos = (self.read_pos + drop) & RING_MASK;
+            self.buffered = keep;
+        }
+        let write_start = (self.read_pos + self.buffered) & RING_MASK;
+        let first = (RING_CAP - write_start).min(frames);
+        for ((dst_l, dst_r), &[l, r]) in self.left[write_start..write_start + first]
+            .iter_mut()
+            .zip(self.right[write_start..write_start + first].iter_mut())
+            .zip(&pairs[..first])
+        {
+            *dst_l = l;
+            *dst_r = r;
+        }
+        if first < frames {
+            let rem = frames - first;
+            for ((dst_l, dst_r), &[l, r]) in self.left[..rem]
+                .iter_mut()
+                .zip(self.right[..rem].iter_mut())
+                .zip(&pairs[first..])
+            {
+                *dst_l = l;
+                *dst_r = r;
+            }
+        }
+        self.buffered += frames;
+        frames
+    }
+
+    #[inline]
+    fn advance_hop(&mut self) {
+        self.read_pos = (self.read_pos + HOP_SIZE) & RING_MASK;
+        self.buffered -= HOP_SIZE;
+    }
+
+    fn analysis_window<'a>(
+        &'a self,
+        scratch_left: &'a mut [f32],
+        scratch_right: &'a mut [f32],
+    ) -> (&'a [f32], &'a [f32]) {
+        let read_pos = self.read_pos;
+        let first = (RING_CAP - read_pos).min(ANALYSIS_SIZE);
+        if first == ANALYSIS_SIZE {
+            (
+                &self.left[read_pos..read_pos + ANALYSIS_SIZE],
+                &self.right[read_pos..read_pos + ANALYSIS_SIZE],
+            )
+        } else {
+            let rem = ANALYSIS_SIZE - first;
+            scratch_left[..first].copy_from_slice(&self.left[read_pos..read_pos + first]);
+            scratch_left[first..ANALYSIS_SIZE].copy_from_slice(&self.left[..rem]);
+            scratch_right[..first].copy_from_slice(&self.right[read_pos..read_pos + first]);
+            scratch_right[first..ANALYSIS_SIZE].copy_from_slice(&self.right[..rem]);
+            (
+                &scratch_left[..ANALYSIS_SIZE],
+                &scratch_right[..ANALYSIS_SIZE],
+            )
+        }
+    }
+}
+
+#[inline]
+fn unpack_stereo_bin(z_k: Complex<f32>, z_nk: Complex<f32>) -> (Complex<f32>, Complex<f32>) {
+    let left = Complex::new(0.5 * (z_k.re + z_nk.re), 0.5 * (z_k.im - z_nk.im));
+    let right = Complex::new(0.5 * (z_k.im + z_nk.im), 0.5 * (z_nk.re - z_k.re));
+    (left, right)
+}
+
+#[derive(Default)]
+struct WindowAccum {
+    joint_energy: f64,
+    xy: f64,
+    xx: f64,
+    yy: f64,
+}
+
+#[inline]
+fn window_and_accumulate_slice(
+    left: &[f32],
+    right: &[f32],
+    hann: &[f32],
+    buf: &mut [Complex<f32>],
+    acc: &mut WindowAccum,
+) {
+    let mut je = acc.joint_energy;
+    let mut s_xy = acc.xy;
+    let mut s_xx = acc.xx;
+    let mut s_yy = acc.yy;
+    for (((&l_raw, &r_raw), &h), dst) in left.iter().zip(right).zip(hann).zip(buf.iter_mut()) {
+        let l = f64::from(l_raw);
+        let r = f64::from(r_raw);
+        let h64 = f64::from(h);
+        let lw = l * h64;
+        let rw = r * h64;
+        je += l * l + r * r;
+        s_xy += lw * rw;
+        s_xx += lw * lw;
+        s_yy += rw * rw;
+        *dst = Complex::new(l_raw * h, r_raw * h);
+    }
+    acc.joint_energy = je;
+    acc.xy = s_xy;
+    acc.xx = s_xx;
+    acc.yy = s_yy;
+}
+
+struct HopMetrics {
+    low_ic: f64,
+    high_ic: f64,
+    entropy: f64,
+    zero_lag_ic: f64,
+}
+
+fn analyze_hop(
+    ring: &StereoRing,
+    hann: &[f32],
+    fft: &dyn rustfft::Fft<f32>,
+    buf: &mut [Complex<f32>],
+    scratch: &mut [Complex<f32>],
+    itd_acc: &mut [f64; 400],
+    ilr_acc: &mut [f64; 400],
+) -> Option<HopMetrics> {
+    let mut acc = WindowAccum::default();
+    let read_pos = ring.read_pos;
+    let first = (RING_CAP - read_pos).min(ANALYSIS_SIZE);
+    window_and_accumulate_slice(
+        &ring.left[read_pos..read_pos + first],
+        &ring.right[read_pos..read_pos + first],
+        &hann[..first],
+        &mut buf[..first],
+        &mut acc,
+    );
+    if first < ANALYSIS_SIZE {
+        let rem = ANALYSIS_SIZE - first;
+        window_and_accumulate_slice(
+            &ring.left[..rem],
+            &ring.right[..rem],
+            &hann[first..],
+            &mut buf[first..],
+            &mut acc,
+        );
+    }
+    let rms = (acc.joint_energy / (2.0 * ANALYSIS_SIZE as f64)).sqrt();
+    if rms >= RMS_GATE {
+        fft.process_with_scratch(buf, scratch);
+        let mut low_cross = 0.0_f64;
+        let mut low_l = 0.0_f64;
+        let mut low_r = 0.0_f64;
+        let mut high_cross = 0.0_f64;
+        let mut high_l = 0.0_f64;
+        let mut high_r = 0.0_f64;
+        let mut entropy_power = 0.0_f64;
+        let mut entropy_log = 0.0_f64;
+        for k in 1..=ANALYSIS_SIZE / 2 {
+            let (l, r) = unpack_stereo_bin(buf[k], buf[ANALYSIS_SIZE - k]);
+            let lp = f64::from(l.norm_sqr());
+            let rp = f64::from(r.norm_sqr());
+            let power = lp + rp;
+            if power > 0.0 {
+                entropy_power += power;
+                entropy_log += power * power.ln();
+            }
+            if (4..=53).contains(&k) {
+                let c = l * r.conj();
+                let mag = f64::from(c.norm());
+                let freq = k as f64 * 48_000.0 / ANALYSIS_SIZE as f64;
+                let phase = f64::from(c.arg());
+                let delay_us = phase / (std::f64::consts::TAU * freq) * 1_000_000.0;
+                let bin = (((delay_us.clamp(-880.0, 880.0) + 880.0) / 1_760.0) * 399.0)
+                    .round()
+                    .clamp(0.0, 399.0) as usize;
+                itd_acc[bin] += mag;
+                low_cross += c.re as f64;
+                low_l += lp;
+                low_r += rp;
+            }
+            if (145..=393).contains(&k) {
+                let c = l * r.conj();
+                high_cross += c.re as f64;
+                high_l += lp;
+                high_r += rp;
+                let ml = f64::from(l.norm());
+                let mr = f64::from(r.norm());
+                let ratio = (ml - mr) / (ml + mr + 1e-12);
+                let bin = (((ratio.clamp(-1.0, 1.0).powi(3) + 1.0) * 0.5) * 399.0)
+                    .round()
+                    .clamp(0.0, 399.0) as usize;
+                ilr_acc[bin] += power;
+            }
+        }
+        let low_den = (low_l * low_r + 1e-24).sqrt();
+        let high_den = (high_l * high_r + 1e-24).sqrt();
+        let low_ic = (low_cross / low_den).clamp(-1.0, 1.0);
+        let high_ic = (high_cross / high_den).clamp(-1.0, 1.0);
+        let entropy = if entropy_power > 0.0 {
+            let h = (entropy_power.ln() - entropy_log / entropy_power).max(0.0);
+            (h / ((ANALYSIS_SIZE / 2) as f64).ln()).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let zero_lag_ic = (acc.xy / (acc.xx * acc.yy + 1e-24).sqrt()).clamp(-1.0, 1.0);
+        Some(HopMetrics {
+            low_ic,
+            high_ic,
+            entropy,
+            zero_lag_ic,
+        })
+    } else {
+        None
+    }
+}
+
 fn run_worker(shared: Arc<Shared>) {
     let mut slot = [0.0_f32; BLOCK_SAMPLES];
-    let mut left = [0.0_f32; ANALYSIS_SIZE * 2];
-    let mut right = [0.0_f32; ANALYSIS_SIZE * 2];
-    let mut buffered = 0usize;
+    let mut stereo = StereoRing::new();
     let mut total_frames_pushed = 0u64;
     let mut ring_head_frame = 0u64;
     let mut next_pub_end = ANALYSIS_FRAMES as u64;
@@ -448,8 +696,9 @@ fn run_worker(shared: Arc<Shared>) {
             (0.5 - 0.5 * phase.cos()) as f32
         })
         .collect();
-    let mut buf_l = vec![Complex::new(0.0_f32, 0.0); ANALYSIS_SIZE];
-    let mut buf_r = vec![Complex::new(0.0_f32, 0.0); ANALYSIS_SIZE];
+    let mut buf = vec![Complex::new(0.0_f32, 0.0); ANALYSIS_SIZE];
+    let mut iacc_left = vec![0.0_f32; ANALYSIS_SIZE];
+    let mut iacc_right = vec![0.0_f32; ANALYSIS_SIZE];
     let mut iacc_workspace =
         nsp_binaural::metrics::IaccWorkspace::with_capacity(ANALYSIS_SIZE, ANALYSIS_SIZE / 4);
     let mut snapshot = NativeBinaspectSnapshotV2::default();
@@ -540,24 +789,13 @@ fn run_worker(shared: Arc<Shared>) {
             let _ = shared.wake.wait_timeout(guard, Duration::from_millis(10));
             continue;
         };
-        let frames = len / 2;
-        if buffered + frames > left.len() {
-            let keep = left.len().saturating_sub(frames);
-            left.copy_within(buffered.saturating_sub(keep)..buffered, 0);
-            right.copy_within(buffered.saturating_sub(keep)..buffered, 0);
-            buffered = keep;
-        }
-        for (i, pair) in slot[..len].chunks_exact(2).enumerate() {
-            left[buffered + i] = pair[0];
-            right[buffered + i] = pair[1];
-        }
-        buffered += frames;
+        let frames = stereo.push_interleaved(&slot[..len]);
         total_frames_pushed = total_frames_pushed.saturating_add(frames as u64);
         snapshot.mode = meta.mode;
         snapshot.frames_analyzed = total_frames_pushed;
         snapshot.dropped_blocks = shared.ring.dropped.load(Ordering::Relaxed);
 
-        while buffered >= ANALYSIS_SIZE {
+        while stereo.buffered >= ANALYSIS_SIZE {
             let hop_end = ring_head_frame.saturating_add(ANALYSIS_SIZE as u64);
             while hop_end > next_pub_end
                 && total_frames_pushed >= next_pub_end
@@ -567,95 +805,26 @@ fn run_worker(shared: Arc<Shared>) {
                 next_pub_end = next_pub_end.saturating_add(ANALYSIS_FRAMES as u64);
             }
             total_hops = total_hops.saturating_add(1);
-            let mut joint_energy = 0.0_f64;
-            for i in 0..ANALYSIS_SIZE {
-                let l = f64::from(left[i]);
-                let r = f64::from(right[i]);
-                joint_energy += l * l + r * r;
-                buf_l[i] = Complex::new(left[i] * hann[i], 0.0);
-                buf_r[i] = Complex::new(right[i] * hann[i], 0.0);
-            }
-            let rms = (joint_energy / (2.0 * ANALYSIS_SIZE as f64)).sqrt();
-            if rms >= RMS_GATE {
+            if let Some(metrics) = analyze_hop(
+                &stereo,
+                &hann,
+                fft.as_ref(),
+                &mut buf,
+                &mut scratch,
+                &mut itd_acc,
+                &mut ilr_acc,
+            ) {
                 valid_hops = valid_hops.saturating_add(1);
-                fft.process_with_scratch(&mut buf_l, &mut scratch);
-                fft.process_with_scratch(&mut buf_r, &mut scratch);
-                let mut low_cross = 0.0_f64;
-                let mut low_l = 0.0_f64;
-                let mut low_r = 0.0_f64;
-                let mut high_cross = 0.0_f64;
-                let mut high_l = 0.0_f64;
-                let mut high_r = 0.0_f64;
-                let mut entropy_power = 0.0_f64;
-                let mut entropy_log = 0.0_f64;
-                for k in 1..=ANALYSIS_SIZE / 2 {
-                    let l = buf_l[k];
-                    let r = buf_r[k];
-                    let lp = f64::from(l.norm_sqr());
-                    let rp = f64::from(r.norm_sqr());
-                    let power = lp + rp;
-                    if power > 0.0 {
-                        entropy_power += power;
-                        entropy_log += power * power.ln();
-                    }
-                    if (4..=53).contains(&k) {
-                        let c = l * r.conj();
-                        let mag = f64::from(c.norm());
-                        let freq = k as f64 * 48_000.0 / ANALYSIS_SIZE as f64;
-                        let phase = f64::from(c.arg());
-                        let delay_us = phase / (std::f64::consts::TAU * freq) * 1_000_000.0;
-                        let bin = (((delay_us.clamp(-880.0, 880.0) + 880.0) / 1_760.0) * 399.0)
-                            .round()
-                            .clamp(0.0, 399.0) as usize;
-                        itd_acc[bin] += mag;
-                        low_cross += c.re as f64;
-                        low_l += lp;
-                        low_r += rp;
-                    }
-                    if (145..=393).contains(&k) {
-                        let c = l * r.conj();
-                        high_cross += c.re as f64;
-                        high_l += lp;
-                        high_r += rp;
-                        let ml = f64::from(l.norm());
-                        let mr = f64::from(r.norm());
-                        let ratio = (ml - mr) / (ml + mr + 1e-12);
-                        let bin = (((ratio.clamp(-1.0, 1.0).powi(3) + 1.0) * 0.5) * 399.0)
-                            .round()
-                            .clamp(0.0, 399.0) as usize;
-                        ilr_acc[bin] += power;
-                    }
-                }
-                let low_den = (low_l * low_r + 1e-24).sqrt();
-                let high_den = (high_l * high_r + 1e-24).sqrt();
-                low_ic_sum += (low_cross / low_den).clamp(-1.0, 1.0);
-                high_ic_sum += (high_cross / high_den).clamp(-1.0, 1.0);
-                if entropy_power > 0.0 {
-                    let h = (entropy_power.ln() - entropy_log / entropy_power).max(0.0);
-                    entropy_sum += (h / ((ANALYSIS_SIZE / 2) as f64).ln()).clamp(0.0, 1.0);
-                }
-                let mut xy = 0.0_f64;
-                let mut xx = 0.0_f64;
-                let mut yy = 0.0_f64;
-                for i in 0..ANALYSIS_SIZE {
-                    let l = f64::from(left[i]) * f64::from(hann[i]);
-                    let r = f64::from(right[i]) * f64::from(hann[i]);
-                    xy += l * r;
-                    xx += l * l;
-                    yy += r * r;
-                }
-                zero_lag_sum += (xy / (xx * yy + 1e-24).sqrt()).clamp(-1.0, 1.0);
-                let iacc = iacc_workspace.compute_channels(
-                    &left[..ANALYSIS_SIZE],
-                    &right[..ANALYSIS_SIZE],
-                    ANALYSIS_SIZE / 4,
-                );
+                low_ic_sum += metrics.low_ic;
+                high_ic_sum += metrics.high_ic;
+                entropy_sum += metrics.entropy;
+                zero_lag_sum += metrics.zero_lag_ic;
+                let (iacc_l, iacc_r) = stereo.analysis_window(&mut iacc_left, &mut iacc_right);
+                let iacc = iacc_workspace.compute_channels(iacc_l, iacc_r, ANALYSIS_SIZE / 4);
                 iacc_sum += f64::from(iacc.value);
                 iacc_lag_sum += f64::from(iacc.lag_frames);
             }
-            left.copy_within(HOP_SIZE..buffered, 0);
-            right.copy_within(HOP_SIZE..buffered, 0);
-            buffered -= HOP_SIZE;
+            stereo.advance_hop();
 
             hops_in_window = hops_in_window.saturating_add(1);
             ring_head_frame = ring_head_frame.saturating_add(HOP_SIZE as u64);
@@ -1034,6 +1203,252 @@ mod tests {
         assert_eq!(output.size, 2496);
         assert_eq!(output.version, 2);
         assert_ne!(output.flags & FLAG_EXT_METRICS, 0);
+    }
+
+    #[test]
+    fn packed_fft_fused_correlation_and_ring_match_dual_fft_within_1e6() {
+        let mut planner = FftPlanner::<f32>::new();
+        let fft = planner.plan_fft_forward(ANALYSIS_SIZE);
+        let mut scratch = vec![Complex::new(0.0_f32, 0.0); fft.get_inplace_scratch_len()];
+        let hann: Vec<f32> = (0..ANALYSIS_SIZE)
+            .map(|i| {
+                let phase = std::f64::consts::TAU * i as f64 / (ANALYSIS_SIZE - 1) as f64;
+                (0.5 - 0.5 * phase.cos()) as f32
+            })
+            .collect();
+
+        // Feed 16 hops worth of stereo audio so the 8,192-sample ring wraps multiple times.
+        let total_frames = ANALYSIS_SIZE + HOP_SIZE * 15;
+        let mut stereo = StereoRing::new();
+        let mut ref_left = [0.0_f32; RING_CAP];
+        let mut ref_right = [0.0_f32; RING_CAP];
+        let mut ref_buffered = 0usize;
+
+        let mut buf_packed = vec![Complex::new(0.0_f32, 0.0); ANALYSIS_SIZE];
+        let mut buf_l = vec![Complex::new(0.0_f32, 0.0); ANALYSIS_SIZE];
+        let mut buf_r = vec![Complex::new(0.0_f32, 0.0); ANALYSIS_SIZE];
+
+        let mut packed_itd = [0.0_f64; 400];
+        let mut packed_ilr = [0.0_f64; 400];
+        let mut ref_itd = [0.0_f64; 400];
+        let mut ref_ilr = [0.0_f64; 400];
+
+        let mut max_bin_err = 0.0_f64;
+        let mut max_metric_err = 0.0_f64;
+        let mut hops_checked = 0usize;
+        let mut iacc_scratch_l = vec![0.0_f32; ANALYSIS_SIZE];
+        let mut iacc_scratch_r = vec![0.0_f32; ANALYSIS_SIZE];
+
+        let mut frame = 0usize;
+        while frame < total_frames {
+            let chunk_frames = 480.min(total_frames - frame);
+            let mut interleaved = Vec::with_capacity(chunk_frames * 2);
+            for i in 0..chunk_frames {
+                let n = frame + i;
+                let l = 0.6 * noise_sample(n, 0x1234_5678)
+                    + 0.3 * (std::f64::consts::TAU * 600.0 * n as f64 / 48_000.0).sin() as f32;
+                let r = 0.5 * noise_sample(n.saturating_sub(11), 0x1234_5678)
+                    + 0.25 * noise_sample(n, 0x9abc_def0)
+                    + 0.2 * (std::f64::consts::TAU * 24_000.0 * n as f64 / 48_000.0).cos() as f32;
+                interleaved.extend([l, r]);
+            }
+            frame += chunk_frames;
+
+            stereo.push_interleaved(&interleaved);
+            if ref_buffered + chunk_frames > ref_left.len() {
+                let keep = ref_left.len().saturating_sub(chunk_frames);
+                ref_left.copy_within(ref_buffered.saturating_sub(keep)..ref_buffered, 0);
+                ref_right.copy_within(ref_buffered.saturating_sub(keep)..ref_buffered, 0);
+                ref_buffered = keep;
+            }
+            for (i, &[l, r]) in interleaved.as_chunks::<2>().0.iter().enumerate() {
+                ref_left[ref_buffered + i] = l;
+                ref_right[ref_buffered + i] = r;
+            }
+            ref_buffered += chunk_frames;
+            assert_eq!(stereo.buffered, ref_buffered);
+
+            while stereo.buffered >= ANALYSIS_SIZE {
+                let (win_l, win_r) =
+                    stereo.analysis_window(&mut iacc_scratch_l, &mut iacc_scratch_r);
+                assert_eq!(win_l, &ref_left[..ANALYSIS_SIZE]);
+                assert_eq!(win_r, &ref_right[..ANALYSIS_SIZE]);
+
+                let packed_metrics = analyze_hop(
+                    &stereo,
+                    &hann,
+                    fft.as_ref(),
+                    &mut buf_packed,
+                    &mut scratch,
+                    &mut packed_itd,
+                    &mut packed_ilr,
+                )
+                .expect("test signal exceeds RMS gate");
+
+                let mut joint_energy = 0.0_f64;
+                for i in 0..ANALYSIS_SIZE {
+                    let l = f64::from(ref_left[i]);
+                    let r = f64::from(ref_right[i]);
+                    joint_energy += l * l + r * r;
+                    buf_l[i] = Complex::new(ref_left[i] * hann[i], 0.0);
+                    buf_r[i] = Complex::new(ref_right[i] * hann[i], 0.0);
+                }
+                let rms = (joint_energy / (2.0 * ANALYSIS_SIZE as f64)).sqrt();
+                assert!(rms >= RMS_GATE);
+                fft.process_with_scratch(&mut buf_l, &mut scratch);
+                fft.process_with_scratch(&mut buf_r, &mut scratch);
+
+                let mut low_cross = 0.0_f64;
+                let mut low_l = 0.0_f64;
+                let mut low_r = 0.0_f64;
+                let mut high_cross = 0.0_f64;
+                let mut high_l = 0.0_f64;
+                let mut high_r = 0.0_f64;
+                let mut entropy_power = 0.0_f64;
+                let mut entropy_log = 0.0_f64;
+                for k in 1..=ANALYSIS_SIZE / 2 {
+                    let (pl, pr) = unpack_stereo_bin(buf_packed[k], buf_packed[ANALYSIS_SIZE - k]);
+                    let l = buf_l[k];
+                    let r = buf_r[k];
+                    let bin_err = f64::from((pl - l).norm()).max(f64::from((pr - r).norm()));
+                    max_bin_err = max_bin_err.max(bin_err);
+                    if k == ANALYSIS_SIZE / 2 {
+                        assert_eq!(pl.im, 0.0);
+                        assert_eq!(pr.im, 0.0);
+                    }
+                    let lp = f64::from(l.norm_sqr());
+                    let rp = f64::from(r.norm_sqr());
+                    let power = lp + rp;
+                    if power > 0.0 {
+                        entropy_power += power;
+                        entropy_log += power * power.ln();
+                    }
+                    if (4..=53).contains(&k) {
+                        let c = l * r.conj();
+                        let mag = f64::from(c.norm());
+                        let freq = k as f64 * 48_000.0 / ANALYSIS_SIZE as f64;
+                        let phase = f64::from(c.arg());
+                        let delay_us = phase / (std::f64::consts::TAU * freq) * 1_000_000.0;
+                        let bin = (((delay_us.clamp(-880.0, 880.0) + 880.0) / 1_760.0) * 399.0)
+                            .round()
+                            .clamp(0.0, 399.0) as usize;
+                        ref_itd[bin] += mag;
+                        low_cross += c.re as f64;
+                        low_l += lp;
+                        low_r += rp;
+                    }
+                    if (145..=393).contains(&k) {
+                        let c = l * r.conj();
+                        high_cross += c.re as f64;
+                        high_l += lp;
+                        high_r += rp;
+                        let ml = f64::from(l.norm());
+                        let mr = f64::from(r.norm());
+                        let ratio = (ml - mr) / (ml + mr + 1e-12);
+                        let bin = (((ratio.clamp(-1.0, 1.0).powi(3) + 1.0) * 0.5) * 399.0)
+                            .round()
+                            .clamp(0.0, 399.0) as usize;
+                        ref_ilr[bin] += power;
+                    }
+                }
+                let ref_low_ic = (low_cross / (low_l * low_r + 1e-24).sqrt()).clamp(-1.0, 1.0);
+                let ref_high_ic = (high_cross / (high_l * high_r + 1e-24).sqrt()).clamp(-1.0, 1.0);
+                let ref_entropy = {
+                    let h = (entropy_power.ln() - entropy_log / entropy_power).max(0.0);
+                    (h / ((ANALYSIS_SIZE / 2) as f64).ln()).clamp(0.0, 1.0)
+                };
+                let mut xy = 0.0_f64;
+                let mut xx = 0.0_f64;
+                let mut yy = 0.0_f64;
+                for i in 0..ANALYSIS_SIZE {
+                    let l = f64::from(ref_left[i]) * f64::from(hann[i]);
+                    let r = f64::from(ref_right[i]) * f64::from(hann[i]);
+                    xy += l * r;
+                    xx += l * l;
+                    yy += r * r;
+                }
+                let ref_zero_lag = (xy / (xx * yy + 1e-24).sqrt()).clamp(-1.0, 1.0);
+
+                max_metric_err = max_metric_err
+                    .max((packed_metrics.low_ic - ref_low_ic).abs())
+                    .max((packed_metrics.high_ic - ref_high_ic).abs())
+                    .max((packed_metrics.entropy - ref_entropy).abs())
+                    .max((packed_metrics.zero_lag_ic - ref_zero_lag).abs());
+
+                stereo.advance_hop();
+                ref_left.copy_within(HOP_SIZE..ref_buffered, 0);
+                ref_right.copy_within(HOP_SIZE..ref_buffered, 0);
+                ref_buffered -= HOP_SIZE;
+                hops_checked += 1;
+            }
+        }
+
+        assert!(hops_checked >= 15);
+        assert!(
+            max_metric_err < 1e-6,
+            "metric parity drift {max_metric_err} exceeded 1e-6"
+        );
+        // Scale bin tolerance by ANALYSIS_SIZE * f32::EPSILON (~5e-4) while keeping normalized PDFs within 1e-6.
+        assert!(
+            max_bin_err < 1e-3,
+            "unpacked FFT bin drift {max_bin_err} exceeded 1e-3"
+        );
+        let packed_itd_sum: f64 = packed_itd.iter().sum();
+        let ref_itd_sum: f64 = ref_itd.iter().sum();
+        let packed_ilr_sum: f64 = packed_ilr.iter().sum();
+        let ref_ilr_sum: f64 = ref_ilr.iter().sum();
+        for i in 0..400 {
+            let itd_diff = (packed_itd[i] / packed_itd_sum - ref_itd[i] / ref_itd_sum).abs();
+            let ilr_diff = (packed_ilr[i] / packed_ilr_sum - ref_ilr[i] / ref_ilr_sum).abs();
+            assert!(itd_diff < 1e-6, "ITD PDF drift {itd_diff} at bin {i}");
+            assert!(ilr_diff < 1e-6, "ILR PDF drift {ilr_diff} at bin {i}");
+        }
+    }
+
+    #[test]
+    fn stereo_ring_overflow_preserves_newest_samples_without_exceeding_capacity() {
+        let mut ring = StereoRing::new();
+        let mut ref_left = [0.0_f32; RING_CAP];
+        let mut ref_right = [0.0_f32; RING_CAP];
+        let mut ref_buffered = 0usize;
+
+        // Advance read_pos off zero, then push past RING_CAP to exercise wrap + overwrite.
+        let mut seq = 0usize;
+        for step in 0..30 {
+            let frames = if step % 3 == 0 { 480 } else { 320 };
+            let mut interleaved = Vec::with_capacity(frames * 2);
+            for _ in 0..frames {
+                interleaved.push(seq as f32);
+                interleaved.push(-(seq as f32));
+                seq += 1;
+            }
+            ring.push_interleaved(&interleaved);
+            if ref_buffered + frames > ref_left.len() {
+                let keep = ref_left.len().saturating_sub(frames);
+                ref_left.copy_within(ref_buffered.saturating_sub(keep)..ref_buffered, 0);
+                ref_right.copy_within(ref_buffered.saturating_sub(keep)..ref_buffered, 0);
+                ref_buffered = keep;
+            }
+            for (i, &[l, r]) in interleaved.as_chunks::<2>().0.iter().enumerate() {
+                ref_left[ref_buffered + i] = l;
+                ref_right[ref_buffered + i] = r;
+            }
+            ref_buffered += frames;
+            assert_eq!(ring.buffered, ref_buffered);
+            assert!(ring.buffered <= RING_CAP);
+            if step == 5 {
+                ring.advance_hop();
+                ref_left.copy_within(HOP_SIZE..ref_buffered, 0);
+                ref_right.copy_within(HOP_SIZE..ref_buffered, 0);
+                ref_buffered -= HOP_SIZE;
+            }
+        }
+        assert_eq!(ring.buffered, RING_CAP);
+        for i in 0..ring.buffered {
+            let idx = (ring.read_pos + i) & RING_MASK;
+            assert_eq!(ring.left[idx], ref_left[i]);
+            assert_eq!(ring.right[idx], ref_right[i]);
+        }
     }
 
     #[test]
