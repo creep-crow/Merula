@@ -13,9 +13,29 @@ const module_guard = @import("module_guard.zig");
 
 const child_timeout_ms: u32 = 30_000;
 const scan_timeout_ms: u32 = 120_000;
+const terminate_reap_timeout_ms: u32 = 2_000;
 const max_scan_workers: u32 = 2;
 const max_sync_subprocesses: usize = 2;
 const max_scan_states: usize = 16;
+
+const win_wait_object_0: u32 = 0x0000_0000;
+const win_wait_abandoned: u32 = 0x0000_0080;
+const win_wait_timeout: u32 = 0x0000_0102;
+const win_wait_failed: u32 = 0xFFFF_FFFF;
+
+const ChildWaitOutcome = enum {
+    exited,
+    timed_out,
+    wait_failed,
+};
+
+fn classifyWindowsWaitResult(wait_res: u32) ChildWaitOutcome {
+    return switch (wait_res) {
+        win_wait_object_0 => .exited,
+        win_wait_timeout => .timed_out,
+        else => .wait_failed,
+    };
+}
 
 fn inspectTimeoutMs(command: []const u8) u32 {
     if (std.mem.eql(u8, command, "inspect-sofa") or std.mem.eql(u8, command, "build-candidates")) {
@@ -96,6 +116,7 @@ const ScanRecord = struct {
     changed: bool = false,
     error_code: ?[]u8 = null,
     cancel_requested: bool = false,
+    committing: bool = false,
     active_child: ?ActiveChild = null,
     created_seq: u64 = 0,
 
@@ -423,6 +444,7 @@ const CatalogDownloadJob = struct {
 };
 var scan_states: [max_scan_states]?ScanRecord = [_]?ScanRecord{null} ** max_scan_states;
 var scan_mutex: std.Thread.Mutex = .{};
+var scan_commit_cond: std.Thread.Condition = .{};
 var posix_write_mutex: std.Thread.Mutex = .{};
 var sync_subprocess_limiter: SubprocessLimiter = .{};
 var scan_pool_mutex: std.Thread.Mutex = .{};
@@ -448,7 +470,7 @@ pub fn shutdown() void {
         defer scan_mutex.unlock();
         for (&scan_states) |*slot| {
             if (slot.*) |*record| {
-                if (record.isRunning()) {
+                if (record.isRunning() and !record.committing) {
                     record.cancel_requested = true;
                     if (u.a.dupe(u8, "cancelled")) |cancelled_status| {
                         u.a.free(record.status);
@@ -757,6 +779,16 @@ fn rememberScan(id: u64, status: []const u8, results: []const u8, summary: []con
     };
 }
 
+fn beginScanCommit(id: u64) bool {
+    scan_mutex.lock();
+    defer scan_mutex.unlock();
+    const slot = findScanSlotLocked(id) orelse return false;
+    const record = &scan_states[slot].?;
+    if (record.cancel_requested or !record.isRunning()) return false;
+    record.committing = true;
+    return true;
+}
+
 fn completeScan(
     id: u64,
     results: []const u8,
@@ -774,6 +806,9 @@ fn completeScan(
     const owned_lib_id: ?[]u8 = if (library_id) |lib_id| try u.a.dupe(u8, lib_id) else null;
     errdefer if (owned_lib_id) |lib_id| u.a.free(lib_id);
 
+    var notify_commit = false;
+    defer if (notify_commit) scan_commit_cond.broadcast();
+
     scan_mutex.lock();
     defer scan_mutex.unlock();
     const slot = findScanSlotLocked(id) orelse {
@@ -784,6 +819,10 @@ fn completeScan(
         return;
     };
     const record = &scan_states[slot].?;
+    if (record.committing) {
+        record.committing = false;
+        notify_commit = true;
+    }
     if (record.cancel_requested) {
         u.a.free(owned_status);
         u.a.free(owned_results);
@@ -806,28 +845,32 @@ fn completeScan(
 }
 
 fn failScan(id: u64, error_code: []const u8) void {
-    const owned_status = u.a.dupe(u8, "failed") catch return;
-    const owned_error = u.a.dupe(u8, error_code) catch {
-        u.a.free(owned_status);
-        return;
-    };
+    const owned_status = u.a.dupe(u8, "failed") catch null;
+    const owned_error = if (owned_status != null) u.a.dupe(u8, error_code) catch null else null;
+    var notify_commit = false;
+    defer if (notify_commit) scan_commit_cond.broadcast();
+
     scan_mutex.lock();
     defer scan_mutex.unlock();
     const slot = findScanSlotLocked(id) orelse {
-        u.a.free(owned_status);
-        u.a.free(owned_error);
+        if (owned_status) |s| u.a.free(s);
+        if (owned_error) |e| u.a.free(e);
         return;
     };
     const record = &scan_states[slot].?;
-    if (record.cancel_requested) {
-        u.a.free(owned_status);
-        u.a.free(owned_error);
+    if (record.committing) {
+        record.committing = false;
+        notify_commit = true;
+    }
+    if (record.cancel_requested or owned_status == null or owned_error == null) {
+        if (owned_status) |s| u.a.free(s);
+        if (owned_error) |e| u.a.free(e);
         return;
     }
     u.a.free(record.status);
     if (record.error_code) |old_err| u.a.free(old_err);
-    record.status = owned_status;
-    record.error_code = owned_error;
+    record.status = owned_status.?;
+    record.error_code = owned_error.?;
 }
 
 fn isScanCancelled(id: u64) bool {
@@ -873,18 +916,26 @@ fn cancelScan(id_text: []const u8) !?[]u8 {
     const id = std.fmt.parseInt(u64, id_text, 10) catch return null;
     scan_mutex.lock();
     defer scan_mutex.unlock();
-    const slot = findScanSlotLocked(id) orelse return null;
-    const record = &scan_states[slot].?;
-    if (record.isRunning()) {
-        record.cancel_requested = true;
-        const cancelled_status = try u.a.dupe(u8, "cancelled");
-        u.a.free(record.status);
-        record.status = cancelled_status;
-        if (record.active_child) |child_id| {
-            terminateChildProcess(child_id);
+    while (true) {
+        const slot = findScanSlotLocked(id) orelse return null;
+        const record = &scan_states[slot].?;
+        if (record.committing) {
+            // Wait for the in-flight upsertLibrary commit to settle so cancel
+            // never reports "cancelled" for a scan that already wrote library state.
+            scan_commit_cond.wait(&scan_mutex);
+            continue;
         }
+        if (record.isRunning()) {
+            record.cancel_requested = true;
+            const cancelled_status = try u.a.dupe(u8, "cancelled");
+            u.a.free(record.status);
+            record.status = cancelled_status;
+            if (record.active_child) |child_id| {
+                terminateChildProcess(child_id);
+            }
+        }
+        return try u.a.dupe(u8, record.status);
     }
-    return try u.a.dupe(u8, record.status);
 }
 
 fn knownScan(id_text: []const u8) !?ScanState {
@@ -1048,6 +1099,7 @@ fn patchLibrary(path: []const u8, id: []const u8, body: []const u8) !u64 {
 }
 
 var test_inspect_executable_override: ?[]const u8 = null;
+var test_wait_result_override: ?u32 = null;
 
 fn inspectExecutable(ctx: RequestContext) ![]u8 {
     if (test_inspect_executable_override) |override| {
@@ -1158,8 +1210,7 @@ fn statusToPosixTerm(status: u32) std.process.Child.Term {
     return .{ .Unknown = status };
 }
 
-fn closePosixChildHandles(child: *std.process.Child) void {
-    if (builtin.os.tag == .windows) return;
+fn closeChildStreams(child: *std.process.Child) void {
     if (child.stdin) |*stdin_file| {
         stdin_file.close();
         child.stdin = null;
@@ -1172,6 +1223,11 @@ fn closePosixChildHandles(child: *std.process.Child) void {
         stderr_file.close();
         child.stderr = null;
     }
+}
+
+fn closePosixChildHandles(child: *std.process.Child) void {
+    if (builtin.os.tag == .windows) return;
+    closeChildStreams(child);
     if (child.err_pipe) |err_pipe| {
         if (builtin.os.tag == .linux) {
             std.posix.close(err_pipe[0]);
@@ -1180,6 +1236,59 @@ fn closePosixChildHandles(child: *std.process.Child) void {
             std.posix.close(err_pipe[1]);
         }
         child.err_pipe = null;
+    }
+}
+
+fn reapWindowsChildBounded(child: *std.process.Child, active: ActiveChild, reap_timeout_ms: u32) void {
+    if (builtin.os.tag != .windows) return;
+    terminateChildProcess(active);
+    _ = u.c.WaitForSingleObject(@ptrCast(child.id), reap_timeout_ms);
+    _ = u.c.CloseHandle(@ptrCast(child.id));
+    _ = u.c.CloseHandle(@ptrCast(child.thread_handle));
+    closeChildStreams(child);
+    child.id = undefined;
+    child.thread_handle = undefined;
+}
+
+fn finishWindowsChildSignaled(child: *std.process.Child) std.process.Child.Term {
+    if (builtin.os.tag != .windows) unreachable;
+    var exit_code: u.c.DWORD = 0;
+    const term: std.process.Child.Term = if (u.c.GetExitCodeProcess(@ptrCast(child.id), &exit_code) == 0)
+        .{ .Unknown = 0 }
+    else
+        .{ .Exited = @as(u8, @truncate(exit_code)) };
+    _ = u.c.CloseHandle(@ptrCast(child.id));
+    _ = u.c.CloseHandle(@ptrCast(child.thread_handle));
+    closeChildStreams(child);
+    child.id = undefined;
+    child.thread_handle = undefined;
+    return term;
+}
+
+fn reapPosixChildBounded(child: *std.process.Child, active: ActiveChild, already_reaped: bool, reap_timeout_ms: u32) void {
+    if (builtin.os.tag == .windows) return;
+    if (!already_reaped) {
+        terminateChildProcess(active);
+        const deadline_ns: i128 = std.time.nanoTimestamp() + @as(i128, reap_timeout_ms) * std.time.ns_per_ms;
+        while (true) {
+            const res = std.posix.waitpid(child.id, std.posix.W.NOHANG);
+            if (res.pid == child.id) break;
+            const now_ns = std.time.nanoTimestamp();
+            if (now_ns >= deadline_ns) break;
+            const remaining_ns = deadline_ns - now_ns;
+            const sleep_ns: u64 = @intCast(@min(remaining_ns, 5 * std.time.ns_per_ms));
+            if (sleep_ns > 0) std.time.sleep(sleep_ns);
+        }
+    }
+    closePosixChildHandles(child);
+    child.id = undefined;
+}
+
+fn reapChildBounded(child: *std.process.Child, active: ActiveChild, posix_already_reaped: bool) void {
+    if (builtin.os.tag == .windows) {
+        reapWindowsChildBounded(child, active, terminate_reap_timeout_ms);
+    } else {
+        reapPosixChildBounded(child, active, posix_already_reaped, terminate_reap_timeout_ms);
     }
 }
 
@@ -1216,8 +1325,7 @@ fn runChildBoundedWithCancel(
 
     if (cancel_scan_id) |scan_id_val| {
         if (!attachScanChild(scan_id_val, active_child)) {
-            terminateChildProcess(active_child);
-            _ = child.wait() catch {};
+            reapChildBounded(&child, active_child, false);
             return error.ChildCancelled;
         }
     }
@@ -1234,8 +1342,7 @@ fn runChildBoundedWithCancel(
     };
     const stdout_thread = std.Thread.spawn(.{}, PipeCollector.run, .{&stdout_collector}) catch |err| {
         if (cancel_scan_id) |scan_id_val| _ = clearScanChildAndCheckCancelled(scan_id_val);
-        terminateChildProcess(active_child);
-        _ = child.wait() catch {};
+        reapChildBounded(&child, active_child, false);
         return err;
     };
     const stderr_thread = std.Thread.spawn(.{}, PipeCollector.run, .{&stderr_collector}) catch |err| {
@@ -1244,17 +1351,22 @@ fn runChildBoundedWithCancel(
         stdout_collector.stop.store(true, .release);
         if (builtin.os.tag == .windows) _ = u.c.CancelIoEx(@ptrCast(child.stdout.?.handle), null);
         stdout_thread.join();
-        _ = child.wait() catch {};
+        reapChildBounded(&child, active_child, false);
         if (stdout_collector.output.len != 0) allocator.free(stdout_collector.output);
         return err;
     };
 
     var timed_out = false;
     var cancelled = false;
+    var wait_failed = false;
     var posix_reaped_term: ?std.process.Child.Term = null;
 
     if (builtin.os.tag == .windows) {
-        const wait_res = u.c.WaitForSingleObject(@ptrCast(child.id), timeout_ms);
+        const wait_res: u32 = if (builtin.is_test and test_wait_result_override != null)
+            test_wait_result_override.?
+        else
+            u.c.WaitForSingleObject(@ptrCast(child.id), timeout_ms);
+        const wait_outcome = classifyWindowsWaitResult(wait_res);
         if (cancel_scan_id) |scan_id_val| {
             scan_mutex.lock();
             defer scan_mutex.unlock();
@@ -1265,68 +1377,108 @@ fn runChildBoundedWithCancel(
             } else {
                 cancelled = true;
             }
-            if (wait_res == u.c.WAIT_TIMEOUT and !cancelled) {
-                timed_out = true;
+            if (!cancelled) {
+                switch (wait_outcome) {
+                    .exited => {},
+                    .timed_out => {
+                        timed_out = true;
+                        terminateChildProcess(active_child);
+                    },
+                    .wait_failed => {
+                        wait_failed = true;
+                        terminateChildProcess(active_child);
+                    },
+                }
+            } else if (wait_outcome != .exited) {
                 terminateChildProcess(active_child);
             }
-        } else if (wait_res == u.c.WAIT_TIMEOUT) {
-            timed_out = true;
-            terminateChildProcess(active_child);
+        } else {
+            switch (wait_outcome) {
+                .exited => {},
+                .timed_out => {
+                    timed_out = true;
+                    terminateChildProcess(active_child);
+                },
+                .wait_failed => {
+                    wait_failed = true;
+                    terminateChildProcess(active_child);
+                },
+            }
         }
     } else {
-        const deadline_ns: i128 = std.time.nanoTimestamp() + @as(i128, timeout_ms) * std.time.ns_per_ms;
-        while (true) {
+        const forced_wait_outcome: ?ChildWaitOutcome = if (builtin.is_test and test_wait_result_override != null)
+            classifyWindowsWaitResult(test_wait_result_override.?)
+        else
+            null;
+        if (forced_wait_outcome == .wait_failed) {
             if (cancel_scan_id) |scan_id_val| {
                 scan_mutex.lock();
-                const res = std.posix.waitpid(child.id, std.posix.W.NOHANG);
-                if (res.pid == child.id) {
-                    if (findScanSlotLocked(scan_id_val)) |slot| {
-                        const record = &scan_states[slot].?;
-                        record.active_child = null;
-                        cancelled = record.cancel_requested;
-                    } else {
-                        cancelled = true;
-                    }
-                    scan_mutex.unlock();
-                    posix_reaped_term = statusToPosixTerm(res.status);
-                    break;
-                }
-                const now_ns = std.time.nanoTimestamp();
-                if (now_ns >= deadline_ns) {
-                    if (findScanSlotLocked(scan_id_val)) |slot| {
-                        const record = &scan_states[slot].?;
-                        cancelled = record.cancel_requested;
-                        record.active_child = null;
-                    }
-                    if (!cancelled) timed_out = true;
-                    std.posix.kill(child.id, std.posix.SIG.KILL) catch {};
-                    scan_mutex.unlock();
-                    break;
+                if (findScanSlotLocked(scan_id_val)) |slot| {
+                    const record = &scan_states[slot].?;
+                    cancelled = record.cancel_requested;
+                    record.active_child = null;
+                } else {
+                    cancelled = true;
                 }
                 scan_mutex.unlock();
-                const remaining_ns = deadline_ns - now_ns;
-                const sleep_ns: u64 = @intCast(@min(remaining_ns, 5 * std.time.ns_per_ms));
-                if (sleep_ns > 0) std.time.sleep(sleep_ns);
-            } else {
-                const res = std.posix.waitpid(child.id, std.posix.W.NOHANG);
-                if (res.pid == child.id) {
-                    posix_reaped_term = statusToPosixTerm(res.status);
-                    break;
+            }
+            if (!cancelled) wait_failed = true;
+            terminateChildProcess(active_child);
+        } else {
+            const deadline_ns: i128 = std.time.nanoTimestamp() + @as(i128, timeout_ms) * std.time.ns_per_ms;
+            while (true) {
+                if (cancel_scan_id) |scan_id_val| {
+                    scan_mutex.lock();
+                    const res = std.posix.waitpid(child.id, std.posix.W.NOHANG);
+                    if (res.pid == child.id) {
+                        if (findScanSlotLocked(scan_id_val)) |slot| {
+                            const record = &scan_states[slot].?;
+                            record.active_child = null;
+                            cancelled = record.cancel_requested;
+                        } else {
+                            cancelled = true;
+                        }
+                        scan_mutex.unlock();
+                        posix_reaped_term = statusToPosixTerm(res.status);
+                        break;
+                    }
+                    const now_ns = std.time.nanoTimestamp();
+                    if (now_ns >= deadline_ns) {
+                        if (findScanSlotLocked(scan_id_val)) |slot| {
+                            const record = &scan_states[slot].?;
+                            cancelled = record.cancel_requested;
+                            record.active_child = null;
+                        }
+                        if (!cancelled) timed_out = true;
+                        std.posix.kill(child.id, std.posix.SIG.KILL) catch {};
+                        scan_mutex.unlock();
+                        break;
+                    }
+                    scan_mutex.unlock();
+                    const remaining_ns = deadline_ns - now_ns;
+                    const sleep_ns: u64 = @intCast(@min(remaining_ns, 5 * std.time.ns_per_ms));
+                    if (sleep_ns > 0) std.time.sleep(sleep_ns);
+                } else {
+                    const res = std.posix.waitpid(child.id, std.posix.W.NOHANG);
+                    if (res.pid == child.id) {
+                        posix_reaped_term = statusToPosixTerm(res.status);
+                        break;
+                    }
+                    const now_ns = std.time.nanoTimestamp();
+                    if (now_ns >= deadline_ns) {
+                        timed_out = true;
+                        std.posix.kill(child.id, std.posix.SIG.KILL) catch {};
+                        break;
+                    }
+                    const remaining_ns = deadline_ns - now_ns;
+                    const sleep_ns: u64 = @intCast(@min(remaining_ns, 5 * std.time.ns_per_ms));
+                    if (sleep_ns > 0) std.time.sleep(sleep_ns);
                 }
-                const now_ns = std.time.nanoTimestamp();
-                if (now_ns >= deadline_ns) {
-                    timed_out = true;
-                    std.posix.kill(child.id, std.posix.SIG.KILL) catch {};
-                    break;
-                }
-                const remaining_ns = deadline_ns - now_ns;
-                const sleep_ns: u64 = @intCast(@min(remaining_ns, 5 * std.time.ns_per_ms));
-                if (sleep_ns > 0) std.time.sleep(sleep_ns);
             }
         }
     }
 
-    if (timed_out or cancelled) {
+    if (timed_out or cancelled or wait_failed) {
         stdout_collector.stop.store(true, .release);
         stderr_collector.stop.store(true, .release);
         if (builtin.os.tag == .windows) {
@@ -1338,35 +1490,20 @@ fn runChildBoundedWithCancel(
     stdout_thread.join();
     stderr_thread.join();
 
-    if (timed_out) {
-        if (posix_reaped_term != null) {
-            closePosixChildHandles(&child);
-        } else {
-            _ = child.wait() catch {};
-        }
+    if (timed_out or cancelled or wait_failed) {
+        reapChildBounded(&child, active_child, posix_reaped_term != null);
         if (stdout_collector.output.len != 0) allocator.free(stdout_collector.output);
         if (stderr_collector.output.len != 0) allocator.free(stderr_collector.output);
-        return error.ChildTimedOut;
+        if (cancelled) return error.ChildCancelled;
+        if (timed_out) return error.ChildTimedOut;
+        return error.ChildWaitFailed;
     }
 
-    if (cancelled) {
-        if (posix_reaped_term != null) {
-            closePosixChildHandles(&child);
-        } else {
-            _ = child.wait() catch {};
-        }
-        if (stdout_collector.output.len != 0) allocator.free(stdout_collector.output);
-        if (stderr_collector.output.len != 0) allocator.free(stderr_collector.output);
-        return error.ChildCancelled;
-    }
-
-    const term: std.process.Child.Term = if (posix_reaped_term) |reaped| blk: {
+    const term: std.process.Child.Term = if (builtin.os.tag == .windows)
+        finishWindowsChildSignaled(&child)
+    else blk: {
         closePosixChildHandles(&child);
-        break :blk reaped;
-    } else child.wait() catch |err| {
-        if (stdout_collector.output.len != 0) allocator.free(stdout_collector.output);
-        if (stderr_collector.output.len != 0) allocator.free(stderr_collector.output);
-        return err;
+        break :blk posix_reaped_term.?;
     };
 
     if (stdout_collector.failed or stderr_collector.failed) {
@@ -1848,9 +1985,10 @@ fn runAsyncScanJob(job: *AsyncScanJob) void {
     };
     defer inspected.deinit();
 
-    // Check cancellation right before mutating sofa-libraries.json so a cancelled
-    // scan never writes stale library entries.
-    if (isScanCancelled(job.scan_id)) return;
+    // Atomically check cancellation and enter the non-cancellable commit phase
+    // before mutating sofa-libraries.json so cancelScan cannot race before or
+    // after upsertLibrary.
+    if (!beginScanCommit(job.scan_id)) return;
 
     const revision = upsertLibrary(job.libraries_path, &inspected.library_value) catch {
         failScan(job.scan_id, "LibraryWriteFailed");
@@ -2714,6 +2852,123 @@ test "runChildBounded terminates shell-wrapped grandchild subprocess without pip
     const elapsed_ms = std.time.milliTimestamp() - start_ms;
     try std.testing.expectError(error.ChildTimedOut, result);
     try std.testing.expect(elapsed_ms >= 100 and elapsed_ms < 5000);
+}
+
+test "classifyWindowsWaitResult treats WAIT_FAILED and abnormal values as wait_failed" {
+    if (builtin.os.tag == .windows) {
+        try std.testing.expectEqual(@as(u32, u.c.WAIT_OBJECT_0), win_wait_object_0);
+        try std.testing.expectEqual(@as(u32, u.c.WAIT_TIMEOUT), win_wait_timeout);
+        try std.testing.expectEqual(@as(u32, u.c.WAIT_FAILED), win_wait_failed);
+    }
+    try std.testing.expectEqual(ChildWaitOutcome.exited, classifyWindowsWaitResult(win_wait_object_0));
+    try std.testing.expectEqual(ChildWaitOutcome.timed_out, classifyWindowsWaitResult(win_wait_timeout));
+    try std.testing.expectEqual(ChildWaitOutcome.wait_failed, classifyWindowsWaitResult(win_wait_failed));
+    try std.testing.expectEqual(ChildWaitOutcome.wait_failed, classifyWindowsWaitResult(win_wait_abandoned));
+    try std.testing.expectEqual(ChildWaitOutcome.wait_failed, classifyWindowsWaitResult(0x0000_0042));
+}
+
+test "runChildBounded terminates and reaps boundedly on WAIT_FAILED and abnormal wait results" {
+    defer test_wait_result_override = null;
+    const argv: []const []const u8 = if (builtin.os.tag == .windows)
+        &.{ "ping.exe", "-n", "15", "127.0.0.1" }
+    else
+        &.{ "/bin/sleep", "15" };
+
+    for ([_]u32{ win_wait_failed, win_wait_abandoned, 0x0000_0042 }) |abnormal_res| {
+        test_wait_result_override = abnormal_res;
+        const start_ms = std.time.milliTimestamp();
+        const result = runChildBounded(u.a, argv, 64 * 1024, 15_000);
+        const elapsed_ms = std.time.milliTimestamp() - start_ms;
+        try std.testing.expectError(error.ChildWaitFailed, result);
+        try std.testing.expect(elapsed_ms < 5000);
+    }
+}
+
+test "cancelScan does not race before or during upsertLibrary commit" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realpathAlloc(u.a, ".");
+    defer u.a.free(home);
+    const libraries_path = try u.join(&.{ home, "sofa-libraries.json" });
+    defer u.a.free(libraries_path);
+
+    // Case A: cancel arrives before beginScanCommit -> commit is rejected and file is untouched.
+    const cancel_first_id = scanId();
+    try registerRunningScan(cancel_first_id, null);
+    var id_buf_a: [32]u8 = undefined;
+    const id_text_a = try std.fmt.bufPrint(&id_buf_a, "{d}", .{cancel_first_id});
+    const status_a = (try cancelScan(id_text_a)) orelse unreachable;
+    defer u.a.free(status_a);
+    try std.testing.expectEqualStrings("cancelled", status_a);
+    try std.testing.expect(!beginScanCommit(cancel_first_id));
+    try std.testing.expect(!u.exists(libraries_path));
+
+    // Case B: cancel arrives while upsertLibrary commit is in flight -> cancel waits and observes "complete".
+    const commit_first_id = scanId();
+    try registerRunningScan(commit_first_id, null);
+    try std.testing.expect(beginScanCommit(commit_first_id));
+
+    const CancelWaiter = struct {
+        id: u64,
+        started: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        finished: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        result_status: ?[]u8 = null,
+
+        fn run(self: *@This()) void {
+            var buf: [32]u8 = undefined;
+            const text = std.fmt.bufPrint(&buf, "{d}", .{self.id}) catch return;
+            self.started.store(true, .release);
+            self.result_status = (cancelScan(text) catch null);
+            self.finished.store(true, .release);
+        }
+    };
+
+    var waiter_b = CancelWaiter{ .id = commit_first_id };
+    const thread_b = try std.Thread.spawn(.{}, CancelWaiter.run, .{&waiter_b});
+    while (!waiter_b.started.load(.acquire)) std.time.sleep(1 * std.time.ns_per_ms);
+    std.time.sleep(20 * std.time.ns_per_ms);
+    // Cancel must still be blocked while committing is true.
+    try std.testing.expect(!waiter_b.finished.load(.acquire));
+
+    const ndjson =
+        \\{"type":"entry","path":"commit-race.sofa","status":"ok"}
+        \\{"type":"summary","total":1,"valid":1}
+        \\
+    ;
+    var inspected = (try parseInspectedLibrary(ndjson, "{\"name\":\"commit-race-lib\",\"mode\":\"files\"}", null)) orelse unreachable;
+    defer inspected.deinit();
+    const rev = try upsertLibrary(libraries_path, &inspected.library_value);
+    try std.testing.expectEqual(@as(u64, 1), rev);
+    try completeScan(commit_first_id, inspected.results_json, inspected.summary_json, inspected.id, rev, false);
+
+    thread_b.join();
+    try std.testing.expect(waiter_b.result_status != null);
+    defer u.a.free(waiter_b.result_status.?);
+    try std.testing.expectEqualStrings("complete", waiter_b.result_status.?);
+
+    var id_buf_b: [32]u8 = undefined;
+    const id_text_b = try std.fmt.bufPrint(&id_buf_b, "{d}", .{commit_first_id});
+    var final_state_b = (try knownScan(id_text_b)) orelse unreachable;
+    defer final_state_b.deinit();
+    try std.testing.expectEqualStrings("complete", final_state_b.status);
+    try std.testing.expectEqual(@as(?u64, 1), final_state_b.library_revision);
+
+    // Case C: cancel arrives while committing, and commit fails -> cancel unblocks and observes "failed".
+    const commit_fail_id = scanId();
+    try registerRunningScan(commit_fail_id, null);
+    try std.testing.expect(beginScanCommit(commit_fail_id));
+
+    var waiter_c = CancelWaiter{ .id = commit_fail_id };
+    const thread_c = try std.Thread.spawn(.{}, CancelWaiter.run, .{&waiter_c});
+    while (!waiter_c.started.load(.acquire)) std.time.sleep(1 * std.time.ns_per_ms);
+    std.time.sleep(20 * std.time.ns_per_ms);
+    try std.testing.expect(!waiter_c.finished.load(.acquire));
+
+    failScan(commit_fail_id, "LibraryWriteFailed");
+    thread_c.join();
+    try std.testing.expect(waiter_c.result_status != null);
+    defer u.a.free(waiter_c.result_status.?);
+    try std.testing.expectEqualStrings("failed", waiter_c.result_status.?);
 }
 
 test "parseInspectedLibrary parses NDJSON once and upserts structured library" {
