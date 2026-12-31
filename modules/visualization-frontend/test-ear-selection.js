@@ -350,7 +350,9 @@ try {
 
   const scoreList = container.children.find(node => node.className === 'ear-wizard-score-summary');
   assert.ok(scoreList, 'reveal UI renders score summary definition list');
-  const ddValues = scoreList.children.filter(node => node.tagName === 'DD').map(node => node.textContent);
+  const ddValues = scoreList.children
+    .flatMap(node => (node.tagName === 'DD' ? [node] : (node.children ?? []).filter(child => child.tagName === 'DD')))
+    .map(node => node.textContent);
   assert.equal(ddValues.length, 3);
   assert.notEqual(ddValues[0], '0.00', 'reveal UI localization score must not collapse to 0.00');
   assert.notEqual(ddValues[1], '0.00', 'reveal UI timbre score must not collapse to 0.00');
@@ -361,3 +363,655 @@ try {
   else globalThis.document = previousDocument;
 }
 console.log('PASS non-zero telemetry and reveal UI cumulative observed score regression');
+
+// --- Hardened wizard state machine, shortcuts, and reveal layout tests ---
+function createMockDom() {
+  class MockElement {
+    constructor(tag, ownerDocument) {
+      this.tagName = String(tag).toUpperCase();
+      this.ownerDocument = ownerDocument;
+      this.children = [];
+      this.parentElement = null;
+      this.attributes = new Map();
+      this.dataset = {};
+      this.listeners = new Map();
+      this.textContent = '';
+      this.className = '';
+      this.value = '';
+      this.checked = false;
+      this.disabled = false;
+      this.hidden = false;
+      this.id = '';
+      this.tabIndex = 0;
+      this.isContentEditable = false;
+    }
+    append(...nodes) {
+      for (const node of nodes) {
+        if (!node) continue;
+        node.parentElement = this;
+        this.children.push(node);
+      }
+    }
+    replaceChildren(...nodes) {
+      for (const child of this.children) child.parentElement = null;
+      this.children = [];
+      this.append(...nodes);
+    }
+    setAttribute(name, value) {
+      this.attributes.set(name, String(value));
+      if (name === 'id') this.id = String(value);
+      if (name === 'contenteditable') this.isContentEditable = value === '' || value === 'true' || value === 'plaintext-only';
+    }
+    getAttribute(name) {
+      return this.attributes.has(name) ? this.attributes.get(name) : null;
+    }
+    addEventListener(type, fn) {
+      const list = this.listeners.get(type) ?? [];
+      list.push(fn);
+      this.listeners.set(type, list);
+    }
+    removeEventListener(type, fn) {
+      const list = this.listeners.get(type) ?? [];
+      this.listeners.set(type, list.filter(item => item !== fn));
+    }
+    dispatch(type, event = {}) {
+      for (const fn of this.listeners.get(type) ?? []) fn(event);
+    }
+    click() {
+      if (this.disabled) return;
+      this.dispatch('click', {target: this, preventDefault() {}});
+    }
+    focus() {
+      this.ownerDocument.activeElement = this;
+    }
+    contains(node) {
+      let cursor = node;
+      while (cursor) {
+        if (cursor === this) return true;
+        cursor = cursor.parentElement;
+      }
+      return false;
+    }
+    matches(selector) {
+      if (selector.startsWith('.')) return this.className.split(/\s+/).includes(selector.slice(1));
+      const dataEq = selector.match(/^\[data-([a-z0-9-]+)="([^"]+)"\]$/i);
+      if (dataEq) {
+        const key = dataEq[1].replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+        return String(this.dataset[key] ?? '') === dataEq[2];
+      }
+      const dataHas = selector.match(/^\[data-([a-z0-9-]+)\]$/i);
+      if (dataHas) {
+        const key = dataHas[1].replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+        return Object.hasOwn(this.dataset, key);
+      }
+      return this.tagName === selector.toUpperCase();
+    }
+    closest(selector) {
+      const parts = selector.split(',').map(part => part.trim());
+      let cursor = this;
+      while (cursor) {
+        for (const part of parts) {
+          if (part.startsWith('[contenteditable=')) {
+            if (cursor.isContentEditable) return cursor;
+          } else if (cursor.matches(part)) {
+            return cursor;
+          }
+        }
+        cursor = cursor.parentElement;
+      }
+      return null;
+    }
+    querySelectorAll(selector) {
+      const results = [];
+      const walk = node => {
+        for (const child of node.children) {
+          if (child.matches(selector)) results.push(child);
+          walk(child);
+        }
+      };
+      walk(this);
+      return results;
+    }
+    querySelector(selector) {
+      return this.querySelectorAll(selector)[0] ?? null;
+    }
+  }
+  const winListeners = new Map();
+  const win = {
+    addEventListener(type, fn) {
+      const list = winListeners.get(type) ?? [];
+      list.push(fn);
+      winListeners.set(type, list);
+    },
+    removeEventListener(type, fn) {
+      const list = winListeners.get(type) ?? [];
+      winListeners.set(type, list.filter(item => item !== fn));
+    },
+    dispatchKeydown(event) {
+      let prevented = false;
+      const ev = {preventDefault() { prevented = true; }, ...event};
+      for (const fn of (winListeners.get('keydown') ?? []).slice()) fn(ev);
+      return prevented;
+    },
+  };
+  const doc = {
+    defaultView: win,
+    activeElement: null,
+    createElement(tag) { return new MockElement(tag, doc); },
+  };
+  doc.body = doc.createElement('body');
+  return {doc, win};
+}
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return {promise, resolve, reject};
+}
+
+// 1. Scoped keyboard shortcuts (inline vs editable targets vs modifiers vs popup)
+{
+  const {doc, win} = createMockDom();
+  globalThis.document = doc;
+  globalThis.window = win;
+  const outsideInput = doc.createElement('input');
+  const outsideButton = doc.createElement('button');
+  const container = doc.createElement('div');
+  doc.body.append(outsideInput, outsideButton, container);
+  const playedSlots = [];
+  const client = {
+    auditionAudio: async payload => { playedSlots.push(payload.sofaPath); return null; },
+    selectionSummary: async () => {},
+  };
+  const wiz = new EarSelectionWizard({
+    container,
+    client,
+    candidates: [{clusterId: 'c0', sofaPath: '/a.sofa'}, {clusterId: 'c1', sofaPath: '/b.sofa'}],
+    candidatesFromServer: true,
+  }).mount();
+  await wiz.start(6, 'wav');
+
+  // Typing "abc 123" and Escape in an external input must not be intercepted or close the inline wizard.
+  for (const key of ['a', 'b', 'c', ' ', '1', '2', '3', 'Escape']) {
+    const prevented = win.dispatchKeydown({key, target: outsideInput});
+    assert.equal(prevented, false, `external input key ${key} must not be hijacked`);
+  }
+  assert.equal(wiz.mounted, true);
+  assert.equal(playedSlots.length, 0);
+
+  // Non-editable element outside inline container must also be ignored.
+  assert.equal(win.dispatchKeydown({key: 'a', target: outsideButton}), false);
+  assert.equal(win.dispatchKeydown({key: 'Escape', target: outsideButton}), false);
+  assert.equal(wiz.mounted, true);
+
+  // Editable targets inside container (select, textarea, contentEditable) must be ignored.
+  const innerSelect = container.querySelector('[data-ear-wizard-answer]');
+  const innerTextarea = doc.createElement('textarea');
+  const innerEditable = doc.createElement('div');
+  innerEditable.setAttribute('contenteditable', 'true');
+  container.append(innerTextarea, innerEditable);
+  assert.equal(win.dispatchKeydown({key: 'a', target: innerSelect}), false);
+  assert.equal(win.dispatchKeydown({key: '1', target: innerTextarea}), false);
+  assert.equal(win.dispatchKeydown({key: ' ', target: innerEditable}), false);
+  assert.equal(playedSlots.length, 0);
+
+  // Modifier chords inside container must be ignored.
+  const playA = container.querySelector('[data-ear-wizard-slot="0"]');
+  assert.equal(win.dispatchKeydown({key: 'a', ctrlKey: true, target: playA}), false);
+  assert.equal(win.dispatchKeydown({key: 'b', metaKey: true, target: playA}), false);
+  assert.equal(win.dispatchKeydown({key: 'Escape', altKey: true, target: playA}), false);
+  assert.equal(playedSlots.length, 0);
+
+  // Unmodified shortcuts inside container work.
+  assert.equal(win.dispatchKeydown({key: 'a', target: playA}), true);
+  await Promise.resolve();
+  assert.equal(playedSlots.length, 1);
+  assert.equal(win.dispatchKeydown({key: 'Escape', target: playA}), true);
+  await Promise.resolve();
+  assert.equal(wiz.mounted, false);
+
+  // Popup host allows window-level shortcuts on popup body, still ignores inputs.
+  const popupDom = createMockDom();
+  const popupHost = popupDom.doc.createElement('main');
+  popupHost.setAttribute('id', 'earSelectionPopup');
+  popupDom.doc.body.append(popupHost);
+  const popupWizard = new EarSelectionWizard({
+    container: popupHost,
+    client,
+    candidates: [{clusterId: 'c0', sofaPath: '/a.sofa'}, {clusterId: 'c1', sofaPath: '/b.sofa'}],
+    candidatesFromServer: true,
+  }).mount();
+  await popupWizard.start(6, 'wav');
+  assert.equal(popupDom.win.dispatchKeydown({key: 'Escape', target: popupDom.doc.body}), true);
+  await Promise.resolve();
+  assert.equal(popupWizard.mounted, false);
+
+  delete globalThis.document;
+  delete globalThis.window;
+}
+console.log('PASS scoped keyboard shortcuts for inline, editable targets, modifiers, and popup');
+
+// 2 & 3. Generation-checked WAV playback and generation-aware busy state
+{
+  const {doc, win} = createMockDom();
+  globalThis.document = doc;
+  globalThis.window = win;
+  const container = doc.createElement('div');
+  doc.body.append(container);
+
+  const fetchA = deferred();
+  const fetchB = deferred();
+  const decodeA = deferred();
+  const decodeB = deferred();
+  const startedBuffers = [];
+  let fetchCount = 0;
+
+  globalThis.AudioContext = class FakeAudioContext {
+    constructor() { this.destination = {}; }
+    decodeAudioData(buf) {
+      return buf.tag === 'A' ? decodeA.promise : decodeB.promise;
+    }
+    createBufferSource() {
+      const source = {
+        buffer: null,
+        connect() {},
+        start() { startedBuffers.push(this.buffer); },
+        stop() {},
+      };
+      return source;
+    }
+  };
+
+  const client = {
+    auditionAudio: async () => {
+      fetchCount += 1;
+      return fetchCount === 1 ? fetchA.promise : fetchB.promise;
+    },
+    selectionSummary: async () => {},
+  };
+
+  const wiz = new EarSelectionWizard({
+    container,
+    client,
+    candidates: [{clusterId: 'c0', sofaPath: '/a.sofa'}, {clusterId: 'c1', sofaPath: '/b.sofa'}],
+    candidatesFromServer: true,
+  }).mount();
+  await wiz.start(6, 'wav');
+
+  const btnA = container.querySelector('[data-ear-wizard-slot="0"]');
+  const btnB = container.querySelector('[data-ear-wizard-slot="1"]');
+  const status = container.querySelector('[data-ear-wizard-status]');
+
+  const playAPromise = wiz.handlePlay(0);
+  assert.equal(btnA.disabled, true);
+  assert.equal(btnA.getAttribute('aria-busy'), 'true');
+  assert.equal(btnB.disabled, false);
+
+  // Rapidly click Play B before Play A's fetch resolves.
+  const playBPromise = wiz.handlePlay(1);
+  assert.equal(btnA.disabled, false, 'superseded slot A button clears busy state');
+  assert.equal(btnB.disabled, true);
+  assert.equal(btnB.getAttribute('aria-busy'), 'true');
+
+  // Resolve stale A fetch; it must not decode/play or clear B's busy state.
+  fetchA.resolve({tag: 'A'});
+  await playAPromise;
+  assert.equal(startedBuffers.length, 0);
+  assert.equal(btnB.disabled, true, 'stale A completion must not clear B busy state');
+  assert.equal(btnB.getAttribute('aria-busy'), 'true');
+  assert.notEqual(status.textContent, '');
+
+  // Resolve B fetch and decode; only B plays and busy state clears cleanly.
+  fetchB.resolve({tag: 'B'});
+  await Promise.resolve();
+  decodeB.resolve('decoded-B');
+  await playBPromise;
+  assert.deepEqual(startedBuffers, ['decoded-B']);
+  assert.equal(btnB.disabled, false);
+  assert.equal(btnB.getAttribute('aria-busy'), 'false');
+  assert.equal(status.textContent, '');
+
+  // Verify decodeAudioData generation + unmount guard.
+  fetchCount = 0;
+  const fetchA2 = deferred();
+  const decodeA2 = deferred();
+  client.auditionAudio = async () => fetchA2.promise;
+  wiz.audioContext.decodeAudioData = () => decodeA2.promise;
+  const playUnmountPromise = wiz.handlePlay(0);
+  fetchA2.resolve({tag: 'A2'});
+  await Promise.resolve();
+  wiz.unmount();
+  decodeA2.resolve('decoded-after-unmount');
+  await playUnmountPromise;
+  assert.deepEqual(startedBuffers, ['decoded-B'], 'unmounted wizard must never start decoded audio');
+
+  delete globalThis.AudioContext;
+  delete globalThis.document;
+  delete globalThis.window;
+}
+console.log('PASS generation-checked WAV decode and generation-aware busy state');
+
+// 4. Startup errors and persistent previewNotice across setup and round views
+{
+  const {doc, win} = createMockDom();
+  globalThis.document = doc;
+  globalThis.window = win;
+  const container = doc.createElement('div');
+  doc.body.append(container);
+
+  const unavailableClient = {
+    previewProfile: async () => {
+      const error = new Error('preview unavailable');
+      error.code = 'BinauralPreviewUnavailable';
+      throw error;
+    },
+    selectionSummary: async () => {},
+  };
+  const fallbackWiz = new EarSelectionWizard({
+    container,
+    client: unavailableClient,
+    candidates: [{clusterId: 'c0', sofaPath: '/a.sofa'}, {clusterId: 'c1', sofaPath: '/b.sofa'}],
+    candidatesFromServer: true,
+  }).mount();
+  const round = await fallbackWiz.start(6, 'live-preview');
+  assert.ok(round, 'fallback to WAV starts round');
+  assert.equal(fallbackWiz.view, 'round');
+  assert.equal(fallbackWiz.auditionMode, 'wav');
+  const roundNotice = container.querySelector('[data-ear-wizard-notice]');
+  assert.ok(roundNotice && roundNotice.textContent.length > 0, 'fallback notice is rendered in round view');
+
+  // Unexpected preview error must not reject unhandled and must stay recoverable in setup view.
+  const errorClient = {
+    previewProfile: async () => { throw new Error('Audio engine disconnected'); },
+    selectionSummary: async () => {},
+  };
+  const errorWiz = new EarSelectionWizard({
+    container,
+    client: errorClient,
+    candidates: [{clusterId: 'c0', sofaPath: '/a.sofa'}, {clusterId: 'c1', sofaPath: '/b.sofa'}],
+    candidatesFromServer: true,
+  }).mount();
+  const failedRound = await errorWiz.start(6, 'live-preview');
+  assert.equal(failedRound, null);
+  assert.equal(errorWiz.view, 'setup');
+  const errNotice = container.querySelector('[data-ear-wizard-notice]');
+  assert.ok(errNotice, 'unexpected error notice is rendered');
+  assert.equal(errNotice.dataset.tone, 'error');
+  assert.match(errNotice.textContent, /Audio engine disconnected/);
+
+  delete globalThis.document;
+  delete globalThis.window;
+}
+console.log('PASS live-preview fallback notice in round view and recoverable startup error banner');
+
+// 5. Empty candidate list renders empty-state notice with Back and Close buttons
+{
+  const {doc, win} = createMockDom();
+  globalThis.document = doc;
+  globalThis.window = win;
+  const container = doc.createElement('div');
+  doc.body.append(container);
+  let cancelled = false;
+  const emptyWiz = new EarSelectionWizard({
+    container,
+    client: {candidates: async () => ({candidates: []}), selectionSummary: async () => {}},
+    candidates: [],
+    onCancel: () => { cancelled = true; },
+  }).mount();
+  const started = await emptyWiz.start(6, 'wav');
+  assert.equal(started, null);
+  assert.equal(emptyWiz.view, 'empty');
+  assert.ok(container.querySelector('[data-ear-wizard-empty]'), 'empty-state message is shown');
+  const backBtn = container.querySelector('[data-ear-wizard-action="back"]');
+  const closeBtn = container.querySelector('[data-ear-wizard-action="cancel"]');
+  assert.ok(backBtn && closeBtn, 'Back and Close controls exist in empty state');
+  backBtn.click();
+  assert.equal(emptyWiz.view, 'setup');
+  await emptyWiz.start(6, 'wav');
+  container.querySelector('[data-ear-wizard-action="cancel"]').click();
+  await Promise.resolve();
+  assert.equal(cancelled, true);
+  assert.equal(emptyWiz.mounted, false);
+
+  delete globalThis.document;
+  delete globalThis.window;
+}
+console.log('PASS empty candidate list renders recoverable empty state with Back and Close');
+
+// 6. Popup teardown: synchronous keepalive restore on beforeunload/pagehide + await-before-close on interactive cancel
+{
+  const restored = [];
+  const previewClient = {
+    previewProfile: async () => ({ok: true}),
+    restorePreview: async (id, opts) => { restored.push({id, keepalive: Boolean(opts?.keepalive)}); },
+    selectionSummary: async () => {},
+  };
+  const liveWiz = new EarSelectionWizard({
+    container: null,
+    client: previewClient,
+    candidates: [{clusterId: 'c0', sofaPath: '/a.sofa'}, {clusterId: 'c1', sofaPath: '/b.sofa'}],
+    candidatesFromServer: true,
+  }).mount();
+  await liveWiz.start(6, 'live-preview');
+  assert.equal(liveWiz.livePreview, true);
+  const expectedPreviewId = liveWiz.previewId;
+  await Promise.all([liveWiz.cancel(), liveWiz.cancel()]);
+  assert.deepEqual(restored, [{id: expectedPreviewId, keepalive: true}], 'restorePreview runs once with keepalive on re-entrant cancel');
+
+  // 6b. Real beforeunload/pagehide lifecycle: fetch(..., {keepalive: true}) must fire synchronously without awaiting Promises.
+  const {SofaLibraryClient} = await import('./sofa-library.js');
+  const fetchCalls = [];
+  let releaseRestore = null;
+  const keepaliveClient = new SofaLibraryClient({
+    token: 'tok-popup-teardown',
+    fetchImpl: (url, options) => {
+      fetchCalls.push({url, options});
+      const body = JSON.parse(options.body || '{}');
+      if (body.action === 'restore') {
+        return new Promise(resolve => {
+          releaseRestore = () => resolve({ok: true, status: 200, json: async () => ({ok: true})});
+        });
+      }
+      return Promise.resolve({ok: true, status: 200, json: async () => ({ok: true})});
+    },
+  });
+  const popupDom = createMockDom();
+  const popupHost = popupDom.doc.createElement('main');
+  popupHost.setAttribute('id', 'earSelectionPopup');
+  popupDom.doc.body.append(popupHost);
+  let popupClosed = false;
+  const fakePopup = {
+    closed: false,
+    onbeforeunload: null,
+    onpagehide: null,
+    close() { this.closed = true; popupClosed = true; },
+  };
+  let activePopupWindow = fakePopup;
+  const clearUnload = win => { if (win) { win.onbeforeunload = null; win.onpagehide = null; } };
+  const closePopup = () => {
+    if (activePopupWindow && !activePopupWindow.closed) {
+      clearUnload(activePopupWindow);
+      activePopupWindow.close();
+    }
+    activePopupWindow = null;
+  };
+  const unloadWiz = new EarSelectionWizard({
+    container: popupHost,
+    client: keepaliveClient,
+    candidates: [{clusterId: 'c0', sofaPath: '/a.sofa'}, {clusterId: 'c1', sofaPath: '/b.sofa'}],
+    candidatesFromServer: true,
+    onCancel: () => closePopup(),
+  }).mount();
+  await unloadWiz.start(6, 'live-preview');
+  const unloadPreviewId = unloadWiz.previewId;
+  assert.equal(unloadWiz.livePreview, true);
+  const handlePopupUnload = () => {
+    clearUnload(fakePopup);
+    if (activePopupWindow === fakePopup) activePopupWindow = null;
+    if (unloadWiz.mounted) void unloadWiz.cancel({keepalive: true});
+  };
+  fakePopup.onbeforeunload = handlePopupUnload;
+  fakePopup.onpagehide = handlePopupUnload;
+
+  // Simulate browser beforeunload WITHOUT awaiting any returned Promise.
+  fakePopup.onbeforeunload();
+  // Immediately (same synchronous tick, before any microtask), fetch must already have been dispatched with keepalive: true.
+  const restoreCalls = fetchCalls.filter(call => JSON.parse(call.options.body || '{}').action === 'restore');
+  assert.equal(restoreCalls.length, 1, 'beforeunload synchronously dispatches restorePreview fetch');
+  assert.equal(restoreCalls[0].url, '/api/web/binaural/selection/preview');
+  assert.equal(restoreCalls[0].options.method, 'POST');
+  assert.equal(restoreCalls[0].options.keepalive, true, 'restorePreview fetch uses keepalive: true to survive popup exit');
+  assert.equal(restoreCalls[0].options.headers['X-NSP-Token'], 'tok-popup-teardown');
+  assert.deepEqual(JSON.parse(restoreCalls[0].options.body), {action: 'restore', previewId: unloadPreviewId});
+  assert.equal(unloadWiz.mounted, false, 'beforeunload synchronously unmounts wizard');
+  assert.equal(unloadWiz.livePreview, false, 'beforeunload synchronously clears livePreview');
+  // Firing pagehide afterward (or invoking handler again) must not send a duplicate restore.
+  handlePopupUnload();
+  assert.equal(fetchCalls.filter(call => JSON.parse(call.options.body || '{}').action === 'restore').length, 1, 'subsequent pagehide does not duplicate restorePreview');
+  releaseRestore?.();
+  await Promise.resolve();
+
+  // 6c. Controlled close (interactive cancel) awaits restorePreview BEFORE closing popup and clears unload handlers.
+  fetchCalls.length = 0;
+  releaseRestore = null;
+  popupClosed = false;
+  fakePopup.closed = false;
+  activePopupWindow = fakePopup;
+  const controlledWiz = new EarSelectionWizard({
+    container: popupHost,
+    client: keepaliveClient,
+    candidates: [{clusterId: 'c0', sofaPath: '/a.sofa'}, {clusterId: 'c1', sofaPath: '/b.sofa'}],
+    candidatesFromServer: true,
+    onCancel: () => closePopup(),
+  }).mount();
+  await controlledWiz.start(6, 'live-preview');
+  fakePopup.onbeforeunload = () => {
+    clearUnload(fakePopup);
+    if (activePopupWindow === fakePopup) activePopupWindow = null;
+    if (controlledWiz.mounted) void controlledWiz.cancel({keepalive: true});
+  };
+  fakePopup.onpagehide = fakePopup.onbeforeunload;
+  const cancelPromise = controlledWiz.cancel();
+  await Promise.resolve();
+  assert.equal(popupClosed, false, 'controlled cancel waits for restorePreview before closing popup');
+  assert.equal(fetchCalls.filter(call => JSON.parse(call.options.body || '{}').action === 'restore').length, 1);
+  releaseRestore?.();
+  await cancelPromise;
+  assert.equal(popupClosed, true, 'controlled cancel closes popup after restorePreview settles');
+  assert.equal(fakePopup.onbeforeunload, null, 'closeWizardWindow clears onbeforeunload before close');
+  assert.equal(fakePopup.onpagehide, null, 'closeWizardWindow clears onpagehide before close');
+
+  // 6d. Pending-start + popup-close race: closing popup while previewProfile() is still awaiting must
+  // synchronously restore the pending previewId and prevent the resolved start() from re-enabling livePreview.
+  fetchCalls.length = 0;
+  let releasePendingPreview = null;
+  const pendingPreviewClient = new SofaLibraryClient({
+    token: 'tok-popup-pending',
+    fetchImpl: (url, options) => {
+      fetchCalls.push({url, options});
+      const body = JSON.parse(options.body || '{}');
+      if (body.action === 'preview') {
+        return new Promise(resolve => {
+          releasePendingPreview = () => resolve({ok: true, status: 200, json: async () => ({ok: true, previewId: body.previewId})});
+        });
+      }
+      return Promise.resolve({ok: true, status: 200, json: async () => ({ok: true})});
+    },
+  });
+  popupClosed = false;
+  fakePopup.closed = false;
+  activePopupWindow = fakePopup;
+  const pendingWiz = new EarSelectionWizard({
+    container: popupHost,
+    client: pendingPreviewClient,
+    candidates: [{clusterId: 'c0', sofaPath: '/a.sofa'}, {clusterId: 'c1', sofaPath: '/b.sofa'}],
+    candidatesFromServer: true,
+    onCancel: () => closePopup(),
+  }).mount();
+  const handlePendingUnload = () => {
+    clearUnload(fakePopup);
+    if (activePopupWindow === fakePopup) activePopupWindow = null;
+    if (pendingWiz.mounted) void pendingWiz.cancel({keepalive: true});
+  };
+  fakePopup.onbeforeunload = handlePendingUnload;
+  fakePopup.onpagehide = handlePendingUnload;
+  const pendingStartPromise = pendingWiz.start(6, 'live-preview');
+  const pendingPreviewId = pendingWiz.previewId;
+  assert.ok(pendingPreviewId, 'pending start assigns previewId before previewProfile resolves');
+  assert.equal(pendingWiz.livePreview, false, 'livePreview stays false until previewProfile resolves');
+  assert.equal(fetchCalls.filter(call => JSON.parse(call.options.body || '{}').action === 'preview').length, 1);
+
+  // Close popup while previewProfile is still pending.
+  fakePopup.onbeforeunload();
+  const pendingRestores = fetchCalls.filter(call => JSON.parse(call.options.body || '{}').action === 'restore');
+  assert.equal(pendingRestores.length, 1, 'beforeunload during pending start synchronously dispatches restorePreview');
+  assert.equal(pendingRestores[0].options.keepalive, true, 'pending-start restorePreview uses keepalive: true');
+  assert.equal(pendingRestores[0].options.headers['X-NSP-Token'], 'tok-popup-pending');
+  assert.deepEqual(JSON.parse(pendingRestores[0].options.body), {action: 'restore', previewId: pendingPreviewId});
+  assert.equal(pendingWiz.mounted, false);
+  assert.equal(pendingWiz.livePreview, false);
+  assert.equal(pendingWiz.previewId, null);
+
+  // Now resolve the stale previewProfile; the unmounted wizard must NOT set livePreview=true or switch to round.
+  releasePendingPreview?.();
+  const pendingStartResult = await pendingStartPromise;
+  assert.equal(pendingStartResult, null, 'stale start() resolves to null after popup unload');
+  assert.equal(pendingWiz.livePreview, false, 'stale start() must not set livePreview=true after unmount');
+  assert.equal(pendingWiz.previewId, null, 'stale start() must leave previewId cleared');
+  assert.equal(pendingWiz.mounted, false, 'stale start() must leave wizard unmounted');
+  assert.equal(pendingWiz.view, 'setup', 'stale start() must not transition view to round');
+  assert.equal(fetchCalls.filter(call => JSON.parse(call.options.body || '{}').action === 'restore').length, 1);
+}
+console.log('PASS popup beforeunload/pagehide keepalive teardown, pending-start race, and controlled await-before-close');
+
+// 7. Reveal layout groups dt/dd pairs and disables Apply when decision is keep-current
+{
+  const {doc, win} = createMockDom();
+  globalThis.document = doc;
+  globalThis.window = win;
+  const container = doc.createElement('div');
+  doc.body.append(container);
+  let applied = false;
+  let kept = false;
+  const revealWiz = new EarSelectionWizard({
+    container,
+    client: {selectionSummary: async () => {}},
+    candidates: [{clusterId: 'c0', sofaPath: '/a.sofa'}, {clusterId: 'c1', sofaPath: '/b.sofa'}],
+    current: {clusterId: 'control', sofaPath: '/current.sofa'},
+    candidatesFromServer: true,
+    onApply: () => { applied = true; },
+    onCancel: () => { kept = true; },
+  }).mount();
+  await revealWiz.start(6, 'wav');
+  while (revealWiz.view === 'round') {
+    revealWiz.answer(0, 0);
+  }
+  assert.equal(revealWiz.view, 'reveal');
+  assert.equal(revealWiz.selection.decision, 'keep-current');
+
+  const scoreItems = container.querySelectorAll('.ear-wizard-score-item');
+  assert.equal(scoreItems.length, 3, 'reveal score summary groups three dt/dd metric items');
+  for (const item of scoreItems) {
+    assert.equal(item.querySelectorAll('dt').length, 1);
+    assert.equal(item.querySelectorAll('dd').length, 1);
+  }
+
+  const applyBtn = container.querySelector('[data-ear-wizard-action="apply"]');
+  const keepBtn = container.querySelector('[data-ear-wizard-action="keep"]');
+  assert.ok(applyBtn && keepBtn);
+  assert.equal(applyBtn.disabled, true, 'Apply is disabled on keep-current');
+  assert.equal(applyBtn.getAttribute('aria-disabled'), 'true');
+  assert.equal(keepBtn.disabled, false);
+  applyBtn.click();
+  assert.equal(applied, false);
+  assert.equal(revealWiz.mounted, true);
+  keepBtn.click();
+  await Promise.resolve();
+  assert.equal(kept, true);
+  assert.equal(revealWiz.mounted, false);
+
+  delete globalThis.document;
+  delete globalThis.window;
+}
+console.log('PASS grouped reveal score columns and disabled Apply on keep-current');
