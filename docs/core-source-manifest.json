@@ -4173,7 +4173,7 @@
     },
     {
       "path": "modules/visualization-frontend/stage-overlay.js",
-      "sha256": "b2aec51a4b6f2463c820c08280d8c1770fc72239e559750b4661c80287fa26db"
+      "sha256": "fb5e54e94ffee2d2d0eb9e698483a1de3d28ce2f0cef93885e080a956420449b"
     },
     {
       "path": "modules/visualization-frontend/style.css",
@@ -4277,7 +4277,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-render-performance.js",
-      "sha256": "0effe682bf8428393c05530c58bf1e381e215c19bde4f2fba994f3bf4f84a10a"
+      "sha256": "1c1142345d5c306f436d6bce5c936fec0c9255951147bf1743d0bc13a0fec094"
     },
     {
       "path": "modules/visualization-frontend/test-sofa-library.js",
