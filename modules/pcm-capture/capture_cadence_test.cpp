@@ -274,6 +274,84 @@ static void test_multi_lane_earliest_deadline() {
     assert(cadence.lanes[0].stable && cadence.lanes[1].stable);
 }
 
+static void test_new_binding_priming_to_first_commit() {
+    PcmCaptureCadence cadence;
+    constexpr uint64_t ms = PcmCaptureCadence::ns_per_ms;
+
+    struct SimCursor {
+        bool ready = false;
+        uint64_t lease = 0;
+        uint64_t lastValidatedNs = 0;
+    };
+
+    SimCursor cursor{};
+    uint64_t cadenceLease = 0;
+    uint64_t bindingLease = 1;
+    uint32_t primeCount = 0;
+    uint32_t commitCount = 0;
+
+    auto step = [&](uint64_t nowNs, bool allowPrime, bool hasData) {
+        if (cadenceLease != bindingLease) {
+            cadence.reset_lane(0);
+            cadenceLease = bindingLease;
+        }
+        const bool needsPrime = !cursor.ready || cursor.lease != bindingLease;
+        if (!needsPrime && !cadence.should_poll(0, nowNs)) return;
+
+        if (!allowPrime && needsPrime) {
+            // Simulate early bailout (e.g. sourceTabId filter mismatch) leaving cursor unready.
+            cadence.on_reset(0, nowNs, cursor.lastValidatedNs);
+            return;
+        }
+        if (needsPrime) {
+            cursor.ready = true;
+            cursor.lease = bindingLease;
+            cursor.lastValidatedNs = nowNs;
+            ++primeCount;
+            cadence.on_reset(0, nowNs, cursor.lastValidatedNs);
+            return;
+        }
+        if (hasData) {
+            ++commitCount;
+            cadence.on_commit(0, nowNs, cursor.lastValidatedNs, false);
+        } else {
+            cadence.on_empty_poll(0, nowNs, cursor.lastValidatedNs);
+        }
+    };
+
+    // Initial tick: newly bound lane must poll immediately (even if first attempt cannot prime yet).
+    step(100 * ms, false, false);
+    assert(!cursor.ready && primeCount == 0 && commitCount == 0);
+    assert(cadence.next_wait_ns(100 * ms, 1u << 0) == 1 * ms);
+
+    // Next tick (1 ms later): priming succeeds immediately and schedules 1 ms poll for first commit.
+    step(101 * ms, true, false);
+    assert(cursor.ready && cursor.lease == 1 && primeCount == 1 && commitCount == 0);
+    assert(cadence.lanes[0].primed && !cadence.lanes[0].stable);
+    assert(cadence.next_wait_ns(101 * ms, 1u << 0) == 1 * ms);
+
+    // Empty poll at 102 ms, then first commit arrives at 111 ms.
+    step(102 * ms, true, false);
+    assert(commitCount == 0);
+    step(111 * ms, true, true);
+    assert(commitCount == 1);
+
+    // Two more 10 ms commits stabilize the lane.
+    step(121 * ms, true, true);
+    step(131 * ms, true, true);
+    assert(commitCount == 3 && cadence.lanes[0].stable);
+    assert(cadence.next_wait_ns(131 * ms, 1u << 0) > 1 * ms);
+
+    // Rebinding the same lane to a new lease resets cadence once and immediately primes + commits.
+    bindingLease = 2;
+    step(135 * ms, true, false);
+    assert(cursor.ready && cursor.lease == 2 && primeCount == 2);
+    assert(!cadence.lanes[0].stable);
+    assert(cadence.next_wait_ns(135 * ms, 1u << 0) == 1 * ms);
+    step(136 * ms, true, true);
+    assert(commitCount == 4);
+}
+
 int main() {
     test_idle_sleep();
     test_priming_and_reset_1ms();
@@ -282,6 +360,7 @@ int main() {
     test_jitter_and_stall_fallback();
     test_idle_revalidation_and_max_wait_clamp();
     test_multi_lane_earliest_deadline();
+    test_new_binding_priming_to_first_commit();
     benchmark_8lane_10ms_reduction();
     puts("PCM capture cadence tests passed");
     return 0;

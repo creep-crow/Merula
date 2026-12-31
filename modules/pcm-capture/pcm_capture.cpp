@@ -709,6 +709,7 @@ struct PcmCapture : QueueProbe {
         std::array<ReaderState, PCM_SOURCE_LIMIT> cursors{};
         std::array<PcmSourceBinding, PCM_SOURCE_LIMIT> bindings{};
         std::array<QueueInfo, PCM_SOURCE_LIMIT> snapshot{};
+        std::array<uint64_t, PCM_SOURCE_LIMIT> cadenceLeases{};
         PcmCaptureCadence cadence;
         uint64_t seenRosterVersion = 0;
         bool timerArmed = false;
@@ -729,11 +730,18 @@ struct PcmCapture : QueueProbe {
                 anyBound |= laneBound;
                 if (laneBound && (currentActivated & (1u << lane))) {
                     activeMask |= (1u << lane);
+                    if (cadenceLeases[lane] != bindings[lane].lease) {
+                        cadence.reset_lane(lane);
+                        cadenceLeases[lane] = bindings[lane].lease;
+                    }
                 } else {
                     cursors[lane].ready = false;
                     cursors[lane].tagCached = false;
                     cursors[lane].lastPacketBytes = 0;
-                    cadence.reset_lane(lane);
+                    if (cadenceLeases[lane] != 0) {
+                        cadence.reset_lane(lane);
+                        cadenceLeases[lane] = 0;
+                    }
                 }
             }
             state = anyBound ? 1 : (!multi && candidates.load(std::memory_order_acquire) > 1 ? 2 : 0);
@@ -750,13 +758,11 @@ struct PcmCapture : QueueProbe {
             bool anyCommitted = false;
             for (uint32_t lane = 0; lane < laneLimit; ++lane) {
                 if ((activeMask & (1u << lane)) == 0) continue;
-                if (!cursors[lane].ready || cursors[lane].lease != bindings[lane].lease) {
-                    cadence.reset_lane(lane);
-                }
-                if (!cadence.should_poll(lane, tickNow)) continue;
+                const bool needsPrime = !cursors[lane].ready || cursors[lane].lease != bindings[lane].lease;
+                if (!needsPrime && !cadence.should_poll(lane, tickNow)) continue;
                 const auto outcome = capture_one(lane, bindings[lane], snapshot[lane], cursors[lane], tickNow);
                 if (!cursors[lane].ready) {
-                    cadence.reset_lane(lane);
+                    cadence.on_reset(lane, tickNow, cursors[lane].lastValidatedNs);
                 } else if (outcome.committed) {
                     anyCommitted = true;
                     cadence.on_commit(lane, outcome.observedNs, cursors[lane].lastValidatedNs, outcome.burstDraining);

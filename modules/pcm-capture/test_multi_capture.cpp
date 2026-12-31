@@ -882,6 +882,30 @@ int main() {
         assert(idleCap.transports[0].packets.load(std::memory_order_acquire) >= 1);
         assert(idleCap.transports[0].ring->blocks[0].descriptor.frames == 480);
         assert(idleCap.transports[0].ring->blocks[0].pcm[0] == 0.625f);
+        InterlockedExchange(&idleCap.transports[0].ring->blocks[0].ready, 0);
+
+        // Rebind lane 0 to a fresh queue/lease while capture() is running and confirm immediate re-priming and first commit.
+        const uint32_t genBeforeRebind = idleCap.transports[0].generation.load(std::memory_order_acquire);
+        const uint64_t packetsBeforeRebind = idleCap.transports[0].packets.load(std::memory_order_acquire);
+        auto reboundQueueOwner = std::make_unique<OwnedQueue>(idleCap.inputVtable);
+        auto& reboundQueue = *reboundQueueOwner;
+        idleCap.retire(0, idleCap.pool.slots[0].lease);
+        idleCap.select_sources({reboundQueue.info});
+        const uint64_t rebindPrimeDeadline = pcm_qpc_ns() + 500000000ULL;
+        while (pcm_qpc_ns() < rebindPrimeDeadline &&
+               idleCap.transports[0].generation.load(std::memory_order_acquire) <= genBeforeRebind) {
+            Sleep(2);
+        }
+        assert(idleCap.transports[0].generation.load(std::memory_order_acquire) > genBeforeRebind);
+        reboundQueue.append(0.375f, 480);
+        const uint64_t rebindPacketDeadline = pcm_qpc_ns() + 500000000ULL;
+        while (pcm_qpc_ns() < rebindPacketDeadline &&
+               idleCap.transports[0].packets.load(std::memory_order_acquire) <= packetsBeforeRebind) {
+            Sleep(2);
+        }
+        assert(idleCap.transports[0].packets.load(std::memory_order_acquire) > packetsBeforeRebind);
+        assert(idleCap.transports[0].ring->blocks[1].descriptor.frames == 480);
+        assert(idleCap.transports[0].ring->blocks[1].pcm[0] == 0.375f);
 
         SetEvent(idleCap.stop);
         idleCap.reader.join();

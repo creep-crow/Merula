@@ -3563,7 +3563,7 @@
     },
     {
       "path": "modules/pcm-capture/capture_cadence_test.cpp",
-      "sha256": "da7e3a793b55583f700c3d82fba0ed1c61aa8bbeb85210f4a8c5eb08c5899a49"
+      "sha256": "d70f1cc60984f45923acdb8fb99bcade93a2ed086520726b076f8bf41fc44f14"
     },
     {
       "path": "modules/pcm-capture/first_party_player_identity.h",
@@ -3579,11 +3579,11 @@
     },
     {
       "path": "modules/pcm-capture/pcm_capture.cpp",
-      "sha256": "2bdd514e80c62b0421760081f0d0df6e2fb5c2461fbf20af5e7332552bd78e50"
+      "sha256": "58e794417af603aa4d295bd77f5d1f23e44e1c477c8244d6bce06a6cdcd11cc1"
     },
     {
       "path": "modules/pcm-capture/pcm_capture_cadence.h",
-      "sha256": "4a302e4e12d89987352058bdcd81279feb32e281b7b7d3b8b5d777f1689b9fe3"
+      "sha256": "6896544ac170b3ba80e039a8b4c520c853ee1864af1f48f8be15b826d8c648aa"
     },
     {
       "path": "modules/pcm-capture/pcm_ingress.cpp",
@@ -3623,7 +3623,7 @@
     },
     {
       "path": "modules/pcm-capture/test_multi_capture.cpp",
-      "sha256": "32d21bfb705b2a3897df12b271f9ad64fe789460cf12171f6d76d4cf74a90caa"
+      "sha256": "6a51d918605fc26824a9a5d70fa18813bb6cd99ff239abe3afea5996a2b9dc29"
     },
     {
       "path": "modules/pcm-capture/test_pcm_ingress_recovery.cpp",

@@ -48,9 +48,7 @@ struct PcmCaptureCadence {
     bool should_poll(uint32_t lane, uint64_t nowNs) const {
         if (lane >= PCM_SOURCE_LIMIT) return false;
         const auto& st = lanes[lane];
-        if (!st.primed || !st.stable || st.burstDraining) {
-            return nowNs >= st.nextPollNs;
-        }
+        if (!st.primed) return true;
         return nowNs >= st.nextPollNs;
     }
 
