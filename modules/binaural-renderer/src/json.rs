@@ -73,7 +73,9 @@ impl<'a> JsonParser<'a> {
     }
 
     fn ws(&mut self) {
-        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\n' | b'\r')
+        {
             self.pos += 1;
         }
     }
@@ -496,5 +498,40 @@ mod tests {
         assert!(parse_json_bounded(r#"{"x":1e999}"#).is_err());
         assert!(parse_json_bounded(r#"{"x":1} trailing"#).is_err());
         assert!(parse_json_bytes_bounded(b"\xff\xfe").is_err());
+    }
+
+    #[test]
+    fn accepts_rfc8259_whitespace_and_rejects_vt_and_ff() {
+        let parsed = parse_json_bounded(" \t\r\n{ \t\"a\" \r\n: \t[ \n1 \r, \t2 \n] }\r\n ")
+            .expect("RFC 8259 whitespace should be accepted");
+        assert_eq!(
+            json_object_field(&parsed, "a"),
+            Some(&JsonValue::Array(vec![
+                JsonValue::Number(1.0),
+                JsonValue::Number(2.0),
+            ]))
+        );
+
+        for invalid in [
+            "\x0b{}",
+            "\x0c{}",
+            "{}\x0b",
+            "{}\x0c",
+            "{\x0b\"a\":1}",
+            "{\x0c\"a\":1}",
+            "{\"a\"\x0b:1}",
+            "{\"a\"\x0c:1}",
+            "{\"a\":\x0b1}",
+            "{\"a\":\x0c1}",
+            "[1,\x0b2]",
+            "[1,\x0c2]",
+            "[1\x0b]",
+            "[1\x0c]",
+        ] {
+            assert!(
+                parse_json_bounded(invalid).is_err(),
+                "expected VT/FF whitespace input {invalid:?} to be rejected"
+            );
+        }
     }
 }

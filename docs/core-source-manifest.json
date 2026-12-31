@@ -857,7 +857,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/json.rs",
-      "sha256": "90cbcaebc7a2c9b5f7117c2c6abe957811c8f013f896a361f1d723b84717cfc9"
+      "sha256": "4805719fc43f67fa211357d846fb12f304f437bf6d18054a6cbaf560a69ec226"
     },
     {
       "path": "modules/binaural-renderer/src/lib.rs",
