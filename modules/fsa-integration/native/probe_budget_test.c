@@ -164,10 +164,12 @@ int wmain(void){
     /* 1. Single shared-memory probe when mapping is absent. */
     pipeline_shm_probe_count=0;
     pipeline_pid_check_count=0;
+    test_spatial_reads=0;
     unsigned caps=pipeline_query_capabilities(&policy,endpoint);
     assert(caps==(1u<<MODE_SONIC));
     assert(pipeline_shm_probe_count==1);
     assert(pipeline_pid_check_count==0);
+    assert(test_spatial_reads==1);
 
     /* 2. Single shared-memory probe and single PID check when mapping is live. */
     HANDLE map=CreateFileMappingW(INVALID_HANDLE_VALUE,NULL,PAGE_READWRITE,0,2048,L"Local\\Merula-PipelineInit-v1");
@@ -193,6 +195,7 @@ int wmain(void){
 
     pipeline_shm_probe_count=0;
     pipeline_pid_check_count=0;
+    test_spatial_reads=0;
     caps=pipeline_query_capabilities(&policy,endpoint);
     assert((caps&(1u<<MODE_SONIC))!=0);
     assert((caps&(1u<<MODE_DOLBY_HP))!=0);
@@ -201,6 +204,7 @@ int wmain(void){
     assert((caps&(1u<<MODE_ATMOS))==0);
     assert(pipeline_shm_probe_count==1);
     assert(pipeline_pid_check_count==1);
+    assert(test_spatial_reads==1);
 
     /* 3. Worker COM enumerator reuse, single IAudioClient activation, and COM disconnect recovery. */
     IAudioClientVtbl ac_vtbl={0};
@@ -253,11 +257,13 @@ int wmain(void){
     /* check_capabilities() also reads shared memory once and activates IAudioClient once. */
     pipeline_shm_probe_count=0;
     pipeline_pid_check_count=0;
+    test_spatial_reads=0;
     fake_dev.activate_calls=0;
     fake_client.is_format_supported_calls=0;
     check_capabilities(&policy);
     assert(pipeline_shm_probe_count==1);
     assert(pipeline_pid_check_count==1);
+    assert(test_spatial_reads==1);
     assert(fake_dev.activate_calls==1);
     assert(fake_client.is_format_supported_calls==3);
 
@@ -280,6 +286,7 @@ int wmain(void){
     FSA_SweepState sweep={8000,30000,tag->mask,1,0};
     unsigned idle_shm_probes=0;
     unsigned idle_cap_sweeps=0;
+    test_spatial_reads=0;
     ULONGLONG audit_due=10000;
     for(ULONGLONG now=1000;now<=120000;now+=1000){
         if(now>=sweep.pipeline_due){
@@ -304,6 +311,7 @@ int wmain(void){
     /* Over 2 minutes: 15 shm probes (7.5/min) and 4 capability sweeps (2/min). */
     assert(idle_shm_probes==15);
     assert(idle_cap_sweeps==4);
+    assert(test_spatial_reads==4);
 
     /* Hook liveness change immediately triggers one capability sweep and resets capability_due. */
     assert(fsa_sweep_pipeline_step(&sweep,128000,0,1u<<1,0)==1);
