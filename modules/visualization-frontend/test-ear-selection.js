@@ -546,12 +546,12 @@ console.log('PASS live-preview fallback notice in round view and recoverable sta
 }
 console.log('PASS empty candidate list renders recoverable empty state with Back and Close');
 
-// 6. Popup teardown cancel() invokes restorePreview() once even on re-entrant close
+// 6. Popup teardown: synchronous keepalive restore on beforeunload/pagehide + await-before-close on interactive cancel
 {
   const restored = [];
   const previewClient = {
     previewProfile: async () => ({ok: true}),
-    restorePreview: async id => { restored.push(id); },
+    restorePreview: async (id, opts) => { restored.push({id, keepalive: Boolean(opts?.keepalive)}); },
     selectionSummary: async () => {},
   };
   const liveWiz = new EarSelectionWizard({
@@ -564,9 +564,112 @@ console.log('PASS empty candidate list renders recoverable empty state with Back
   assert.equal(liveWiz.livePreview, true);
   const expectedPreviewId = liveWiz.previewId;
   await Promise.all([liveWiz.cancel(), liveWiz.cancel()]);
-  assert.deepEqual(restored, [expectedPreviewId], 'restorePreview runs once on teardown');
+  assert.deepEqual(restored, [{id: expectedPreviewId, keepalive: true}], 'restorePreview runs once with keepalive on re-entrant cancel');
+
+  // 6b. Real beforeunload/pagehide lifecycle: fetch(..., {keepalive: true}) must fire synchronously without awaiting Promises.
+  const {SofaLibraryClient} = await import('./sofa-library.js');
+  const fetchCalls = [];
+  let releaseRestore = null;
+  const keepaliveClient = new SofaLibraryClient({
+    token: 'tok-popup-teardown',
+    fetchImpl: (url, options) => {
+      fetchCalls.push({url, options});
+      const body = JSON.parse(options.body || '{}');
+      if (body.action === 'restore') {
+        return new Promise(resolve => {
+          releaseRestore = () => resolve({ok: true, status: 200, json: async () => ({ok: true})});
+        });
+      }
+      return Promise.resolve({ok: true, status: 200, json: async () => ({ok: true})});
+    },
+  });
+  const popupDom = createMockDom();
+  const popupHost = popupDom.doc.createElement('main');
+  popupHost.setAttribute('id', 'earSelectionPopup');
+  popupDom.doc.body.append(popupHost);
+  let popupClosed = false;
+  const fakePopup = {
+    closed: false,
+    onbeforeunload: null,
+    onpagehide: null,
+    close() { this.closed = true; popupClosed = true; },
+  };
+  let activePopupWindow = fakePopup;
+  const clearUnload = win => { if (win) { win.onbeforeunload = null; win.onpagehide = null; } };
+  const closePopup = () => {
+    if (activePopupWindow && !activePopupWindow.closed) {
+      clearUnload(activePopupWindow);
+      activePopupWindow.close();
+    }
+    activePopupWindow = null;
+  };
+  const unloadWiz = new EarSelectionWizard({
+    container: popupHost,
+    client: keepaliveClient,
+    candidates: [{clusterId: 'c0', sofaPath: '/a.sofa'}, {clusterId: 'c1', sofaPath: '/b.sofa'}],
+    candidatesFromServer: true,
+    onCancel: () => closePopup(),
+  }).mount();
+  await unloadWiz.start(6, 'live-preview');
+  const unloadPreviewId = unloadWiz.previewId;
+  assert.equal(unloadWiz.livePreview, true);
+  const handlePopupUnload = () => {
+    clearUnload(fakePopup);
+    if (activePopupWindow === fakePopup) activePopupWindow = null;
+    if (unloadWiz.mounted) void unloadWiz.cancel({keepalive: true});
+  };
+  fakePopup.onbeforeunload = handlePopupUnload;
+  fakePopup.onpagehide = handlePopupUnload;
+
+  // Simulate browser beforeunload WITHOUT awaiting any returned Promise.
+  fakePopup.onbeforeunload();
+  // Immediately (same synchronous tick, before any microtask), fetch must already have been dispatched with keepalive: true.
+  const restoreCalls = fetchCalls.filter(call => JSON.parse(call.options.body || '{}').action === 'restore');
+  assert.equal(restoreCalls.length, 1, 'beforeunload synchronously dispatches restorePreview fetch');
+  assert.equal(restoreCalls[0].url, '/api/web/binaural/selection/preview');
+  assert.equal(restoreCalls[0].options.method, 'POST');
+  assert.equal(restoreCalls[0].options.keepalive, true, 'restorePreview fetch uses keepalive: true to survive popup exit');
+  assert.equal(restoreCalls[0].options.headers['X-NSP-Token'], 'tok-popup-teardown');
+  assert.deepEqual(JSON.parse(restoreCalls[0].options.body), {action: 'restore', previewId: unloadPreviewId});
+  assert.equal(unloadWiz.mounted, false, 'beforeunload synchronously unmounts wizard');
+  assert.equal(unloadWiz.livePreview, false, 'beforeunload synchronously clears livePreview');
+  // Firing pagehide afterward (or invoking handler again) must not send a duplicate restore.
+  handlePopupUnload();
+  assert.equal(fetchCalls.filter(call => JSON.parse(call.options.body || '{}').action === 'restore').length, 1, 'subsequent pagehide does not duplicate restorePreview');
+  releaseRestore?.();
+  await Promise.resolve();
+
+  // 6c. Controlled close (interactive cancel) awaits restorePreview BEFORE closing popup and clears unload handlers.
+  fetchCalls.length = 0;
+  releaseRestore = null;
+  popupClosed = false;
+  fakePopup.closed = false;
+  activePopupWindow = fakePopup;
+  const controlledWiz = new EarSelectionWizard({
+    container: popupHost,
+    client: keepaliveClient,
+    candidates: [{clusterId: 'c0', sofaPath: '/a.sofa'}, {clusterId: 'c1', sofaPath: '/b.sofa'}],
+    candidatesFromServer: true,
+    onCancel: () => closePopup(),
+  }).mount();
+  await controlledWiz.start(6, 'live-preview');
+  fakePopup.onbeforeunload = () => {
+    clearUnload(fakePopup);
+    if (activePopupWindow === fakePopup) activePopupWindow = null;
+    if (controlledWiz.mounted) void controlledWiz.cancel({keepalive: true});
+  };
+  fakePopup.onpagehide = fakePopup.onbeforeunload;
+  const cancelPromise = controlledWiz.cancel();
+  await Promise.resolve();
+  assert.equal(popupClosed, false, 'controlled cancel waits for restorePreview before closing popup');
+  assert.equal(fetchCalls.filter(call => JSON.parse(call.options.body || '{}').action === 'restore').length, 1);
+  releaseRestore?.();
+  await cancelPromise;
+  assert.equal(popupClosed, true, 'controlled cancel closes popup after restorePreview settles');
+  assert.equal(fakePopup.onbeforeunload, null, 'closeWizardWindow clears onbeforeunload before close');
+  assert.equal(fakePopup.onpagehide, null, 'closeWizardWindow clears onpagehide before close');
 }
-console.log('PASS live-preview cancel restores backend profile exactly once');
+console.log('PASS popup beforeunload/pagehide keepalive teardown and controlled await-before-close');
 
 // 7. Reveal layout groups dt/dd pairs and disables Apply when decision is keep-current
 {

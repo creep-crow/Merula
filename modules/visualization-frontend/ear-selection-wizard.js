@@ -270,13 +270,26 @@ export class EarSelectionWizard {
   async submitTelemetry() {
     try { await this.client.selectionSummary(this.selection.telemetrySummary(this.auditionMode)); } catch { /* telemetry is best effort */ }
   }
-  async cancel() {
+  async cancel({keepalive = false} = {}) {
     this.previewGeneration += 1;
     this.playBusy = null;
+    this.audioSource?.stop?.();
+    this.audioSource = null;
     const previewId = this.livePreview ? this.previewId : null;
     this.livePreview = false;
     this.previewId = null;
-    if (previewId) { try { await this.client.restorePreview(previewId); } catch { /* rollback remains best effort */ } }
+    if (keepalive) {
+      const restore = previewId
+        ? Promise.resolve(this.client.restorePreview(previewId, {keepalive: true})).catch(() => { /* rollback remains best effort */ })
+        : null;
+      const baseline = this.selection?.cancel() ?? this.baseline;
+      this.view = 'setup';
+      this.unmount();
+      this.onCancel(baseline);
+      if (restore) await restore;
+      return baseline;
+    }
+    if (previewId) { try { await this.client.restorePreview(previewId, {keepalive: true}); } catch { /* rollback remains best effort */ } }
     const baseline = this.selection?.cancel() ?? this.baseline;
     this.view = 'setup';
     this.onCancel(baseline);
