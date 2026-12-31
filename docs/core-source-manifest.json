@@ -865,7 +865,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/metrics.rs",
-      "sha256": "8e1542e4eaf36c0d66679bd5aad79a1ee18e2eb0c0191229e909ef6410cd4833"
+      "sha256": "455f24da3f9db896b85178cf489632c9d9ee9439fb6322baca595d6e8e801b5d"
     },
     {
       "path": "modules/binaural-renderer/src/mixer.rs",
@@ -1517,7 +1517,7 @@
     },
     {
       "path": "modules/croksor/src/render/binaspect.rs",
-      "sha256": "611f42501c13757ef9d2544f5e8fdd981f8baa0bffec630df52f9f76faa7a670"
+      "sha256": "0529f711dd6009f12036b0d0c55df307b5ae6551ce174c92358aede94acf7c5b"
     },
     {
       "path": "modules/croksor/src/render/binaural.rs",
