@@ -4648,7 +4648,7 @@
     },
     {
       "path": "modules/zig-scheduler/signal_levels.zig",
-      "sha256": "38f6dd051b5279d074184624ca6ace02a50bf979cb417ef23e1d2c0b11922968"
+      "sha256": "2f890445fb9bffd176bf21d0517677867dd72d4c5dee3daedcd82f8ed24405d8"
     },
     {
       "path": "modules/zig-scheduler/socket_io.zig",
