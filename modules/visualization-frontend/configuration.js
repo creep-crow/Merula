@@ -4486,6 +4486,10 @@ function render(){
     const wizardHost=document.createElement('div');wizardHost.className='ear-selection-wizard';wizardHost.dataset.section='ear-selection-wizard';wizardHost.hidden=true;targetBody.append(wizardHost);
     let wizard=null;
     let wizardWindow=null;
+    const clearWizardUnloadHandlers=win=>{
+     if(!win)return;
+     try{win.onbeforeunload=null;win.onpagehide=null;}catch{/* popup may already be gone */}
+    };
     const cancelActiveWizardForUnload=()=>{
      const currentWizard=wizard;
      const currentWindow=wizardWindow;
@@ -4493,11 +4497,11 @@ function render(){
      wizardWindow=null;
      if(activeEarWizardCleanup===cancelActiveWizardForUnload)activeEarWizardCleanup=null;
      if(currentWizard)void currentWizard.cancel?.({keepalive:true});
-     if(currentWindow&&!currentWindow.closed){try{currentWindow.close();}catch{/* popup may already be gone */}}
+     if(currentWindow&&!currentWindow.closed){try{clearWizardUnloadHandlers(currentWindow);currentWindow.close();}catch{/* popup may already be gone */}}
      wizardHost.hidden=true;
     };
     const closeWizardWindow=()=>{
-     if(wizardWindow&&!wizardWindow.closed){try{wizardWindow.close();}catch{/* popup may already be gone */}}
+     if(wizardWindow&&!wizardWindow.closed){try{clearWizardUnloadHandlers(wizardWindow);wizardWindow.close();}catch{/* popup may already be gone */}}
      wizardWindow=null;
      wizardHost.hidden=true;
      if(activeEarWizardCleanup===cancelActiveWizardForUnload)activeEarWizardCleanup=null;
@@ -4552,15 +4556,18 @@ function render(){
       const handlePopupUnload=()=>{
        if(popupUnloaded)return;
        popupUnloaded=true;
+       clearWizardUnloadHandlers(popup);
        if(wizardWindow===popup)wizardWindow=null;
        if(wizard===currentWizard)wizard=null;
        if(activeEarWizardCleanup===cancelActiveWizardForUnload)activeEarWizardCleanup=null;
        void currentWizard.cancel?.({keepalive:true});
       };
       popup.onbeforeunload=handlePopupUnload;
+      popup.onpagehide=handlePopupUnload;
       popup.addEventListener?.('pagehide',handlePopupUnload);
       popup.focus?.();
      }catch{
+      clearWizardUnloadHandlers(popup);
       try{popup.close();}catch{/* ignore popup cleanup failures */}
       wizardWindow=null;
       mountInlineWizard(candidates);

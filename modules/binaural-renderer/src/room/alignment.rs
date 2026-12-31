@@ -617,7 +617,10 @@ impl BinauralEngine {
                 &self.config.hybrid,
                 super::prepare_room(&self.config.hybrid),
             );
-            let power = next.map_or_else(super::reference_power, |a| a.power);
+            let power = next.map_or_else(
+                || crate::mixer::RoomPowerSource::Reference(super::reference_power()),
+                |a| crate::mixer::RoomPowerSource::Aligned(a.power),
+            );
             self.mixer
                 .set_room_power(&self.config, power, self.room.active);
         }
