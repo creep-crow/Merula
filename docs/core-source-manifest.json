@@ -3997,7 +3997,7 @@
     },
     {
       "path": "modules/visualization-frontend/configuration.css",
-      "sha256": "58a268efac928ba8182207b9afb6e3a9913c67cbc16d53f312a6f85ea2a20398"
+      "sha256": "23876fc757103b1d3ffdc33a570a3f869c0f6db5f221cc1d529e6ad4345d519e"
     },
     {
       "path": "modules/visualization-frontend/configuration.html",
@@ -4005,7 +4005,7 @@
     },
     {
       "path": "modules/visualization-frontend/configuration.js",
-      "sha256": "2bf7fb8f2b3faadee0ca5cbe2fe6026b002a3c3c37537ab37a1dbeb575936539"
+      "sha256": "8b3ce2102c030b54642ae29d9b6daba0c9fd39d30bc97d87fcd2b8ea65f10f53"
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -4045,7 +4045,7 @@
     },
     {
       "path": "modules/visualization-frontend/i18n-messages.js",
-      "sha256": "2f3560c490ddcfc290498e5ebc8b38a448726f07e5b6a6634c37b5068795f8f1"
+      "sha256": "09a04b7cb4728aa8c09e58c156dda6b41f947eeb843690c5f94279a860cdb2fb"
     },
     {
       "path": "modules/visualization-frontend/i18n.js",
@@ -4205,7 +4205,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-configuration-page.js",
-      "sha256": "724037c77b0b23dfa70a09be29d60fe125bb321f986bb1dd5403ed3909a1f970"
+      "sha256": "6d5ad6189eaee682e3059b1bb6b2b6b2718a7962c0cd8e5daf2938205727b10d"
     },
     {
       "path": "modules/visualization-frontend/test-configuration.js",
