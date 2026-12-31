@@ -533,7 +533,7 @@ const Bridge = struct {
         const desktop = @import("desktop_playback.zig");
         const raw_gain = u.field(request, "pcmStereoGainDb");
         const gain: ?desktop.PcmGainChange = if (raw_gain != .null) blk: {
-            const db = jsonFloat(raw_gain) catch return error.InvalidStereoGainDb;
+            const db = u.float(raw_gain) catch return error.InvalidStereoGainDb;
             try desktop.PcmCapture.validateGain(db);
             if (u.yes(u.field(u.field(request, "processing"), "preserveConvolution"))) return error.InvalidStereoGainDb;
             break :blk .{ .db = db, .session = self.pcm_session orelse return error.PcmStereoGainUnavailable };
@@ -736,56 +736,18 @@ const Bridge = struct {
         if (route.encode(self.packet[32..])) |payload| self.sendSummary(payload.len);
         try u.writeJsonNoSync(path, .{ .policy = "latest-active-render-output", .progressSource = "renderer-memory-counter", .pollSeconds = @as(f64, 0.1), .staleAfterSeconds = @as(f64, 1), .selectedPipeline = self.selected, .selectionChanges = self.routes.changes, .routes = rows[0..self.pipelines.len], .audioSourcePolicy = if (self.unified) "unified" else if (self.audioRoute == null) "external" else if (self.audioAutomatic) "active" else "fixed", .audioSourcePipeline = if (self.unified) @as(?usize, 0) else self.audioSelected, .rendererInstances = self.pipelines.len, .unifiedInput = if (ingress) |parsed| parsed.value else @as(u.Value, .null), .routeRevision = self.routeRevision, .routeError = self.routeError, .dspRevision = self.dspRevision, .dspAppliedRevision = self.dspAppliedRevision, .dspAppliedConfigRevision = self.appliedConfigRevision(), .dspError = self.dspError, .unifiedSlotProfile = self.unified_slot_profile, .unifiedPrimaryPolicy = self.unified_primary_policy, .receiverRoutes = if (receiver_status) |parsed| parsed.value else @as(u.Value, .null), .rendererLayout = self.renderer_layout, .deviceLayout = self.device_layout, .outputBackend = self.output_backend, .binauralSettings = route.binauralSettings, .binauralMetrics = route.binauralMetrics, .headTracking = route.headTracking, .recenteredUs = self.tracking.recentered(), .adapter = route.adapter });
     }
-    fn jsonFloat(v: u.Value) !f64 {
-        return switch (v) {
-            .float => v.float,
-            .integer => @floatFromInt(v.integer),
-            else => error.ExpectedNumber,
-        };
-    }
-    const ParsedTestSignalRequest = struct {
-        config: @import("output_processing.zig").TestSignalConfig,
-        lease_seconds: u64,
-    };
-    fn parseTestSignalRequest(v: u.Value) !ParsedTestSignalRequest {
-        const op = @import("output_processing.zig");
-        if (v != .object) return error.InvalidTestSignalConfig;
-        const active = u.yes(u.field(v, "active"));
-        if (!active) {
-            return .{
-                .config = .{ .active = 0 },
-                .lease_seconds = op.test_signal_default_lease_seconds,
-            };
-        }
-        const wf_str = try u.string(u.field(v, "waveform"));
-        const wf = op.TestSignalWaveform.fromName(wf_str) orelse return error.InvalidTestSignalWaveform;
-        const channel = std.math.cast(u32, try u.number(u.field(v, "channel"))) orelse return error.InvalidTestSignalChannel;
-        const freq_val = u.field(v, "frequencyHz");
-        const freq = if (freq_val == .null) 1000.0 else try jsonFloat(freq_val);
-        const level_val = u.field(v, "levelDbfs");
-        const level = if (level_val == .null) op.test_signal_default_level_dbfs else try jsonFloat(level_val);
-        const lease_val = u.field(v, "leaseSeconds");
-        const raw_lease = if (lease_val == .null) op.test_signal_default_lease_seconds else try u.number(lease_val);
-        const lease_seconds = std.math.clamp(raw_lease, 1, op.test_signal_default_lease_seconds);
-        const cfg = op.TestSignalConfig{
-            .active = 1,
-            .waveform = @intFromEnum(wf),
-            .channel = channel,
-            .frequency_hz = freq,
-            .level_dbfs = level,
-        };
-        try cfg.validate(32);
-        return .{ .config = cfg, .lease_seconds = lease_seconds };
+    fn parseTestSignalRequest(v: u.Value) !output_processing.ParsedTestSignalRequest {
+        return output_processing.parseTestSignalRequest(v, .{
+            .max_channels = 32,
+            .require_waveform = true,
+            .require_active_flag = true,
+            .parse_lease = true,
+        });
     }
     fn writeTestSignalStatus(self: *Bridge, now: u64) void {
-        const op = @import("output_processing.zig");
         const status_path = u.join(&.{ self.out, "test-signal-status.json" }) catch return;
         defer a.free(status_path);
-        const wf_name: []const u8 = switch (self.testSignalWaveform) {
-            @intFromEnum(op.TestSignalWaveform.white) => "white",
-            @intFromEnum(op.TestSignalWaveform.sine) => "sine",
-            else => "pink",
-        };
+        const wf_name = output_processing.TestSignalWaveform.nameFromRaw(self.testSignalWaveform);
         const remaining_ms: u64 = if (self.testSignalActive and self.testSignalExpiresAtMs > now) self.testSignalExpiresAtMs - now else 0;
         u.writeJson(status_path, .{
             .revision = self.testSignalRevision,

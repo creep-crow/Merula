@@ -20,7 +20,7 @@ import {isVoiceCategory,visualLayer,voiceArcVisible,voiceArcRadius,voiceArcSegme
 import {createVoiceOverlay} from './voice-labels.js';
 import {listenerLines,listenerFaces,listenerConeFaces,listenerCore} from './assets/toilet-wire.js';
 import {ListenerFollow,DirectPoseState,listenerBoundsCenter,listenerTransform} from './listener-follow.js';
-import {renderBinaspectView} from './binaspect-view.js';
+import {binaspectPoseStatus,renderBinaspectView} from './binaspect-view.js';
 import {formatBinaspectCalibration,formatBinaspectIngressState,formatBinaspectPoseStatus} from './i18n-mappers.js';
 import {prepareListenerOccluders,coveredListenerLine} from './listener-occlusion.js';
 import {createViewProjector,namedView,dragView,keyboardOrbitView,keyboardZoomView} from './view-camera.js';
@@ -108,11 +108,72 @@ let liveBarState = null;
 let connectButtonState = null;
 let cachedOriginEndpoint = null, cachedOriginValue = '';
 let lastInspectorSelection = undefined, lastInspectorRowCount = -1;
+let latestBinaspect = null;
+let cachedBinaspectMeta = {};
+let lastRenderedBinaspect = null;
+function binaspectMetaKey(value) {
+  if (value == null) return '';
+  return typeof value === 'object' ? JSON.stringify(value) : String(value);
+}
+function resetBinaspectState() {
+  latestBinaspect = null;
+  cachedBinaspectMeta = {};
+  lastRenderedBinaspect = null;
+}
+function flushBinaspectView() {
+  if (!latestBinaspect) return;
+  const panel = $('binaspectPanel');
+  if (!panel || !panel.open) return;
+  const view = $('binaspectView');
+  if (!view) return;
+  const {sample, meta, metaKey} = latestBinaspect;
+  const sequence = Number.isSafeInteger(sample.sequence) ? sample.sequence : null;
+  const locale = getLanguage();
+  if (
+    sequence !== null &&
+    lastRenderedBinaspect !== null &&
+    lastRenderedBinaspect.sequence === sequence &&
+    lastRenderedBinaspect.metaKey === metaKey &&
+    lastRenderedBinaspect.locale === locale
+  ) {
+    return;
+  }
+  const hasMeta = meta !== null && Object.keys(meta).length > 0;
+  const payload = hasMeta ? {...sample, ...meta} : sample;
+  renderBinaspectView(view, payload);
+  lastRenderedBinaspect = sequence !== null ? {sequence, metaKey, locale} : null;
+}
+function updateBinaspect(sample, meta = null) {
+  if (meta) {
+    cachedBinaspectMeta = meta;
+  }
+  const activeMeta = cachedBinaspectMeta;
+  const hoaInput = activeMeta.hoaInput !== undefined ? activeMeta.hoaInput : sample.hoaInput;
+  const iamfIngress = activeMeta.iamfIngress !== undefined ? activeMeta.iamfIngress : sample.iamfIngress;
+  const headphoneCalibration = activeMeta.headphoneCalibration !== undefined ? activeMeta.headphoneCalibration : sample.headphoneCalibration;
+  const calibrationSource = activeMeta.calibrationSource !== undefined ? activeMeta.calibrationSource : sample.calibrationSource;
+  latestBinaspect = {
+    sample,
+    meta: activeMeta,
+    metaKey: [
+      binaspectMetaKey(hoaInput),
+      binaspectMetaKey(iamfIngress),
+      binaspectMetaKey(headphoneCalibration),
+      binaspectMetaKey(calibrationSource),
+    ].join('\u0000'),
+  };
+  const panel = $('binaspectPanel');
+  if (panel && panel.hidden) panel.hidden = false;
+  const preview = $('binaspectPreview');
+  if (preview) setText(preview, 'binaspectPreview', formatBinaspectPoseStatus(binaspectPoseStatus(sample)));
+  flushBinaspectView();
+}
 function resetUiDomCache() {
   for (const key of Object.keys(uiDomCache)) delete uiDomCache[key];
   uiDomLocale = getLanguage();
   liveBarState = null;
   connectButtonState = null;
+  lastRenderedBinaspect = null;
 }
 function checkUiLocale() {
   if (getLanguage() !== uiDomLocale) resetUiDomCache();
@@ -312,14 +373,7 @@ function accept(m,{validated=false}={}){
     state.binaspect=m;
     if(m.directPose) directPoseState.update(m.directPose);
     currentDirectPose();
-    const panel=$('binaspectPanel');
-    if(panel) panel.hidden=false;
-    const view=$('binaspectView');
-    if(view){
-      const summary=renderBinaspectView(view,{...m,...cachedBinaspectMeta});
-      const preview=$('binaspectPreview');
-      if(preview) preview.textContent=summary?.directPose?.status?formatBinaspectPoseStatus(summary.directPose.status):'';
-    }
+    updateBinaspect(m);
     return;
   }
   if(m.messageType!=='snapshot')return;
@@ -505,6 +559,7 @@ function updateUpmixPanel(){
   ]));
 }
 dom.pcmUpmixedBed.addEventListener('toggle',()=>{if(dom.pcmUpmixedBed.open)updateUpmixPanel();});
+$('binaspectPanel')?.addEventListener?.('toggle',()=>{if($('binaspectPanel')?.open)flushBinaspectView();});
 function updateLiveBar(){
   checkUiLocale();
   const bar=dom.liveBar;
@@ -1756,7 +1811,7 @@ window.addEventListener('keydown',e=>{
   if(!$('signalPath').open)$('signalPath').open=true;
   return recenterFromObservatory();
 });
-function disconnect(){socketGeneration++;clearInterval(signalPathTimer);cachedBinaspectMeta={};clearObsRecenterPoll();obsRecenterRequest=null;renderSignalPathTracking(false,null,null);outputLevel=null;showOutputLevel();$('signalPath').hidden=true;if($('binaspectPanel'))$('binaspectPanel').hidden=true;$('signalSpatialWarning').hidden=true;if($('signalPathDiagnostics'))$('signalPathDiagnostics').open=false;if(socket){socket.close();socket=null;}negotiated=false;syncConnectButton();}
+function disconnect(){socketGeneration++;clearInterval(signalPathTimer);clearObsRecenterPoll();obsRecenterRequest=null;renderSignalPathTracking(false,null,null);outputLevel=null;showOutputLevel();$('signalPath').hidden=true;if($('binaspectPanel'))$('binaspectPanel').hidden=true;resetBinaspectState();$('signalSpatialWarning').hidden=true;if($('signalPathDiagnostics'))$('signalPathDiagnostics').open=false;if(socket){socket.close();socket=null;}negotiated=false;syncConnectButton();}
 function updateHistoryControls(){
   for(const button of historyButtons){
     const seconds=Number(button.dataset.window);
@@ -1943,7 +1998,6 @@ spaciousInspector.addEventListener?.('change',()=>{
   if(!pathPreference)pathPanel.open=spaciousInspector.matches;
 });
 let signalPathTimer;
-let cachedBinaspectMeta={};
 function binaspectMetaFromSignalPath(status){
   const settings=status?.binauralSettings;
   const calibration=status?.headphoneCalibration ?? settings?.headphoneCalibration;
@@ -2023,11 +2077,10 @@ function watchSignalPath(http, generation) {
       const binaspect = status?.binaspect;
       const binaspectPanel = $('binaspectPanel');
       if (binaspectPanel) {
-        binaspectPanel.hidden = !binaspect;
         if (binaspect) {
-          const summary = renderBinaspectView($('binaspectView'), {...binaspect,...cachedBinaspectMeta});
-          const preview = $('binaspectPreview');
-          if (preview) preview.textContent = summary?.directPose?.status ? formatBinaspectPoseStatus(summary.directPose.status) : '';
+          updateBinaspect(binaspect, cachedBinaspectMeta);
+        } else if (!binaspectPanel.hidden) {
+          binaspectPanel.hidden = true;
         }
       }
       const wasapi = status?.outputBackend === 'wasapi';
