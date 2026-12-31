@@ -75,7 +75,7 @@
 | `src/hrtf.rs` | 25 | **玩具级 2-tap 桩** | `TAPS = 32`, `Kernel::synthetic` | `TAPS = 32`（`0.67 ms`），合成核仅 **2 个非零 FIR tap**（`L18-22`），Kuhn 低频 ITD，无耳廓凹陷，无 `NearFieldDvf`（`lib.rs:95-104` 未实现、`hybrid.near_field_dvf` 从未读取）；**严重中矢面 ILD 偏左 Bug**（`L10-22`）。 |
 | `src/direct_path.rs` | 90 | **标量 FIR / 算力悬崖** | `fractional`, `Voice` (128-sample ring) | 4 点立方 Lagrange（`L27-37`），但在 `j=0..length` **tap 内循环重复调用 `fractional()`**（`L65-68`）；`itd=0` 处存在 $C^0$ 斜率折点（`L64`）；非全通高频滚降；新声部无淡入（`L47-49`）。 |
 | `src/hoa_bus.rs` | 37 | **欺骗性假桩（非 HOA）** | `encode`, `n3d_scale`, `project` | `encode()`（`L7-32`）精确计算 0–4 阶 ACN/SN3D（`n3d_scale` 生产死代码）；**无 HOA 音频总线、无 SH 旋转、无 MagLS/BiMagLS**；`project()`（`L33-36`）退化为 1 个标量且完全忽略 4 阶，逐对象跑 2-tap `Voice`。 |
-| `src/room.rs` | 66 | **原始单声道抽头 FIR** | `Room`, `Room::configure`, `Room::add` | 仅单声道 `send` 输入，静态 6-tap 早反射（`L25-29`）+ 256-tap 无滤波白脉冲尾音（`L32-39`）；**非 SDN/ISM、非 FDN/DVN、无声源/头姿相关、无高频阻尼**；`RoomReverbEngine` 未实现；BRIR 未实现且 `MeasuredRoom` 只收 2ch 立体声。 |
+| `src/room.rs` | 66 | **原始单声道抽头 FIR** | `Room`, `Room::configure_precomputed`（Phase 0 快照为同步配置入口，现由 `prepare_room` 预计算替代）, `Room::add` | 仅单声道 `send` 输入，静态 6-tap 早反射（`L25-29`）+ 256-tap 无滤波白脉冲尾音（`L32-39`）；**非 SDN/ISM、非 FDN/DVN、无声源/头姿相关、无高频阻尼**；`RoomReverbEngine` 未实现；BRIR 未实现且 `MeasuredRoom` 只收 2ch 立体声。 |
 | `src/crossfeed.rs` | 29 | **有极性/梳状 Bug 的 M/S 桩** | `Crossfeed`, `Crossfeed::process` | 差声道 1 极点 LP + 分数延迟（`L8-28`）；单声道 `L+R` 严格单位增益，但同侧延迟相减导致侧声道高达 `+5.26 dB` 梳状峰，合法配置下 `feed > 1` 导致低频左右声道极性反转。 |
 | `src/hptf.rs` | 69 | **孤立倒谱工具** | `minimum_phase`, `inverse_filter` | 实倒谱 Hilbert 最小相位（`L3-31`，`>=8×` FFT `L41`）数学有效，`+6 dB` 上限通过全局衰减实现（`L56,64`）；**缺失**：`mu + k*sigma`、`1/2`-oct 平滑（10 kHz 突切 2-oct 盒窗 `L49-53`），且**从未接入 `BinauralEngine`**。 |
 | `src/metrics.rs` | 65 | **扎实的 LUFS / 基础 IC** | `Filter`, `integrated_lufs`, `correlation` | 精确 48 kHz BS.1770-4 K 加权双二阶（`L16-23`）与 400 ms / 75% 双门限集成响度（`L28-51`）；`correlation()`（`L52-64`）仅宽带零滞后相关，非分频带 `IC(f)` 或最大滞后 IACC。 |
@@ -127,7 +127,7 @@
 
 ### 2.3 实时安全、数值稳定与 160 对象 CPU 悬崖
 
-- **实时安全基线**：`process_block()` 与 `update()` 热路径确为 **0 堆分配、0 锁**（`Room::configure` 复用预分配容量 262；`Snapshot<9>` 虽安全但 `SeqCst` 每次写入发射 11 条锁总线 store 指令），未发现可达 panic（即使 `m = 1, 2` 极小 SOFA）。
+- **实时安全基线**：`process_block()` 与 `update()` 热路径确为 **0 堆分配、0 锁**（现已移除同步配置入口，改为控制路径 `prepare_room` 预计算 + 音频热路径 `Room::configure_precomputed` 无分配切换；`Snapshot<9>` 虽安全但 `SeqCst` 每次写入发射 11 条锁总线 store 指令），未发现可达 panic（即使 `m = 1, 2` 极小 SOFA）。
 - **数值稳定与 NaN / 次正规数风险**：
   - **有限输入 `NaN` 永久毒化**：`lib.rs:416` 仅判断 `raw_xyz_m.is_finite()`；传入 `[1e308, 0.0, 0.0]` 在 `pose.rs:132` 计算 `2 * (z * a - x * c)` 时溢出为 `Inf`，随即 `0 * Inf = NaN` 永久锁死全引擎状态。
   - **次正规数（Denormals）**：`metrics::Filter`（`f64`，`metrics.rs:4-9`）与 `Crossfeed::low`（`f32`，`crossfeed.rs:17`）无 flush-to-zero 防护，静音衰减期在 x86 触发微码慢路径。
@@ -203,7 +203,7 @@
 | **T6** | `L290-322` | 仅查简单 2-tap 合成桩在 **2–4 kHz**（`&h[20..=40]`）的平坦度。 | 漏检 `<2 kHz`、`>4 kHz`（耳廓/Lagrange 滚降）、SOFA DTF 均衡，以及晚混响 `IC(f)` 与 Schroeder EDC。 |
 | **T7** | `L324-337` | **纯粹同义反复**：`y[..100].all(|x| *x == 0.)` 校验的是测试自己刚 `vec![0.; ...]` 分配、未写入的前 100 个零！ | 从未测逆滤波 EQ 精度、全局缩放导致的通带漂移、10 kHz 断崖与引擎集成。 |
 | **T8** | `L339-397` | 800 ms 预热后的稳态噪声 + 1-sample `FixtureRoom`。 | 完全掩盖了瞬态停顿后实时 AGC 压低混响尾音 `-6 dB` 的泵动缺陷，且零覆盖 `Room` 声学。 |
-| **T9** | `L399-443` | 零分配仅测 1 对象 / 0 床 / 无 SOFA / 未调用 `room.configure`。 | 漏检 `InvalidConfig`、`InvalidFrameLength`、`InvalidScene` 与 `[1e308,0,0]` 有限输入 `NaN` 毒化。 |
+| **T9** | `L399-443` | 零分配仅测 1 对象 / 0 床 / 无 SOFA / 未调用 `Room::configure_precomputed`。 | 漏检 `InvalidConfig`、`InvalidFrameLength`、`InvalidScene` 与 `[1e308,0,0]` 有限输入 `NaN` 毒化。 |
 
 **当前 0% 测试覆盖清单**：`sofa.rs`（整个模块）、`room.rs` 声学指标（RT60、回声密度、分频带 `IC(f)`、`drr_front_protect_db`）、`crossfeed.rs` 传递函数/梳状染色/极性反转、`NearFieldDvf`、真实 BRIR 分块卷积、`BinauralMetrics`（`measured_itd_us_front`、`head_pose_age_us`）及 160 对象实时 CPU 预算。
 
