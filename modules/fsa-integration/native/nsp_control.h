@@ -488,6 +488,7 @@ static int nsp_resolve_status(int locked,int has_pending,int marker_exists,int (
 }
 #ifdef _WIN32
 #include "nsp_playback.h"
+#include "ws2_loopback.h"
 static LONG nsp_requested;
 static LONG nsp_ui_locked;
 static LONG nsp_next_mode=-1;
@@ -663,20 +664,6 @@ static int nsp_idle_without_session(int locked) {
     if(locked || nsp_pending_control)return 0;
     return !nsp_session_marker_exists();
 }
-typedef struct NSP_SockAddrIn {
-    short sin_family;
-    unsigned short sin_port;
-    unsigned int sin_addr;
-    char sin_zero[8];
-} NSP_SockAddrIn;
-typedef struct NSP_FdSet {
-    unsigned int fd_count;
-    UINT_PTR fd_array[64];
-} NSP_FdSet;
-typedef struct NSP_TimeVal {
-    long tv_sec;
-    long tv_usec;
-} NSP_TimeVal;
 /* Worker only. The command-line fallback has no live endpoint observation. */
 static int nsp_spatial_output=NSP_SPATIAL_MISSING;
 static NSP_SpatialFormat nsp_spatial_format=NSP_SPATIAL_FMT_NONE;
@@ -690,153 +677,48 @@ static int nsp_status_http(void) {
     char token[256];
     if(!nsp_parse_runtime_json(runtime_buf,&port,token,sizeof(token)))return NSP_UNKNOWN;
 
-    HMODULE ws2=LoadLibraryW(L"ws2_32.dll");
-    if(!ws2)return NSP_UNKNOWN;
-    typedef int (WINAPI *FnWSAStartup)(WORD,void *);
-    typedef int (WINAPI *FnWSACleanup)(void);
-    typedef int (WINAPI *FnWSAGetLastError)(void);
-    typedef UINT_PTR (WINAPI *FnSocket)(int,int,int);
-    typedef int (WINAPI *FnIoctlSocket)(UINT_PTR,long,unsigned long *);
-    typedef int (WINAPI *FnConnect)(UINT_PTR,const void *,int);
-    typedef int (WINAPI *FnSelect)(int,NSP_FdSet *,NSP_FdSet *,NSP_FdSet *,const NSP_TimeVal *);
-    typedef int (WINAPI *FnGetSockOpt)(UINT_PTR,int,int,char *,int *);
-    typedef int (WINAPI *FnSend)(UINT_PTR,const char *,int,int);
-    typedef int (WINAPI *FnRecv)(UINT_PTR,char *,int,int);
-    typedef int (WINAPI *FnCloseSocket)(UINT_PTR);
-    FnWSAStartup pWSAStartup=NULL;
-    FnWSACleanup pWSACleanup=NULL;
-    FnWSAGetLastError pWSAGetLastError=NULL;
-    FnSocket pSocket=NULL;
-    FnIoctlSocket pIoctlSocket=NULL;
-    FnConnect pConnect=NULL;
-    FnSelect pSelect=NULL;
-    FnGetSockOpt pGetSockOpt=NULL;
-    FnSend pSend=NULL;
-    FnRecv pRecv=NULL;
-    FnCloseSocket pCloseSocket=NULL;
-    FARPROC proc;
-    proc=GetProcAddress(ws2,"WSAStartup");memcpy(&pWSAStartup,&proc,sizeof(proc));
-    proc=GetProcAddress(ws2,"WSACleanup");memcpy(&pWSACleanup,&proc,sizeof(proc));
-    proc=GetProcAddress(ws2,"WSAGetLastError");memcpy(&pWSAGetLastError,&proc,sizeof(proc));
-    proc=GetProcAddress(ws2,"socket");memcpy(&pSocket,&proc,sizeof(proc));
-    proc=GetProcAddress(ws2,"ioctlsocket");memcpy(&pIoctlSocket,&proc,sizeof(proc));
-    proc=GetProcAddress(ws2,"connect");memcpy(&pConnect,&proc,sizeof(proc));
-    proc=GetProcAddress(ws2,"select");memcpy(&pSelect,&proc,sizeof(proc));
-    proc=GetProcAddress(ws2,"getsockopt");memcpy(&pGetSockOpt,&proc,sizeof(proc));
-    proc=GetProcAddress(ws2,"send");memcpy(&pSend,&proc,sizeof(proc));
-    proc=GetProcAddress(ws2,"recv");memcpy(&pRecv,&proc,sizeof(proc));
-    proc=GetProcAddress(ws2,"closesocket");memcpy(&pCloseSocket,&proc,sizeof(proc));
-    if(!pWSAStartup || !pWSACleanup || !pWSAGetLastError || !pSocket || !pIoctlSocket ||
-       !pConnect || !pSelect || !pGetSockOpt || !pSend || !pRecv || !pCloseSocket){
-        FreeLibrary(ws2);
-        return NSP_UNKNOWN;
-    }
-    unsigned char wsa_data[512];
-    if(pWSAStartup(0x0202u,wsa_data)!=0){
-        FreeLibrary(ws2);
-        return NSP_UNKNOWN;
-    }
+    FSA_Ws2Session ws2;
+    if(!fsa_ws2_session_open(&ws2))return NSP_UNKNOWN;
     int result=NSP_UNKNOWN;
-    UINT_PTR sock=pSocket(2,1,6);
-    if(sock!=(UINT_PTR)(~(UINT_PTR)0)){
-        unsigned long nonblock=1;
-        int connected=0;
-        if(pIoctlSocket(sock,(long)0x8004667Eu,&nonblock)==0){
-            NSP_SockAddrIn addr;
-            memset(&addr,0,sizeof(addr));
-            addr.sin_family=2;
-            addr.sin_port=(unsigned short)(((port&0xFFu)<<8)|((port>>8)&0xFFu));
-            addr.sin_addr=0x0100007Fu;
-            int rc=pConnect(sock,&addr,(int)sizeof(addr));
-            if(rc==0){
-                connected=1;
-            } else {
-                int err=pWSAGetLastError();
-                if(err==10035 || err==10036){
-                    NSP_FdSet wfds,efds;
-                    wfds.fd_count=1;wfds.fd_array[0]=sock;
-                    efds.fd_count=1;efds.fd_array[0]=sock;
-                    NSP_TimeVal tv={2,0};
-                    if(pSelect(0,NULL,&wfds,&efds,&tv)>0 && wfds.fd_count>0){
-                        int so_err=-1,opt_len=(int)sizeof(so_err);
-                        if(pGetSockOpt(sock,0xFFFF,0x1007,(char*)&so_err,&opt_len)==0 && so_err==0)connected=1;
+    FSA_Ws2Timeout timeout=fsa_ws2_timeout_per_op(2000u);
+    UINT_PTR sock=fsa_ws2_loopback_connect(&ws2,port,&timeout);
+    if(sock!=FSA_WS2_INVALID_SOCKET){
+        char request[512];
+        int req_len=snprintf(
+            request,sizeof(request),
+            "POST /api/backend/status HTTP/1.1\r\n"
+            "Host: 127.0.0.1:%u\r\n"
+            "Authorization: Bearer %s\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: 2\r\n"
+            "Connection: close\r\n\r\n{}",
+            (unsigned)port,token);
+        if(req_len>0 && req_len<(int)sizeof(request) &&
+           fsa_ws2_send_all(&ws2,sock,request,(size_t)req_len,&timeout)){
+            char *response=NULL;
+            size_t total=0;
+            if(fsa_ws2_recv_all_dynamic(&ws2,sock,&timeout,16384u,262144u,&response,&total)){
+                const char *body=NULL;
+                size_t body_len=0;
+                if(nsp_http_status_ok_body(response,total,&body,&body_len)){
+                    FILETIME ft;GetSystemTimeAsFileTime(&ft);
+                    ULARGE_INTEGER now;now.LowPart=ft.dwLowDateTime;now.HighPart=ft.dwHighDateTime;
+                    uint64_t seconds=now.QuadPart/10000000ULL-11644473600ULL;
+                    result=nsp_map_status_response(body,body_len,seconds);
+                    if(result==NSP_RUNNING)nsp_spatial_output=nsp_spatial_observation(body,&nsp_spatial_format);
+                    if(result==NSP_UNKNOWN){
+                        char cat[64];
+                        if(nsp_extract_fault_category(body,cat,sizeof(cat)))nsp_record_fault_category_ascii(cat);
+                    } else if(result==NSP_RUNNING || result==NSP_STOPPED){
+                        nsp_clear_fault_category();
                     }
                 }
+                free(response);
             }
         }
-        if(connected){
-            char request[512];
-            int req_len=snprintf(
-                request,sizeof(request),
-                "POST /api/backend/status HTTP/1.1\r\n"
-                "Host: 127.0.0.1:%u\r\n"
-                "Authorization: Bearer %s\r\n"
-                "Content-Type: application/json\r\n"
-                "Content-Length: 2\r\n"
-                "Connection: close\r\n\r\n{}",
-                (unsigned)port,token);
-            int sent=0;
-            int send_ok=req_len>0 && req_len<(int)sizeof(request);
-            while(send_ok && sent<req_len){
-                NSP_FdSet wfds;wfds.fd_count=1;wfds.fd_array[0]=sock;
-                NSP_TimeVal tv={2,0};
-                if(pSelect(0,NULL,&wfds,NULL,&tv)<=0){send_ok=0;break;}
-                int n=pSend(sock,request+sent,req_len-sent,0);
-                if(n<=0){send_ok=0;break;}
-                sent+=n;
-            }
-            if(send_ok){
-                size_t cap=16384u;
-                const size_t max_cap=262144u;
-                char *response=(char *)malloc(cap);
-                size_t total=0;
-                int eof_seen=0;
-                if(response){
-                    for(;;){
-                        if(total>=cap-1u){
-                            if(cap>=max_cap){eof_seen=0;break;}
-                            size_t next_cap=cap*2u;
-                            if(next_cap>max_cap)next_cap=max_cap;
-                            char *grown=(char *)realloc(response,next_cap);
-                            if(!grown){eof_seen=0;break;}
-                            response=grown;
-                            cap=next_cap;
-                        }
-                        NSP_FdSet rfds;rfds.fd_count=1;rfds.fd_array[0]=sock;
-                        NSP_TimeVal tv={2,0};
-                        int ready=pSelect(0,&rfds,NULL,NULL,&tv);
-                        if(ready<=0){eof_seen=0;break;}
-                        int n=pRecv(sock,response+total,(int)(cap-1u-total),0);
-                        if(n<0){eof_seen=0;break;}
-                        if(n==0){eof_seen=1;break;}
-                        total+=(size_t)n;
-                    }
-                    if(eof_seen && total>0){
-                        response[total]=0;
-                        const char *body=NULL;
-                        size_t body_len=0;
-                        if(nsp_http_status_ok_body(response,total,&body,&body_len)){
-                            FILETIME ft;GetSystemTimeAsFileTime(&ft);
-                            ULARGE_INTEGER now;now.LowPart=ft.dwLowDateTime;now.HighPart=ft.dwHighDateTime;
-                            uint64_t seconds=now.QuadPart/10000000ULL-11644473600ULL;
-                            result=nsp_map_status_response(body,body_len,seconds);
-                            if(result==NSP_RUNNING)nsp_spatial_output=nsp_spatial_observation(body,&nsp_spatial_format);
-                            if(result==NSP_UNKNOWN){
-                                char cat[64];
-                                if(nsp_extract_fault_category(body,cat,sizeof(cat)))nsp_record_fault_category_ascii(cat);
-                            } else if(result==NSP_RUNNING || result==NSP_STOPPED){
-                                nsp_clear_fault_category();
-                            }
-                        }
-                    }
-                    free(response);
-                }
-            }
-        }
-        pCloseSocket(sock);
+        fsa_ws2_loopback_close(&ws2,sock);
     }
-    pWSACleanup();
-    FreeLibrary(ws2);
+    fsa_ws2_session_close(&ws2);
     return result;
 }
 static int nsp_control_process(const wchar_t *action) {
