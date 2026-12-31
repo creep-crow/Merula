@@ -4389,7 +4389,7 @@
     },
     {
       "path": "modules/zig-scheduler/Test-WebHost.py",
-      "sha256": "da8a14aa6ac8d952b1d16a2499af3dc58fd10527abebb7940d612e13a1a2cf7e"
+      "sha256": "39a0b558f1793f677a08df81abbf4a5717d618370931c4575af8e82973e58851"
     },
     {
       "path": "modules/zig-scheduler/_scheduler_test_support.py",
@@ -4677,7 +4677,7 @@
     },
     {
       "path": "modules/zig-scheduler/web_host.zig",
-      "sha256": "baef3d338646aedc5c0a870b60858fcada4cb27889c369b00a067154aa26b72b"
+      "sha256": "e1f19e195b13d26a2612ae32a5e0a3d3bfd351386c051ad4ee72f8dee4e50b76"
     },
     {
       "path": "ruff.toml",
