@@ -1817,7 +1817,7 @@
     },
     {
       "path": "modules/fsa-integration/native/nsp_control.h",
-      "sha256": "b944ce072b8d1b2a11c3badd8fc46bf6fdc17bcc59abc8702ff3dcf78d32c19e"
+      "sha256": "d1f8c9a4436be47f6606a902b17b0b4c208a1c7a3fa1308c4bf18c732e9d31f2"
     },
     {
       "path": "modules/fsa-integration/native/nsp_control_test.c",
@@ -1917,11 +1917,15 @@
     },
     {
       "path": "modules/fsa-integration/native/web_host.h",
-      "sha256": "755c0eb8a77550261e114ca0ded2db14d4b52a50d17d55c965e7c936704ce86c"
+      "sha256": "98e02293a5d08f3bc5ff810222bb8621890e21ad14cebffa90060dc26ffaca7a"
     },
     {
       "path": "modules/fsa-integration/native/web_host_test.c",
       "sha256": "2aad91d265a899179384e8f396353cfcb5da2bce029b9f8946d62b9509689c05"
+    },
+    {
+      "path": "modules/fsa-integration/native/ws2_loopback.h",
+      "sha256": "cf81d0da034803ac73133102568d9dd31283c08465d03072fa581f724aa84e57"
     },
     {
       "path": "modules/inferno-windows/.dockerignore",
