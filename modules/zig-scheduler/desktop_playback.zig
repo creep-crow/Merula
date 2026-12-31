@@ -2,6 +2,7 @@
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Shared immutable per-session playback settings; also used by FSA/CLI clients.
 const std = @import("std");
+const json_value = @import("json_value.zig");
 const Document = @import("config_document.zig");
 const processing = @import("output_processing.zig");
 const layout = @import("output_layout.zig");
@@ -1003,11 +1004,11 @@ pub fn parseProjected(allocator: std.mem.Allocator, bytes: []const u8) !std.json
     if (try scan.next() != .end_of_document) return error.UnexpectedToken;
     // Check the projected value, never the dormant source draft. Zig's
     // enum decoder also accepts numeric strings, which the schema forbids.
-    const settings = jsonField(active, "binaural");
+    const settings = json_value.field(active, "binaural");
     if (settings != .null) {
         if (live_binaural.Settings.jsonIssue(settings)) |issue| return issue.err;
     }
-    const processing_value = jsonField(active, "outputProcessing");
+    const processing_value = json_value.field(active, "outputProcessing");
     if (processing_value != .null and processing_value == .object) {
         if (processing_value.object.get("headphoneCalibration")) |calibration| {
             if (calibration != .null) if (live_binaural.HeadphoneCalibration.jsonIssue(calibration)) |issue| return issue.err;
@@ -1046,83 +1047,62 @@ pub fn parseConfined(allocator: std.mem.Allocator, bytes: []const u8, root: []co
     return result;
 }
 
-fn jsonField(v: std.json.Value, key: []const u8) std.json.Value {
-    return if (v == .object) v.object.get(key) orelse .null else .null;
-}
-
 fn optionalBool(object: std.json.Value, key: []const u8) !bool {
     const value = object.object.get(key) orelse return false;
     return if (value == .bool) value.bool else error.InvalidOutputConfig;
 }
 
-fn jsonInt(v: std.json.Value) !u64 {
-    return if (v == .integer and v.integer >= 0) @intCast(v.integer) else error.ExpectedInteger;
-}
-
-fn jsonString(v: std.json.Value) ![]const u8 {
-    return if (v == .string) v.string else error.ExpectedString;
-}
-
-fn jsonFloat(v: std.json.Value) !f64 {
-    return switch (v) {
-        .float => v.float,
-        .integer => @floatFromInt(v.integer),
-        .number_string => |s| std.fmt.parseFloat(f64, s) catch error.ExpectedNumber,
-        else => error.ExpectedNumber,
-    };
-}
-
 fn parseLiveEqBand(v: std.json.Value) !processing.EqBand {
     if (v != .object) return error.InvalidOutputConfig;
-    const enabled_val = jsonField(v, "enabled");
+    const enabled_val = json_value.field(v, "enabled");
     const enabled: u32 = switch (enabled_val) {
         .bool => |b| @intFromBool(b),
         .integer => |enabled_int| if (enabled_int == 0 or enabled_int == 1) @intCast(enabled_int) else return error.InvalidOutputConfig,
         else => return error.InvalidOutputConfig,
     };
     const filter_type: u32 = blk: {
-        const ft_num = jsonField(v, "filter_type");
+        const ft_num = json_value.field(v, "filter_type");
         if (ft_num != .null) {
-            break :blk std.math.cast(u32, try jsonInt(ft_num)) orelse return error.InvalidOutputConfig;
+            break :blk std.math.cast(u32, try json_value.number(ft_num)) orelse return error.InvalidOutputConfig;
         }
-        const ft_str = try jsonString(jsonField(v, "type"));
+        const ft_str = try json_value.string(json_value.field(v, "type"));
         const parsed_type = processing.EqFilterType.fromName(ft_str) orelse return error.InvalidOutputConfig;
         break :blk @intFromEnum(parsed_type);
     };
-    const freq_val = if (jsonField(v, "frequency_hz") != .null) jsonField(v, "frequency_hz") else jsonField(v, "frequencyHz");
-    const gain_val = if (jsonField(v, "gain_db") != .null) jsonField(v, "gain_db") else jsonField(v, "gainDb");
+    const freq_val = if (json_value.field(v, "frequency_hz") != .null) json_value.field(v, "frequency_hz") else json_value.field(v, "frequencyHz");
+    const gain_val = if (json_value.field(v, "gain_db") != .null) json_value.field(v, "gain_db") else json_value.field(v, "gainDb");
     const band = processing.EqBand{
         .enabled = enabled,
         .filter_type = filter_type,
-        .frequency_hz = try jsonFloat(freq_val),
-        .gain_db = try jsonFloat(gain_val),
-        .q = try jsonFloat(jsonField(v, "q")),
+        .frequency_hz = try json_value.float(freq_val),
+        .gain_db = try json_value.float(gain_val),
+        .q = try json_value.float(json_value.field(v, "q")),
     };
     try band.validate();
     return band;
 }
 
 pub fn parseLiveDspConfig(v: std.json.Value) !processing.Config {
-    const proc_val = jsonField(v, "processing");
+    const proc_val = json_value.field(v, "processing");
     if (proc_val != .object) return error.InvalidDspReloadRequest;
     var cfg = processing.Config{
-        .channels = std.math.cast(u32, try jsonInt(jsonField(proc_val, "channels"))) orelse return error.InvalidOutputConfig,
-        .sample_rate = std.math.cast(u32, try jsonInt(jsonField(proc_val, "sampleRate"))) orelse return error.InvalidOutputConfig,
+        .channels = std.math.cast(u32, try json_value.number(json_value.field(proc_val, "channels"))) orelse return error.InvalidOutputConfig,
+        .sample_rate = std.math.cast(u32, try json_value.number(json_value.field(proc_val, "sampleRate"))) orelse return error.InvalidOutputConfig,
         .bypass = try optionalBool(proc_val, "bypass"),
-        .master = try jsonFloat(jsonField(proc_val, "master")),
+        .master = try json_value.float(json_value.field(proc_val, "master")),
         .limiter = try optionalBool(proc_val, "limiter"),
-        .ceiling = try jsonFloat(jsonField(proc_val, "ceiling")),
-        .release_ms = try jsonFloat(jsonField(proc_val, "releaseMs")),
-        .lookahead_frames = std.math.cast(u32, try jsonInt(jsonField(proc_val, "lookaheadFrames"))) orelse return error.InvalidOutputConfig,
+        .ceiling = try json_value.float(json_value.field(proc_val, "ceiling")),
+        .release_ms = try json_value.float(json_value.field(proc_val, "releaseMs")),
+        .lookahead_frames = std.math.cast(u32, try json_value.number(json_value.field(proc_val, "lookaheadFrames"))) orelse return error.InvalidOutputConfig,
     };
     if (cfg.channels == 0 or cfg.channels > 32) return error.InvalidOutputConfig;
-    const trims = jsonField(proc_val, "trim");
+    const trims = json_value.field(proc_val, "trim");
     if (trims != .array or trims.array.items.len != cfg.channels) return error.InvalidOutputConfig;
-    for (0..cfg.channels) |ch| cfg.trim[ch] = try jsonFloat(trims.array.items[ch]);
-    const delays = jsonField(proc_val, "delayFrames");
+    for (0..cfg.channels) |ch| cfg.trim[ch] = try json_value.float(trims.array.items[ch]);
+    const delays = json_value.field(proc_val, "delayFrames");
     if (delays != .array or delays.array.items.len != cfg.channels) return error.InvalidOutputConfig;
-    for (0..cfg.channels) |ch| cfg.delay_frames[ch] = std.math.cast(u32, try jsonInt(delays.array.items[ch])) orelse return error.InvalidOutputConfig;
-    const mutes = jsonField(proc_val, "mute");
+    for (0..cfg.channels) |ch| cfg.delay_frames[ch] = std.math.cast(u32, try json_value.number(delays.array.items[ch])) orelse return error.InvalidOutputConfig;
+    const mutes = json_value.field(proc_val, "mute");
     if (mutes != .null) {
         if (mutes != .array or mutes.array.items.len != cfg.channels) return error.InvalidOutputConfig;
         for (0..cfg.channels) |ch| {
@@ -1130,7 +1110,7 @@ pub fn parseLiveDspConfig(v: std.json.Value) !processing.Config {
             cfg.mute[ch] = mutes.array.items[ch].bool;
         }
     }
-    const inverts = jsonField(proc_val, "invert");
+    const inverts = json_value.field(proc_val, "invert");
     if (inverts != .null) {
         if (inverts != .array or inverts.array.items.len != cfg.channels) return error.InvalidOutputConfig;
         for (0..cfg.channels) |ch| {
@@ -1138,13 +1118,13 @@ pub fn parseLiveDspConfig(v: std.json.Value) !processing.Config {
             cfg.invert[ch] = inverts.array.items[ch].bool;
         }
     }
-    const eq_val = jsonField(proc_val, "eq");
+    const eq_val = json_value.field(proc_val, "eq");
     if (eq_val != .null) {
         if (eq_val != .object) return error.InvalidOutputConfig;
         cfg.eq_enabled = try optionalBool(eq_val, "enabled");
-        const preamp_val = jsonField(eq_val, "preampDb");
-        if (preamp_val != .null) cfg.eq_preamp_db = try jsonFloat(preamp_val);
-        const gbands = jsonField(eq_val, "globalBands");
+        const preamp_val = json_value.field(eq_val, "preampDb");
+        if (preamp_val != .null) cfg.eq_preamp_db = try json_value.float(preamp_val);
+        const gbands = json_value.field(eq_val, "globalBands");
         if (gbands != .null) {
             if (gbands != .array or gbands.array.items.len > processing.max_eq_bands) return error.InvalidOutputConfig;
             cfg.eq_global_count = @intCast(gbands.array.items.len);
@@ -1152,7 +1132,7 @@ pub fn parseLiveDspConfig(v: std.json.Value) !processing.Config {
                 cfg.eq_global_bands[i] = try parseLiveEqBand(item);
             }
         }
-        const cbands = jsonField(eq_val, "channelBands");
+        const cbands = json_value.field(eq_val, "channelBands");
         if (cbands != .null) {
             if (cbands != .array or cbands.array.items.len > cfg.channels) return error.InvalidOutputConfig;
             for (cbands.array.items, 0..) |ch_arr, ch| {
@@ -1169,23 +1149,23 @@ pub fn parseLiveDspConfig(v: std.json.Value) !processing.Config {
 }
 
 pub fn parseLiveConvolutionConfig(root_val: std.json.Value) !?ConvolutionConfig {
-    const proc_val = jsonField(root_val, "processing");
+    const proc_val = json_value.field(root_val, "processing");
     if (proc_val != .object) return null;
-    const conv_val = jsonField(proc_val, "convolution");
+    const conv_val = json_value.field(proc_val, "convolution");
     if (conv_val == .null) return null;
     if (conv_val != .object) return error.InvalidOutputConfig;
     var conv = ConvolutionConfig{
         .enabled = try optionalBool(conv_val, "enabled"),
     };
-    const gain_val = jsonField(conv_val, "gainDb");
-    if (gain_val != .null) conv.gainDb = try jsonFloat(gain_val);
-    const global_val = jsonField(conv_val, "globalFile");
+    const gain_val = json_value.field(conv_val, "gainDb");
+    if (gain_val != .null) conv.gainDb = try json_value.float(gain_val);
+    const global_val = json_value.field(conv_val, "globalFile");
     if (global_val != .null and global_val != .string) return error.InvalidOutputConfig;
     if (global_val == .string and global_val.string.len > 0) conv.globalFile = global_val.string;
-    const ch_val = jsonField(conv_val, "channelFiles");
+    const ch_val = json_value.field(conv_val, "channelFiles");
     if (ch_val != .null and ch_val != .object) return error.InvalidOutputConfig;
     if (ch_val == .object) {
-        const channels = jsonField(proc_val, "channels");
+        const channels = json_value.field(proc_val, "channels");
         const stereo = channels == .integer and channels.integer == 2;
         var files = ConvolutionChannelFiles{};
         var iter = ch_val.object.iterator();
@@ -1211,7 +1191,7 @@ pub fn parseLiveConvolutionConfig(root_val: std.json.Value) !?ConvolutionConfig 
 }
 
 pub fn parseLivePreserveConvolution(root_val: std.json.Value) !bool {
-    const proc_val = jsonField(root_val, "processing");
+    const proc_val = json_value.field(root_val, "processing");
     if (proc_val != .object) return false;
     return optionalBool(proc_val, "preserveConvolution");
 }
@@ -1244,12 +1224,12 @@ pub fn sameHeadphoneCalibration(a: ?live_binaural.HeadphoneCalibration, b: ?live
 // Fast check for routing a potentially expensive prepare to a worker. Missing
 // keys preserve committed paths. The full parser still validates every edit.
 pub fn liveBinauralNeedsPreparation(request: std.json.Value, current: live_binaural.Settings) bool {
-    if (jsonField(request, "processing") == .object and
-        jsonField(jsonField(request, "processing"), "headphoneCalibration") != .null)
+    if (json_value.field(request, "processing") == .object and
+        json_value.field(json_value.field(request, "processing"), "headphoneCalibration") != .null)
     {
         return true;
     }
-    const profile = jsonField(request, "binaural");
+    const profile = json_value.field(request, "binaural");
     if (profile != .object) return false;
     inline for (.{ "sofaFile", "brirFile" }) |key| {
         if (profile.object.get(key)) |next| {
@@ -1276,7 +1256,7 @@ const LiveBinauralUpdate = struct {
 };
 
 fn parseLiveBinaural(arena: std.mem.Allocator, request: std.json.Value, current: ?live_binaural.Settings) !LiveBinauralUpdate {
-    const value = jsonField(request, "binaural");
+    const value = json_value.field(request, "binaural");
     if (value == .null) return .{}; // Legacy DSP-only request.
     if (live_binaural.Settings.jsonIssue(value)) |issue| return issue.err;
     const active = current orelse return error.RestartRequiredForStructuralChange;
@@ -1480,7 +1460,7 @@ pub fn PreparedOutput(comptime Pipeline: type) type {
                 };
             }
             if (current != null and @hasDecl(Pipeline, "prepareBinauralExtension")) {
-                const processing_has_calibration = request.object.get("processing") != null and jsonField(jsonField(request, "processing"), "headphoneCalibration") != .null;
+                const processing_has_calibration = request.object.get("processing") != null and json_value.field(json_value.field(request, "processing"), "headphoneCalibration") != .null;
                 if (headphones.settings != null or processing_has_calibration or previous_calibration.source != .bypass or previous_calibration.compensationPolicy != .auto) {
                     const next = headphones.settings orelse current.?;
                     var calibration: ?live_binaural.HeadphoneCalibration = if (preserve_convolution) previous_calibration else null;

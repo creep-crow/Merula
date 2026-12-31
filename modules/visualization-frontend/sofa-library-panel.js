@@ -15,6 +15,16 @@ const el = (tag, text = '', attrs = {}) => {
 };
 const accepted = isLibraryEntryAccepted;
 const role = normalizeLibraryEntryRole;
+export function isLibraryRoleApplicableForMode(entryOrRole, mode) {
+  const entryRole = typeof entryOrRole === 'string' ? entryOrRole : role(entryOrRole);
+  const activeMode = mode ?? 'hybrid';
+  if (activeMode === 'brir') return entryRole === 'room';
+  if (activeMode === 'hybrid') return entryRole === 'head';
+  return false;
+}
+function modeMismatchNotice(entryRole) {
+  return t(entryRole === 'room' ? 'config.sofaLibrary.roomRequiresBrir' : 'config.sofaLibrary.headRequiresHybrid');
+}
 const CATALOG_PHASE_KEYS = {
   downloading: 'config.sofaLibrary.catalogPhase.downloading',
   extracting: 'config.sofaLibrary.catalogPhase.extracting',
@@ -35,6 +45,7 @@ export class SofaLibraryPanel {
     this.loadLibraries = typeof loadLibraries === 'function' ? loadLibraries : null;
     this.libraries = [];
     this.error = null;
+    this.profileNotice = '';
     this.draftPath = '';
     this.draftName = '';
     this.catalogPacks = [];
@@ -198,20 +209,20 @@ export class SofaLibraryPanel {
   }
   setProfile(entry) {
     const config = this.getConfig() ?? {};
-    const path = entry?.path ?? entry?.sofaPath;
-    if (!path) return;
+    const mode = config.binaural?.mode ?? 'hybrid';
     const entryRole = role(entry);
-    if (config.binaural) {
-      if (entryRole === 'room') {
-        config.binaural.brirFile = path;
-        if (config.binaural.mode === 'hybrid') config.binaural.mode = 'brir';
-      } else {
-        config.binaural.sofaFile = path;
-        if (config.binaural.mode === 'brir') config.binaural.mode = 'hybrid';
-      }
+    const path = entry?.path ?? entry?.sofaPath;
+    if (!path) return false;
+    if (!isLibraryRoleApplicableForMode(entryRole, mode)) {
+      this.profileNotice = modeMismatchNotice(entryRole);
+      this.render();
+      return false;
     }
+    this.profileNotice = '';
+    if (config.binaural) config.binaural[entryRole === 'room' ? 'brirFile' : 'sofaFile'] = path;
     this.onChange(config, entry);
     this.render();
+    return true;
   }
   render() {
     if (!this.container || !globalThis.document?.createElement) return this.container;
@@ -243,6 +254,7 @@ export class SofaLibraryPanel {
     });
     append(this.container, heading, form);
     if (this.error) append(this.container, el('p', t('config.sofaLibrary.loadFailed', {error: this.error.message ?? ''}), {className: 'sofa-library-error'}));
+    if (this.profileNotice) append(this.container, el('p', this.profileNotice, {className: 'sofa-library-notice', role: 'status', dataset: {'sofaLibraryNotice': 'true'}}));
     if (typeof this.client?.catalog === 'function' || this.catalogPacks.length > 0) {
       const disclosure = el('details', '', {className: 'sofa-catalog-disclosure', dataset: {'sofaCatalog': 'true'}});
       if (disclosure && this.catalogOpen) disclosure.open = true;
@@ -333,6 +345,8 @@ export class SofaLibraryPanel {
       }
       append(this.container, disclosure);
     }
+    const activeMode = this.getConfig()?.binaural?.mode ?? 'hybrid';
+    const showWizard = activeMode === 'hybrid' && typeof this.onStartWizard === 'function';
     const list = el('div', '', {className: 'sofa-library-list', dataset: {'sofaLibraryList': 'true'}});
     for (const library of this.libraries) {
       const entries = Array.isArray(library.results) ? library.results : [];
@@ -356,18 +370,36 @@ export class SofaLibraryPanel {
       append(row, title, summary, controls);
       const entryList = el('ul', '', {className: 'sofa-library-entries'});
       for (const entry of entries) {
+        const entryRole = role(entry);
         const item = el('li');
-        const pathLabel = el('span', `${entry.path ?? ''} · ${role(entry)} · ${libraryEntryStatusLabel(entry)}`, {className: 'sofa-library-entry-path'});
-        append(item, pathLabel);
+        const pathLabel = el('span', `${entry.path ?? ''} · ${entryRole} · ${libraryEntryStatusLabel(entry)}`, {className: 'sofa-library-entry-path'});
         if (accepted(entry)) {
-          const use = el('button', t('config.sofaLibrary.useProfile'), {type: 'button', dataset: {'sofaLibraryAction': 'use'}});
-          use?.addEventListener?.('click', () => this.setProfile(entry));
-          append(item, use);
+          const applicable = isLibraryRoleApplicableForMode(entryRole, activeMode);
+          const mismatch = applicable ? '' : modeMismatchNotice(entryRole);
+          const use = el('button', t('config.sofaLibrary.useProfile'), {
+            type: 'button',
+            title: mismatch || undefined,
+            'aria-disabled': applicable ? undefined : 'true',
+            dataset: {'sofaLibraryAction': 'use', 'sofaEntryRole': entryRole, ...(applicable ? {} : {'modeMismatch': 'true'})},
+          });
+          if (use) {
+            use.disabled = !applicable;
+            use.addEventListener?.('click', () => this.setProfile(entry));
+          }
+          if (mismatch) {
+            const meta = el('div', '', {className: 'sofa-library-entry-meta'});
+            append(meta, pathLabel, el('small', mismatch, {className: 'sofa-library-mode-hint'}));
+            append(item, meta, use);
+          } else {
+            append(item, pathLabel, use);
+          }
+        } else {
+          append(item, pathLabel);
         }
         append(entryList, item);
       }
       append(row, entryList);
-      if (this.onStartWizard && heads.some(accepted)) {
+      if (showWizard && heads.some(accepted)) {
         const start = el('button', t('config.sofaLibrary.startWizard'), {type: 'button', dataset: {'sofaLibraryAction': 'wizard'}});
         start?.addEventListener?.('click', () => this.onStartWizard(heads.filter(accepted)));
         append(row, start);

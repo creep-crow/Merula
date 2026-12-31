@@ -206,3 +206,136 @@ test "FIR convolution tail frames integrate into timing and disable neutral pass
     try std.testing.expectEqual(@as(u32, 0), config.timing().conv_tail_frames);
     try std.testing.expectEqual(@as(u32, 0), config.timing().tail_frames);
 }
+
+test "TestSignalWaveform raw helpers map enum values and fall back to pink" {
+    try std.testing.expectEqual(@as(?p.TestSignalWaveform, .pink), p.TestSignalWaveform.fromRaw(0));
+    try std.testing.expectEqual(@as(?p.TestSignalWaveform, .white), p.TestSignalWaveform.fromRaw(1));
+    try std.testing.expectEqual(@as(?p.TestSignalWaveform, .sine), p.TestSignalWaveform.fromRaw(2));
+    try std.testing.expectEqual(@as(?p.TestSignalWaveform, null), p.TestSignalWaveform.fromRaw(99));
+
+    try std.testing.expectEqualStrings("pink", p.TestSignalWaveform.nameFromRaw(0));
+    try std.testing.expectEqualStrings("white", p.TestSignalWaveform.nameFromRaw(1));
+    try std.testing.expectEqualStrings("sine", p.TestSignalWaveform.nameFromRaw(2));
+    try std.testing.expectEqualStrings("pink", p.TestSignalWaveform.nameFromRaw(99));
+}
+
+test "parseTestSignalRequest handles host mode, number_string floats, and lease clamping" {
+    const host_opts = p.TestSignalParseOptions{
+        .max_channels = 32,
+        .require_waveform = true,
+        .require_active_flag = true,
+        .parse_lease = true,
+    };
+
+    // Non-object rejected.
+    try std.testing.expectError(error.InvalidTestSignalConfig, p.parseTestSignalRequest(.null, host_opts));
+
+    // Inactive request stops signal with default lease.
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"active\":false}", .{});
+        defer parsed.deinit();
+        const req = try p.parseTestSignalRequest(parsed.value, host_opts);
+        try std.testing.expectEqual(@as(u32, 0), req.config.active);
+        try std.testing.expectEqual(p.test_signal_default_lease_seconds, req.lease_seconds);
+    }
+
+    // Active host request requires explicit waveform.
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"active\":true,\"channel\":0}", .{});
+        defer parsed.deinit();
+        try std.testing.expectError(error.ExpectedString, p.parseTestSignalRequest(parsed.value, host_opts));
+    }
+
+    // Active host request accepts .number_string values for frequencyHz and levelDbfs and clamps leaseSeconds.
+    {
+        var parsed = try std.json.parseFromSlice(
+            std.json.Value,
+            std.testing.allocator,
+            "{\"active\":true,\"waveform\":\"sine\",\"channel\":3,\"leaseSeconds\":999}",
+            .{},
+        );
+        defer parsed.deinit();
+        try parsed.value.object.put("frequencyHz", .{ .number_string = "440.5" });
+        try parsed.value.object.put("levelDbfs", .{ .number_string = "-18.25" });
+        const req = try p.parseTestSignalRequest(parsed.value, host_opts);
+        try std.testing.expectEqual(@as(u32, 1), req.config.active);
+        try std.testing.expectEqual(p.TestSignalWaveform.sine, req.waveform);
+        try std.testing.expectEqual(@intFromEnum(p.TestSignalWaveform.sine), req.config.waveform);
+        try std.testing.expectEqual(@as(u32, 3), req.config.channel);
+        try std.testing.expectEqual(@as(f64, 440.5), req.config.frequency_hz);
+        try std.testing.expectEqual(@as(f64, -18.25), req.config.level_dbfs);
+        try std.testing.expectEqual(p.test_signal_default_lease_seconds, req.lease_seconds);
+    }
+
+    // Lease seconds of 0 clamps up to 1.
+    {
+        var parsed = try std.json.parseFromSlice(
+            std.json.Value,
+            std.testing.allocator,
+            "{\"active\":true,\"waveform\":\"white\",\"channel\":0,\"leaseSeconds\":0}",
+            .{},
+        );
+        defer parsed.deinit();
+        const req = try p.parseTestSignalRequest(parsed.value, host_opts);
+        try std.testing.expectEqual(@as(u64, 1), req.lease_seconds);
+        try std.testing.expectEqual(@as(f64, 1000.0), req.config.frequency_hz);
+        try std.testing.expectEqual(p.test_signal_default_level_dbfs, req.config.level_dbfs);
+    }
+
+    // Invalid .number_string or non-numeric frequency/level returns error.ExpectedNumber.
+    {
+        var parsed = try std.json.parseFromSlice(
+            std.json.Value,
+            std.testing.allocator,
+            "{\"active\":true,\"waveform\":\"pink\",\"channel\":0}",
+            .{},
+        );
+        defer parsed.deinit();
+        try parsed.value.object.put("frequencyHz", .{ .number_string = "bad" });
+        try std.testing.expectError(error.ExpectedNumber, p.parseTestSignalRequest(parsed.value, host_opts));
+
+        try parsed.value.object.put("frequencyHz", .{ .float = 1000.0 });
+        try parsed.value.object.put("levelDbfs", .{ .string = "-20" });
+        try std.testing.expectError(error.ExpectedNumber, p.parseTestSignalRequest(parsed.value, host_opts));
+    }
+}
+
+test "parseTestSignalRequest handles backend mode defaults and max_channels validation" {
+    const backend_opts = p.TestSignalParseOptions{
+        .max_channels = 2,
+        .require_waveform = false,
+        .require_active_flag = false,
+        .parse_lease = false,
+    };
+
+    // Omitted waveform defaults to pink; omitted frequency/level use defaults.
+    {
+        var parsed = try std.json.parseFromSlice(
+            std.json.Value,
+            std.testing.allocator,
+            "{\"channel\":1}",
+            .{},
+        );
+        defer parsed.deinit();
+        const req = try p.parseTestSignalRequest(parsed.value, backend_opts);
+        try std.testing.expectEqual(@as(u32, 1), req.config.active);
+        try std.testing.expectEqual(p.TestSignalWaveform.pink, req.waveform);
+        try std.testing.expectEqualStrings("pink", req.waveform.toName());
+        try std.testing.expectEqual(@as(u32, 1), req.config.channel);
+        try std.testing.expectEqual(@as(f64, 1000.0), req.config.frequency_hz);
+        try std.testing.expectEqual(p.test_signal_default_level_dbfs, req.config.level_dbfs);
+        try std.testing.expectEqual(p.test_signal_default_lease_seconds, req.lease_seconds);
+    }
+
+    // Channel exceeding caller-provided max_channels is rejected.
+    {
+        var parsed = try std.json.parseFromSlice(
+            std.json.Value,
+            std.testing.allocator,
+            "{\"waveform\":\"white\",\"channel\":2}",
+            .{},
+        );
+        defer parsed.deinit();
+        try std.testing.expectError(error.InvalidTestSignalChannel, p.parseTestSignalRequest(parsed.value, backend_opts));
+    }
+}
