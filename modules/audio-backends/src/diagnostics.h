@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified by the Merula project, 2026-12-31. See MODIFICATIONS.md.
 #pragma once
 #include <windows.h>
 #include <array>
@@ -18,8 +19,6 @@ struct DiagnosticHeader {
 };
 static_assert(sizeof(DiagnosticHeader)==32);
 struct DiagnosticPart { const void* data; std::size_t bytes; };
-struct CaptureDiagnostic { std::uint64_t readBeginNs{}, decodeEndNs{}; std::uint32_t queuedPackets{}, reserved{}; };
-struct RenderDiagnostic { std::uint64_t firstFrame{}; std::uint32_t channels{}, frames{}; };
 struct AsioDiagnostic {
     std::uint64_t beginNs{}, endNs{}, previousBeginNs{};
     double sourceFrame{}, sampleRate{};
@@ -53,17 +52,10 @@ public:
     Diagnostics(const std::filesystem::path& logs,const std::filesystem::path& profile,bool enabled=true,bool audio=true);
     ~Diagnostics();
     static std::uint64_t NowNs() noexcept;
-    // Presentation timestamps may lead the current callback. Preserve the sign
-    // and subtract integers first so long uptime cannot erase short intervals.
-    static constexpr double DeltaMilliseconds(std::uint64_t end, std::uint64_t begin) noexcept {
-        return end>=begin ? double(end-begin)/1e6 : -double(begin-end)/1e6;
-    }
     const std::filesystem::path& Directory() const;
-    bool Enabled() const noexcept;
     bool AudioEnabled() const noexcept;
     void Record(Stream stream,std::uint32_t kind,std::uint64_t stamp,std::span<const DiagnosticPart> parts) noexcept;
     void Event(const std::string& json); // engine worker only
-    void Mark(bool manual); // worker, first automatic + first manual incident
     std::uint64_t Dropped() const noexcept;
     bool Failed() const noexcept;
     void Finish(bool success);

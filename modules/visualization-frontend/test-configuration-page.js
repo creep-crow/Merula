@@ -7907,3 +7907,224 @@ console.log('PASS decoupled draft collection preserves Save for Next Restart on 
  }
 }
 console.log('PASS SOFA quick-pick sync, disabled-library filtering, BRIR panel mounting, and cross-mode profile write guards');
+
+// Dedicated regression test for configuration.js ear-selection popup teardown (beforeunload/pagehide keepalive + await-before-close).
+{
+ const previousLanguage=getLanguage();
+ setLanguage('en');
+ const savedGlobals={
+  document:globalThis.document,
+  window:globalThis.window,
+  fetch:globalThis.fetch,
+  setTimeout:globalThis.setTimeout,
+  clearTimeout:globalThis.clearTimeout,
+  setInterval:globalThis.setInterval,
+  clearInterval:globalThis.clearInterval,
+ };
+ const jsonHeaders={get:k=>k.toLowerCase()==='content-type'?'application/json':null};
+ const map=new Map();
+ const el=id=>{if(!map.has(id))map.set(id,new Element());return map.get(id);};
+ el('configForm').append(el('fields'));
+ el('savePresetInline').hidden=true;
+ el('savePresetAs').setAttribute('aria-expanded','false');
+ const curCfg={
+  renderer:'binaural',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
+  bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
+  sampleRate:48000,bufferFrames:256,clockSync:false,prebufferFrames:512,drainTimeoutMs:200,master:1,
+  binaural:{enabled:true,mode:'hybrid',decoder:'bimagls',sofaFile:null,headTracking:{enabled:false,source:'none'}},
+  outputProcessing:{bypass:false,trim:[1,1],delayFrames:[0,0],limiter:{enabled:true,ceiling:0.89,releaseMs:50,lookaheadFrames:48}}
+ };
+ const rev='popup-teardown-rev-1';
+ const openedPopups=[];
+ const previewRequests=[];
+ let deferPreview=false;
+ let releasePreview=null;
+ let deferRestore=false;
+ let releaseRestore=null;
+ const createPopupWindow=()=>{
+  const popupHost=new Element('main');
+  popupHost.id='earSelectionPopup';
+  popupHost.setAttribute('id','earSelectionPopup');
+  const popupListeners=new Map();
+  const popup={
+   closed:false,
+   onbeforeunload:null,
+   onpagehide:null,
+   focus(){},
+   close(){this.closed=true;},
+   addEventListener(type,fn){popupListeners.set(type,fn);},
+   removeEventListener(type,fn){if(popupListeners.get(type)===fn)popupListeners.delete(type);},
+   document:{
+    defaultView:null,
+    open(){},
+    write(){},
+    close(){},
+    querySelector(sel){return sel==='#earSelectionPopup'?popupHost:null;},
+   },
+   _host:popupHost,
+  };
+  popup.document.defaultView=popup;
+  popupHost.ownerDocument=popup.document;
+  openedPopups.push(popup);
+  return popup;
+ };
+ globalThis.document={
+  baseURI:'http://127.0.0.1:8867/configuration.html',
+  documentElement:{lang:'en',dataset:{theme:'dark'}},
+  getElementById:el,
+  createElement:tag=>new Element(tag),
+  hidden:false,
+ };
+ globalThis.window={
+  addEventListener(){},
+  open:()=>createPopupWindow(),
+ };
+ globalThis.setTimeout=()=>0;
+ globalThis.clearTimeout=()=>{};
+ globalThis.setInterval=()=>0;
+ globalThis.clearInterval=()=>{};
+ globalThis.fetch=(url,options={})=>{
+  const method=(options.method??'GET').toUpperCase();
+  if(url.endsWith('/bootstrap'))return Promise.resolve({ok:true,status:200,headers:jsonHeaders,json:async()=>({token:'tok-popup'})});
+  if(url.endsWith('/drivers'))return Promise.resolve({ok:true,status:200,headers:jsonHeaders,json:async()=>({drivers:[{name:'Fixture ASIO',driver:'asio:{fixture}'}]})});
+  if(url.endsWith('/endpoints'))return Promise.resolve({ok:true,status:200,headers:jsonHeaders,json:async()=>({endpoints:[{id:'ep-1',name:'Speakers'}]})});
+  if(url.endsWith('/status'))return Promise.resolve({ok:true,status:200,headers:jsonHeaders,json:async()=>({
+   fsa:{known:true,stale:false,message:'ok',endpoint:'ep-1'},
+   backend:{sessionState:'running',config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false},session:{endpoint:'ep-1',playback:structuredClone(curCfg)}},
+   activeConfigurationRevision:rev,pendingConfigurationRevision:null,dspReloadError:null
+  })});
+  if(url.endsWith('/presets')&&method==='GET')return Promise.resolve({ok:true,status:200,headers:jsonHeaders,json:async()=>({presets:[]})});
+  if(url.endsWith('/config/playback')&&method==='GET')return Promise.resolve({ok:true,status:200,headers:jsonHeaders,json:async()=>({
+   id:'playback',exists:true,path:'D:/playback.json',revision:rev,config:structuredClone(curCfg),raw:JSON.stringify(curCfg),
+   validationError:null,validationErrorDetail:null,formDefaults
+  })});
+  if(url.endsWith('/binaural/libraries'))return Promise.resolve({ok:true,status:200,headers:jsonHeaders,json:async()=>({
+   libraries:[{id:'lib-1',name:'Head Set',enabled:true,revision:'1',results:[
+    {path:'D:/hrtf/a.sofa',role:'human_hrtf',status:'accepted'},
+    {path:'D:/hrtf/b.sofa',role:'human_hrtf',status:'accepted'},
+   ]}]
+  })});
+  if(url.endsWith('/binaural/catalog'))return Promise.resolve({ok:true,status:200,headers:jsonHeaders,json:async()=>({packs:[]})});
+  if(url.endsWith('/binaural/selection/candidates'))return Promise.resolve({ok:true,status:200,headers:jsonHeaders,json:async()=>({
+   candidates:[
+    {clusterId:'c0',sofaPath:'D:/hrtf/a.sofa'},
+    {clusterId:'c1',sofaPath:'D:/hrtf/b.sofa'},
+   ],
+   control:{clusterId:'control',sofaPath:'D:/hrtf/current.sofa'},
+  })});
+  if(url.endsWith('/binaural/selection/preview')){
+   const body=JSON.parse(options.body||'{}');
+   previewRequests.push({url,options,body});
+   if(body.action==='preview'&&deferPreview){
+    return new Promise(resolve=>{releasePreview=()=>resolve({ok:true,status:200,headers:jsonHeaders,json:async()=>({ok:true,previewId:body.previewId})});});
+   }
+   if(body.action==='restore'&&deferRestore){
+    return new Promise(resolve=>{releaseRestore=()=>resolve({ok:true,status:200,headers:jsonHeaders,json:async()=>({ok:true})});});
+   }
+   return Promise.resolve({ok:true,status:200,headers:jsonHeaders,json:async()=>({ok:true,previewId:body.previewId})});
+  }
+  return Promise.resolve({ok:true,status:200,headers:jsonHeaders,json:async()=>({ok:true})});
+ };
+ try{
+  await import(new URL('./configuration.js',import.meta.url).href+`?popup-teardown=${Date.now()}-${Math.random()}`);
+  for(let i=0;i<6;i++)await new Promise(r=>setImmediate(r));
+  const startWizardBtn=el('fields').querySelectorAll('button').find(b=>b.dataset?.sofaLibraryAction==='wizard');
+  assert.ok(startWizardBtn,'Start ear-selection wizard button rendered in binaural SOFA library panel');
+
+  // 1. Popup OS close via beforeunload synchronously dispatches keepalive restorePreview without awaiting Promises.
+  startWizardBtn.listeners.click();
+  assert.equal(openedPopups.length,1,'Clicking Start wizard opens popup window');
+  const popup1=openedPopups[0];
+  assert.equal(typeof popup1.onbeforeunload,'function','Popup registers onbeforeunload handler');
+  assert.equal(typeof popup1.onpagehide,'function','Popup registers onpagehide handler');
+  const modeSel1=popup1._host.querySelectorAll('select').find(s=>s.dataset?.earWizardMode==='true');
+  assert.ok(modeSel1,'Popup wizard setup renders auditionMode select');
+  modeSel1.value='live-preview';
+  const form1=popup1._host.querySelector('form');
+  form1.listeners.submit({preventDefault(){}});
+  for(let i=0;i<6;i++)await new Promise(r=>setImmediate(r));
+  const previewStart1=previewRequests.find(r=>r.body.action==='preview');
+  assert.ok(previewStart1,'Live preview session started in popup');
+
+  const savedPagehide1=popup1.onpagehide;
+  deferRestore=true;
+  // Fire beforeunload synchronously WITHOUT awaiting any returned Promise.
+  popup1.onbeforeunload();
+  const restores1=previewRequests.filter(r=>r.body.action==='restore');
+  assert.equal(restores1.length,1,'popup.onbeforeunload synchronously dispatches restorePreview fetch');
+  assert.equal(restores1[0].options.keepalive,true,'popup.onbeforeunload restorePreview fetch sets keepalive: true');
+  assert.equal(restores1[0].options.headers['X-NSP-Token'],'tok-popup','keepalive restorePreview preserves X-NSP-Token');
+  assert.equal(restores1[0].body.previewId,previewStart1.body.previewId,'restorePreview targets active previewId');
+  assert.equal(popup1.onbeforeunload,null,'onbeforeunload clears itself on teardown');
+  assert.equal(popup1.onpagehide,null,'onbeforeunload clears onpagehide on teardown');
+  // Even if pagehide fires immediately after beforeunload, restorePreview must not duplicate.
+  savedPagehide1();
+  assert.equal(previewRequests.filter(r=>r.body.action==='restore').length,1,'pagehide after beforeunload does not duplicate restorePreview');
+  releaseRestore?.();
+  await new Promise(r=>setImmediate(r));
+
+  // 2. Controlled close via Close button awaits restorePreview BEFORE closing popup and clearing unload handlers.
+  previewRequests.length=0;
+  deferRestore=true;
+  releaseRestore=null;
+  startWizardBtn.listeners.click();
+  assert.equal(openedPopups.length,2,'Second Start wizard opens fresh popup');
+  const popup2=openedPopups[1];
+  const modeSel2=popup2._host.querySelectorAll('select').find(s=>s.dataset?.earWizardMode==='true');
+  modeSel2.value='live-preview';
+  popup2._host.querySelector('form').listeners.submit({preventDefault(){}});
+  for(let i=0;i<6;i++)await new Promise(r=>setImmediate(r));
+  const cancelBtn2=popup2._host.querySelectorAll('button').find(b=>b.dataset?.earWizardAction==='cancel');
+  assert.ok(cancelBtn2,'Popup round view renders Close button');
+  cancelBtn2.listeners.click();
+  await new Promise(r=>setImmediate(r));
+  assert.equal(popup2.closed,false,'Controlled close waits for restorePreview before calling popup.close()');
+  assert.equal(previewRequests.filter(r=>r.body.action==='restore').length,1,'Controlled close dispatches restorePreview');
+  assert.equal(previewRequests.find(r=>r.body.action==='restore').options.keepalive,true,'Controlled close restorePreview also sets keepalive: true');
+  releaseRestore?.();
+  for(let i=0;i<4;i++)await new Promise(r=>setImmediate(r));
+  assert.equal(popup2.closed,true,'Controlled close closes popup after restorePreview resolves');
+  assert.equal(popup2.onbeforeunload,null,'closeWizardWindow clears onbeforeunload');
+  assert.equal(popup2.onpagehide,null,'closeWizardWindow clears onpagehide');
+  assert.equal(previewRequests.filter(r=>r.body.action==='restore').length,1,'Controlled close sends restorePreview exactly once');
+
+  // 3. Pending-start + popup-close race: closing popup while previewProfile is still in flight synchronously
+  // restores the pending previewId and prevents the stale start() from rendering a round view after unmount.
+  previewRequests.length=0;
+  deferPreview=true;
+  releasePreview=null;
+  deferRestore=false;
+  releaseRestore=null;
+  startWizardBtn.listeners.click();
+  assert.equal(openedPopups.length,3,'Third Start wizard opens fresh popup');
+  const popup3=openedPopups[2];
+  const modeSel3=popup3._host.querySelectorAll('select').find(s=>s.dataset?.earWizardMode==='true');
+  modeSel3.value='live-preview';
+  popup3._host.querySelector('form').listeners.submit({preventDefault(){}});
+  for(let i=0;i<6;i++)await new Promise(r=>setImmediate(r));
+  const pendingPreview3=previewRequests.find(r=>r.body.action==='preview');
+  assert.ok(pendingPreview3,'Pending live preview request dispatched in popup');
+  assert.equal(previewRequests.filter(r=>r.body.action==='restore').length,0,'No restore sent before popup closes');
+  // Fire beforeunload synchronously while previewProfile is still pending.
+  popup3.onbeforeunload();
+  const pendingRestores3=previewRequests.filter(r=>r.body.action==='restore');
+  assert.equal(pendingRestores3.length,1,'beforeunload during pending start synchronously dispatches restorePreview');
+  assert.equal(pendingRestores3[0].options.keepalive,true,'pending-start restorePreview uses keepalive: true');
+  assert.equal(pendingRestores3[0].options.headers['X-NSP-Token'],'tok-popup','pending-start restorePreview preserves X-NSP-Token');
+  assert.equal(pendingRestores3[0].body.previewId,pendingPreview3.body.previewId,'pending-start restorePreview targets pending previewId');
+  assert.equal(popup3.onbeforeunload,null,'onbeforeunload clears itself on pending-start teardown');
+  assert.equal(popup3.onpagehide,null,'onbeforeunload clears onpagehide on pending-start teardown');
+  // Resolve the in-flight previewProfile after popup unload and verify no round view renders.
+  releasePreview?.();
+  for(let i=0;i<6;i++)await new Promise(r=>setImmediate(r));
+  assert.equal(popup3._host.querySelectorAll('button').some(b=>b.dataset?.earWizardSlot!==undefined),false,'Stale pending start must not render round controls after popup unload');
+  assert.equal(previewRequests.filter(r=>r.body.action==='restore').length,1,'Pending-start teardown sends restorePreview exactly once');
+ }finally{
+  setLanguage(previousLanguage);
+  for(const [key,value]of Object.entries(savedGlobals)){
+   if(value===undefined)delete globalThis[key];
+   else globalThis[key]=value;
+  }
+ }
+}
+console.log('PASS configuration.js ear-selection popup beforeunload/pagehide keepalive teardown and controlled await-before-close');

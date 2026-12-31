@@ -3980,8 +3980,12 @@ function mountBinauralLibraryPanel(container,{includeWizard=false}={}){
   container.append(wizardHost);
   let wizard=null;
   let wizardWindow=null;
+  const clearWizardUnloadHandlers=win=>{
+   if(!win)return;
+   try{win.onbeforeunload=null;win.onpagehide=null;}catch{/* popup may already be gone */}
+  };
   const closeWizardWindow=()=>{
-   if(wizardWindow&&!wizardWindow.closed){try{wizardWindow.close();}catch{/* popup may already be gone */}}
+   if(wizardWindow&&!wizardWindow.closed){try{clearWizardUnloadHandlers(wizardWindow);wizardWindow.close();}catch{/* popup may already be gone */}}
    wizardWindow=null;
    wizardHost.hidden=true;
   };
@@ -4018,9 +4022,17 @@ function mountBinauralLibraryPanel(container,{includeWizard=false}={}){
     wizardHost.hidden=true;
     wizard?.unmount?.();
     wizard=mountEarSelectionWizard(host,{client:binauralClient,candidates,config:working,onApply:winner=>{applyWizardWinner(winner);closeWizardWindow();},onCancel:()=>{closeWizardWindow();}});
-    popup.onbeforeunload=()=>{wizard?.unmount?.();wizardWindow=null;};
+    const handlePopupUnload=()=>{
+     const active=wizard;
+     clearWizardUnloadHandlers(popup);
+     if(wizardWindow===popup)wizardWindow=null;
+     if(active?.mounted)void active.cancel?.({keepalive:true});
+    };
+    popup.onbeforeunload=handlePopupUnload;
+    popup.onpagehide=handlePopupUnload;
     popup.focus?.();
    }catch{
+    clearWizardUnloadHandlers(popup);
     try{popup.close();}catch{/* ignore popup cleanup failures */}
     wizardWindow=null;
     mountInlineWizard(candidates);
