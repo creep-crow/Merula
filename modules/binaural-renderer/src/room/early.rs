@@ -718,11 +718,6 @@ impl Materials {
         let index = ((mean * factor * 32.).round() as usize).min(256);
         self.0[index]
     }
-
-    #[cfg(test)]
-    pub(super) fn working_set_bytes(&self) -> usize {
-        std::mem::size_of_val(&self.0)
-    }
 }
 
 struct Incident {
@@ -856,8 +851,15 @@ impl Walls {
     }
 
     pub(super) fn new(shape: Shape, rt60: f32, materials: &Materials) -> Self {
-        let nodes = (0..WALLS)
-            .map(|i| Node::new(materials.select(shape.size, rt60, i), shape.size[i / 2]))
+        let finishes = std::array::from_fn(|i| materials.select(shape.size, rt60, i));
+        Self::new_precomputed(shape, finishes)
+    }
+
+    pub(super) fn new_precomputed(shape: Shape, finishes: [Finish; WALLS]) -> Self {
+        let nodes = finishes
+            .into_iter()
+            .enumerate()
+            .map(|(i, finish)| Node::new(finish, shape.size[i / 2]))
             .collect();
         Self {
             nodes,
@@ -865,14 +867,6 @@ impl Walls {
             radius: 0.,
             moving: false,
         }
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn configure(&mut self, shape: Shape, rt60: f32, materials: &Materials) {
-        for (i, node) in self.nodes.iter_mut().enumerate() {
-            *node = Node::new(materials.select(shape.size, rt60, i), shape.size[i / 2]);
-        }
-        self.right = None;
     }
 
     pub(super) fn configure_precomputed(&mut self, shape: Shape, finishes: [Finish; WALLS]) {

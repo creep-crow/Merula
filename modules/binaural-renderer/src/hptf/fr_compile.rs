@@ -1,8 +1,8 @@
 //! Direct frequency-response to calibration FIR compilation.
-//
-//! This module is independent from the historical HPTF import parsers in
-//! hptf.rs. Those parsers keep their strict legacy contract. This compiler
-//! owns the forgiving AutoEq, Squiglink, Oratory1990, and REW import boundary.
+//!
+//! This module owns the single forgiving FR parser for `hptf` (AutoEq,
+//! Squiglink, Oratory1990, and REW imports), backing `parse_fr_text`,
+//! `parse_fr_curve`, `parse_autoeq_csv`, and `parse_rew_txt`.
 
 use super::{
     CalibrationCurve, CalibrationError, CalibrationOptions, CompensationState, FrequencyResponse,
@@ -96,14 +96,7 @@ pub struct ShelfParameters {
 }
 
 /// A serializable summary of the output T7 gate.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct T7Summary {
-    pub pre_onset_db: f32,
-    pub max_gain_db: f32,
-    pub gain_1khz_db: f32,
-    pub min_phase: bool,
-    pub passed: bool,
-}
+pub type T7Summary = T7Report;
 
 /// The result returned after an FIR has been written atomically.
 #[derive(Clone, Debug, PartialEq)]
@@ -488,6 +481,18 @@ fn parse_metadata_robust(
     (model, pad, anc_mode, side, rig, compensation)
 }
 
+fn is_trailing_metadata_line(line: &str, fields: &[&str]) -> bool {
+    let Some((key, _)) = line.split_once([':', '=']) else {
+        return false;
+    };
+    let key = key.trim();
+    !key.is_empty()
+        && key.parse::<f32>().is_err()
+        && fields
+            .first()
+            .is_none_or(|field| field.parse::<f32>().is_err())
+}
+
 fn parse_fr_input_internal(
     text: &str,
     requested: &str,
@@ -513,6 +518,9 @@ fn parse_fr_input_internal(
                 columns = choose_columns(&fields)?;
                 have_columns = true;
             }
+            continue;
+        }
+        if saw_data && is_trailing_metadata_line(candidate, &fields) {
             continue;
         }
         if fields.len() < 2 {

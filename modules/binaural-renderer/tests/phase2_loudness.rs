@@ -4,11 +4,11 @@
 use nsp_binaural::{
     BedChannel, BedSlice, BinauralConfig, BinauralEngine,
     BinauralMode::{DynamicHybridSpatial, MeasuredControlRoomBrir, ReferenceCrossfeed},
-    ObjectSlice, SceneFrame,
+    HybridSpatialConfig, ObjectSlice, SAMPLE_RATE_HZ, SceneFrame,
     brir::BrirRoom,
     brir_profile::{BrirEmitter, IMPULCIFER_BEDS, PreparedBrir},
     cartesian, metrics,
-    room::MeasuredRoom,
+    room::{MeasuredRoom, RoomAlignment, RoomReference, WallAbsorption},
 };
 use std::f64::consts::{FRAC_PI_2, TAU};
 
@@ -57,8 +57,10 @@ fn synthetic_room() -> BrirRoom {
     BrirRoom::new(PreparedBrir::from_emitters(emitters, None).unwrap(), 480).unwrap()
 }
 
-#[test]
-fn g7_full_room_and_directional_brir_match_a_common_gated_programme() {
+fn measure_three_mode_lufs(
+    hybrid: HybridSpatialConfig,
+    alignment: Option<&RoomAlignment>,
+) -> [f64; 3] {
     const N: usize = 480;
     let mut engines = [
         ReferenceCrossfeed,
@@ -68,13 +70,20 @@ fn g7_full_room_and_directional_brir_match_a_common_gated_programme() {
     .map(|mode| {
         let cfg = BinauralConfig {
             mode,
+            hybrid: hybrid.clone(),
             ..Default::default()
         };
-        if mode == MeasuredControlRoomBrir {
+        let mut engine = if mode == MeasuredControlRoomBrir {
             BinauralEngine::with_brir(cfg, Default::default(), synthetic_room()).unwrap()
         } else {
             BinauralEngine::new(cfg, Default::default()).unwrap()
+        };
+        if mode == DynamicHybridSpatial
+            && let Some(fit) = alignment
+        {
+            assert!(engine.set_room_alignment(Some(fit)));
         }
+        engine
     });
     let mut pcm: [Vec<[f32; 2]>; 3] = Default::default();
     let mut state = 0x37b9_562du32;
@@ -150,10 +159,87 @@ fn g7_full_room_and_directional_brir_match_a_common_gated_programme() {
             .iter()
             .all(|x| x.is_finite() && (-60.0..0.0).contains(x))
     );
+    levels
+}
+
+fn alignment_recording() -> BrirEmitter {
+    let ir = std::array::from_fn(|ear| {
+        let mut seed = 76_543u32 + ear as u32;
+        let mut samples: Vec<f32> = (0..48_000)
+            .map(|i| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let value = if i < 150 {
+                    0.
+                } else {
+                    0.009 * 10_f64.powf(-3. * f64::from(i) / (0.32 * f64::from(SAMPLE_RATE_HZ)))
+                };
+                ((if seed & 1 << 31 == 0 { value } else { -value })
+                    + if seed & (1 << 29) == 0 { 1e-6 } else { -1e-6 }) as f32
+            })
+            .collect();
+        samples[5 * ear] = std::f32::consts::FRAC_1_SQRT_2;
+        samples
+    });
+    BrirEmitter {
+        direction: [0., 0., -1.],
+        ir,
+        measurement: 0,
+        emitter: 0,
+    }
+}
+
+#[test]
+fn g7_full_room_and_directional_brir_match_a_common_gated_programme() {
+    let levels = measure_three_mode_lufs(BinauralConfig::default().hybrid, None);
     let spread = levels.into_iter().fold(f64::NEG_INFINITY, f64::max)
         - levels.into_iter().fold(f64::INFINITY, f64::min);
     eprintln!("G7 48 kHz pre-limiter, full-room fixture {levels:?} LUFS, spread {spread:.6} LU");
     assert!(spread <= 0.5, "G7 spread {spread} LU");
+}
+
+#[test]
+fn g7_drr_front_protect_preserves_three_mode_loudness_parity() {
+    for drr_front_protect_db in [0.0, 3.0, 9.0, 12.0, 24.0_f32] {
+        let mut hybrid = BinauralConfig::default().hybrid;
+        hybrid.drr_front_protect_db = drr_front_protect_db;
+        let levels = measure_three_mode_lufs(hybrid, None);
+        let spread = levels.into_iter().fold(f64::NEG_INFINITY, f64::max)
+            - levels.into_iter().fold(f64::INFINITY, f64::min);
+        eprintln!(
+            "G7 drr_front_protect_db={drr_front_protect_db:.1} dB: {levels:?} LUFS, spread {spread:.6} LU"
+        );
+        assert!(
+            spread <= 0.5,
+            "G7 spread {spread} LU at drr_front_protect_db={drr_front_protect_db}"
+        );
+    }
+}
+
+#[test]
+fn g7_aligned_non_reference_rooms_preserve_three_mode_loudness_parity() {
+    let profile = PreparedBrir::from_emitters(vec![alignment_recording()], None).unwrap();
+    // Small (30.0 m^3) and large (249.9 m^3) rooms spanning the Mode 2 domain
+    // (each axis in 2.5..=12.0 m, volume in 30.0..=250.0 m^3).
+    for dims in [[2.5_f32, 4.8, 2.5], [7.0, 8.5, 4.2]] {
+        let mut reference = RoomReference::centered(dims);
+        reference.walls = Some(
+            [WallAbsorption {
+                low: 0.18,
+                high: 0.48,
+            }; 6],
+        );
+        let fit = RoomAlignment::from_brir(&profile, reference).unwrap();
+        let mut hybrid = BinauralConfig::default().hybrid;
+        fit.configure(&mut hybrid);
+        let levels = measure_three_mode_lufs(hybrid, Some(&fit));
+        let spread = levels.into_iter().fold(f64::NEG_INFINITY, f64::max)
+            - levels.into_iter().fold(f64::INFINITY, f64::min);
+        eprintln!("G7 aligned room {dims:?}: {levels:?} LUFS, spread {spread:.6} LU");
+        assert!(
+            spread <= 0.5,
+            "G7 spread {spread} LU for aligned room {dims:?}"
+        );
+    }
 }
 
 #[test]

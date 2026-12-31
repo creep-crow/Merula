@@ -728,50 +728,36 @@ fn runInspectWithTimeout(argv: []const []const u8, timeout_ms: c.DWORD) !std.pro
         }
     };
 
-    const terminateAndReap = struct {
-        fn call(process: *std.process.Child) void {
-            std.os.windows.TerminateProcess(process.id, 1) catch {};
-            if (process.wait()) |_| {} else |_| {}
-        }
-    }.call;
-
     var stdout_reader = PipeReader{ .file = child.stdout orelse {
-        terminateAndReap(&child);
+        terminateAndReapWindowsChildBounded(&child, 5_000);
         return error.BinauralInspectFailed;
     }, .max_bytes = 4 * 1024 * 1024 };
     var stderr_reader = PipeReader{ .file = child.stderr orelse {
-        terminateAndReap(&child);
+        terminateAndReapWindowsChildBounded(&child, 5_000);
         return error.BinauralInspectFailed;
     }, .max_bytes = 1024 * 1024 };
     const stdout_thread = std.Thread.spawn(.{}, PipeReader.run, .{&stdout_reader}) catch {
-        terminateAndReap(&child);
+        terminateAndReapWindowsChildBounded(&child, 5_000);
         return error.BinauralInspectFailed;
     };
     const stderr_thread = std.Thread.spawn(.{}, PipeReader.run, .{&stderr_reader}) catch {
-        std.os.windows.TerminateProcess(child.id, 1) catch {};
+        _ = u.c.TerminateProcess(@ptrCast(child.id), 1);
+        const handle_terminated = u.c.WaitForSingleObject(@ptrCast(child.id), 5_000) == u.c.WAIT_OBJECT_0;
         stdout_thread.join();
-        if (child.wait()) |_| {} else |_| {}
+        reapWindowsChildAfterAbnormalWait(&child, handle_terminated);
         if (stdout_reader.bytes) |bytes| u.a.free(bytes);
         return error.BinauralInspectFailed;
     };
-    const wait_result = c.WaitForSingleObject(child.id, timeout_ms);
-    if (wait_result == c.WAIT_TIMEOUT or wait_result == c.WAIT_FAILED) {
-        std.os.windows.TerminateProcess(child.id, 1) catch {};
+    const wait_outcome = classifyWindowsWaitResult(c.WaitForSingleObject(child.id, timeout_ms));
+    if (inspectWaitOutcomeError(wait_outcome)) |wait_err| {
+        _ = u.c.TerminateProcess(@ptrCast(child.id), 1);
+        const handle_terminated = u.c.WaitForSingleObject(@ptrCast(child.id), 5_000) == u.c.WAIT_OBJECT_0;
         stdout_thread.join();
         stderr_thread.join();
-        if (child.wait()) |_| {} else |_| {}
+        reapWindowsChildAfterAbnormalWait(&child, handle_terminated);
         if (stdout_reader.bytes) |bytes| u.a.free(bytes);
         if (stderr_reader.bytes) |bytes| u.a.free(bytes);
-        return if (wait_result == c.WAIT_TIMEOUT) error.BinauralInspectTimeout else error.BinauralInspectFailed;
-    }
-    if (wait_result != c.WAIT_OBJECT_0) {
-        std.os.windows.TerminateProcess(child.id, 1) catch {};
-        stdout_thread.join();
-        stderr_thread.join();
-        if (child.wait()) |_| {} else |_| {}
-        if (stdout_reader.bytes) |bytes| u.a.free(bytes);
-        if (stderr_reader.bytes) |bytes| u.a.free(bytes);
-        return error.BinauralInspectFailed;
+        return wait_err;
     }
     stdout_thread.join();
     stderr_thread.join();
@@ -863,6 +849,20 @@ fn classifyWindowsWaitResult(wait_res: u32) WindowsWaitOutcome {
     };
 }
 
+fn inspectWaitOutcomeError(outcome: WindowsWaitOutcome) ?anyerror {
+    return switch (outcome) {
+        .exited => null,
+        .timed_out => error.BinauralInspectTimeout,
+        .failed => error.BinauralInspectFailed,
+    };
+}
+
+fn terminateAndReapWindowsChildBounded(child: *std.process.Child, bounded_wait_ms: u32) void {
+    _ = u.c.TerminateProcess(@ptrCast(child.id), 1);
+    const handle_terminated = u.c.WaitForSingleObject(@ptrCast(child.id), bounded_wait_ms) == u.c.WAIT_OBJECT_0;
+    reapWindowsChildAfterAbnormalWait(child, handle_terminated);
+}
+
 fn reapWindowsChildAfterAbnormalWait(child: *std.process.Child, handle_terminated: bool) void {
     if (handle_terminated) {
         _ = child.wait() catch {};
@@ -905,12 +905,23 @@ fn runChildBounded(
         .max_bytes = max_output_bytes,
     };
     const stdout_thread = std.Thread.spawn(.{}, PipeCollector.run, .{&stdout_collector}) catch |err| {
-        _ = child.kill() catch {};
+        if (builtin.os.tag == .windows) {
+            terminateAndReapWindowsChildBounded(&child, 5_000);
+        } else {
+            _ = child.kill() catch {};
+        }
         return err;
     };
     const stderr_thread = std.Thread.spawn(.{}, PipeCollector.run, .{&stderr_collector}) catch |err| {
-        _ = child.kill() catch {};
-        stdout_thread.join();
+        if (builtin.os.tag == .windows) {
+            _ = u.c.TerminateProcess(@ptrCast(child.id), 1);
+            const handle_terminated = u.c.WaitForSingleObject(@ptrCast(child.id), 5_000) == u.c.WAIT_OBJECT_0;
+            stdout_thread.join();
+            reapWindowsChildAfterAbnormalWait(&child, handle_terminated);
+        } else {
+            _ = child.kill() catch {};
+            stdout_thread.join();
+        }
         if (stdout_collector.output.len != 0) allocator.free(stdout_collector.output);
         return err;
     };
@@ -2369,4 +2380,29 @@ test "classifyWindowsWaitResult distinguishes exited, timed out, and WAIT_FAILED
     try std.testing.expectEqual(WindowsWaitOutcome.timed_out, classifyWindowsWaitResult(0x00000102));
     try std.testing.expectEqual(WindowsWaitOutcome.failed, classifyWindowsWaitResult(0xFFFFFFFF));
     try std.testing.expectEqual(WindowsWaitOutcome.failed, classifyWindowsWaitResult(0x00000080));
+
+    try std.testing.expectEqual(@as(?anyerror, null), inspectWaitOutcomeError(.exited));
+    try std.testing.expectEqual(@as(?anyerror, error.BinauralInspectTimeout), inspectWaitOutcomeError(.timed_out));
+    try std.testing.expectEqual(@as(?anyerror, error.BinauralInspectFailed), inspectWaitOutcomeError(.failed));
+
+    if (builtin.os.tag == .windows) {
+        // Verify WaitForSingleObject(null, ...) produces WAIT_FAILED -> .failed -> BinauralInspectFailed.
+        const wait_outcome = classifyWindowsWaitResult(u.c.WaitForSingleObject(null, 50));
+        try std.testing.expectEqual(WindowsWaitOutcome.failed, wait_outcome);
+        try std.testing.expectEqual(@as(?anyerror, error.BinauralInspectFailed), inspectWaitOutcomeError(wait_outcome));
+
+        // Verify terminateAndReapWindowsChildBounded does not block on child.wait()
+        // when TerminateProcess fails and the handle never signals: an unsignaled
+        // manual-reset event handle fails TerminateProcess harmlessly and would
+        // hang forever if child.wait() were called, while CloseHandle cleans it up.
+        const proc_ev = u.c.CreateEventW(null, 1, 0, null) orelse return error.Unexpected;
+        const thread_ev = u.c.CreateEventW(null, 1, 0, null) orelse {
+            _ = u.c.CloseHandle(proc_ev);
+            return error.Unexpected;
+        };
+        var fake_child = std.process.Child.init(&.{"dummy"}, std.testing.allocator);
+        fake_child.id = @ptrCast(proc_ev);
+        fake_child.thread_handle = @ptrCast(thread_ev);
+        terminateAndReapWindowsChildBounded(&fake_child, 20);
+    }
 }
