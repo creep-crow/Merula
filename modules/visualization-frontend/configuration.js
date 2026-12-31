@@ -12,7 +12,7 @@ import {bindCalibrationBrush} from './calibration-brush.js';
 import {isRevisionConflict} from './output-drafts.js';
 import {mountSofaLibraryPanel} from './sofa-library-panel.js';
 import {mountEarSelectionWizard} from './ear-selection-wizard.js';
-import SofaLibraryClient from './sofa-library.js';
+import SofaLibraryClient,{isLibraryEntryAccepted,normalizeLibraryEntryRole} from './sofa-library.js';
 await uiReady;
 export function isOutputDraftRevisionConflict(response){return isRevisionConflict(response);}
 const $=id=>document.getElementById(id);
@@ -3097,17 +3097,20 @@ function frCompilerErrorMessage(error,response){
 }
 function renderFrCompiler(container){
  const draft=frCompilerDraft();
- const panel=document.createElement('section');
- panel.className='fr-compiler';
- panel.setAttribute('aria-labelledby','frCompilerTitle');
- const heading=document.createElement('h3');
- heading.id='frCompilerTitle';
- heading.textContent=t('config.fr.title');
- panel.append(heading);
+ const panel=document.createElement('details');
+ panel.className='config-subdisclosure fr-compiler';
+ panel.dataset.section='fr-compiler';
+ const summary=document.createElement('summary');
+ summary.id='frCompilerTitle';
+ summary.textContent=t('config.fr.title');
+ panel.append(summary);
+ const body=document.createElement('div');
+ body.className='subdisclosure-body fr-compiler-body';
+ panel.append(body);
  const intro=document.createElement('p');
  intro.className='fr-compiler-intro';
  intro.textContent=t('config.fr.note');
- panel.append(intro);
+ body.append(intro);
  const fileGrid=document.createElement('div');
  fileGrid.className='fr-compiler-file-grid';
  const makeFileRow=(kind,labelKey)=>{
@@ -3158,7 +3161,7 @@ function renderFrCompiler(container){
  };
  makeFileRow('left','config.fr.leftFile');
  makeFileRow('right','config.fr.rightFile');
- panel.append(fileGrid);
+ body.append(fileGrid);
  const controlGrid=document.createElement('div');controlGrid.className='fr-compiler-control-grid';
  const makeSelect=(key,labelKey,options,parent=controlGrid)=>{
   const row=document.createElement('label');row.className='fr-compiler-field';
@@ -3216,12 +3219,14 @@ function renderFrCompiler(container){
  taps.addEventListener('change',()=>{draft.taps=Number(taps.value);});
  nameInput.addEventListener('input',()=>{draft.name=nameInput.value;});
  targetRow.hidden=curveMode.value!=='raw-custom-target';targetInverseRow.hidden=targetRow.hidden;
- panel.append(controlGrid);
+ body.append(controlGrid);
  const compile=document.createElement('button');compile.type='button';compile.className='fr-compiler-compile';compile.dataset.frCompile='true';compile.textContent=t('config.fr.compile');
  const status=document.createElement('p');status.className='fr-compiler-status';status.setAttribute('aria-live','polite');status.setAttribute('role','status');status.dataset.tone=draft.statusTone;status.textContent=draft.statusText;
- panel.append(compile,status);
+ body.append(compile,status);
  const readNumber=(key,min,max)=>{
-  const value=Number(draft[key]);
+  const raw=draft[key];
+  const text=raw==null?'':String(raw).trim();
+  const value=text===''?Number.NaN:Number(text);
   if(!Number.isFinite(value)||value<min||value>max)throw Error(t('config.fr.rangeError',{field:t(`config.fr.${key}`),min,max}));
   return value;
  };
@@ -3258,7 +3263,9 @@ function renderFrCompiler(container){
    for(const [key,value] of Object.entries(populated)){
     const input=findInput(`outputProcessing.headphoneCalibration.${key}`);if(!input)continue;
     input.value=value==null?'':String(value);input._fieldEdited=true;clearFieldError(input);
+    if(typeof globalThis.Event==='function'){input.dispatchEvent?.(new Event('input',{bubbles:true}));input.dispatchEvent?.(new Event('change',{bubbles:true}));}
    }
+   panel.open=true;
    draft.result=response;frCompilerStatus(draft,frCompilerResponseSummary(response,draft),'live');
    syncStatusUi();
    markDirty();
@@ -3269,6 +3276,7 @@ function renderFrCompiler(container){
  };
  compile.addEventListener('click',()=>compileFr());
  container.append(panel);
+ return panel;
 }
 function syncSchemaVersionMeta(){
  const meta=$('schemaVersionMeta');
@@ -3845,13 +3853,51 @@ function renderHeadProfile(container){
  });
  showProfile();
 }
+function libraryConfigRole(row){
+ const raw=String(row?.role??'').toLowerCase();
+ if(raw==='room'||raw==='room_brir')return 'room';
+ if(raw==='artificial_head_5128'||raw==='reference-5128')return 'reference-5128';
+ if(raw==='reference-711')return 'reference-711';
+ if(raw==='simulation')return 'simulation';
+ if(raw==='unknown')return 'unknown';
+ return 'listener';
+}
+function libraryConfigEntry(row){
+ const path=String(row?.path??row?.sofaPath??'');
+ return {path,role:libraryConfigRole(row)};
+}
+function refreshSofaLibraryQuickPicks(result){
+ const libraries=Array.isArray(result)?result:(result?.libraries??[]);
+ const rows=libraries.flatMap(library=>Array.isArray(library?.results)?library.results:[]).filter(row=>isLibraryEntryAccepted(row));
+ for(const select of document.querySelectorAll?.('[data-sofa-quick-pick="library"]')??[]){
+  const current=new Set();
+  try{for(const item of JSON.parse(String(findInput('binaural.sofaLibrary')?.value??'[]')))current.add(String(item?.path??item?.sofaPath??item??''));}catch{/* keep an empty selection for malformed drafts */}
+  const empty=select.querySelector?.('option[value=""]');
+  select.replaceChildren?.(empty??document.createElement('option'));
+  if(!empty){const option=document.createElement('option');option.value='';option.textContent=t('config.sofaLibrary.quickPick');select.prepend(option);}
+  for(const row of rows){
+   const entry=libraryConfigEntry(row);if(!entry.path)continue;
+   const option=document.createElement('option');option.value=JSON.stringify(entry);
+   option.textContent=`${entry.path.split(/[\\/]/).pop()||entry.path} · ${entry.role}`;
+   option.title=entry.path;option.selected=current.has(entry.path);select.append(option);
+  }
+ }
+}
 function renderLibraryQuickPick(container,targetPath,roleFilter){
  if(!container||!globalThis.document?.createElement)return null;
- const select=document.createElement('select');select.dataset.sofaQuickPick=roleFilter;select.setAttribute('aria-label',t('config.sofaLibrary.quickPick'));
+ const select=document.createElement('select');select.dataset.sofaQuickPick=roleFilter;select.dataset.sofaTargetPath=targetPath;select.setAttribute('aria-label',t('config.sofaLibrary.quickPick'));
+ if(roleFilter==='library'){select.multiple=true;select.size=5;}
  const empty=document.createElement('option');empty.value='';empty.textContent=t('config.sofaLibrary.quickPick');select.append(empty);container.append(select);
  select.addEventListener('change',()=>{
-  if(!select.value)return;
   const input=findInput(targetPath);
+  if(roleFilter==='library'){
+   if(!input)return;
+   const entries=[...select.selectedOptions].map(option=>option.value).filter(Boolean).map(value=>{try{return JSON.parse(value);}catch{return null;}}).filter(Boolean);
+   input.value=JSON.stringify(entries);input._fieldEdited=true;
+   if(typeof globalThis.Event==='function'){input.dispatchEvent?.(new Event('input',{bubbles:true}));input.dispatchEvent?.(new Event('change',{bubbles:true}));}
+   markDirty();return;
+  }
+  if(!select.value)return;
   if(input&&roleFilter==='head'){
    const profile=document.querySelector?.('[data-binaural-profile]');
    if(profile&&profile.value!=='user-sofa'){
@@ -3869,7 +3915,8 @@ function renderLibraryQuickPick(container,targetPath,roleFilter){
   markDirty();
  });
  loadBinauralLibraries().then(result=>{
-  const rows=(result?.libraries??[]).flatMap(library=>Array.isArray(library?.results)?library.results:[]).filter(row=>String(row?.status??'').toLowerCase()==='accepted'&&String(row?.role??(row?.room?'room':'head'))===roleFilter);
+  if(roleFilter==='library'){refreshSofaLibraryQuickPicks(result);return;}
+  const rows=(result?.libraries??[]).flatMap(library=>Array.isArray(library?.results)?library.results:[]).filter(row=>isLibraryEntryAccepted(row)&&normalizeLibraryEntryRole(row)===roleFilter);
   for(const row of rows){const option=document.createElement('option');option.value=String(row.path??'');option.textContent=String(row.path??'');if(option.value)select.append(option);}
  }).catch(()=>{});
  return select;
@@ -3877,25 +3924,41 @@ function renderLibraryQuickPick(container,targetPath,roleFilter){
 function renderPersonalL1Compiler(container){
  const panel=document.createElement('details');panel.className='config-subdisclosure personal-l1-compiler';panel.dataset.section='personal-l1';
  const summary=document.createElement('summary');summary.textContent=t('config.l1.title');panel.append(summary);
- const body=document.createElement('div');body.className='config-fields';panel.append(body);
+ const body=document.createElement('div');body.className='subdisclosure-body personal-l1-body';panel.append(body);
+ const columns=document.createElement('div');columns.className='personal-l1-columns';body.append(columns);
  const left=[];const right=[];
  for(const side of ['left','right']){
-  const heading=document.createElement('p');heading.textContent=t(side==='left'?'config.l1.left':'config.l1.right');body.append(heading);
+  const column=document.createElement('div');column.className='personal-l1-column';column.dataset.l1Side=side;
+  const heading=document.createElement('p');heading.className='personal-l1-heading';heading.textContent=t(side==='left'?'config.l1.left':'config.l1.right');column.append(heading);
   for(let i=0;i<5;i++){
    const row=document.createElement('label');row.className='config-field';const title=document.createElement('span');title.textContent=t('config.l1.measurement',{index:i+1});
-   const input=document.createElement('input');input.type='text';input.dataset.l1Measurement=side;input.dataset.l1Index=String(i);input.placeholder=t('config.l1.pathPlaceholder');row.append(title,input);body.append(row);(side==='left'?left:right).push(input);
+   const input=document.createElement('input');input.type='text';input.dataset.l1Measurement=side;input.dataset.l1Index=String(i);input.placeholder=t('config.l1.pathPlaceholder');row.append(title,input);column.append(row);(side==='left'?left:right).push(input);
   }
+  columns.append(column);
  }
+ const actions=document.createElement('div');actions.className='personal-l1-actions';
  const sensitivity=document.createElement('select');sensitivity.dataset.l1Sensitivity='true';
  for(const [value,key] of [['conservative','config.l1.sensitivity.conservative'],['nominal','config.l1.sensitivity.nominal'],['sensitive','config.l1.sensitivity.sensitive']]){const option=document.createElement('option');option.value=value;option.textContent=t(key);sensitivity.append(option);}
- const sensitivityRow=document.createElement('label');sensitivityRow.className='config-field';const sensitivityTitle=document.createElement('span');sensitivityTitle.textContent=t('config.l1.sensitivityLabel');sensitivityRow.append(sensitivityTitle,sensitivity);body.append(sensitivityRow);
- const compile=document.createElement('button');compile.type='button';compile.dataset.l1Compile='true';compile.textContent=t('config.l1.compile');body.append(compile);
- const result=document.createElement('p');result.dataset.l1Result='true';result.setAttribute('role','status');body.append(result);
+ const sensitivityRow=document.createElement('label');sensitivityRow.className='config-field personal-l1-sensitivity';const sensitivityTitle=document.createElement('span');sensitivityTitle.textContent=t('config.l1.sensitivityLabel');sensitivityRow.append(sensitivityTitle,sensitivity);actions.append(sensitivityRow);
+ const compile=document.createElement('button');compile.type='button';compile.className='personal-l1-compile';compile.dataset.l1Compile='true';compile.textContent=t('config.l1.compile');actions.append(compile);
+ body.append(actions);
+ const result=document.createElement('p');result.className='personal-l1-status';result.dataset.l1Result='true';result.setAttribute('aria-live','polite');result.setAttribute('role','status');body.append(result);
  compile.addEventListener('click',async()=>{
+  const leftFiles=left.map(input=>input.value.trim()).filter(Boolean);
+  const rightFiles=right.map(input=>input.value.trim()).filter(Boolean);
+  if(!leftFiles.length||!rightFiles.length){
+   result.textContent=t('config.l1.filesRequired');
+   result.dataset.tone='error';
+   return;
+  }
+  const startLoaded=loaded,startId=id,startDrafts=rendererDrafts,startProfile=rendererDrafts.profile;
   compile.disabled=true;
+  result.textContent=t('config.l1.compiling');
+  result.dataset.tone='live';
   try{
-   const payload={sensitivity:sensitivity.value,leftFiles:left.map(input=>input.value.trim()).filter(Boolean),rightFiles:right.map(input=>input.value.trim()).filter(Boolean)};
-    const response=await getBinauralClient().compilePersonalL1(payload);
+   const payload={sensitivity:sensitivity.value,leftFiles,rightFiles};
+   const response=await getBinauralClient().compilePersonalL1(payload);
+   if(loaded!==startLoaded||id!==startId||rendererDrafts!==startDrafts||rendererDrafts.profile!==startProfile)return;
    const compiled=response?.result??response;working.outputProcessing??={};working.outputProcessing.headphoneCalibration??={};
    working.outputProcessing.headphoneCalibration.source='personal';working.outputProcessing.headphoneCalibration.firFile=compiled?.firFile??'';working.outputProcessing.headphoneCalibration.digest=compiled?.digest??'';
    const sourceControl=findInput('outputProcessing.headphoneCalibration.source');const fir=findInput('outputProcessing.headphoneCalibration.firFile');const digest=findInput('outputProcessing.headphoneCalibration.digest');
@@ -3903,8 +3966,14 @@ function renderPersonalL1Compiler(container){
    if(fir){fir.value=working.outputProcessing.headphoneCalibration.firFile;fir._fieldEdited=true;if(typeof globalThis.Event==='function'){fir.dispatchEvent?.(new Event('input',{bubbles:true}));fir.dispatchEvent?.(new Event('change',{bubbles:true}));}}
    if(digest){digest.value=working.outputProcessing.headphoneCalibration.digest;digest._fieldEdited=true;if(typeof globalThis.Event==='function'){digest.dispatchEvent?.(new Event('input',{bubbles:true}));digest.dispatchEvent?.(new Event('change',{bubbles:true}));}}
    const formatRms=value=>Number.isFinite(Number(value))?Number(value).toFixed(2):'n/a';
-   result.textContent=t('config.l1.result',{sealLeft:compiled?.sealLeakLeft??'n/a',sealRight:compiled?.sealLeakRight??'n/a',left:formatRms(compiled?.loo?.meanLeftRmsDb),right:formatRms(compiled?.loo?.meanRightRmsDb),min:compiled?.gainRangeDb?.minDb??'n/a',max:compiled?.gainRangeDb?.maxDb??'n/a'});markDirty();
-  }catch(error){result.textContent=errorGuidance[error?.code]?.key?t(errorGuidance[error.code].key):t('config.l1.failed');}
+   result.textContent=t('config.l1.result',{sealLeft:compiled?.sealLeakLeft??'n/a',sealRight:compiled?.sealLeakRight??'n/a',left:formatRms(compiled?.loo?.meanLeftRmsDb),right:formatRms(compiled?.loo?.meanRightRmsDb),min:compiled?.gainRangeDb?.minDb??'n/a',max:compiled?.gainRangeDb?.maxDb??'n/a'});
+   result.dataset.tone='live';
+   markDirty();
+  }catch(error){
+   if(loaded!==startLoaded||id!==startId||rendererDrafts!==startDrafts||rendererDrafts.profile!==startProfile)return;
+   result.textContent=errorGuidance[error?.code]?.key?t(errorGuidance[error.code].key):t('config.l1.failed');
+   result.dataset.tone='error';
+  }
   finally{compile.disabled=false;}
  });
  container.append(panel);return panel;
@@ -3914,9 +3983,17 @@ function renderHeadphoneCalibration(){
  const sourceControl=field(body,'outputProcessing.headphoneCalibration.source',t('config.binaural.calibrationSource'),'text', [{value:'bypass',label:t('config.binaural.calibrationBypass')},{value:'model-5128',label:t('config.binaural.calibrationModel')},{value:'personal',label:t('config.binaural.calibrationPersonal')}]);
  field(body,'outputProcessing.headphoneCalibration.firFile',t('config.binaural.calibrationFirFile'),'text');field(body,'outputProcessing.headphoneCalibration.digest',t('config.binaural.calibrationDigest'),'text');field(body,'outputProcessing.headphoneCalibration.reference',t('config.binaural.calibrationReference'),'text');
  field(body,'outputProcessing.headphoneCalibration.compensationPolicy',t('config.binaural.compensationPolicy'),'text',[{value:'auto',label:t('config.binaural.compensationAuto')},{value:'bypass-on-brir',label:t('config.binaural.compensationBypass')},{value:'force-apply',label:t('config.binaural.compensationForce')}]);
- const l1Panel=renderPersonalL1Compiler(body);l1Panel.hidden=(sourceControl?.value??working.outputProcessing?.headphoneCalibration?.source)!=='personal';
- renderFrCompiler(body);
- sourceControl?.addEventListener?.('change',()=>{l1Panel.hidden=sourceControl.value!=='personal';});
+ const l1Panel=renderPersonalL1Compiler(body);
+ const frPanel=renderFrCompiler(body);
+ const syncCalibrationPanels=()=>{
+  const source=sourceControl?.value??working.outputProcessing?.headphoneCalibration?.source??'bypass';
+  const isPersonal=source==='personal';
+  l1Panel.hidden=!isPersonal;
+  if(!isPersonal)l1Panel.open=false;
+  frPanel.open=source==='model-5128';
+ };
+ syncCalibrationPanels();
+ sourceControl?.addEventListener?.('change',syncCalibrationPanels);
  return body;
 }
 function renderLoudnessControls(parent){
@@ -4454,13 +4531,70 @@ function render(){
    }
    const decoder=field(body,'binaural.decoder',t('config.binaural.decoder'),'text',decoders,t('config.binaural.decoderNote'));
    decoder._titleEl.append(scopeLabel(false));
-   field(body,'binaural.sofaLibrary',t('config.binaural.sofaLibrary'),'text',null,t('config.binaural.sofaLibraryNote'));
+   const sofaLibraryInput=field(body,'binaural.sofaLibrary',t('config.binaural.sofaLibrary'),'text',null,t('config.binaural.sofaLibraryNote'));
+   renderLibraryQuickPick(sofaLibraryInput?.parentElement,'binaural.sofaLibrary','library');
 
    renderHeadProfile(body);
    const libraryHost=document.createElement('div');libraryHost.className='sofa-library-panel';libraryHost.dataset.section='sofa-library';body.append(libraryHost);
+   // The blind-listening session needs its own viewport so the scan results
+   // and the configuration editor do not compete for the same scroll area.
+   // Keep a hidden inline host as a fallback for browsers that block popups.
    const wizardHost=document.createElement('div');wizardHost.className='ear-selection-wizard';wizardHost.dataset.section='ear-selection-wizard';wizardHost.hidden=true;body.append(wizardHost);
    const binauralClient=getBinauralClient();
    let wizard=null;
+   let wizardWindow=null;
+   const clearWizardUnloadHandlers=win=>{
+    if(!win)return;
+    try{win.onbeforeunload=null;win.onpagehide=null;}catch{/* popup may already be gone */}
+   };
+   const closeWizardWindow=()=>{
+    if(wizardWindow&&!wizardWindow.closed){try{clearWizardUnloadHandlers(wizardWindow);wizardWindow.close();}catch{/* popup may already be gone */}}
+    wizardWindow=null;
+    wizardHost.hidden=true;
+   };
+   const popupMarkup=()=>{
+    const pageCss=['style.css','shell.css','configuration.css','sofa-wizard.css'].map(file=>new URL(file,document.baseURI).href);
+    const title=t('config.earWizard.title');
+    return `<!doctype html><html lang="${document.documentElement.lang||'en'}" data-theme="${document.documentElement.dataset.theme||'dark'}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title>${pageCss.map(href=>`<link rel="stylesheet" href="${href}">`).join('')}</head><body class="configuration"><main id="earSelectionPopup"></main></body></html>`;
+   };
+   const mountInlineWizard=candidates=>{
+    if(wizard&&wizard.container!==wizardHost){wizard.unmount?.();wizard=null;}
+    wizardHost.hidden=false;
+    if(!wizard)wizard=mountEarSelectionWizard(wizardHost,{client:binauralClient,candidates,config:working,onApply:winner=>{applyWizardWinner(winner);closeWizardWindow();},onCancel:()=>{closeWizardWindow();}});
+    else{wizard.config=working;wizard.open(candidates);}
+   };
+   const openWizardWindow=(candidates)=>{
+    const popup=globalThis.window?.open?.('', 'merula-ear-selection-wizard', 'popup=yes,width=820,height=900,resizable=yes,scrollbars=yes');
+    if(!popup||popup.closed){
+     mountInlineWizard(candidates);
+     return;
+    }
+    wizardWindow=popup;
+    try{
+     popup.document.open();popup.document.write(popupMarkup());popup.document.close();
+     const host=popup.document.querySelector('#earSelectionPopup');
+     if(!host)throw new Error('EarSelectionPopupHostMissing');
+     host.className='ear-selection-wizard';
+     host.dataset.section='ear-selection-wizard';
+     wizardHost.hidden=true;
+     wizard?.unmount?.();
+     wizard=mountEarSelectionWizard(host,{client:binauralClient,candidates,config:working,onApply:winner=>{applyWizardWinner(winner);closeWizardWindow();},onCancel:()=>{closeWizardWindow();}});
+     const handlePopupUnload=()=>{
+      const active=wizard;
+      clearWizardUnloadHandlers(popup);
+      if(wizardWindow===popup)wizardWindow=null;
+      if(active?.mounted)void active.cancel?.({keepalive:true});
+     };
+     popup.onbeforeunload=handlePopupUnload;
+     popup.onpagehide=handlePopupUnload;
+     popup.focus?.();
+    }catch{
+     clearWizardUnloadHandlers(popup);
+     try{popup.close();}catch{/* ignore popup cleanup failures */}
+     wizardWindow=null;
+     mountInlineWizard(candidates);
+    }
+   };
    const applyHeadProfilePath=path=>{
     const profile=body.querySelector?.('[data-binaural-profile]');
     const sofaInput=findInput('binaural.sofaFile');
@@ -4474,7 +4608,7 @@ function render(){
     applyHeadProfilePath(sofaPath);
     markDirty();
    };
-   mountSofaLibraryPanel(libraryHost,{client:binauralClient,load:true,loadLibraries:loadBinauralLibraries,getConfig:()=>working,onChange:(next,entry)=>{working=next;const entryRole=String(entry?.role??(entry?.room?'room':'head'));if(entryRole==='room'){const brirInput=findInput('binaural.brirFile');if(brirInput){brirInput.value=next.binaural?.brirFile??entry?.path??'';brirInput._fieldEdited=true;brirInput.dispatchEvent?.(new Event('input',{bubbles:true}));brirInput.dispatchEvent?.(new Event('change',{bubbles:true}));}}else if(working.binaural?.mode==='hybrid'){applyHeadProfilePath(next.binaural?.sofaFile??entry?.path??'');}markDirty();},onStartWizard:candidates=>{wizardHost.hidden=false;if(!wizard)wizard=mountEarSelectionWizard(wizardHost,{client:binauralClient,candidates,config:working,onApply:winner=>{applyWizardWinner(winner);wizardHost.hidden=true;},onCancel:()=>{wizardHost.hidden=true;}});else{wizard.config=working;wizard.open(candidates);}}});
+   mountSofaLibraryPanel(libraryHost,{client:binauralClient,load:true,loadLibraries:loadBinauralLibraries,getConfig:()=>working,onLibrariesChanged:refreshSofaLibraryQuickPicks,onChange:(next,entry)=>{working=next;const entryRole=normalizeLibraryEntryRole(entry);if(entryRole==='room'){const brirInput=findInput('binaural.brirFile');if(brirInput){brirInput.value=next.binaural?.brirFile??entry?.path??'';brirInput._fieldEdited=true;brirInput.dispatchEvent?.(new Event('input',{bubbles:true}));brirInput.dispatchEvent?.(new Event('change',{bubbles:true}));}}else if(working.binaural?.mode==='hybrid'){applyHeadProfilePath(next.binaural?.sofaFile??entry?.path??'');}markDirty();},onStartWizard:candidates=>openWizardWindow(candidates)});
   }
   renderHeadphoneCalibration();
   renderHeadTracking(headphonePanel);

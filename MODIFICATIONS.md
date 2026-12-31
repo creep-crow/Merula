@@ -1,8 +1,10 @@
 # Merula modifications
 
-Modified by the Merula project through 2026-12-29. The base is [BestGreed/NativeSpatialPipe at 5979c2d](https://github.com/BestGreed/NativeSpatialPipe/tree/5979c2d644144183946107754ad9e5271696560d). Independent maintenance and distribution by creep-crow and contributors. See [NOTICE](NOTICE), [component terms](LICENSING.md) and [third-party credits](THIRD_PARTY_NOTICES.md). All original copyrights remain with their respective holders.
+Modified by the Merula project through 2026-12-31. The base is [BestGreed/NativeSpatialPipe at 5979c2d](https://github.com/BestGreed/NativeSpatialPipe/tree/5979c2d644144183946107754ad9e5271696560d). Independent maintenance and distribution by creep-crow and contributors. See [NOTICE](NOTICE), [component terms](LICENSING.md) and [third-party credits](THIRD_PARTY_NOTICES.md). All original copyrights remain with their respective holders.
 
 ## Changes since the upstream base
+
+- 2026-12-31. Removed unused public ASIO helpers, unused diagnostic structs and methods, and the unreachable incident-freezing diagnostics pipeline (including its obsolete `maxIncidents`, `incidentPostSeconds`, and `incidentAppendSegments` fields in `manifest.json`) in `modules/audio-backends/src`.
 
 - 2026-12-29. Added directional room reflections, a diffuse tail, multichannel room responses and live profile replacement to the Merula headphone renderer. Added head tracking, Windows spatial sound diagnostics, output peak protection and [Phase 2 validation tools](docs/binaural/FOUNDATION-HANDOFF.md#6-phase-2-分段实施计划). Interoperability references include Martin Pollow’s [CCTrack protocol](https://github.com/mpollow/CCTrack/blob/main/docs/protocol.md) (2026, CC BY 4.0), Supperware’s [MIDI](https://github.com/Supperware/ht-api-juce/blob/main/supperware/Tracker.h) and [Bridgehead OSC](https://supperware.net/headtracker/profile-txt/) formats and the [Impulcifer speaker order](https://github.com/jaakkopasanen/Impulcifer/blob/master/constants.py).
 
@@ -70,6 +72,9 @@ The list covers files still present in this Merula revision. New files and remov
 - `modules/audio-backends/src/audio_platform.h`
 - `modules/audio-backends/src/audio_queue.h`
 - `modules/audio-backends/src/clock_sync.h`
+- `modules/audio-backends/src/diagnostic_file.h`
+- `modules/audio-backends/src/diagnostics.cpp`
+- `modules/audio-backends/src/diagnostics.h`
 - `modules/audio-backends/src/metadata_renderer.cpp`
 - `modules/audio-backends/src/metadata_renderer.h`
 - `modules/audio-backends/src/native_scene.cpp`
@@ -148,7 +153,6 @@ The list covers files still present in this Merula revision. New files and remov
 - `modules/fsa-integration/native/README.md`
 - `modules/fsa-integration/native/assets/README.en.md`
 - `modules/fsa-integration/native/assets/README.md`
-- `modules/fsa-integration/native/build.ps1`
 - `modules/fsa-integration/native/films_tv.h`
 - `modules/fsa-integration/native/final_spatial_audio.c`
 - `modules/fsa-integration/native/final_spatial_audio.manifest`

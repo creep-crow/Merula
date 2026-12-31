@@ -5,7 +5,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 import crypto from 'node:crypto';
 import {fileURLToPath} from 'node:url';
-import {buildBindingKey, collectOwners, createBindingPublisher, createPeerConsumer, formatBackendPublishCommand} from './agent.mjs';
+import {buildBindingKey, collectOwners, createBindingPublisher, createPeerConsumer, formatBackendPublishCommand, hasSameRouteState} from './agent.mjs';
 import {selectLogicalOwners} from './media-internals-cache.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -92,8 +92,8 @@ function createFakeClock() {
   }
 
   async function flushMicrotasks() {
-    for (let i = 0; i < 32; i++) {
-      await Promise.resolve();
+    for (let i = 0; i < 4; i++) {
+      await new Promise(resolve => setImmediate(resolve));
     }
   }
 
@@ -136,7 +136,7 @@ function createFakeClock() {
   };
 }
 
-function createWorkerHarness(tabCount, {sharedRendererTabs = false, hooks = {}, mockDate = false} = {}) {
+function createWorkerHarness(tabCount, {sharedRendererTabs = false, hooks = {}, mockDate = false, extraGlobals = null} = {}) {
   const clock = createFakeClock();
   const listeners = {
     onBeforeNavigate: [],
@@ -336,6 +336,9 @@ function createWorkerHarness(tabCount, {sharedRendererTabs = false, hooks = {}, 
       }
     }
     ctxGlobals.Date = FakeDate;
+  }
+  if (extraGlobals) {
+    Object.assign(ctxGlobals, extraGlobals);
   }
   const ctx = vm.createContext(ctxGlobals);
 
@@ -2316,4 +2319,304 @@ test('binding publisher deduplicates 100 steady 10 Hz validated heartbeats with 
   assert.equal(publisher.publish([makeRecord(12_200_000_000n, 99, 2)]), false);
   assert.equal(sent.length, 5);
   assert.equal(errors.length, 0);
+});
+
+test('getAllFrames concurrency stays <= 16 across 512 tabs during full refresh and dirty refresh, and stops launching on disconnect', async () => {
+  let active = 0;
+  let peak = 0;
+  const worker = createWorkerHarness(512, {
+    hooks: {
+      async getAllFrames(tabId, defaultImpl) {
+        active++;
+        if (active > peak) peak = active;
+        await Promise.resolve();
+        await Promise.resolve();
+        const res = defaultImpl();
+        active--;
+        return res;
+      },
+    },
+  });
+  const agent = createAgentPeerHarness(worker.clock.now);
+  worker.onSend(raw => agent.sendRaw(raw));
+
+  // 1. Initial full-cache refresh across 512 tabs
+  await worker.connectAndInitialSync();
+  assert.equal(worker.counts.getAllFrames, 512);
+  assert.ok(peak > 1 && peak <= 16, `expected full-refresh peak concurrency in [2, 16], got ${peak}`);
+  assert.equal(agent.peer.snapshotValid, true);
+  assert.equal(agent.peer.latest.tabs.length, 512);
+
+  // 2. Dirty-tab refresh across all 512 tabs
+  worker.resetCounts();
+  peak = 0;
+  for (let i = 1; i <= 512; i++) {
+    worker.frames.set(i, [
+      {frameId: 0, parentFrameId: -1, documentId: `doc-${i}-v2`, processId: 1000 + i, documentLifecycle: 'active'},
+    ]);
+    for (const fn of worker.listeners.onCompleted) fn({tabId: i, frameId: 0});
+  }
+  await worker.clock.advance(80);
+  assert.equal(worker.counts.getAllFrames, 512);
+  assert.ok(peak > 1 && peak <= 16, `expected dirty-refresh peak concurrency in [2, 16], got ${peak}`);
+  assert.equal(agent.peer.latest.tabs.find(t => t.tabId === 512).frames[0].documentId, 'doc-512-v2');
+
+  // 3. Disconnect mid-refresh stops launching remaining getAllFrames IPCs
+  let cancelActive = 0;
+  let cancelCalls = 0;
+  const resolvers = [];
+  const cancelWorker = createWorkerHarness(100, {
+    hooks: {
+      getAllFrames(tabId, defaultImpl) {
+        cancelCalls++;
+        cancelActive++;
+        return new Promise(resolve => {
+          resolvers.push(() => {
+            cancelActive--;
+            resolve(defaultImpl());
+          });
+        });
+      },
+    },
+  });
+  await cancelWorker.connectAndInitialSync();
+  assert.equal(cancelActive, 16, 'initial wave must cap in-flight getAllFrames at 16');
+  assert.equal(cancelCalls, 16);
+
+  // Close socket before resolving wave 1 -> remaining 84 tabs must NOT be queried
+  cancelWorker.sockets[0].close();
+  while (resolvers.length > 0) resolvers.shift()();
+  await cancelWorker.clock.flushMicrotasks();
+  assert.equal(cancelCalls, 16, 'aborted refresh must stop launching new getAllFrames calls');
+});
+
+test('worker snapshot() runs at most one full-payload JSON.stringify per emitted snapshot and zero when unchanged', async () => {
+  let fullPayloadStringifies = 0;
+  const trackedJSON = {
+    parse: JSON.parse,
+    stringify(value, ...rest) {
+      if (value && typeof value === 'object' && Array.isArray(value.tabs)) {
+        fullPayloadStringifies++;
+      }
+      return JSON.stringify(value, ...rest);
+    },
+  };
+
+  const worker = createWorkerHarness(64, {
+    extraGlobals: {JSON: trackedJSON},
+  });
+  const agent = createAgentPeerHarness(worker.clock.now);
+  worker.onSend(raw => agent.sendRaw(raw));
+
+  // Initial connected snapshot -> exactly 1 full-payload JSON.stringify
+  await worker.connectAndInitialSync();
+  assert.equal(fullPayloadStringifies, 1, 'initial snapshot must run JSON.stringify once');
+
+  // Unchanged onCompleted -> 0 full-payload JSON.stringify calls and no snapshot sent
+  fullPayloadStringifies = 0;
+  const sentBefore = worker.sentMessages.length;
+  for (const fn of worker.listeners.onCompleted) fn({tabId: 1, frameId: 0});
+  await worker.clock.advance(80);
+  assert.equal(fullPayloadStringifies, 0, 'unchanged snapshot must run 0 full-payload JSON.stringify calls');
+  assert.equal(worker.sentMessages.length, sentBefore, 'unchanged snapshot must not be sent');
+
+  // Bounds change -> exactly 1 full-payload JSON.stringify call
+  fullPayloadStringifies = 0;
+  const nextWin = {id: 1, left: 42, top: 24, width: 1280, height: 720, state: 'normal'};
+  worker.windows.set(1, nextWin);
+  for (const fn of worker.listeners.onBoundsChanged) fn(nextWin);
+  await worker.clock.advance(250);
+  assert.equal(fullPayloadStringifies, 1, 'changed snapshot must run JSON.stringify at most once');
+  assert.equal(agent.peer.latest.tabs[0].bounds.left, 42);
+});
+
+test('periodic reconcile skips getAllFrames for recently verified tabs while still verifying stale tabs within bounds', async () => {
+  const worker = createWorkerHarness(10, {mockDate: true});
+  const agent = createAgentPeerHarness(worker.clock.now);
+  worker.onSend(raw => agent.sendRaw(raw));
+
+  await worker.connectAndInitialSync();
+  assert.equal(agent.peer.snapshotValid, true);
+
+  // Advance 10s, then verify tabs 6..10 via onCompleted so they are fresh at t=10s
+  await worker.clock.advance(10_000);
+  for (let id = 6; id <= 10; id++) {
+    for (const fn of worker.listeners.onCompleted) fn({tabId: id, frameId: 0});
+  }
+  await worker.clock.advance(100);
+
+  // Advance to t=15.1s so tabs 1..5 are stale (>= 15s) while tabs 6..10 are only ~5s old
+  worker.resetCounts();
+  await worker.clock.advance(5_000);
+  const queriedAt15s = [...worker.counts.getAllFramesTabIds].sort((a, b) => a - b);
+  assert.deepEqual(queriedAt15s, [1, 2, 3, 4, 5], 'periodic reconcile must only query stale tabs 1..5');
+
+  // Advance another 10s (to t=25.1s) so tabs 6..10 reach 15s age -> they must now be verified
+  worker.resetCounts();
+  await worker.clock.advance(10_000);
+  const queriedAt25s = [...worker.counts.getAllFramesTabIds].sort((a, b) => a - b);
+  assert.deepEqual(queriedAt25s, [6, 7, 8, 9, 10], 'recently verified tabs must still be reconciled once they reach 15s age');
+  assert.equal(agent.peer.snapshotValid, true);
+});
+
+test('agent createPeerConsumer detects route changes without calling JSON.stringify on snapshots', () => {
+  let now = 5000;
+  const agent = createAgentPeerHarness(() => now);
+  const makeTab = (id, docId, left = 0) => ({
+    tabId: id,
+    windowId: 1,
+    targetId: `t-${id}`,
+    audible: id === 1,
+    active: id === 1,
+    bounds: {left, top: 0, width: 1000, height: 700, state: 'normal'},
+    frames: [{frameId: 0, parentFrameId: -1, documentId: docId, processId: 100 + id, lifecycle: 'active'}],
+  });
+
+  const snap1 = {version: 1, instance: 'inst-1', seq: 1, blockedTabs: [], tabs: [makeTab(1, 'd1', 0), makeTab(2, 'd2', 0)]};
+  const snap2BoundsOnly = {version: 1, instance: 'inst-1', seq: 2, blockedTabs: [], tabs: [makeTab(1, 'd1', 50), makeTab(2, 'd2', 50)]};
+  const snap3Blocked = {version: 1, instance: 'inst-1', seq: 3, blockedTabs: [2], tabs: [makeTab(1, 'd1', 50), makeTab(2, 'd2', 50)]};
+  const snap4Target = {version: 1, instance: 'inst-1', seq: 4, blockedTabs: [2], tabs: [makeTab(1, 'd1', 50), {...makeTab(2, 'd2', 50), targetId: 't-2-new'}]};
+  const snap5Frame = {version: 1, instance: 'inst-1', seq: 5, blockedTabs: [2], tabs: [makeTab(1, 'd1', 50), {...makeTab(2, 'd2-new', 50), targetId: 't-2-new'}]};
+
+  assert.equal(hasSameRouteState(snap1, snap2BoundsOnly), true);
+  assert.equal(hasSameRouteState(snap2BoundsOnly, snap3Blocked), false);
+  assert.equal(hasSameRouteState(snap3Blocked, snap4Target), false);
+  assert.equal(hasSameRouteState(snap4Target, snap5Frame), false);
+
+  const frames = [snap1, snap2BoundsOnly, snap3Blocked, snap4Target, snap5Frame].map(s => encodeMaskedFrame(JSON.stringify(s)));
+
+  const originalStringify = JSON.stringify;
+  let stringifyCalls = 0;
+  JSON.stringify = (...args) => {
+    stringifyCalls++;
+    return originalStringify(...args);
+  };
+  try {
+    agent.consume(frames[0]);
+    assert.equal(agent.state.routeChanges, 1);
+    assert.equal(agent.state.publishes, 1);
+
+    // Bounds-only change must not trigger routeChange or publish
+    now += 500;
+    agent.consume(frames[1]);
+    assert.equal(agent.state.routeChanges, 1);
+    assert.equal(agent.state.publishes, 1);
+    assert.equal(agent.peer.latest.tabs[0].bounds.left, 50);
+
+    // blockedTabs change triggers routeChange + publish
+    now += 500;
+    agent.consume(frames[2]);
+    assert.equal(agent.state.routeChanges, 2);
+    assert.equal(agent.state.publishes, 2);
+
+    // targetId change triggers routeChange + publish
+    now += 500;
+    agent.consume(frames[3]);
+    assert.equal(agent.state.routeChanges, 3);
+    assert.equal(agent.state.publishes, 3);
+
+    // frame documentId change triggers routeChange + publish
+    now += 500;
+    agent.consume(frames[4]);
+    assert.equal(agent.state.routeChanges, 4);
+    assert.equal(agent.state.publishes, 4);
+
+    assert.equal(stringifyCalls, 0, 'createPeerConsumer must not call JSON.stringify on snapshot ingestion');
+  } finally {
+    JSON.stringify = originalStringify;
+  }
+});
+
+test('agent rejects non-object frames cleanly without destroying socket and hasSameRouteState handles null frames safely', () => {
+  let now = 5000;
+  const agent = createAgentPeerHarness(() => now);
+  const validTop = {frameId: 0, parentFrameId: -1, documentId: 'doc-top', processId: 101, lifecycle: 'active'};
+  const validChild = {frameId: 2, parentFrameId: 0, documentId: 'doc-child', processId: 102, lifecycle: 'active'};
+
+  const makeSnap = (seq, frames) => ({
+    version: 1,
+    instance: 'inst-1',
+    seq,
+    blockedTabs: [],
+    tabs: [
+      {
+        tabId: 1,
+        windowId: 1,
+        targetId: 't-1',
+        audible: true,
+        active: true,
+        bounds: {left: 0, top: 0, width: 1000, height: 700, state: 'normal'},
+        frames,
+      },
+    ],
+  });
+
+  // Establish a valid 2-frame snapshot first
+  const validSnap = makeSnap(1, [validChild, validTop]);
+  agent.sendJson(validSnap);
+  assert.equal(agent.peer.snapshotValid, true);
+  assert.equal(agent.state.destroyed, false);
+
+  // Same-length frames containing null must be rejected fail-closed without throwing or destroying the socket
+  now += 200;
+  const nullFrameSnap = makeSnap(2, [null, validTop]);
+  agent.sendJson(nullFrameSnap);
+  assert.equal(agent.state.destroyed, false, 'malformed null frame must not destroy peer socket');
+  assert.equal(agent.peer.snapshotValid, false, 'malformed null frame must invalidate peer snapshot');
+  assert.equal(agent.peer.latest, null);
+
+  // Non-object primitive or array frame entries must also fail closed without destroying the socket
+  now += 200;
+  agent.sendJson(makeSnap(3, [[], validTop]));
+  assert.equal(agent.state.destroyed, false);
+  assert.equal(agent.peer.snapshotValid, false);
+
+  // Subsequent valid snapshot recovers cleanly on the same peer socket
+  now += 200;
+  agent.sendJson(makeSnap(4, [validChild, validTop]));
+  assert.equal(agent.state.destroyed, false);
+  assert.equal(agent.peer.snapshotValid, true);
+
+  // Direct hasSameRouteState calls with same-length null frames must never throw
+  const nullFrameSnapA = makeSnap(10, [null, validTop]);
+  const nullFrameSnapB = makeSnap(11, [null, validTop]);
+  const undefinedFrameSnap = makeSnap(12, [undefined, validTop]);
+  assert.equal(hasSameRouteState(nullFrameSnapA, nullFrameSnapB), true);
+  assert.equal(hasSameRouteState(validSnap, nullFrameSnapA), false);
+  assert.equal(hasSameRouteState(nullFrameSnapA, validSnap), false);
+  assert.equal(hasSameRouteState(nullFrameSnapA, undefinedFrameSnap), false);
+});
+
+test('worker bounds digest distinguishes undefined, null, and 0 so bounds transitions are not skipped', async () => {
+  const worker = createWorkerHarness(1);
+  worker.windows.set(1, {id: 1, left: undefined, top: 0, width: 1280, height: 720, state: 'normal'});
+  const agent = createAgentPeerHarness(worker.clock.now);
+  worker.onSend(raw => agent.sendRaw(raw));
+
+  await worker.connectAndInitialSync();
+  assert.equal(agent.peer.latest.tabs[0].bounds.left, undefined);
+
+  // undefined -> null must emit a new snapshot
+  const sentAfterInit = worker.sentMessages.length;
+  const nullLeftWin = {id: 1, left: null, top: 0, width: 1280, height: 720, state: 'normal'};
+  worker.windows.set(1, nullLeftWin);
+  for (const fn of worker.listeners.onBoundsChanged) fn(nullLeftWin);
+  await worker.clock.advance(250);
+  assert.equal(worker.sentMessages.length, sentAfterInit + 1, 'undefined -> null bounds change must not be skipped');
+  assert.equal(agent.peer.latest.tabs[0].bounds.left, null);
+
+  // null -> 0 must emit a new snapshot
+  const sentAfterNull = worker.sentMessages.length;
+  const zeroLeftWin = {id: 1, left: 0, top: 0, width: 1280, height: 720, state: 'normal'};
+  worker.windows.set(1, zeroLeftWin);
+  for (const fn of worker.listeners.onBoundsChanged) fn(zeroLeftWin);
+  await worker.clock.advance(250);
+  assert.equal(worker.sentMessages.length, sentAfterNull + 1, 'null -> 0 bounds change must not be skipped');
+  assert.equal(agent.peer.latest.tabs[0].bounds.left, 0);
+
+  // Identical 0 -> 0 bounds must still be deduplicated
+  const sentAfterZero = worker.sentMessages.length;
+  for (const fn of worker.listeners.onBoundsChanged) fn({...zeroLeftWin});
+  await worker.clock.advance(250);
+  assert.equal(worker.sentMessages.length, sentAfterZero, 'identical bounds must still be deduplicated');
 });

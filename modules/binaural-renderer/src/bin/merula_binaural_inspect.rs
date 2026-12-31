@@ -106,9 +106,10 @@ fn inspect_sofa(args: &[String]) -> i32 {
     let mut rejected = 0usize;
     let mut duplicates = 0usize;
     let mut seen = std::collections::BTreeSet::new();
-    for path in paths {
+    let inspected = sofa_library::inspect_paths_parallel(&paths, false);
+    for (path, outcome) in paths.into_iter().zip(inspected) {
         scanned += 1;
-        match sofa_library::inspect_file(&path) {
+        match outcome {
             Ok(entry) => {
                 let key = (entry.effective_role.as_str(), entry.sha256_hex.clone());
                 let duplicate = !seen.insert(key);
@@ -438,12 +439,8 @@ fn curve_from_file(path: &Path) -> Result<FrequencyResponse, String> {
     } else {
         let bytes = read_bounded_no_reparse(path, 2 * 1024 * 1024)?;
         let text = std::str::from_utf8(&bytes).map_err(|_| "curve is not UTF-8")?;
-        let parsed = if lower == "txt" {
-            nsp_binaural::hptf::parse_rew_txt(text)
-        } else {
-            nsp_binaural::hptf::parse_autoeq_csv(text)
-        };
-        parsed
+        let filename = path.file_name().and_then(|name| name.to_str());
+        nsp_binaural::hptf::parse_fr_text(text, "auto", filename)
             .map(|x| x.response)
             .or_else(|_| curve_from_text(path))
     }
@@ -467,8 +464,7 @@ fn curves_from_files(
         .collect()
 }
 
-fn decode_wav(path: &Path, limit: usize) -> Result<(u32, u16, Vec<Vec<f32>>), String> {
-    let bytes = read_bounded_no_reparse(path, limit)?;
+fn decode_wav_bytes(bytes: &[u8]) -> Result<(u32, u16, Vec<Vec<f32>>), String> {
     if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return Err("invalid WAV header".into());
     }
@@ -545,8 +541,13 @@ fn decode_wav(path: &Path, limit: usize) -> Result<(u32, u16, Vec<Vec<f32>>), St
     Ok((rate, channels, out))
 }
 
-fn fir_from_wav(path: &Path) -> Result<(Vec<f32>, Vec<f32>), String> {
-    let (rate, channels, samples) = decode_wav(path, 16 * 1024 * 1024)?;
+fn decode_wav(path: &Path, limit: usize) -> Result<(u32, u16, Vec<Vec<f32>>), String> {
+    let bytes = read_bounded_no_reparse(path, limit)?;
+    decode_wav_bytes(&bytes)
+}
+
+fn fir_from_wav_bytes(bytes: &[u8]) -> Result<(Vec<f32>, Vec<f32>), String> {
+    let (rate, channels, samples) = decode_wav_bytes(bytes)?;
     if rate != 48_000 {
         return Err("HpTF FIR must be 48 kHz".into());
     }
@@ -566,24 +567,74 @@ fn fir_from_wav(path: &Path) -> Result<(Vec<f32>, Vec<f32>), String> {
     Ok((left, right))
 }
 
+#[cfg(test)]
+fn fir_from_wav(path: &Path) -> Result<(Vec<f32>, Vec<f32>), String> {
+    let bytes = read_bounded_no_reparse(path, 16 * 1024 * 1024)?;
+    fir_from_wav_bytes(&bytes)
+}
+
 fn apply_fir(left: &mut [f32], right: &mut [f32], fir: &(Vec<f32>, Vec<f32>)) {
     let (fl, fr) = fir;
-    let mut out_l = vec![0.; left.len()];
-    let mut out_r = vec![0.; right.len()];
-    for n in 0..left.len() {
-        for (k, &h) in fl.iter().enumerate().take(n + 1) {
-            out_l[n] += left[n - k] * h;
+    if fl.is_empty() {
+        left.fill(0.0);
+    }
+    if fr.is_empty() {
+        right.fill(0.0);
+    }
+    let conv_len_l = if !left.is_empty() && !fl.is_empty() {
+        left.len() + fl.len() - 1
+    } else {
+        0
+    };
+    let conv_len_r = if !right.is_empty() && !fr.is_empty() {
+        right.len() + fr.len() - 1
+    } else {
+        0
+    };
+    let max_conv_len = conv_len_l.max(conv_len_r);
+    if max_conv_len == 0 {
+        return;
+    }
+
+    let fft_len = max_conv_len.next_power_of_two();
+    let mut planner = FftPlanner::<f32>::new();
+    let fft = planner.plan_fft_forward(fft_len);
+    let ifft = planner.plan_fft_inverse(fft_len);
+    let scratch_len = fft
+        .get_inplace_scratch_len()
+        .max(ifft.get_inplace_scratch_len());
+    let mut sig_buf = vec![Complex32::new(0.0, 0.0); fft_len];
+    let mut ker_buf = vec![Complex32::new(0.0, 0.0); fft_len];
+    let mut scratch = vec![Complex32::new(0.0, 0.0); scratch_len];
+    let scale = 1.0 / fft_len as f32;
+
+    for (signal, kernel) in [(left, fl.as_slice()), (right, fr.as_slice())] {
+        if signal.is_empty() || kernel.is_empty() {
+            continue;
         }
-        for (k, &h) in fr.iter().enumerate().take(n + 1) {
-            out_r[n] += right[n - k] * h;
+        for (dst, &sample) in sig_buf.iter_mut().zip(signal.iter()) {
+            *dst = Complex32::new(sample, 0.0);
+        }
+        sig_buf[signal.len()..].fill(Complex32::new(0.0, 0.0));
+        for (dst, &tap) in ker_buf.iter_mut().zip(kernel.iter()) {
+            *dst = Complex32::new(tap, 0.0);
+        }
+        ker_buf[kernel.len()..].fill(Complex32::new(0.0, 0.0));
+
+        fft.process_with_scratch(&mut sig_buf, &mut scratch);
+        fft.process_with_scratch(&mut ker_buf, &mut scratch);
+        for (s, k) in sig_buf.iter_mut().zip(ker_buf.iter()) {
+            *s *= *k;
+        }
+        ifft.process_with_scratch(&mut sig_buf, &mut scratch);
+        for (dst, sample) in signal.iter_mut().zip(sig_buf.iter()) {
+            *dst = sample.re * scale;
         }
     }
-    left.copy_from_slice(&out_l);
-    right.copy_from_slice(&out_r);
 }
 
 fn render_binaural_clip(
-    config: BinauralConfig,
+    engine: &mut BinauralEngine,
     az: f64,
     el: f64,
     dist: f64,
@@ -591,9 +642,6 @@ fn render_binaural_clip(
     duration_ms: f64,
     hptf: Option<&(Vec<f32>, Vec<f32>)>,
 ) -> Result<(Vec<f32>, Vec<f32>), String> {
-    let slot = Arc::new(AtomicHeadPoseSlot::default());
-    let mut engine =
-        BinauralEngine::new(config, slot).map_err(|e| format!("renderer unavailable: {e:?}"))?;
     let frames = (duration_ms * 48.).round() as usize;
     let blocks = frames.div_ceil(480);
     let xyz = cartesian(az.to_radians(), el.to_radians(), dist);
@@ -864,7 +912,7 @@ fn render_audition(args: &[String]) -> i32 {
                 emit_error("HpTF SHA-256 mismatch");
                 return 20;
             }
-            fir = match fir_from_wav(file) {
+            fir = match fir_from_wav_bytes(&bytes) {
                 Ok(v) => Some(v),
                 Err(e) => {
                     emit_error(e);
@@ -878,14 +926,22 @@ fn render_audition(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let reference =
-        match render_binaural_clip(config.clone(), 0., 0., 1.5, &mode, 500., fir.as_ref()) {
-            Ok(v) => v,
-            Err(e) => {
-                emit_error(e);
-                return 20;
-            }
-        };
+    let slot = Arc::new(AtomicHeadPoseSlot::default());
+    let mut engine = match BinauralEngine::new(config, slot) {
+        Ok(v) => v,
+        Err(e) => {
+            emit_error(format!("renderer unavailable: {e:?}"));
+            return 20;
+        }
+    };
+    let reference = match render_binaural_clip(&mut engine, 0., 0., 1.5, &mode, 500., fir.as_ref())
+    {
+        Ok(v) => v,
+        Err(e) => {
+            emit_error(e);
+            return 20;
+        }
+    };
     let ref_rms = (reference
         .0
         .iter()
@@ -896,8 +952,9 @@ fn render_audition(args: &[String]) -> i32 {
         .sqrt() as f32;
     let target = 10f32.powf(-18. / 20.);
     let norm_gain = (target / ref_rms.max(1e-6)).min(10f32.powf(18. / 20.));
+    engine.reset();
     let (mut left, mut right) =
-        match render_binaural_clip(config, az, el, distance, &mode, duration, fir.as_ref()) {
+        match render_binaural_clip(&mut engine, az, el, distance, &mode, duration, fir.as_ref()) {
             Ok(v) => v,
             Err(e) => {
                 emit_error(e);
@@ -1137,5 +1194,200 @@ mod tests {
                 .all(|value| value.abs() <= 0.89125)
         );
         assert!((left[0] / right[0] - 1.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn curve_from_file_matches_fr_compile_for_bom_quoted_csv_and_rew() {
+        let dir = std::env::temp_dir().join(format!("merula-inspect-fr-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let csv_path = dir.join("HD600-5128.csv");
+        let csv_text = "\u{feff}# Rig: B&K\n# Target: diffuse\n\"frequency\",\"raw\",\"target\"\n\"20\",\"1.5\",\"0\"\n\"1000\",\"0.0\",\"0\"\n\"20000\",\"-1.5\",\"0\"\n";
+        fs::write(&csv_path, csv_text).unwrap();
+        let via_inspect = curve_from_file(&csv_path).unwrap();
+        let via_compile =
+            nsp_binaural::hptf::parse_fr_text(csv_text, "auto", Some("HD600-5128.csv"))
+                .unwrap()
+                .response;
+        assert_eq!(via_inspect, via_compile);
+
+        let rew_path = dir.join("HD650-45ca.txt");
+        let rew_text = "\u{feff}* Target: diffuse\n* Freq(Hz) SPL(dB) Phase(degrees)\n20 2.0 -45\n1000 0.0 0\n20000 -2.0 45\n";
+        fs::write(&rew_path, rew_text).unwrap();
+        let via_inspect_rew = curve_from_file(&rew_path).unwrap();
+        let via_compile_rew =
+            nsp_binaural::hptf::parse_fr_text(rew_text, "auto", Some("HD650-45ca.txt"))
+                .unwrap()
+                .response;
+        assert_eq!(via_inspect_rew, via_compile_rew);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn apply_fir_direct(
+        left: &[f32],
+        right: &[f32],
+        fir: &(Vec<f32>, Vec<f32>),
+    ) -> (Vec<f32>, Vec<f32>) {
+        let (fl, fr) = fir;
+        let mut out_l = vec![0.0_f32; left.len()];
+        let mut out_r = vec![0.0_f32; right.len()];
+        for n in 0..left.len() {
+            for (k, &h) in fl.iter().enumerate().take(n + 1) {
+                out_l[n] += left[n - k] * h;
+            }
+            for (k, &h) in fr.iter().enumerate().take(n + 1) {
+                out_r[n] += right[n - k] * h;
+            }
+        }
+        (out_l, out_r)
+    }
+
+    #[test]
+    fn apply_fir_fft_matches_direct_convolution() {
+        let pcm_floor = 1.0_f32 / 32_768.0;
+        for &(sig_len, taps) in &[(64usize, 2usize), (1024, 257), (2048, 2048), (4096, 16_384)] {
+            let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+            let mut next_sample = || {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                ((state >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+            };
+            let orig_l: Vec<f32> = (0..sig_len).map(|_| next_sample() * 0.5).collect();
+            let orig_r: Vec<f32> = (0..sig_len).map(|_| next_sample() * 0.5).collect();
+            let fl: Vec<f32> = (0..taps)
+                .map(|i| {
+                    if i == 0 {
+                        0.6
+                    } else {
+                        next_sample() * 0.02 / (i as f32 + 1.0).sqrt()
+                    }
+                })
+                .collect();
+            let fr: Vec<f32> = (0..taps)
+                .map(|i| {
+                    if i == 0 {
+                        0.55
+                    } else {
+                        next_sample() * 0.02 / (i as f32 + 1.0).sqrt()
+                    }
+                })
+                .collect();
+            let fir = (fl, fr);
+            let (expected_l, expected_r) = apply_fir_direct(&orig_l, &orig_r, &fir);
+            let mut actual_l = orig_l;
+            let mut actual_r = orig_r;
+            apply_fir(&mut actual_l, &mut actual_r, &fir);
+
+            let max_err = actual_l
+                .iter()
+                .zip(&expected_l)
+                .chain(actual_r.iter().zip(&expected_r))
+                .fold(0.0_f32, |m, (&a, &b)| m.max((a - b).abs()));
+            assert!(
+                max_err < pcm_floor * 0.25,
+                "FFT vs direct FIR error {max_err} exceeded tolerance for sig_len={sig_len}, taps={taps}"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_fir_handles_empty_signal_and_empty_kernel() {
+        let fir = (vec![0.5_f32, -0.25], vec![0.25_f32, 0.5]);
+        let mut empty_l: Vec<f32> = Vec::new();
+        let mut empty_r: Vec<f32> = Vec::new();
+        apply_fir(&mut empty_l, &mut empty_r, &fir);
+        assert!(empty_l.is_empty());
+        assert!(empty_r.is_empty());
+
+        let mut sig_l = vec![1.0_f32, -0.5, 0.25, 0.75];
+        let mut sig_r = vec![-0.25_f32, 0.5, -0.75, 1.0];
+        let empty_fir = (Vec::new(), Vec::new());
+        apply_fir(&mut sig_l, &mut sig_r, &empty_fir);
+        assert_eq!(sig_l, vec![0.0; 4]);
+        assert_eq!(sig_r, vec![0.0; 4]);
+    }
+
+    #[test]
+    fn fir_from_wav_bytes_matches_fir_from_wav() {
+        let temp_dir = env::temp_dir();
+        let wav_path = temp_dir.join(format!(
+            "merula_fir_parity_{}_{}.wav",
+            std::process::id(),
+            0x5a5a_u32
+        ));
+        let left = vec![0.5_f32, -0.25, 0.125, -0.0625];
+        let right = vec![0.4_f32, -0.2, 0.1, -0.05];
+        let bytes = write_wav_f32_stereo(&wav_path, 48_000, &left, &right).unwrap();
+        let from_bytes = fir_from_wav_bytes(&bytes).unwrap();
+        let from_file = fir_from_wav(&wav_path).unwrap();
+        let _ = fs::remove_file(&wav_path);
+
+        assert_eq!(from_bytes, from_file);
+        assert_eq!(from_bytes.0, left);
+        assert_eq!(from_bytes.1, right);
+
+        // Verify mono WAV duplicates the single channel to both ears.
+        let mut mono_wav = Vec::with_capacity(44 + left.len() * 4);
+        let data_len = (left.len() * 4) as u32;
+        mono_wav.extend_from_slice(b"RIFF");
+        mono_wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        mono_wav.extend_from_slice(b"WAVEfmt ");
+        mono_wav.extend_from_slice(&16u32.to_le_bytes());
+        mono_wav.extend_from_slice(&3u16.to_le_bytes());
+        mono_wav.extend_from_slice(&1u16.to_le_bytes());
+        mono_wav.extend_from_slice(&48_000u32.to_le_bytes());
+        mono_wav.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+        mono_wav.extend_from_slice(&4u16.to_le_bytes());
+        mono_wav.extend_from_slice(&32u16.to_le_bytes());
+        mono_wav.extend_from_slice(b"data");
+        mono_wav.extend_from_slice(&data_len.to_le_bytes());
+        for &sample in &left {
+            mono_wav.extend_from_slice(&sample.to_le_bytes());
+        }
+        let mono_fir = fir_from_wav_bytes(&mono_wav).unwrap();
+        assert_eq!(mono_fir.0, left);
+        assert_eq!(mono_fir.1, left);
+
+        // Verify 48 kHz and tap count validation on byte path.
+        let bad_rate_path =
+            temp_dir.join(format!("merula_fir_bad_rate_{}.wav", std::process::id()));
+        let bad_rate_bytes = write_wav_f32_stereo(&bad_rate_path, 44_100, &left, &right).unwrap();
+        let _ = fs::remove_file(&bad_rate_path);
+        assert!(fir_from_wav_bytes(&bad_rate_bytes).is_err());
+    }
+
+    #[test]
+    fn reused_engine_after_reset_matches_fresh_engine_bit_for_bit() {
+        let mut config = BinauralConfig {
+            block_frames: 480,
+            ..BinauralConfig::default()
+        };
+        config.hybrid.reference = false;
+        let fir = (
+            vec![0.8_f32, -0.1, 0.05, -0.02],
+            vec![0.75_f32, -0.08, 0.04, -0.01],
+        );
+
+        for mode in ["localization", "timbre"] {
+            let mut reused =
+                BinauralEngine::new(config.clone(), Arc::new(AtomicHeadPoseSlot::default()))
+                    .unwrap();
+            let _reference =
+                render_binaural_clip(&mut reused, 0.0, 0.0, 1.5, mode, 500.0, Some(&fir)).unwrap();
+            reused.reset();
+            let reused_out =
+                render_binaural_clip(&mut reused, 30.0, 15.0, 1.6, mode, 250.0, Some(&fir))
+                    .unwrap();
+
+            let mut fresh =
+                BinauralEngine::new(config.clone(), Arc::new(AtomicHeadPoseSlot::default()))
+                    .unwrap();
+            let fresh_out =
+                render_binaural_clip(&mut fresh, 30.0, 15.0, 1.6, mode, 250.0, Some(&fir)).unwrap();
+
+            assert_eq!(reused_out.0, fresh_out.0, "left mismatch in mode={mode}");
+            assert_eq!(reused_out.1, fresh_out.1, "right mismatch in mode={mode}");
+        }
     }
 }

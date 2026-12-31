@@ -82,13 +82,24 @@ impl BinauralEngine {
                         Some(MeasuredRoomState::Scene(_))
                     )
             );
+        // Head and room alignment are only audible in the spatial path. A
+        // crossfeed or reference reload may carry a different dormant SOFA
+        // without changing the active signal, so it can still adopt scalar
+        // edits in place while preserving an existing mode ramp.
+        let same_active_assets = match self.config.mode {
+            BinauralMode::ReferenceCrossfeed => true,
+            BinauralMode::DynamicHybridSpatial => {
+                self.head.same_source(&replacement.head)
+                    && self.room.same_alignment(&replacement.room)
+            }
+            BinauralMode::MeasuredControlRoomBrir => self.room.same_alignment(&replacement.room),
+        };
         // Reopening the same assets during a mode change is a scalar edit.
         // Keep the warmup and fade clocks instead of mixing correlated copies.
         if self.mixer.fading()
             && !replacement.mixer.fading()
             && same_room
-            && self.head.same_source(&replacement.head)
-            && self.room.same_alignment(&replacement.room)
+            && same_active_assets
             && self.update_scalars_with_plans(
                 &replacement.config,
                 replacement.drr_plan(),
@@ -124,8 +135,7 @@ impl BinauralEngine {
         // warming-room reselection still returns `UseNew`.
         if !same_audible_controls(&self.config, &replacement.config) {
             if same_room
-                && self.head.same_source(&replacement.head)
-                && self.room.same_alignment(&replacement.room)
+                && same_active_assets
                 && self.update_scalars_with_plans(
                     &replacement.config,
                     replacement.drr_plan(),

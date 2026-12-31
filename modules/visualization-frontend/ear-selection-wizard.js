@@ -1,4 +1,4 @@
-import {EarSelection, candidateKey, normalizeCandidate} from './ear-selection.js';
+import {EAR_DIRECTION_OPTIONS, EarSelection, candidateKey, normalizeCandidate} from './ear-selection.js';
 import SofaLibraryClient from './sofa-library.js';
 import {t} from './i18n.js';
 
@@ -15,6 +15,23 @@ const make = (tag, text = '', attrs = {}) => {
   return node;
 };
 const errorText = error => error?.message || t('config.earWizard.playFailed');
+const isEditableTarget = target => {
+  if (!target) return false;
+  const element = target.nodeType === 3 ? target.parentElement : target;
+  if (!element) return false;
+  const tag = String(element.tagName ?? '').toUpperCase();
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  if (element.isContentEditable) return true;
+  const contentEditable = element.getAttribute?.('contenteditable') ?? element.contentEditable;
+  if (contentEditable === '' || contentEditable === 'true' || contentEditable === 'plaintext-only') return true;
+  if (typeof element.closest === 'function' && element.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]')) return true;
+  return false;
+};
+const isPopupHost = (container, eventWindow) => Boolean(
+  container?.id === 'earSelectionPopup'
+  || (container?.ownerDocument && globalThis.document && container.ownerDocument !== globalThis.document)
+  || (eventWindow && globalThis.window && eventWindow !== globalThis.window)
+);
 
 export class EarSelectionWizard {
   constructor({container, client = new SofaLibraryClient(), candidates = [], current = null, baseline = current, onApply = () => {}, onCancel = () => {}, config = null, candidatesFromServer = false} = {}) {
@@ -28,14 +45,18 @@ export class EarSelectionWizard {
     this.selection = null;
     this.round = null;
     this.auditionMode = 'wav';
+    this.selectedRounds = 7;
+    this.selectedAuditionMode = 'wav';
+    this.lockHptf = false;
     this.previewId = null;
     this.livePreview = false;
     this.audioContext = null;
     this.audioSource = null;
     this.previewGeneration = 0;
     this.previewNotice = '';
+    this.previewNoticeTone = 'info';
     this.playError = '';
-    this.playBusySlot = null;
+    this.playBusy = null;
     this.serverCandidatesAttempted = Boolean(candidatesFromServer);
     this.mounted = false;
     this.view = 'setup';
@@ -53,22 +74,32 @@ export class EarSelectionWizard {
   }
   mount() {
     if (this.mounted) return this;
+    this.eventWindow = this.container?.ownerDocument?.defaultView ?? globalThis.window;
     this.keyHandler = event => {
+      if (!this.mounted || event?.defaultPrevented) return;
+      if (event?.ctrlKey || event?.metaKey || event?.altKey) return;
+      const target = event?.target ?? null;
+      if (isEditableTarget(target)) return;
+      if (!isPopupHost(this.container, this.eventWindow) && this.container && typeof this.container.contains === 'function') {
+        if (!target || !this.container.contains(target)) return;
+      }
       if (event.key === 'Escape') { event.preventDefault?.(); void this.cancel(); return; }
-      if (this.view !== 'round') return;
-      if (event.key === '1' || event.key.toLowerCase?.() === 'a') { event.preventDefault?.(); void this.handlePlay(0); }
-      else if (event.key === '2' || event.key.toLowerCase?.() === 'b') { event.preventDefault?.(); void this.handlePlay(1); }
+      if (this.view !== 'round' || !this.round) return;
+      if (event.key === '1' || event.key?.toLowerCase?.() === 'a') { event.preventDefault?.(); void this.handlePlay(0); }
+      else if (event.key === '2' || event.key?.toLowerCase?.() === 'b') { event.preventDefault?.(); void this.handlePlay(1); }
       else if (event.key === ' ') { event.preventDefault?.(); void this.handlePlay(this.lastSlot ?? 0); }
     };
-    globalThis.window?.addEventListener?.('keydown', this.keyHandler);
+    this.eventWindow?.addEventListener?.('keydown', this.keyHandler);
     this.mounted = true;
     this.render();
     return this;
   }
   unmount() {
-    if (this.keyHandler) globalThis.window?.removeEventListener?.('keydown', this.keyHandler);
+    if (this.keyHandler) this.eventWindow?.removeEventListener?.('keydown', this.keyHandler);
     this.keyHandler = null;
+    this.eventWindow = null;
     this.mounted = false;
+    this.playBusy = null;
     this.previewGeneration += 1;
     this.audioSource?.stop?.();
     this.audioSource = null;
@@ -80,19 +111,33 @@ export class EarSelectionWizard {
     this.setCandidates(candidates);
     this.view = 'setup';
     this.previewNotice = '';
+    this.previewNoticeTone = 'info';
     this.playError = '';
+    this.playBusy = null;
     if (this.container) this.container.hidden = false;
     if (!this.mounted) this.mount();
     else this.render();
     return this;
   }
   async start(rounds = 7, auditionMode = 'wav', lockHptf = false) {
+    const generation = ++this.previewGeneration;
+    const wasMounted = this.mounted;
+    const isStale = () => generation !== this.previewGeneration || (wasMounted && !this.mounted);
+    this.selectedRounds = [6, 7, 8].includes(Number(rounds)) ? Number(rounds) : 7;
+    this.selectedAuditionMode = auditionMode;
     this.auditionMode = auditionMode;
     this.lockHptf = Boolean(lockHptf);
+    this.previewNotice = '';
+    this.previewNoticeTone = 'info';
+    this.playError = '';
+    this.playBusy = null;
+    this.livePreview = false;
+    this.previewId = null;
     if (!this.serverCandidatesAttempted && typeof this.client?.candidates === 'function') {
       this.serverCandidatesAttempted = true;
       try {
         const response = await this.client.candidates({current: this.config?.binaural?.sofaFile ?? null, maxCandidates: 6});
+        if (isStale()) return null;
         const serverCandidates = Array.isArray(response) ? response : response?.candidates;
         if (Array.isArray(serverCandidates) && serverCandidates.length) {
           this.setCandidates(serverCandidates);
@@ -101,37 +146,61 @@ export class EarSelectionWizard {
           if (this.current) this.candidateById.set(candidateKey(this.current), this.current);
         }
       } catch (error) {
+        if (isStale()) return null;
+        this.serverCandidatesAttempted = false;
         this.previewNotice = errorText(error);
+        this.previewNoticeTone = 'error';
       }
     }
-    this.selection = new EarSelection({candidates: this.candidates, current: this.current, baseline: this.baseline, rounds});
+    if (isStale()) return null;
+    this.selection = new EarSelection({candidates: this.candidates, current: this.current, baseline: this.baseline, rounds: this.selectedRounds});
     this.round = this.selection.start();
+    if (!this.round) {
+      this.livePreview = false;
+      this.previewId = null;
+      this.view = 'empty';
+      this.render();
+      return null;
+    }
     if (auditionMode === 'live-preview') {
-      this.previewId = `preview-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+      const previewId = `preview-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+      this.previewId = previewId;
       try {
-        await this.client.previewProfile({action: 'preview', previewId: this.previewId, sofaPath: null});
+        await this.client.previewProfile({action: 'preview', previewId, sofaPath: null});
+        if (isStale() || this.previewId !== previewId) return null;
         this.livePreview = true;
       } catch (error) {
+        if (isStale()) return null;
         this.livePreview = false;
-        if (error?.code !== 'BinauralPreviewUnavailable') throw error;
-        this.auditionMode = 'wav';
-        this.previewNotice = t('config.earWizard.previewUnavailable');
+        if (this.previewId === previewId) this.previewId = null;
+        if (error?.code === 'BinauralPreviewUnavailable') {
+          this.auditionMode = 'wav';
+          this.previewNotice = t('config.earWizard.previewUnavailable');
+          this.previewNoticeTone = 'info';
+        } else {
+          this.round = null;
+          this.view = 'setup';
+          this.previewNotice = errorText(error);
+          this.previewNoticeTone = 'error';
+          this.render();
+          return null;
+        }
       }
     }
+    if (isStale()) return null;
     this.view = 'round';
     this.render();
     return this.round;
   }
-  async play(slot) {
+  async play(slot, generation = ++this.previewGeneration) {
     if (!this.round) return false;
     this.lastSlot = slot;
-    const generation = ++this.previewGeneration;
     const option = this.round.options[slot];
     const candidate = this.candidateById.get(option?.clusterId);
     const sofaPath = candidate?.sofaPath ?? candidate?.path ?? null;
     if (this.auditionMode === 'live-preview' && this.livePreview) {
       const response = await this.client.previewProfile({action: 'preview', previewId: this.previewId, sofaPath});
-      if (generation !== this.previewGeneration) return false;
+      if (generation !== this.previewGeneration || !this.mounted) return false;
       if (response?.previewId && response.previewId !== this.previewId) return false;
       return true;
     }
@@ -150,10 +219,12 @@ export class EarSelectionWizard {
         ...(this.lockHptf && this.config?.outputProcessing?.headphoneCalibration?.firFile ? {hptf: {firFile: this.config.outputProcessing.headphoneCalibration.firFile, digest: this.config.outputProcessing.headphoneCalibration.digest ?? ''}} : {}),
       };
       const buffer = await this.client.auditionAudio(payload);
+      if (generation !== this.previewGeneration || !this.mounted) return false;
       const AudioCtor = globalThis.AudioContext ?? globalThis.webkitAudioContext;
       if (typeof AudioCtor === 'function' && buffer) {
         this.audioContext ??= new AudioCtor();
         const decoded = await this.audioContext.decodeAudioData(buffer.slice ? buffer.slice(0) : buffer);
+        if (generation !== this.previewGeneration || !this.mounted) return false;
         this.audioSource?.stop?.();
         this.audioSource = this.audioContext.createBufferSource();
         this.audioSource.buffer = decoded;
@@ -165,28 +236,44 @@ export class EarSelectionWizard {
     return false;
   }
   async handlePlay(slot) {
-    this.playBusySlot = slot;
+    if (!this.round) return;
+    const generation = ++this.previewGeneration;
+    this.playBusy = {slot, generation};
     this.playError = '';
-    const button = this.container?.querySelector?.(`[data-ear-wizard-slot="${slot}"]`);
-    button?.setAttribute?.('aria-busy', 'true');
-    if (button) button.disabled = true;
-    this.renderPlayStatus();
-    try { await this.play(slot); }
-    catch (error) { this.playError = errorText(error); }
-    finally {
-      this.playBusySlot = null;
-      if (button) { button.disabled = false; button.setAttribute('aria-busy', 'false'); }
-      this.renderPlayStatus();
+    this.syncPlayControls();
+    try { await this.play(slot, generation); }
+    catch (error) {
+      if (generation === this.previewGeneration) this.playError = errorText(error);
     }
+    finally {
+      if (this.playBusy?.generation === generation) this.playBusy = null;
+      this.syncPlayControls();
+    }
+  }
+  syncPlayControls() {
+    const busySlot = this.playBusy?.slot ?? null;
+    for (const slot of [0, 1]) {
+      const button = this.container?.querySelector?.(`[data-ear-wizard-slot="${slot}"]`);
+      if (!button) continue;
+      const busy = busySlot === slot;
+      button.disabled = busy;
+      button.setAttribute?.('aria-busy', busy ? 'true' : 'false');
+    }
+    this.renderPlayStatus();
   }
   renderPlayStatus() {
     const status = this.container?.querySelector?.('[data-ear-wizard-status]');
     if (!status) return;
-    status.textContent = this.playError || (this.playBusySlot === null ? '' : t('config.earWizard.playing'));
+    status.textContent = this.playError || (this.playBusy === null ? '' : t('config.earWizard.playing'));
     status.dataset.tone = this.playError ? 'error' : 'live';
   }
   answer(slot, score = 1, perceivedDirection = null) {
     if (!this.selection) return null;
+    this.previewGeneration += 1;
+    this.playBusy = null;
+    this.playError = '';
+    this.audioSource?.stop?.();
+    this.audioSource = null;
     const result = this.selection.answer(slot, {score, perceivedDirection});
     if (result.done) { this.view = 'reveal'; this.render(); void this.submitTelemetry(); }
     else { this.round = result.round; this.render(); }
@@ -195,12 +282,27 @@ export class EarSelectionWizard {
   async submitTelemetry() {
     try { await this.client.selectionSummary(this.selection.telemetrySummary(this.auditionMode)); } catch { /* telemetry is best effort */ }
   }
-  async cancel() {
+  async cancel({keepalive = false} = {}) {
     this.previewGeneration += 1;
-    if (this.livePreview && this.previewId) { try { await this.client.restorePreview(this.previewId); } catch { /* rollback remains best effort */ } }
-    const baseline = this.selection?.cancel() ?? this.baseline;
+    this.playBusy = null;
+    this.audioSource?.stop?.();
+    this.audioSource = null;
+    const previewId = this.previewId;
     this.livePreview = false;
     this.previewId = null;
+    if (keepalive) {
+      const restore = previewId
+        ? Promise.resolve(this.client.restorePreview(previewId, {keepalive: true})).catch(() => { /* rollback remains best effort */ })
+        : null;
+      const baseline = this.selection?.cancel() ?? this.baseline;
+      this.view = 'setup';
+      this.unmount();
+      this.onCancel(baseline);
+      if (restore) await restore;
+      return baseline;
+    }
+    if (previewId) { try { await this.client.restorePreview(previewId, {keepalive: true}); } catch { /* rollback remains best effort */ } }
+    const baseline = this.selection?.cancel() ?? this.baseline;
     this.view = 'setup';
     this.onCancel(baseline);
     this.unmount();
@@ -209,16 +311,29 @@ export class EarSelectionWizard {
   apply() {
     const winner = this.selection?.winner;
     if (this.selection?.decision === 'select-candidate' && winner) this.onApply(winner);
+    this.livePreview = false;
+    this.previewId = null;
     this.view = 'setup';
     this.unmount();
     return winner;
+  }
+  renderNotice() {
+    if (!this.previewNotice) return;
+    const isError = this.previewNoticeTone === 'error';
+    append(this.container, make('p', this.previewNotice, {
+      className: 'ear-wizard-notice',
+      role: isError ? 'alert' : 'status',
+      dataset: {earWizardNotice: 'true', tone: this.previewNoticeTone},
+    }));
   }
   renderReveal(reveal) {
     const selected = reveal?.decision === 'select-candidate';
     const banner = make('p', t(selected ? 'config.earWizard.recommendationReady' : 'config.earWizard.recommendationKeep'), {className: 'ear-wizard-recommendation', role: 'status'});
     const scoreList = make('dl', '', {className: 'ear-wizard-score-summary'});
     for (const [label, value] of [[t('config.earWizard.localizationScore'), reveal?.localizationScores ? Object.values(reveal.localizationScores).reduce((sum, score) => sum + Number(score), 0).toFixed(2) : '0.00'], [t('config.earWizard.timbreScore'), reveal?.timbreScores ? Object.values(reveal.timbreScores).reduce((sum, score) => sum + Number(score), 0).toFixed(2) : '0.00'], [t('config.earWizard.holdoutConsistency'), reveal?.holdoutConsistent ? t('config.earWizard.consistent') : t('config.earWizard.inconsistent')]]) {
-      append(scoreList, make('dt', label), make('dd', value));
+      const item = make('div', '', {className: 'ear-wizard-score-item'});
+      append(item, make('dt', label), make('dd', value));
+      append(scoreList, item);
     }
     const table = make('table', '', {className: 'ear-wizard-rounds'});
     const head = make('tr');
@@ -243,31 +358,55 @@ export class EarSelectionWizard {
   }
   render() {
     if (!this.container || !globalThis.document?.createElement) return this.container;
+    const activeEl = this.container.ownerDocument?.activeElement ?? null;
+    const hadFocus = Boolean(activeEl && typeof this.container.contains === 'function' && this.container.contains(activeEl));
     this.container.replaceChildren?.();
     append(this.container, make('h3', t('config.earWizard.title')));
     if (this.view === 'setup') {
       const form = make('form', '', {className: 'ear-wizard-setup'});
+      const roundsField = make('label', '', {className: 'ear-wizard-field'});
       const rounds = make('select', '', {dataset: {'earWizardRounds': 'true'}, 'aria-label': t('config.earWizard.rounds')});
       for (const count of [6, 7, 8]) append(rounds, make('option', t('config.earWizard.roundOption', {count}), {value: count}));
-      rounds.value = '7';
+      if (rounds) rounds.value = String(this.selectedRounds ?? 7);
+      append(roundsField, make('span', t('config.earWizard.rounds')), rounds);
+      const modeField = make('label', '', {className: 'ear-wizard-field'});
       const mode = make('select', '', {dataset: {'earWizardMode': 'true'}, 'aria-label': t('config.earWizard.auditionMode')});
       append(mode, make('option', t('config.earWizard.wav'), {value: 'wav'}), make('option', t('config.earWizard.live'), {value: 'live-preview'}));
+      if (mode) mode.value = this.selectedAuditionMode ?? 'wav';
+      append(modeField, make('span', t('config.earWizard.auditionMode')), mode);
       const lock = make('input', '', {type: 'checkbox', dataset: {'earWizardLockHptf': 'true'}});
-      const lockLabel = make('label', t('config.earWizard.lockHptf')); lockLabel?.append?.(lock);
-      const start = make('button', t('config.earWizard.start'), {type: 'submit', dataset: {'earWizardAction': 'start'}});
+      if (lock) lock.checked = Boolean(this.lockHptf);
+      const lockLabel = make('label', '', {className: 'ear-wizard-check'});
+      append(lockLabel, lock, make('span', t('config.earWizard.lockHptf')));
+      const actions = make('div', '', {className: 'ear-wizard-actions'});
+      const start = make('button', t('config.earWizard.start'), {type: 'submit', className: 'ear-wizard-action-primary', dataset: {'earWizardAction': 'start'}});
       const cancel = make('button', t('common.close'), {type: 'button', dataset: {'earWizardAction': 'cancel'}});
-      append(form, rounds, mode, lockLabel, start, cancel);
-      if (this.previewNotice) append(this.container, make('p', this.previewNotice, {className: 'ear-wizard-notice', role: 'status'}));
-      form?.addEventListener?.('submit', event => { event.preventDefault?.(); void this.start(Number(rounds.value), mode.value, Boolean(lock.checked)); });
+      append(actions, start, cancel);
+      append(form, roundsField, modeField, lockLabel, actions);
+      this.renderNotice();
+      form?.addEventListener?.('submit', event => {
+        event.preventDefault?.();
+        void this.start(Number(rounds.value), mode.value, Boolean(lock.checked)).catch(error => {
+          if (!this.mounted) return;
+          this.round = null;
+          this.view = 'setup';
+          this.previewNotice = errorText(error);
+          this.previewNoticeTone = 'error';
+          this.render();
+        });
+      });
       cancel?.addEventListener?.('click', () => { void this.cancel(); });
       append(this.container, form);
     } else if (this.view === 'round' && this.round) {
+      this.renderNotice();
       const phaseKey = {localization: 'config.earWizard.phase.localization', timbre: 'config.earWizard.phase.timbre', holdout: 'config.earWizard.phase.holdout'}[this.round.phase];
       append(this.container, make('p', t('config.earWizard.progress', {round: this.round.index + 1, total: this.selection.roundLimit, phase: t(phaseKey)})));
       append(this.container, make('p', t('config.earWizard.hiddenTruth')));
       const controls = make('div', '', {className: 'ear-wizard-controls'});
       for (const [slot, label] of [[0, t('config.earWizard.playA')], [1, t('config.earWizard.playB')]]) {
-        const button = make('button', label, {type: 'button', dataset: {'earWizardSlot': slot}, 'aria-busy': this.playBusySlot === slot ? 'true' : 'false'});
+        const busy = this.playBusy?.slot === slot;
+        const button = make('button', label, {type: 'button', dataset: {'earWizardSlot': slot}, 'aria-busy': busy ? 'true' : 'false'});
+        if (button) button.disabled = busy;
         button?.addEventListener?.('click', () => { void this.handlePlay(slot); });
         append(controls, button);
       }
@@ -277,19 +416,57 @@ export class EarSelectionWizard {
       const perceived = this.round.phase === 'localization' ? make('select', '', {dataset: {'earWizardPerceivedDirection': 'true'}, 'aria-label': t('config.earWizard.perceivedDirection')}) : null;
       if (perceived) {
         append(perceived, make('option', t('config.earWizard.perceivedChoose'), {value: ''}));
-        for (const [value, key] of [['front-left', 'config.earWizard.direction.front-left'], ['front-right', 'config.earWizard.direction.front-right'], ['back-left', 'config.earWizard.direction.back-left'], ['back-right', 'config.earWizard.direction.back-right'], ['elevated-front', 'config.earWizard.direction.elevated-front']]) append(perceived, make('option', t(key), {value}));
+        for (const option of EAR_DIRECTION_OPTIONS) append(perceived, make('option', t(`config.earWizard.direction.${option.key}`), {value: option.value}));
       }
-      const submit = make('button', t('config.earWizard.submit'), {type: 'button'});
+      const actions = make('div', '', {className: 'ear-wizard-actions'});
+      const submit = make('button', t('config.earWizard.submit'), {type: 'button', className: 'ear-wizard-action-primary', dataset: {'earWizardAction': 'submit'}});
       submit?.addEventListener?.('click', () => this.answer(Number(choose.value), 1, perceived?.value || null));
-      const cancel = make('button', t('common.close'), {type: 'button'}); cancel?.addEventListener?.('click', () => { void this.cancel(); });
-      append(this.container, choose, perceived, submit, cancel);
-      this.renderPlayStatus();
+      const cancel = make('button', t('common.close'), {type: 'button', dataset: {'earWizardAction': 'cancel'}}); cancel?.addEventListener?.('click', () => { void this.cancel(); });
+      append(actions, submit, cancel);
+      append(this.container, choose, perceived, actions);
+      this.syncPlayControls();
+    } else if (this.view === 'empty' || (this.view === 'round' && !this.round)) {
+      this.renderNotice();
+      append(this.container, make('p', t('config.earWizard.noCandidates'), {className: 'ear-wizard-empty', role: 'status', dataset: {'earWizardEmpty': 'true'}}));
+      const actions = make('div', '', {className: 'ear-wizard-actions'});
+      const back = make('button', t('config.earWizard.back'), {type: 'button', dataset: {'earWizardAction': 'back'}});
+      back?.addEventListener?.('click', () => {
+        this.round = null;
+        this.view = 'setup';
+        this.render();
+      });
+      const cancel = make('button', t('common.close'), {type: 'button', className: 'ear-wizard-action-primary', dataset: {'earWizardAction': 'cancel'}});
+      cancel?.addEventListener?.('click', () => { void this.cancel(); });
+      append(actions, back, cancel);
+      append(this.container, actions);
     } else if (this.view === 'reveal') {
+      const reveal = this.selection?.reveal();
+      const canApply = reveal?.decision === 'select-candidate';
       append(this.container, make('p', t('config.earWizard.reveal')));
-      this.renderReveal(this.selection?.reveal());
-      const apply = make('button', t('config.earWizard.apply'), {type: 'button'}); apply?.addEventListener?.('click', () => this.apply());
-      const keep = make('button', t('config.earWizard.keep'), {type: 'button'}); keep?.addEventListener?.('click', () => { void this.cancel(); });
-      append(this.container, apply, keep);
+      this.renderReveal(reveal);
+      const actions = make('div', '', {className: 'ear-wizard-actions'});
+      const apply = make('button', t('config.earWizard.apply'), {
+        type: 'button',
+        className: canApply ? 'ear-wizard-action-primary' : 'ear-wizard-action-secondary',
+        dataset: {'earWizardAction': 'apply'},
+      });
+      if (apply) {
+        apply.disabled = !canApply;
+        if (!canApply) apply.setAttribute?.('aria-disabled', 'true');
+      }
+      apply?.addEventListener?.('click', () => { if (canApply) this.apply(); });
+      const keep = make('button', t('config.earWizard.keep'), {
+        type: 'button',
+        className: canApply ? 'ear-wizard-action-secondary' : 'ear-wizard-action-primary',
+        dataset: {'earWizardAction': 'keep'},
+      });
+      keep?.addEventListener?.('click', () => { void this.cancel(); });
+      append(actions, apply, keep);
+      append(this.container, actions);
+    }
+    if (hadFocus && this.container.focus) {
+      if (this.container.tabIndex === undefined || this.container.tabIndex < 0) this.container.tabIndex = -1;
+      this.container.focus({preventScroll: true});
     }
     return this.container;
   }

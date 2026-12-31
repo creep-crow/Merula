@@ -369,6 +369,7 @@ const dynamicKeyPrefixes = [
   'config.err.',
   'config.fault.category.',
   'config.fault.reason.',
+  'config.earWizard.direction.',
 ];
 const strayCjk = [];
 let keyRefs = 0;
