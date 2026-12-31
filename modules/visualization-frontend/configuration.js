@@ -47,7 +47,7 @@ let gainUnitButtons=[],delayUnitButtons=[],unitFieldBindings=[];
 let rendererDrafts={};
 let masterLabelEl=null,trimHeaderEl=null,delayHeaderEl=null;
 let token='',id='playback',loaded=null,working=null,dirty=false,loading=false,rawDirty=false,routePreview=null,hostConnected=false,tokenRefreshPromise=null;
-let binauralClient=null,binauralLibrariesPromise=null;
+let binauralClient=null,binauralLibrariesPromise=null,activeEarWizardCleanup=null;
 let activeSessionRevision=null,pendingSessionRevision=null,dspReloadError=null,sessionRunning=false,activePlaybackBaseline=null,activePlaybackBaselineRevision=null,pendingPlaybackBaseline=null,pendingPlaybackBaselineRevision=null;
 let registeredDrivers=[],registeredEndpoints=[],endpointPickers=[],endpointsRefreshing=false,lastStatus=null;
 let faultActionBusy=false,faultActionKind=null,faultFeedbackText='',faultFeedbackTone='',lastFaultKey=null;
@@ -3987,10 +3987,21 @@ function mountBinauralLibraryPanel(container,{includeWizard=false}={}){
    if(!win)return;
    try{win.onbeforeunload=null;win.onpagehide=null;}catch{/* popup may already be gone */}
   };
+  const cancelActiveWizardForUnload=()=>{
+   const currentWizard=wizard;
+   const currentWindow=wizardWindow;
+   wizard=null;
+   wizardWindow=null;
+   if(activeEarWizardCleanup===cancelActiveWizardForUnload)activeEarWizardCleanup=null;
+   if(currentWizard)void currentWizard.cancel?.({keepalive:true});
+   if(currentWindow&&!currentWindow.closed){try{clearWizardUnloadHandlers(currentWindow);currentWindow.close();}catch{/* popup may already be gone */}}
+   wizardHost.hidden=true;
+  };
   const closeWizardWindow=()=>{
    if(wizardWindow&&!wizardWindow.closed){try{clearWizardUnloadHandlers(wizardWindow);wizardWindow.close();}catch{/* popup may already be gone */}}
    wizardWindow=null;
    wizardHost.hidden=true;
+   if(activeEarWizardCleanup===cancelActiveWizardForUnload)activeEarWizardCleanup=null;
   };
   const applyWizardWinner=winner=>{
    const sofaPath=winner?.sofaPath??null;
@@ -4004,16 +4015,28 @@ function mountBinauralLibraryPanel(container,{includeWizard=false}={}){
    return `<!doctype html><html lang="${document.documentElement.lang||'en'}" data-theme="${document.documentElement.dataset.theme||'dark'}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title>${pageCss.map(href=>`<link rel="stylesheet" href="${href}">`).join('')}</head><body class="configuration"><main id="earSelectionPopup"></main></body></html>`;
   };
   const mountInlineWizard=candidates=>{
-   if(wizard&&wizard.container!==wizardHost){wizard.unmount?.();wizard=null;}
+   if(wizard&&wizard.container!==wizardHost){
+    const stale=wizard;
+    wizard=null;
+    stale.onCancel=()=>{};
+    void stale.cancel?.({keepalive:true});
+   }
    wizardHost.hidden=false;
    if(!wizard)wizard=mountEarSelectionWizard(wizardHost,{client:binauralClient,candidates,config:working,onApply:winner=>{applyWizardWinner(winner);closeWizardWindow();},onCancel:()=>{closeWizardWindow();}});
    else{wizard.config=working;wizard.open(candidates);}
+   activeEarWizardCleanup=cancelActiveWizardForUnload;
   };
   const openWizardWindow=candidates=>{
    const popup=globalThis.window?.open?.('','merula-ear-selection-wizard','popup=yes,width=820,height=900,resizable=yes,scrollbars=yes');
    if(!popup||popup.closed){
     mountInlineWizard(candidates);
     return;
+   }
+   if(wizard){
+    const stale=wizard;
+    wizard=null;
+    stale.onCancel=()=>{};
+    void stale.cancel?.({keepalive:true});
    }
    wizardWindow=popup;
    try{
@@ -4023,16 +4046,22 @@ function mountBinauralLibraryPanel(container,{includeWizard=false}={}){
     host.className='ear-selection-wizard';
     host.dataset.section='ear-selection-wizard';
     wizardHost.hidden=true;
-    wizard?.unmount?.();
-    wizard=mountEarSelectionWizard(host,{client:binauralClient,candidates,config:working,onApply:winner=>{applyWizardWinner(winner);closeWizardWindow();},onCancel:()=>{closeWizardWindow();}});
+    const currentWizard=mountEarSelectionWizard(host,{client:binauralClient,candidates,config:working,onApply:winner=>{applyWizardWinner(winner);closeWizardWindow();},onCancel:()=>{closeWizardWindow();}});
+    wizard=currentWizard;
+    activeEarWizardCleanup=cancelActiveWizardForUnload;
+    let popupUnloaded=false;
     const handlePopupUnload=()=>{
-     const active=wizard;
+     if(popupUnloaded)return;
+     popupUnloaded=true;
      clearWizardUnloadHandlers(popup);
      if(wizardWindow===popup)wizardWindow=null;
-     if(active?.mounted)void active.cancel?.({keepalive:true});
+     if(wizard===currentWizard)wizard=null;
+     if(activeEarWizardCleanup===cancelActiveWizardForUnload)activeEarWizardCleanup=null;
+     void currentWizard.cancel?.({keepalive:true});
     };
     popup.onbeforeunload=handlePopupUnload;
     popup.onpagehide=handlePopupUnload;
+    popup.addEventListener?.('pagehide',handlePopupUnload);
     popup.focus?.();
    }catch{
     clearWizardUnloadHandlers(popup);
@@ -7338,7 +7367,11 @@ if($('spatialExclusive'))$('spatialExclusive').onclick=()=>{
 $('toJson').onclick=()=>{if(!loaded||!working)return;try{$('rawConfig').value=JSON.stringify(collect(),null,2);rawDirty=false;updateActionButtons();message(t('config.result.syncedToJson'));}catch(error){applyValidationError(error);}};
 $('rawConfig').addEventListener('input',()=>{if(!loaded)return;rawDirty=true;markDirty();});
 $('fromJson').onclick=()=>{if(!loaded)return;try{const value=parseConfigJson($('rawConfig').value);working=prepare(value,id);rendererDrafts={};if(loaded?.repairError){delete loaded.repairError;delete loaded.repairErrorCode;}render();rawDirty=false;markDirty();updateActionButtons();message(t('config.result.appliedFromJson'));}catch(error){applyValidationError(error);}};
-window.addEventListener('beforeunload',event=>{if(dirty){event.preventDefault();event.returnValue='';}});
+window.addEventListener('pagehide',()=>{activeEarWizardCleanup?.();});
+window.addEventListener('beforeunload',event=>{
+ if(dirty){event.preventDefault();event.returnValue='';}
+ else{activeEarWizardCleanup?.();}
+});
 let pollStarted=false;
 function setHostOfflineStatus(){
  $('sessionFormat').textContent=t('config.runtime.hostOffline');

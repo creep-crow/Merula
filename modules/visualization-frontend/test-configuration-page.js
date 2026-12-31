@@ -87,7 +87,8 @@ element('savePresetAs').setAttribute('aria-expanded','false');
 let nextPoll=null,timerSeq=0;
 const activeTimers=new Map();
 let configKeydown;
-globalThis.window={addEventListener(type,fn){if(type==='keydown')configKeydown=fn;}};answerDialog=()=>true;
+const windowListeners={};
+globalThis.window={addEventListener(type,fn){(windowListeners[type]??=[]).push(fn);if(type==='keydown')configKeydown=fn;},removeEventListener(type,fn){if(windowListeners[type])windowListeners[type]=windowListeners[type].filter(h=>h!==fn);}};answerDialog=()=>true;
 globalThis.setTimeout=(fn,delay=0)=>{const id=++timerSeq;activeTimers.set(id,{fn,delay});nextPoll=()=>{activeTimers.delete(id);return fn();};return id;};
 globalThis.clearTimeout=id=>{activeTimers.delete(id);};
 let saves=0,liveApplies=0,presetActivations=0,sessionState=null,activeConfigurationRevision=null,pendingConfigurationRevision=null,dspReloadError=null,liveApplyMode='applied',presetActivateMode='applied',currentRevision='fixture-revision';
@@ -101,6 +102,8 @@ let compileNextError=null;
 const l1CompilePosts=[];
 let l1CompileResponse={ok:true,result:{firFile:'D:/compiled/personal-l1.wav',digest:'1'.repeat(64),sealLeakLeft:'ok',sealLeakRight:'ok',loo:{meanLeftRmsDb:0.42,meanRightRmsDb:0.38},gainRangeDb:{minDb:-4.5,maxDb:3.2}}};
 let holdNextL1Compile=null;
+const previewRequests=[];
+let holdNextPreviewStart=null;
 let mockEndpoints=[
  {id:'{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}',name:'Speakers (Realtek High Definition Audio)',isDefault:true},
  {id:'{0.0.0.00000000}.{aae198db-ab16-4130-aa7d-095c64105833}',name:'VB-Audio Virtual Cable',isDefault:false},
@@ -145,6 +148,33 @@ globalThis.fetch=async(url,options={})=>{
   midiQueries++;
   if(midiInputsOffline)throw new TypeError('Failed to fetch');
   body={inputsOpened:false,devices:structuredClone(mockMidiDevices)};
+ }
+ else if(url.endsWith('/binaural/libraries')){
+  body={libraries:[{id:'lib-fixture',name:'Fixture Library',revision:'1',enabled:true,results:[
+   {path:'D:/heads/p0200.sofa',role:'human_hrtf',duplicate:false,reason:null},
+   {path:'D:/rooms/hall.sofa',role:'room_brir',duplicate:false,reason:null},
+  ]}]};
+ }
+ else if(url.endsWith('/binaural/catalog')){
+  body={defaultRoot:'D:/sofa-libraries',packs:[]};
+ }
+ else if(url.endsWith('/binaural/selection/candidates')){
+  body={candidates:[
+   {clusterId:'cluster-0',sofaPath:'D:/heads/p0200.sofa'},
+   {clusterId:'cluster-1',sofaPath:'D:/heads/p0201.sofa'},
+  ],control:{clusterId:'control',sofaPath:'D:/heads/p0200.sofa'}};
+ }
+ else if(url.endsWith('/binaural/selection/preview')){
+  assert.equal(options.method,'POST');
+  assert.equal(options.headers['X-NSP-Token'],'fixture');
+  const reqBody=JSON.parse(options.body);
+  previewRequests.push({body:reqBody,keepalive:options.keepalive,headers:structuredClone(options.headers)});
+  if(reqBody.action==='preview'&&holdNextPreviewStart){
+   const gate=holdNextPreviewStart;
+   holdNextPreviewStart=null;
+   await gate;
+  }
+  body={ok:true,previewId:reqBody.previewId,action:reqBody.action};
  }
  else if(url.endsWith('/binaural/calibration/compile-fr')){
   assert.equal(options.method,'POST');
@@ -2265,6 +2295,114 @@ try{
   assert.equal(input('binaural.sofaFile'),undefined);
   assert.equal(input('binaural.crossfeed.angleDeg'),undefined);
   assert.ok(input('outputProcessing.headphoneCalibration.source'),'HpTF calibration remains available in BRIR mode');
+  // SofaLibraryPanel mounts in brir mode without the ear-wizard trigger and guards mismatched head entries.
+  await new Promise(resolve=>setImmediate(resolve));
+  const brirSofaPanel=element('fields').querySelector('[data-section="sofa-library"]');
+  assert.ok(brirSofaPanel,'SofaLibraryPanel mounts in brir mode');
+  assert.equal(brirSofaPanel.querySelector('[data-sofa-library-action="wizard"]'),null,'Ear wizard trigger is omitted in brir mode');
+  const brirUseButtons=brirSofaPanel.querySelectorAll('[data-sofa-library-action="use"]');
+  assert.equal(brirUseButtons.length,2);
+  assert.equal(brirUseButtons[0].disabled,true,'Head entry Use profile button is disabled in brir mode');
+  assert.equal(brirUseButtons[1].disabled,false,'Room entry Use profile button is enabled in brir mode');
+  // Switch to hybrid mode to verify SofaLibraryPanel mounts with the ear-wizard trigger and popup/pagehide unload rollback.
+  change('binaural.mode','hybrid');
+  await new Promise(resolve=>setImmediate(resolve));
+  const hybridSofaPanel=element('fields').querySelector('[data-section="sofa-library"]');
+  assert.ok(hybridSofaPanel,'SofaLibraryPanel mounts in hybrid mode');
+  const wizardBtn=hybridSofaPanel.querySelector('[data-sofa-library-action="wizard"]');
+  assert.ok(wizardBtn,'Ear wizard trigger is shown in hybrid mode');
+  // Regression: popup pending-start + popup-close (beforeunload/pagehide) and main-window pagehide unload roll back live preview with keepalive: true.
+  {
+   const origBaseURI=document.baseURI;
+   const origDocEl=document.documentElement;
+   const origOpen=globalThis.window.open;
+   document.baseURI='http://127.0.0.1:8867/configuration.html';
+   document.documentElement={lang:'en',dataset:{theme:'dark'}};
+   const makeFakePopup=()=>{
+    const host=new Element('main');
+    host.id='earSelectionPopup';
+    const listeners={};
+    const popup={
+     closed:false,
+     focused:false,
+     onbeforeunload:null,
+     addEventListener(type,fn){(listeners[type]??=[]).push(fn);},
+     removeEventListener(type,fn){if(listeners[type])listeners[type]=listeners[type].filter(h=>h!==fn);},
+     dispatchUnload(){
+      this.onbeforeunload?.();
+      for(const fn of [...(listeners.pagehide??[])])fn();
+     },
+     focus(){this.focused=true;},
+     close(){
+      if(this.closed)return;
+      this.closed=true;
+      this.dispatchUnload();
+     },
+     document:{
+      open(){},
+      write(){},
+      close(){},
+      querySelector(sel){return sel==='#earSelectionPopup'?host:null;},
+     },
+    };
+    host.ownerDocument={defaultView:popup};
+    return {popup,host};
+   };
+   try{
+    // 1. Popup pending-start + popup-close dispatches keepalive restore synchronously and never leaks livePreview on late resolve.
+    previewRequests.length=0;
+    const firstPopup=makeFakePopup();
+    globalThis.window.open=()=>firstPopup.popup;
+    wizardBtn.listeners.click();
+    const modeSelect=firstPopup.host.querySelector('[data-ear-wizard-mode]');
+    assert.ok(modeSelect,'Wizard setup mode selector renders in popup');
+    modeSelect.value='live-preview';
+    let releasePreviewStart;
+    holdNextPreviewStart=new Promise(resolve=>{releasePreviewStart=resolve;});
+    const submitPromise=firstPopup.host.querySelector('form').listeners.submit({preventDefault(){}});
+    await new Promise(resolve=>setImmediate(resolve));
+    const startPreviewReq=previewRequests.find(r=>r.body.action==='preview');
+    assert.ok(startPreviewReq,'Initial live-preview request is in flight');
+    // Close popup while previewProfile is still pending (fires both beforeunload and pagehide).
+    firstPopup.popup.close();
+    const syncRestores=previewRequests.filter(r=>r.body.action==='restore');
+    assert.equal(syncRestores.length,1,'Popup unload dispatches restorePreview synchronously once for pending preview');
+    assert.equal(syncRestores[0].body.previewId,startPreviewReq.body.previewId);
+    assert.equal(syncRestores[0].keepalive,true,'Popup unload restorePreview sets keepalive: true');
+    // Late previewProfile completion does not duplicate restorePreview and stays unmounted.
+    releasePreviewStart();
+    await submitPromise;
+    await new Promise(resolve=>setImmediate(resolve));
+    const postResolveRestores=previewRequests.filter(r=>r.body.action==='restore');
+    assert.equal(postResolveRestores.length,1,'Late previewProfile resolution does not duplicate restorePreview after popup unload');
+    assert.equal(firstPopup.host.querySelector('[data-ear-wizard-slot]'),null,'Stale pending start does not render round controls');
+
+    // 2. Main-window pagehide unload restores active live preview with keepalive: true and closes popup.
+    previewRequests.length=0;
+    const secondPopup=makeFakePopup();
+    globalThis.window.open=()=>secondPopup.popup;
+    wizardBtn.listeners.click();
+    secondPopup.host.querySelector('[data-ear-wizard-mode]').value='live-preview';
+    secondPopup.host.querySelector('form').listeners.submit({preventDefault(){}});
+    for(let i=0;i<6;i++)await new Promise(resolve=>setImmediate(resolve));
+    const activePreviewReq=previewRequests.find(r=>r.body.action==='preview');
+    assert.ok(activePreviewReq,'Second popup live preview is active');
+    for(const fn of [...(windowListeners.pagehide??[])])fn();
+    const mainUnloadRestores=previewRequests.filter(r=>r.body.action==='restore');
+    assert.equal(mainUnloadRestores.length,1,'Main-window pagehide dispatches restorePreview synchronously with keepalive');
+    assert.equal(mainUnloadRestores[0].body.previewId,activePreviewReq.body.previewId);
+    assert.equal(mainUnloadRestores[0].keepalive,true);
+    assert.equal(secondPopup.popup.closed,true,'Main-window pagehide closes open wizard popup');
+   }finally{
+    holdNextPreviewStart=null;
+    if(origOpen===undefined)delete globalThis.window.open; else globalThis.window.open=origOpen;
+    if(origBaseURI===undefined)delete document.baseURI; else document.baseURI=origBaseURI;
+    if(origDocEl===undefined)delete document.documentElement; else document.documentElement=origDocEl;
+   }
+  }
+  // Restore brir mode and clear brirFile to keep subsequent baseline assertions unchanged.
+  change('binaural.mode','brir');
+  change('binaural.brirFile','');
   await submit();
   assert.equal(saves,before);
   assert.equal(focusedElement,input('binaural.brirFile'));

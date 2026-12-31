@@ -735,6 +735,18 @@ console.log('PASS binaural profile safety, stereo DSP field attribution and defa
    assert.equal(binauralErrors(limited)[0].field,'binaural.decayTrimS');
   }
  }
+ // Switching between hybrid (sofaFile) and brir (brirFile) preserves both paths and validates cleanly.
+ const roomSwitch=prepare({renderer:'binaural',outputBackend:'asio'},'playback');
+ roomSwitch.binaural.sofaFile='D:/heads/p0200.sofa';
+ roomSwitch.binaural.brirFile='D:/rooms/hall.sofa';
+ roomSwitch.binaural.mode='brir';
+ assert.deepEqual(binauralErrors(roomSwitch),[]);
+ assert.equal(prepare(roomSwitch,'playback').binaural.brirFile,'D:/rooms/hall.sofa');
+ assert.equal(prepare(roomSwitch,'playback').binaural.sofaFile,'D:/heads/p0200.sofa');
+ roomSwitch.binaural.mode='hybrid';
+ assert.deepEqual(binauralErrors(roomSwitch),[]);
+ assert.equal(prepare(roomSwitch,'playback').binaural.sofaFile,'D:/heads/p0200.sofa');
+ assert.equal(prepare(roomSwitch,'playback').binaural.brirFile,'D:/rooms/hall.sofa');
 }
 console.log('PASS measured decay trim preserves null and zero and rejects invalid room settings');
 
