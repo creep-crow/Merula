@@ -869,7 +869,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/mixer.rs",
-      "sha256": "ce94361899a9ba3f42c04c049ff5e32f411ffe166c71e9b218ab397f4ebe112d"
+      "sha256": "ef4dc962fdd9f9497464488aac0070ea37fc223c08a945fca0cb8c4e8e51c8a5"
     },
     {
       "path": "modules/binaural-renderer/src/nupols.rs",
@@ -893,7 +893,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/room/alignment.rs",
-      "sha256": "d119efe7bfa61c9f953f30a70325c639fb33cdc3229493ae17376043111d0a2b"
+      "sha256": "8d93c345c08dd7b39ccc9d062bb5d5cb7ffccfdd8165d84cfef039d31007fcb4"
     },
     {
       "path": "modules/binaural-renderer/src/room/early.rs",
@@ -1117,7 +1117,7 @@
     },
     {
       "path": "modules/binaural-renderer/tests/phase2_loudness.rs",
-      "sha256": "6bdd6eaad9c6b0abf5eca9fa1d728aca7ed2dd9c00e4e009d921d72418d7d9b5"
+      "sha256": "786430657fb4b05cf0a291e368fb91ec19d0e9a5b3860b0d807571a2aae7b721"
     },
     {
       "path": "modules/binaural-renderer/tests/phase2_nupols.rs",
