@@ -1318,20 +1318,22 @@ fn sanitize_stem(value: &str) -> String {
 
 fn strip_verbatim_prefix(path: &Path) -> Result<String, FrCompileError> {
     let value = path.to_string_lossy().into_owned();
-    if value.len() >= 8 && value[..8].eq_ignore_ascii_case("\\\\?\\UNC\\") {
+    if let Some(rest) = value.strip_prefix(r"\\?\") {
+        if matches!(rest.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic()) {
+            return Ok(rest.to_owned());
+        }
         return Err(FrCompileError::new(
             "InvalidOptions",
-            "output-dir may not resolve to a UNC share",
+            "output-dir may not resolve to a UNC or device path",
         ));
     }
-    let stripped = value.strip_prefix("\\\\?\\").unwrap_or(&value);
-    if stripped.starts_with("\\\\") || stripped.starts_with("//") {
+    if value.starts_with("\\\\") || value.starts_with("//") {
         return Err(FrCompileError::new(
             "InvalidOptions",
-            "output-dir may not resolve to a UNC share",
+            "output-dir may not resolve to a UNC or device path",
         ));
     }
-    Ok(stripped.to_owned())
+    Ok(value)
 }
 
 fn clean_reference(value: &str) -> String {
@@ -2515,5 +2517,43 @@ mod tests {
         #[cfg(unix)]
         let _ = fs::remove_file(&linked);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn strip_verbatim_prefix_allows_local_drives_and_rejects_unc_and_device_paths() {
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\C:\Users\merula\calibrations")).unwrap(),
+            r"C:\Users\merula\calibrations"
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\d:\calibrations")).unwrap(),
+            r"d:\calibrations"
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"C:\Users\merula\calibrations")).unwrap(),
+            r"C:\Users\merula\calibrations"
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new("/tmp/merula/calibrations")).unwrap(),
+            "/tmp/merula/calibrations"
+        );
+
+        for rejected in [
+            r"\\?\UNC\server\share\calibrations",
+            r"\\?\unc\server\share\calibrations",
+            r"\\?\Volume{12345678-1234-1234-1234-1234567890ab}\calibrations",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\calibrations",
+            r"\\?\pipe\merula",
+            r"\\?\C:relative\calibrations",
+            r"\\?\C:/forward/calibrations",
+            r"\\.\C:\Users\merula\calibrations",
+            r"\\.\PhysicalDrive0",
+            r"\\server\share\calibrations",
+            "//server/share/calibrations",
+        ] {
+            let err = strip_verbatim_prefix(Path::new(rejected))
+                .expect_err(&format!("expected rejection for {rejected}"));
+            assert_eq!(err.code, "InvalidOptions", "unexpected code for {rejected}");
+        }
     }
 }

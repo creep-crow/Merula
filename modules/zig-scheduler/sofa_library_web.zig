@@ -719,8 +719,15 @@ fn runInspectWithTimeout(argv: []const []const u8, timeout_ms: c.DWORD) !std.pro
         max_bytes: usize,
         bytes: ?[]u8 = null,
         failed: bool = false,
+        cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
         fn run(self: *@This()) void {
+            defer self.done.store(true, .release);
+            if (self.cancelled.load(.acquire)) {
+                self.failed = true;
+                return;
+            }
             self.bytes = self.file.readToEndAlloc(u.a, self.max_bytes) catch {
                 self.failed = true;
                 return;
@@ -741,20 +748,21 @@ fn runInspectWithTimeout(argv: []const []const u8, timeout_ms: c.DWORD) !std.pro
         return error.BinauralInspectFailed;
     };
     const stderr_thread = std.Thread.spawn(.{}, PipeReader.run, .{&stderr_reader}) catch {
-        _ = u.c.TerminateProcess(@ptrCast(child.id), 1);
-        const handle_terminated = u.c.WaitForSingleObject(@ptrCast(child.id), 5_000) == u.c.WAIT_OBJECT_0;
-        stdout_thread.join();
+        const handle_terminated = terminateWindowsChildBounded(&child, 5_000);
+        cancelWindowsPipeReader(stdout_reader.file, &stdout_reader.cancelled, &stdout_reader.done);
         reapWindowsChildAfterAbnormalWait(&child, handle_terminated);
+        stdout_thread.join();
         if (stdout_reader.bytes) |bytes| u.a.free(bytes);
         return error.BinauralInspectFailed;
     };
     const wait_outcome = classifyWindowsWaitResult(c.WaitForSingleObject(child.id, timeout_ms));
     if (inspectWaitOutcomeError(wait_outcome)) |wait_err| {
-        _ = u.c.TerminateProcess(@ptrCast(child.id), 1);
-        const handle_terminated = u.c.WaitForSingleObject(@ptrCast(child.id), 5_000) == u.c.WAIT_OBJECT_0;
+        const handle_terminated = terminateWindowsChildBounded(&child, 5_000);
+        cancelWindowsPipeReader(stdout_reader.file, &stdout_reader.cancelled, &stdout_reader.done);
+        cancelWindowsPipeReader(stderr_reader.file, &stderr_reader.cancelled, &stderr_reader.done);
+        reapWindowsChildAfterAbnormalWait(&child, handle_terminated);
         stdout_thread.join();
         stderr_thread.join();
-        reapWindowsChildAfterAbnormalWait(&child, handle_terminated);
         if (stdout_reader.bytes) |bytes| u.a.free(bytes);
         if (stderr_reader.bytes) |bytes| u.a.free(bytes);
         return wait_err;
@@ -807,12 +815,19 @@ const PipeCollector = struct {
     max_bytes: usize,
     output: []u8 = &.{},
     failed: bool = false,
+    cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     fn run(self: *PipeCollector) void {
+        defer self.done.store(true, .release);
         var list = std.ArrayList(u8).init(self.allocator);
         errdefer list.deinit();
         var scratch: [4096]u8 = undefined;
         while (true) {
+            if (self.cancelled.load(.acquire)) {
+                self.failed = true;
+                return;
+            }
             const n = self.file.read(&scratch) catch {
                 self.failed = true;
                 return;
@@ -857,9 +872,23 @@ fn inspectWaitOutcomeError(outcome: WindowsWaitOutcome) ?anyerror {
     };
 }
 
-fn terminateAndReapWindowsChildBounded(child: *std.process.Child, bounded_wait_ms: u32) void {
+fn terminateWindowsChildBounded(child: *std.process.Child, bounded_wait_ms: u32) bool {
     _ = u.c.TerminateProcess(@ptrCast(child.id), 1);
-    const handle_terminated = u.c.WaitForSingleObject(@ptrCast(child.id), bounded_wait_ms) == u.c.WAIT_OBJECT_0;
+    return u.c.WaitForSingleObject(@ptrCast(child.id), bounded_wait_ms) == u.c.WAIT_OBJECT_0;
+}
+
+fn cancelWindowsPipeReader(file: std.fs.File, cancelled: *std.atomic.Value(bool), done: *const std.atomic.Value(bool)) void {
+    cancelled.store(true, .release);
+    var attempts: usize = 0;
+    while (!done.load(.acquire) and attempts < 500) : (attempts += 1) {
+        _ = u.c.CancelIoEx(@ptrCast(file.handle), null);
+        if (done.load(.acquire)) break;
+        std.time.sleep(2 * std.time.ns_per_ms);
+    }
+}
+
+fn terminateAndReapWindowsChildBounded(child: *std.process.Child, bounded_wait_ms: u32) void {
+    const handle_terminated = terminateWindowsChildBounded(child, bounded_wait_ms);
     reapWindowsChildAfterAbnormalWait(child, handle_terminated);
 }
 
@@ -914,10 +943,10 @@ fn runChildBounded(
     };
     const stderr_thread = std.Thread.spawn(.{}, PipeCollector.run, .{&stderr_collector}) catch |err| {
         if (builtin.os.tag == .windows) {
-            _ = u.c.TerminateProcess(@ptrCast(child.id), 1);
-            const handle_terminated = u.c.WaitForSingleObject(@ptrCast(child.id), 5_000) == u.c.WAIT_OBJECT_0;
-            stdout_thread.join();
+            const handle_terminated = terminateWindowsChildBounded(&child, 5_000);
+            cancelWindowsPipeReader(stdout_collector.file, &stdout_collector.cancelled, &stdout_collector.done);
             reapWindowsChildAfterAbnormalWait(&child, handle_terminated);
+            stdout_thread.join();
         } else {
             _ = child.kill() catch {};
             stdout_thread.join();
@@ -937,30 +966,34 @@ fn runChildBounded(
             },
             .timed_out => {
                 timed_out = true;
-                _ = u.c.TerminateProcess(@ptrCast(child.id), 1);
-                handle_terminated = u.c.WaitForSingleObject(@ptrCast(child.id), 5_000) == u.c.WAIT_OBJECT_0;
+                handle_terminated = terminateWindowsChildBounded(&child, 5_000);
             },
             .failed => {
                 wait_failed = true;
-                _ = u.c.TerminateProcess(@ptrCast(child.id), 1);
-                handle_terminated = u.c.WaitForSingleObject(@ptrCast(child.id), 5_000) == u.c.WAIT_OBJECT_0;
+                handle_terminated = terminateWindowsChildBounded(&child, 5_000);
             },
         }
     }
 
-    stdout_thread.join();
-    stderr_thread.join();
-
     if (timed_out or wait_failed) {
         if (builtin.os.tag == .windows) {
+            cancelWindowsPipeReader(stdout_collector.file, &stdout_collector.cancelled, &stdout_collector.done);
+            cancelWindowsPipeReader(stderr_collector.file, &stderr_collector.cancelled, &stderr_collector.done);
             reapWindowsChildAfterAbnormalWait(&child, handle_terminated);
+            stdout_thread.join();
+            stderr_thread.join();
         } else {
             _ = child.kill() catch {};
+            stdout_thread.join();
+            stderr_thread.join();
         }
         if (stdout_collector.output.len != 0) allocator.free(stdout_collector.output);
         if (stderr_collector.output.len != 0) allocator.free(stderr_collector.output);
         return if (timed_out) error.ChildTimedOut else error.ChildWaitFailed;
     }
+
+    stdout_thread.join();
+    stderr_thread.join();
 
     const term = child.wait() catch |err| {
         if (stdout_collector.output.len != 0) allocator.free(stdout_collector.output);
@@ -2404,5 +2437,46 @@ test "classifyWindowsWaitResult distinguishes exited, timed out, and WAIT_FAILED
         fake_child.id = @ptrCast(proc_ev);
         fake_child.thread_handle = @ptrCast(thread_ev);
         terminateAndReapWindowsChildBounded(&fake_child, 20);
+
+        // Verify TerminateProcess failure + still-open pipe write end does not
+        // block thread.join() or child reaping: an unsignaled manual-reset event
+        // handle fails TerminateProcess harmlessly and leaves handle_terminated=false,
+        // while keeping the pipe write end open simulates a surviving child/grandchild.
+        var read_pipe: u.c.HANDLE = null;
+        var write_pipe: u.c.HANDLE = null;
+        try std.testing.expect(u.c.CreatePipe(&read_pipe, &write_pipe, null, 0) != 0);
+        defer _ = u.c.CloseHandle(write_pipe);
+
+        const proc_ev2 = u.c.CreateEventW(null, 1, 0, null) orelse {
+            _ = u.c.CloseHandle(read_pipe);
+            return error.Unexpected;
+        };
+        const thread_ev2 = u.c.CreateEventW(null, 1, 0, null) orelse {
+            _ = u.c.CloseHandle(proc_ev2);
+            _ = u.c.CloseHandle(read_pipe);
+            return error.Unexpected;
+        };
+        var pipe_child = std.process.Child.init(&.{"dummy"}, std.testing.allocator);
+        pipe_child.id = @ptrCast(proc_ev2);
+        pipe_child.thread_handle = @ptrCast(thread_ev2);
+        pipe_child.stdout = std.fs.File{ .handle = @ptrCast(read_pipe) };
+
+        var collector = PipeCollector{
+            .file = pipe_child.stdout.?,
+            .allocator = std.testing.allocator,
+            .max_bytes = 4096,
+        };
+        const reader_thread = try std.Thread.spawn(.{}, PipeCollector.run, .{&collector});
+        std.time.sleep(20 * std.time.ns_per_ms);
+
+        const terminated = terminateWindowsChildBounded(&pipe_child, 20);
+        try std.testing.expect(!terminated);
+        cancelWindowsPipeReader(collector.file, &collector.cancelled, &collector.done);
+        reapWindowsChildAfterAbnormalWait(&pipe_child, terminated);
+        reader_thread.join();
+        if (collector.output.len != 0) std.testing.allocator.free(collector.output);
+        try std.testing.expect(collector.failed);
+        try std.testing.expect(collector.done.load(.acquire));
+        try std.testing.expect(pipe_child.stdout == null);
     }
 }

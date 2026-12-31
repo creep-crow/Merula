@@ -846,8 +846,8 @@
     },
     {
       "path": "modules/binaural-renderer/src/hptf/fr_compile.rs",
-      "sha256": "5d9088e4da4e7b3fb3bb9d5e476a4e19e66bea6aea8d00aac3488e65336b768e",
-      "bytes": 90466
+      "sha256": "9cf1d353edb8c1a88e78eccd5560a135895a8ff0cfc0c28b6fd143aab8155914",
+      "bytes": 92100
     },
     {
       "path": "modules/binaural-renderer/src/hptf/l1_personal.rs",
@@ -4652,8 +4652,8 @@
     },
     {
       "path": "modules/zig-scheduler/sofa_library_web.zig",
-      "sha256": "16712ab134f1c6f16a89ddad400d6e703fcbab415a8857cc1ab75821fbcfd40a",
-      "bytes": 110753
+      "sha256": "634bb8e2d01865b464bb53d60980dadb566e16c7dba8ee37808af44b63f3874a",
+      "bytes": 114438
     },
     {
       "path": "modules/zig-scheduler/stop_proof.zig",
