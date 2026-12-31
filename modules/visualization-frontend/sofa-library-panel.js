@@ -364,9 +364,11 @@ export class SofaLibraryPanel {
       append(row, title, summary, controls);
       const entryList = el('ul', '', {className: 'sofa-library-entries'});
       for (const entry of entries) {
-        const item = el('li', `${entry.path ?? ''} · ${libraryEntryRoleLabel(entry)} · ${libraryEntryStatusLabel(entry)}`, {
+        const item = el('li', '', {
           dataset: {role: role(entry), status: libraryEntryStatus(entry)},
         });
+        const pathLabel = el('span', `${entry.path ?? ''} · ${libraryEntryRoleLabel(entry)} · ${libraryEntryStatusLabel(entry)}`, {className: 'sofa-library-entry-path'});
+        append(item, pathLabel);
         if (accepted(entry)) {
           const use = el('button', t('config.sofaLibrary.useProfile'), {type: 'button', dataset: {'sofaLibraryAction': 'use'}});
           use?.addEventListener?.('click', () => this.setProfile(entry));

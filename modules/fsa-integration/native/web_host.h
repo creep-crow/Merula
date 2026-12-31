@@ -2,6 +2,7 @@
 #ifndef FSA_WEB_HOST_H
 #define FSA_WEB_HOST_H
 #include "web_contract.h"
+#include "ws2_loopback.h"
 #include <string.h>
 
 #define FSA_WEB_HOST_PORT 8867u
@@ -56,23 +57,6 @@ static inline FSA_WebWaitResult fsa_web_wait_ready(
     }
 }
 
-typedef struct FSA_SockAddrIn {
-    short sin_family;
-    unsigned short sin_port;
-    unsigned int sin_addr;
-    char sin_zero[8];
-} FSA_SockAddrIn;
-
-typedef struct FSA_FdSet {
-    unsigned int fd_count;
-    UINT_PTR fd_array[64];
-} FSA_FdSet;
-
-typedef struct FSA_TimeVal {
-    long tv_sec;
-    long tv_usec;
-} FSA_TimeVal;
-
 static inline int fsa_web_http_status_is_200(const char *buf, size_t len) {
     if(!buf || len < 12u)return 0;
     if(memcmp(buf, "HTTP/1.1 200", 12u) != 0 && memcmp(buf, "HTTP/1.0 200", 12u) != 0)return 0;
@@ -104,162 +88,24 @@ static inline size_t fsa_web_format_status_request(unsigned short port, char *bu
 }
 
 static inline int fsa_web_probe_port(unsigned short port, unsigned timeout_ms) {
-    HMODULE ws2 = LoadLibraryW(L"ws2_32.dll");
-    if(!ws2)return 0;
-    typedef int (WINAPI *FnWSAStartup)(WORD, void *);
-    typedef int (WINAPI *FnWSACleanup)(void);
-    typedef int (WINAPI *FnWSAGetLastError)(void);
-    typedef UINT_PTR (WINAPI *FnSocket)(int, int, int);
-    typedef int (WINAPI *FnIoctlSocket)(UINT_PTR, long, unsigned long *);
-    typedef int (WINAPI *FnConnect)(UINT_PTR, const void *, int);
-    typedef int (WINAPI *FnSelect)(int, FSA_FdSet *, FSA_FdSet *, FSA_FdSet *, const FSA_TimeVal *);
-    typedef int (WINAPI *FnGetSockOpt)(UINT_PTR, int, int, char *, int *);
-    typedef int (WINAPI *FnSend)(UINT_PTR, const char *, int, int);
-    typedef int (WINAPI *FnRecv)(UINT_PTR, char *, int, int);
-    typedef int (WINAPI *FnCloseSocket)(UINT_PTR);
-
-    FnWSAStartup pWSAStartup = NULL;
-    FnWSACleanup pWSACleanup = NULL;
-    FnWSAGetLastError pWSAGetLastError = NULL;
-    FnSocket pSocket = NULL;
-    FnIoctlSocket pIoctlSocket = NULL;
-    FnConnect pConnect = NULL;
-    FnSelect pSelect = NULL;
-    FnGetSockOpt pGetSockOpt = NULL;
-    FnSend pSend = NULL;
-    FnRecv pRecv = NULL;
-    FnCloseSocket pCloseSocket = NULL;
-
-    FARPROC proc;
-    proc = GetProcAddress(ws2, "WSAStartup"); memcpy(&pWSAStartup, &proc, sizeof(proc));
-    proc = GetProcAddress(ws2, "WSACleanup"); memcpy(&pWSACleanup, &proc, sizeof(proc));
-    proc = GetProcAddress(ws2, "WSAGetLastError"); memcpy(&pWSAGetLastError, &proc, sizeof(proc));
-    proc = GetProcAddress(ws2, "socket"); memcpy(&pSocket, &proc, sizeof(proc));
-    proc = GetProcAddress(ws2, "ioctlsocket"); memcpy(&pIoctlSocket, &proc, sizeof(proc));
-    proc = GetProcAddress(ws2, "connect"); memcpy(&pConnect, &proc, sizeof(proc));
-    proc = GetProcAddress(ws2, "select"); memcpy(&pSelect, &proc, sizeof(proc));
-    proc = GetProcAddress(ws2, "getsockopt"); memcpy(&pGetSockOpt, &proc, sizeof(proc));
-    proc = GetProcAddress(ws2, "send"); memcpy(&pSend, &proc, sizeof(proc));
-    proc = GetProcAddress(ws2, "recv"); memcpy(&pRecv, &proc, sizeof(proc));
-    proc = GetProcAddress(ws2, "closesocket"); memcpy(&pCloseSocket, &proc, sizeof(proc));
-
-    if(!pWSAStartup || !pWSACleanup || !pWSAGetLastError || !pSocket || !pIoctlSocket ||
-       !pConnect || !pSelect || !pGetSockOpt || !pSend || !pRecv || !pCloseSocket) {
-        FreeLibrary(ws2);
-        return 0;
-    }
-
-    unsigned char wsa_data[512];
-    if(pWSAStartup(0x0202u, wsa_data) != 0) {
-        FreeLibrary(ws2);
-        return 0;
-    }
+    FSA_Ws2Session ws2;
+    if(!fsa_ws2_session_open(&ws2))return 0;
 
     int ready = 0;
-    ULONGLONG deadline = GetTickCount64() + (ULONGLONG)timeout_ms;
-    UINT_PTR sock = pSocket(2 /* AF_INET */, 1 /* SOCK_STREAM */, 6 /* IPPROTO_TCP */);
-    if(sock != (UINT_PTR)(~(UINT_PTR)0)) {
-        unsigned long nonblock = 1;
-        if(pIoctlSocket(sock, (long)0x8004667Eu /* FIONBIO */, &nonblock) == 0) {
-            FSA_SockAddrIn addr;
-            memset(&addr, 0, sizeof(addr));
-            addr.sin_family = 2; /* AF_INET */
-            addr.sin_port = (unsigned short)(((port & 0xFFu) << 8) | ((port >> 8) & 0xFFu));
-            addr.sin_addr = 0x0100007Fu; /* 127.0.0.1 in network byte order */
-            int connected = 0;
-            int rc = pConnect(sock, &addr, (int)sizeof(addr));
-            if(rc == 0) {
-                connected = 1;
-            } else {
-                int err = pWSAGetLastError();
-                if(err == 10035 /* WSAEWOULDBLOCK */ || err == 10036 /* WSAEINPROGRESS */) {
-                    ULONGLONG now = GetTickCount64();
-                    unsigned rem = now < deadline ? (unsigned)(deadline - now) : 0u;
-                    FSA_FdSet wfds, efds;
-                    wfds.fd_count = 1; wfds.fd_array[0] = sock;
-                    efds.fd_count = 1; efds.fd_array[0] = sock;
-                    FSA_TimeVal tv;
-                    tv.tv_sec = (long)(rem / 1000u);
-                    tv.tv_usec = (long)((rem % 1000u) * 1000u);
-                    if(pSelect(0, NULL, &wfds, &efds, &tv) > 0 && wfds.fd_count > 0) {
-                        int so_err = -1;
-                        int opt_len = (int)sizeof(so_err);
-                        if(pGetSockOpt(sock, 0xFFFF /* SOL_SOCKET */, 0x1007 /* SO_ERROR */, (char *)&so_err, &opt_len) == 0 && so_err == 0) {
-                            connected = 1;
-                        }
-                    }
-                }
-            }
-
-            if(connected) {
-                char req[128];
-                size_t req_len = fsa_web_format_status_request(port, req, sizeof(req));
-                size_t sent_total = 0;
-                int send_ok = req_len > 0u;
-                while(send_ok && sent_total < req_len) {
-                    int n = pSend(sock, req + sent_total, (int)(req_len - sent_total), 0);
-                    if(n > 0) {
-                        sent_total += (size_t)n;
-                    } else {
-                        int err = pWSAGetLastError();
-                        if(err != 10035 /* WSAEWOULDBLOCK */) {
-                            send_ok = 0;
-                            break;
-                        }
-                        ULONGLONG now = GetTickCount64();
-                        if(now >= deadline) {
-                            send_ok = 0;
-                            break;
-                        }
-                        unsigned rem = (unsigned)(deadline - now);
-                        FSA_FdSet wfds, efds;
-                        wfds.fd_count = 1; wfds.fd_array[0] = sock;
-                        efds.fd_count = 1; efds.fd_array[0] = sock;
-                        FSA_TimeVal tv;
-                        tv.tv_sec = (long)(rem / 1000u);
-                        tv.tv_usec = (long)((rem % 1000u) * 1000u);
-                        if(pSelect(0, NULL, &wfds, &efds, &tv) <= 0 || wfds.fd_count == 0) {
-                            send_ok = 0;
-                            break;
-                        }
-                    }
-                }
-
-                if(send_ok) {
-                    char resp[64];
-                    size_t resp_len = 0;
-                    while(resp_len < sizeof(resp)) {
-                        ULONGLONG now = GetTickCount64();
-                        if(now >= deadline)break;
-                        unsigned rem = (unsigned)(deadline - now);
-                        FSA_FdSet rfds, efds;
-                        rfds.fd_count = 1; rfds.fd_array[0] = sock;
-                        efds.fd_count = 1; efds.fd_array[0] = sock;
-                        FSA_TimeVal tv;
-                        tv.tv_sec = (long)(rem / 1000u);
-                        tv.tv_usec = (long)((rem % 1000u) * 1000u);
-                        int sel = pSelect(0, &rfds, NULL, &efds, &tv);
-                        if(sel <= 0 || rfds.fd_count == 0)break;
-                        int n = pRecv(sock, resp + resp_len, (int)(sizeof(resp) - resp_len), 0);
-                        if(n > 0) {
-                            resp_len += (size_t)n;
-                            if(resp_len >= 13u || memchr(resp, '\n', resp_len) != NULL)break;
-                        } else if(n == 0) {
-                            break;
-                        } else {
-                            int err = pWSAGetLastError();
-                            if(err != 10035 /* WSAEWOULDBLOCK */)break;
-                        }
-                    }
-                    ready = fsa_web_http_status_is_200(resp, resp_len);
-                }
-            }
+    FSA_Ws2Timeout timeout = fsa_ws2_timeout_deadline(timeout_ms);
+    UINT_PTR sock = fsa_ws2_loopback_connect(&ws2, port, &timeout);
+    if(sock != FSA_WS2_INVALID_SOCKET) {
+        char req[128];
+        size_t req_len = fsa_web_format_status_request(port, req, sizeof(req));
+        if(req_len > 0u && fsa_ws2_send_all(&ws2, sock, req, req_len, &timeout)) {
+            char resp[64];
+            size_t resp_len = fsa_ws2_recv_until(&ws2, sock, &timeout, resp, sizeof(resp), 13u, '\n');
+            ready = fsa_web_http_status_is_200(resp, resp_len);
         }
-        pCloseSocket(sock);
+        fsa_ws2_loopback_close(&ws2, sock);
     }
 
-    pWSACleanup();
-    FreeLibrary(ws2);
+    fsa_ws2_session_close(&ws2);
     return ready;
 }
 
