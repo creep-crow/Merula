@@ -4005,7 +4005,7 @@
     },
     {
       "path": "modules/visualization-frontend/configuration.js",
-      "sha256": "8b3ce2102c030b54642ae29d9b6daba0c9fd39d30bc97d87fcd2b8ea65f10f53"
+      "sha256": "86b573672988afea42161944720f0ef9e56d24e61724cda6d5fce90ec172ba08"
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -4017,7 +4017,7 @@
     },
     {
       "path": "modules/visualization-frontend/ear-selection-wizard.js",
-      "sha256": "d523a5d26be8c1a3fef85e1105489ef9e6883609baf366feea15cbbeca239975"
+      "sha256": "3f831dd4208c224c1b60e2136b58a2d47fa693f812c80acc2001a0d59a5ff306"
     },
     {
       "path": "modules/visualization-frontend/ear-selection.js",
@@ -4045,7 +4045,7 @@
     },
     {
       "path": "modules/visualization-frontend/i18n-messages.js",
-      "sha256": "09a04b7cb4728aa8c09e58c156dda6b41f947eeb843690c5f94279a860cdb2fb"
+      "sha256": "1eccad1c1daa773e7765cf16ddb4b30f8963a77d1a74e620e8703bba028cedb8"
     },
     {
       "path": "modules/visualization-frontend/i18n.js",
@@ -4153,11 +4153,11 @@
     },
     {
       "path": "modules/visualization-frontend/sofa-library.js",
-      "sha256": "a463f603c631830bc1bcc42fe13ca74889344132eb009249b29c6f18842d8626"
+      "sha256": "a58d77090c5a8680b8370a549262a03253a0af410bb6322501f8fa35e498952b"
     },
     {
       "path": "modules/visualization-frontend/sofa-wizard.css",
-      "sha256": "5d5fed3648c0163b5768b26275a60d3c25e6e60bf9b6eee859e54cf5d41117a9"
+      "sha256": "64a87a59ef57cfed91d5928e99fa096de7d93233d9d7690435d52f588c8c1ea9"
     },
     {
       "path": "modules/visualization-frontend/spatial-pattern.js",
@@ -4205,7 +4205,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-configuration-page.js",
-      "sha256": "6d5ad6189eaee682e3059b1bb6b2b6b2718a7962c0cd8e5daf2938205727b10d"
+      "sha256": "086211353107ce88664bfd746a7e8bb04505998dbe9e7df44ed26f725ff02180"
     },
     {
       "path": "modules/visualization-frontend/test-configuration.js",
@@ -4221,7 +4221,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-ear-selection.js",
-      "sha256": "fcd8f94382825197b80bc473c794d9e3b4a703e27a424c2935d208cf4a10ae39"
+      "sha256": "8ce46ff7b9ba3f0ab9ab4958215bca501aa67c1bf314a42320c041aab56d1480"
     },
     {
       "path": "modules/visualization-frontend/test-eq-probe.js",
@@ -4281,7 +4281,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-sofa-library.js",
-      "sha256": "79ac453ebeab43f4a4f6af21984c0ca7c51115a9e4d3433a9638fc4e89abc832"
+      "sha256": "ade83b0671a8fa7e7c449eddcce8d81ac01d66edbbaf07dab438a96935b4de34"
     },
     {
       "path": "modules/visualization-frontend/test-spatial-pattern.js",
