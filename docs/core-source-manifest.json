@@ -4045,7 +4045,7 @@
     },
     {
       "path": "modules/visualization-frontend/i18n-messages.js",
-      "sha256": "2f3560c490ddcfc290498e5ebc8b38a448726f07e5b6a6634c37b5068795f8f1"
+      "sha256": "10258676757c4435a34fdfe11e3759f852081204101bb089d4094918cf3018dc"
     },
     {
       "path": "modules/visualization-frontend/i18n.js",
@@ -4149,15 +4149,15 @@
     },
     {
       "path": "modules/visualization-frontend/sofa-library-panel.js",
-      "sha256": "d685cd8c2699522aa5dbe22709dc55b840f53d511e1cf6377d33e9debbbc1f36"
+      "sha256": "0b7c0c812ae3eb9311c890ef87ca62b50bfcf53286024f4943b8c64c5d1955bf"
     },
     {
       "path": "modules/visualization-frontend/sofa-library.js",
-      "sha256": "a463f603c631830bc1bcc42fe13ca74889344132eb009249b29c6f18842d8626"
+      "sha256": "0a24ad2f6fbfc4387e1312997cd6d7494442f6c5de3f941d2614a5056c0d3137"
     },
     {
       "path": "modules/visualization-frontend/sofa-wizard.css",
-      "sha256": "f46cf5753376795dadfe5adb24913b7aa7721a4378a2571896dd274932a2fe4f"
+      "sha256": "1f327ca89fcfe88ba4c2515452054c1533ed0cfdaad3dc4aa82bde4d1ff0ccce"
     },
     {
       "path": "modules/visualization-frontend/spatial-pattern.js",
@@ -4281,7 +4281,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-sofa-library.js",
-      "sha256": "0999274fba42e7f2ad8109caed670ca4f1730617ded760bd41dcfcf61b16560f"
+      "sha256": "adf8a0366bbf5b93c6107decc55399be83dd652acecf556de7c8bfbfec32d216"
     },
     {
       "path": "modules/visualization-frontend/test-spatial-pattern.js",
@@ -4389,7 +4389,7 @@
     },
     {
       "path": "modules/zig-scheduler/Test-WebHost.py",
-      "sha256": "da8a14aa6ac8d952b1d16a2499af3dc58fd10527abebb7940d612e13a1a2cf7e"
+      "sha256": "0035e44c6074a718f3048ac5cc78de4ae84ef7af207d64e4497c5fec3e96a2a0"
     },
     {
       "path": "modules/zig-scheduler/_scheduler_test_support.py",
@@ -4641,7 +4641,7 @@
     },
     {
       "path": "modules/zig-scheduler/sofa_library_web.zig",
-      "sha256": "8aa5e6c57eb6f8670b8f21f485bf5a5d61c9e3ed2b25b60f15f5f6f9926f3a64"
+      "sha256": "40fbcbbcb3a3a07105909db2fcd5ba259ff70fd630767e96cabbf97d5a98f148"
     },
     {
       "path": "modules/zig-scheduler/stop_proof.zig",

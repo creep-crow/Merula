@@ -828,6 +828,9 @@ def test_binaural_library_routes(host_executable, root):
                 assert code == 200, payload
                 scan = json.loads(payload)
                 assert scan["status"] == "complete", scan
+                assert (
+                    isinstance(scan.get("revision"), int) and scan["revision"] >= 1
+                ), scan
                 code, payload, _ = request(
                     "GET",
                     f"/api/web/binaural/libraries/scan/{scan['scanId']}",
@@ -854,10 +857,12 @@ def test_binaural_library_routes(host_executable, root):
                     headers,
                 )
                 assert code == 200, payload
-                rescanned = json.loads(payload)["library"]
+                rescan_body = json.loads(payload)
+                rescanned = rescan_body["library"]
                 assert (
                     rescanned["id"] == library_id
                     and rescanned["revision"] > prior_revision
+                    and rescan_body.get("revision") == rescanned["revision"]
                 )
                 stale_patch = json.dumps({"expectedRevision": 0, "name": "stale"})
                 code, _, _ = request(
@@ -867,6 +872,32 @@ def test_binaural_library_routes(host_executable, root):
                     headers,
                 )
                 assert code == 409, code
+                code, payload, _ = request(
+                    "PATCH",
+                    f"/api/web/binaural/libraries/{library_id}",
+                    json.dumps(
+                        {"revision": rescan_body["revision"], "enabled": False}
+                    ),
+                    headers,
+                )
+                assert code == 200, payload
+                disabled_patch = json.loads(payload)
+                assert disabled_patch["revision"] == rescan_body["revision"] + 1
+                assert (
+                    disabled_patch["library"]["revision"]
+                    == disabled_patch["revision"]
+                )
+                code, payload, _ = request(
+                    "PATCH",
+                    f"/api/web/binaural/libraries/{library_id}",
+                    json.dumps(
+                        {"revision": disabled_patch["revision"], "enabled": True}
+                    ),
+                    headers,
+                )
+                assert code == 200, payload
+                reenabled_patch = json.loads(payload)
+                assert reenabled_patch["revision"] == disabled_patch["revision"] + 1
                 code, _, _ = request(
                     "POST",
                     "/api/web/binaural/selection/summary",
