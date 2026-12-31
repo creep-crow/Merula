@@ -29,7 +29,7 @@
     },
     {
       "path": "AGENTS.md",
-      "sha256": "0342ceac00d33c039c6b96515cf6238a5bf64e4b42ca07452708ba0d6f8c0612"
+      "sha256": "e3da37378cb2f65054aee70cd370dda8e62e06adfeda5d8af1bc3fe9c17e36ec"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -313,7 +313,7 @@
     },
     {
       "path": "docs/ci.md",
-      "sha256": "4fdb47a8e9dc8bfc641b6b017d92dda68d69fd9aa601368d6158f15151a5e313"
+      "sha256": "2f4e574cf88521226609a74bbdfc7dbf60690359be48a7ff8946e1ac68f311fe"
     },
     {
       "path": "docs/development.md",
@@ -4929,7 +4929,7 @@
     },
     {
       "path": "tools/ci/test_docs_consistency.py",
-      "sha256": "9855ba437a339113ac69bdb9fb6e9377b5c35d1ac4a156a4a9e1b826de6a19ea"
+      "sha256": "4b2eaa4c5be4000b3d4f094ea51e811479aa2f4d127928c4fac893188bc2a5fc"
     },
     {
       "path": "tools/ci/test_merula_identity.py",

@@ -185,28 +185,41 @@ This script executes:
 
 ## Build and Isolated Contract Tests
 
-Windows CI (`.github/workflows/windows-build.yml`) splits validation into three
-stages while keeping a single `source-and-contracts` status check for branch
-protection:
+Windows CI (`.github/workflows/windows-build.yml`) splits validation into six
+standalone jobs while keeping a single `source-and-contracts` status check for
+branch protection (`push` and `pull_request` run all shards and reject skipped
+shards, while `workflow_dispatch` selects affected shards incrementally):
 
-1. **`build-and-lint` (`windows-2022`)**: verifies the source manifest and
-   Markdown encoding, prepares pinned toolchains and offline dependencies, runs
-   `./tools/ci/Lint-Windows.ps1`, builds the product and FreeSurround 480/240,
-   re-verifies the source manifest, and uploads built runtime outputs
-   (`build/nsp-product/` and companion test binaries, `retention-days: 1`) for
-   the `core` test shard.
-2. **`test-shards` (`windows-2022`, `fail-fast: false`)**: fans out
-   `./tools/ci/Test-Candidate.ps1 -SkipCrossPlatform` across three parallel
-   shards with shard-scoped incremental caches and run/attempt-scoped log
-   artifacts (`public-windows-logs-<shard>-<run_id>-<run_attempt>`):
-   - `core`: `-Suite Core -ReuseBuiltScheduler -SkipCrossPlatform` (downloads
-     built runtime outputs and installs cached, hash-locked `jsonschema==4.26.0`
-     via `tools/ci/requirements-windows-schema.txt`)
-   - `rust-offline`: `-Suite LsacAdapter,Binaural,MediaFoundationDecoder -SkipCrossPlatform`
-   - `native-cpp`: `-Suite Wasapi,SincResampler,NativeCapture,Asio,SpatialRenderer,FreeSurround,PackageRelease -SkipCrossPlatform`
-3. **`source-and-contracts` (`ubuntu-latest`, `if: always()`)**: aggregates
-   `build-and-lint` and `test-shards` so branch protection rules continue to
-   target a single required check.
+1. **`changes` (`ubuntu-latest`)**: detects affected validation shards and
+   outputs `run_build`, `run_core`, `run_rust_offline`, and `run_native_cpp`.
+   On `push` and `pull_request`, all four flags are `true`; on
+   `workflow_dispatch`, it selects affected shards incrementally and runs
+   `tools/ci/Verify-Candidate.py` and `tools/Check-MarkdownEncoding.py .`
+   directly when `run_build` is `false`.
+2. **`build-and-lint` (`windows-2022`, `needs: changes`)**: verifies the source
+   manifest and Markdown encoding, prepares pinned toolchains and offline
+   dependencies, runs `./tools/ci/Lint-Windows.ps1`, builds the product and
+   FreeSurround 480/240, re-verifies the source manifest, and uploads built
+   runtime outputs (`build/nsp-product/` and companion test binaries,
+   `retention-days: 1`) for `test-core`.
+3. **`test-core` (`windows-2022`, `needs: [changes, build-and-lint]`)**:
+   downloads built runtime outputs, installs cached, hash-locked
+   `jsonschema==4.26.0` via `tools/ci/requirements-windows-schema.txt`, and
+   runs `./tools/ci/Test-Candidate.ps1 -Python $env:MERULA_CI_PYTHON -Suite Core -ReuseBuiltScheduler -SkipCrossPlatform`
+   with shard-scoped incremental caches and run/attempt-scoped logs
+   (`public-windows-logs-core-<run_id>-<run_attempt>`).
+4. **`test-rust-offline` (`windows-2022`, `needs: changes`)**: runs in parallel
+   with `build-and-lint` using
+   `./tools/ci/Test-Candidate.ps1 -Suite LsacAdapter,Binaural,MediaFoundationDecoder -SkipCrossPlatform`
+   (`public-windows-logs-rust-offline-<run_id>-<run_attempt>`).
+5. **`test-native-cpp` (`windows-2022`, `needs: changes`)**: runs in parallel
+   with `build-and-lint`, prepares only pinned LLVM and Zig toolchains, and
+   runs `./tools/ci/Test-Candidate.ps1 -Suite Wasapi,SincResampler,NativeCapture,Asio,SpatialRenderer,FreeSurround,PackageRelease -SkipCrossPlatform`
+   (`public-windows-logs-native-cpp-<run_id>-<run_attempt>`).
+6. **`source-and-contracts` (`ubuntu-latest`, `needs: [changes, build-and-lint, test-core, test-rust-offline, test-native-cpp]`, `if: always()`)**:
+   aggregates all five upstream jobs so branch protection rules continue to
+   target a single required check, and fails if any shard is skipped on `push`
+   or `pull_request`.
 
 Local full build and isolated contract commands:
 
