@@ -1,6 +1,7 @@
 # Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 import base64
 from contextlib import ExitStack
+import copy
 import importlib.util
 import json
 import os
@@ -237,6 +238,117 @@ class SignalReportTests(unittest.TestCase):
         struct.pack_into("<I", packet, 44, 0)
         reports.accept(bytes(packet))
         self.assertIsNone(reports.binaspect()["peakWidthUs"])
+
+    def test_binaspect_returns_shared_immutable_reference_without_deepcopy(self):
+        now = [10.0]
+        reports = telemetry_service._SignalReports(lambda: now[0])
+        reports.accept(_binaspect(1, version=1))
+        with mock.patch.object(
+            copy,
+            "deepcopy",
+            side_effect=AssertionError("copy.deepcopy must not run on binaspect reads"),
+        ):
+            first = reports.binaspect()
+            second = reports.binaspect()
+            bkey, snapped = reports.binaspect_snapshot()
+        self.assertIs(first, second)
+        self.assertIs(first, snapped)
+        self.assertEqual(bkey, (1,))
+
+        # Snapshot original state and verify signal_path enriches HTTP projection
+        # without deepcopying or mutating the shared immutable WS snapshot.
+        expected = json.dumps(first, sort_keys=True)
+        with mock.patch.object(
+            copy,
+            "deepcopy",
+            side_effect=AssertionError("copy.deepcopy must not run on signal_path"),
+        ):
+            path_payload = signal_path(None, reports)
+        self.assertIsNot(path_payload["binaspect"], first)
+        self.assertIn("tapName", path_payload["binaspect"])
+        self.assertNotIn("tapName", first)
+        self.assertEqual(json.dumps(first, sort_keys=True), expected)
+
+        # v2 key includes pose state and updates on same-sequence pose transition.
+        reports.accept(_binaspect(2, version=2, flags=0x21))
+        bkey_v2, sample_v2 = reports.binaspect_snapshot()
+        self.assertEqual(bkey_v2, (2, True, False))
+        reports.accept(_binaspect(2, version=2, flags=0x22, pose=(float("nan"),) * 7))
+        bkey_flip, sample_flip = reports.binaspect_snapshot()
+        self.assertEqual(bkey_flip, (2, False, True))
+        self.assertIsNot(sample_flip, sample_v2)
+
+        # Expiry clears both binaspect() and binaspect_snapshot().
+        now[0] = 12.5
+        self.assertIsNone(reports.binaspect())
+        self.assertEqual(reports.binaspect_snapshot(), (None, None))
+
+    def test_binaspect_cache_single_flight_across_16_concurrent_subscribers(self):
+        reports = telemetry_service._SignalReports(lambda: 10.0)
+        reports.accept(_binaspect(7, version=2, flags=0x21))
+        bkey, sample = reports.binaspect_snapshot()
+        expected_sample_json = json.dumps(sample, sort_keys=True)
+
+        encode_calls = []
+        deflate_calls = []
+        validate_calls = []
+        real_encode = telemetry_service.encode
+        real_deflate = telemetry_service.deflate_payload
+        real_validate = contract.validate
+
+        def spy_encode(value):
+            encode_calls.append(value["sequence"])
+            time.sleep(0.01)
+            return real_encode(value)
+
+        def spy_deflate(data):
+            deflate_calls.append(len(data))
+            time.sleep(0.01)
+            return real_deflate(data)
+
+        def spy_validate(value):
+            validate_calls.append(value["messageType"])
+            return real_validate(value)
+
+        cache = telemetry_service._BinaspectCache("native-route", debug=True)
+        barrier = threading.Barrier(16)
+        results = [None] * 16
+        errors = []
+
+        def worker(idx):
+            try:
+                barrier.wait(timeout=5)
+                results[idx] = cache.get(bkey, sample, compressed=True)
+            except BaseException as exc:
+                errors.append(exc)
+
+        with (
+            mock.patch.object(telemetry_service, "encode", side_effect=spy_encode),
+            mock.patch.object(
+                telemetry_service, "deflate_payload", side_effect=spy_deflate
+            ),
+            mock.patch.object(contract, "validate", side_effect=spy_validate),
+        ):
+            threads = [
+                threading.Thread(target=worker, args=(i,), daemon=True)
+                for i in range(16)
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=5)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(encode_calls), 1)
+        self.assertEqual(len(deflate_calls), 1)
+        self.assertEqual(len(validate_calls), 1)
+        self.assertTrue(all(item == results[0] for item in results))
+        raw = cache.get(bkey, sample, compressed=False)
+        self.assertEqual(
+            telemetry_service.inflate_payload(results[0], 65536),
+            raw,
+        )
+        self.assertEqual(json.dumps(sample, sort_keys=True), expected_sample_json)
 
     def test_direct_udp_auth_fallback_without_disk_or_audio_and_snapshot_isolation(
         self,
@@ -2629,6 +2741,296 @@ class ServiceTests(unittest.TestCase):
                         self.assertEqual(fb2, 0xC1)
                         self.assertEqual(comp1, comp2)
                         self.assertEqual(len(deflate_calls), 1)
+            finally:
+                udp.close()
+                try:
+                    parent.send("stop")
+                    if parent.poll(2):
+                        parent.recv()
+                except OSError:
+                    pass
+                parent.close()
+                child.close()
+                worker.join(timeout=5)
+
+    def test_binaspect_http_and_websocket_parity_v1_v2_pose_transitions_and_expiry(
+        self,
+    ):
+        parent, child = multiprocessing.Pipe()
+        secret = b"B" * 32
+        now = [10.0]
+        reports = telemetry_service._SignalReports(lambda: now[0])
+
+        def read_raw_frame(sock):
+            def exact(n):
+                data = b""
+                while len(data) < n:
+                    chunk = sock.recv(n - len(data))
+                    if not chunk:
+                        raise AssertionError("WebSocket closed")
+                    data += chunk
+                return data
+
+            a, b = exact(2)
+            size = b & 127
+            if size == 126:
+                size = struct.unpack("!H", exact(2))[0]
+            elif size == 127:
+                size = struct.unpack("!Q", exact(8))[0]
+            return a, exact(size)
+
+        def open_binaspect_subscriber(port, deflate):
+            sock = socket.create_connection(("127.0.0.1", port), timeout=2)
+            sock.settimeout(3.0)
+            key = base64.b64encode(os.urandom(16)).decode()
+            ext = "Sec-WebSocket-Extensions: permessage-deflate\r\n" if deflate else ""
+            sock.sendall(
+                (
+                    f"GET /v1/telemetry HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{port}\r\n"
+                    f"Origin: http://127.0.0.1:8865\r\n"
+                    f"Upgrade: websocket\r\n"
+                    f"Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Version: 13\r\n"
+                    f"Sec-WebSocket-Key: {key}\r\n"
+                    f"{ext}\r\n"
+                ).encode()
+            )
+            raw = b""
+            while not raw.endswith(b"\r\n\r\n"):
+                raw += sock.recv(1)
+            self.assertIn(b" 101 ", raw)
+            body = json.dumps(
+                dict(
+                    schemaVersion="0.3.0",
+                    messageType="subscribe",
+                    routeId="native-route",
+                    mode="both",
+                    publishRateHz=10,
+                    bands=["all"],
+                    binaspect=True,
+                )
+            ).encode()
+            sock.sendall(mask_frame(1, body))
+            fb, neg = read_raw_frame(sock)
+            self.assertEqual(fb, 0x81)
+            self.assertEqual(json.loads(neg)["messageType"], "negotiated")
+            return sock
+
+        with mock.patch.object(
+            telemetry_service, "_SignalReports", return_value=reports
+        ):
+            worker = threading.Thread(
+                target=telemetry_service.run,
+                args=(child, secret, ("http://127.0.0.1:8865",), True, 0),
+                daemon=True,
+            )
+            worker.start()
+            udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                self.assertTrue(parent.poll(10), "Telemetry thread startup timeout")
+                info = parent.recv()
+                self.assertNotIn("error", info)
+                port = int(info["url"].rsplit(":", 1)[1])
+                http_url = f"{info['url']}/v1/routes/native-route/binaspect"
+
+                def fetch_http():
+                    with urlopen(http_url, timeout=5) as reply:
+                        return reply.read()
+
+                with (
+                    open_binaspect_subscriber(port, deflate=False) as plain,
+                    open_binaspect_subscriber(port, deflate=True) as compressed,
+                ):
+                    for packet, expected_seq, expected_version, expected_pose in (
+                        (_binaspect(1, version=1), 1, 1, (True, False)),
+                        (_binaspect(2, version=2, flags=0x21), 2, 2, (True, False)),
+                        (
+                            _binaspect(
+                                2, version=2, flags=0x22, pose=(float("nan"),) * 7
+                            ),
+                            2,
+                            2,
+                            (False, True),
+                        ),
+                    ):
+                        udp.sendto(secret + packet, info["udp"])
+                        fb_plain, raw_plain = read_raw_frame(plain)
+                        fb_comp, raw_comp = read_raw_frame(compressed)
+                        self.assertEqual(fb_plain, 0x81)
+                        self.assertEqual(fb_comp, 0xC1)
+                        inflated = telemetry_service.inflate_payload(raw_comp, 65536)
+                        self.assertEqual(inflated, raw_plain)
+                        http_bytes = fetch_http()
+                        self.assertEqual(http_bytes, raw_plain)
+                        msg = json.loads(raw_plain)
+                        contract.validate(msg)
+                        self.assertEqual(msg["sequence"], expected_seq)
+                        self.assertEqual(msg["version"], expected_version)
+                        self.assertEqual(
+                            (msg["poseValid"], msg["poseStale"]), expected_pose
+                        )
+
+                # Expiry after 2.5 seconds returns HTTP 404.
+                now[0] = 12.5
+                with self.assertRaises(HTTPError) as caught:
+                    urlopen(http_url, timeout=5)
+                self.assertEqual(caught.exception.code, 404)
+                caught.exception.close()
+            finally:
+                udp.close()
+                try:
+                    parent.send("stop")
+                    if parent.poll(2):
+                        parent.recv()
+                except OSError:
+                    pass
+                parent.close()
+                child.close()
+                worker.join(timeout=5)
+
+    def test_binaspect_websocket_caches_encode_and_deflate_across_subscribers(self):
+        parent, child = multiprocessing.Pipe()
+        secret = b"C" * 32
+        reports = telemetry_service._SignalReports(lambda: 10.0)
+        binaspect_encode_calls = []
+        deflate_calls = []
+        real_encode = telemetry_service.encode
+        real_deflate = telemetry_service.deflate_payload
+
+        def spy_encode(value):
+            if isinstance(value, dict) and value.get("messageType") == "binaspect":
+                binaspect_encode_calls.append(value["sequence"])
+            return real_encode(value)
+
+        def spy_deflate(data):
+            deflate_calls.append(len(data))
+            return real_deflate(data)
+
+        def read_raw_frame(sock):
+            def exact(n):
+                data = b""
+                while len(data) < n:
+                    chunk = sock.recv(n - len(data))
+                    if not chunk:
+                        raise AssertionError("WebSocket closed")
+                    data += chunk
+                return data
+
+            a, b = exact(2)
+            size = b & 127
+            if size == 126:
+                size = struct.unpack("!H", exact(2))[0]
+            elif size == 127:
+                size = struct.unpack("!Q", exact(8))[0]
+            return a, exact(size)
+
+        def open_binaspect_subscriber(port, deflate):
+            sock = socket.create_connection(("127.0.0.1", port), timeout=2)
+            sock.settimeout(3.0)
+            key = base64.b64encode(os.urandom(16)).decode()
+            ext = "Sec-WebSocket-Extensions: permessage-deflate\r\n" if deflate else ""
+            sock.sendall(
+                (
+                    f"GET /v1/telemetry HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{port}\r\n"
+                    f"Origin: http://127.0.0.1:8865\r\n"
+                    f"Upgrade: websocket\r\n"
+                    f"Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Version: 13\r\n"
+                    f"Sec-WebSocket-Key: {key}\r\n"
+                    f"{ext}\r\n"
+                ).encode()
+            )
+            raw = b""
+            while not raw.endswith(b"\r\n\r\n"):
+                raw += sock.recv(1)
+            self.assertIn(b" 101 ", raw)
+            body = json.dumps(
+                dict(
+                    schemaVersion="0.3.0",
+                    messageType="subscribe",
+                    routeId="native-route",
+                    mode="both",
+                    publishRateHz=10,
+                    bands=["all"],
+                    binaspect=True,
+                )
+            ).encode()
+            sock.sendall(mask_frame(1, body))
+            fb, neg = read_raw_frame(sock)
+            self.assertEqual(fb, 0x81)
+            self.assertEqual(json.loads(neg)["messageType"], "negotiated")
+            return sock
+
+        with (
+            mock.patch.object(
+                telemetry_service, "_SignalReports", return_value=reports
+            ),
+            mock.patch.object(telemetry_service, "encode", side_effect=spy_encode),
+            mock.patch.object(
+                telemetry_service, "deflate_payload", side_effect=spy_deflate
+            ),
+            mock.patch.object(
+                copy,
+                "deepcopy",
+                side_effect=AssertionError("copy.deepcopy must not run"),
+            ),
+        ):
+            worker = threading.Thread(
+                target=telemetry_service.run,
+                args=(child, secret, ("http://127.0.0.1:8865",), False, 0),
+                daemon=True,
+            )
+            worker.start()
+            udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                self.assertTrue(parent.poll(10), "Telemetry thread startup timeout")
+                info = parent.recv()
+                self.assertNotIn("error", info)
+                port = int(info["url"].rsplit(":", 1)[1])
+
+                udp.sendto(secret + _binaspect(5, version=2, flags=0x21), info["udp"])
+                deadline = time.monotonic() + 5.0
+                while reports.binaspect() is None:
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.01)
+
+                # Uncompressed subscriber encodes once and does not deflate.
+                with open_binaspect_subscriber(port, deflate=False) as plain:
+                    fb_plain, raw_plain = read_raw_frame(plain)
+                    self.assertEqual(fb_plain, 0x81)
+                    self.assertEqual(len(binaspect_encode_calls), 1)
+                    self.assertEqual(len(deflate_calls), 0)
+
+                    # HTTP endpoint reuses the cached raw envelope bytes.
+                    with urlopen(
+                        f"{info['url']}/v1/routes/native-route/binaspect", timeout=5
+                    ) as reply:
+                        self.assertEqual(reply.read(), raw_plain)
+                    self.assertEqual(len(binaspect_encode_calls), 1)
+                    self.assertEqual(len(deflate_calls), 0)
+
+                    # First compressed subscriber deflates once; second reuses both caches.
+                    with open_binaspect_subscriber(port, deflate=True) as first:
+                        fb1, comp1 = read_raw_frame(first)
+                        self.assertEqual(fb1, 0xC1)
+                        self.assertEqual(len(binaspect_encode_calls), 1)
+                        self.assertEqual(len(deflate_calls), 1)
+                        self.assertEqual(
+                            telemetry_service.inflate_payload(comp1, 65536), raw_plain
+                        )
+                        with open_binaspect_subscriber(port, deflate=True) as second:
+                            fb2, comp2 = read_raw_frame(second)
+                            self.assertEqual(fb2, 0xC1)
+                            self.assertEqual(comp1, comp2)
+                            self.assertEqual(len(binaspect_encode_calls), 1)
+                            self.assertEqual(len(deflate_calls), 1)
+
+                            # Unchanged publish ticks skip encoding and deflation.
+                            time.sleep(0.25)
+                            self.assertEqual(len(binaspect_encode_calls), 1)
+                            self.assertEqual(len(deflate_calls), 1)
             finally:
                 udp.close()
                 try:

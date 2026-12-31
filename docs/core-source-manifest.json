@@ -745,7 +745,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/brir.rs",
-      "sha256": "c7a421f4e40b6550f2b4fb60344eb2ebf68178ec27e8f1b69ff7812dd93ae6fa"
+      "sha256": "4df627d92046878d8df92030466b324de6feacfda3afde390433728a135f97cd"
     },
     {
       "path": "modules/binaural-renderer/src/brir/projection.rs",
@@ -873,7 +873,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/nupols.rs",
-      "sha256": "c3e7a10374fd94b26c0b73f9790bdbeb2059175da498722e7244dba607c1e084"
+      "sha256": "4ff22d9ff7efcdd738bf64d43bb8b51314c772dc09dbd3e4ea4b03b8537e16d3"
     },
     {
       "path": "modules/binaural-renderer/src/pose.rs",
@@ -1517,7 +1517,7 @@
     },
     {
       "path": "modules/croksor/src/render/binaspect.rs",
-      "sha256": "22deef7a7db51be0f5c590c01927f45f1aff0faf05bb9752a986c87d94a35365"
+      "sha256": "611f42501c13757ef9d2544f5e8fdd981f8baa0bffec630df52f9f76faa7a670"
     },
     {
       "path": "modules/croksor/src/render/binaural.rs",
@@ -3821,7 +3821,7 @@
     },
     {
       "path": "modules/telemetry/service.py",
-      "sha256": "3153c4db178046f691ee68479bdd7ec212c2a026afc59d00c578ad9e89bdf3f2"
+      "sha256": "e19a3eda47debfea917f990e128113958cd1911e4cf2d27211b2f1cf940e5e1c"
     },
     {
       "path": "modules/telemetry/soundscape.py",
@@ -3845,7 +3845,7 @@
     },
     {
       "path": "modules/telemetry/test_service.py",
-      "sha256": "456c898edd1f2f474fd932732a55f85a047346e064f2787c2b18c0ec92a4ff6a"
+      "sha256": "12a0119b386dd64bd9a9965d573e89ef64b0390ce3976063c7b08f0a609a835f"
     },
     {
       "path": "modules/telemetry/test_soundscape.py",
@@ -4389,7 +4389,7 @@
     },
     {
       "path": "modules/zig-scheduler/Test-WebHost.py",
-      "sha256": "da8a14aa6ac8d952b1d16a2499af3dc58fd10527abebb7940d612e13a1a2cf7e"
+      "sha256": "39a0b558f1793f677a08df81abbf4a5717d618370931c4575af8e82973e58851"
     },
     {
       "path": "modules/zig-scheduler/_scheduler_test_support.py",
@@ -4677,7 +4677,7 @@
     },
     {
       "path": "modules/zig-scheduler/web_host.zig",
-      "sha256": "baef3d338646aedc5c0a870b60858fcada4cb27889c369b00a067154aa26b72b"
+      "sha256": "e1f19e195b13d26a2612ae32a5e0a3d3bfd351386c051ad4ee72f8dee4e50b76"
     },
     {
       "path": "ruff.toml",
