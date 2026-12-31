@@ -768,6 +768,45 @@ const PipeCollector = struct {
     }
 };
 
+const WindowsChildWaitAction = enum {
+    exited,
+    timed_out,
+    wait_failed,
+};
+
+fn classifyWindowsChildWait(wait_res: c.DWORD) WindowsChildWaitAction {
+    if (wait_res == c.WAIT_OBJECT_0) return .exited;
+    if (wait_res == c.WAIT_TIMEOUT) return .timed_out;
+    return .wait_failed;
+}
+
+fn awaitWindowsChildOutcome(
+    wait_res: c.DWORD,
+    ctx: anytype,
+    comptime terminate_fn: fn (@TypeOf(ctx)) void,
+    comptime join_pipes_fn: fn (@TypeOf(ctx)) void,
+    comptime reap_fn: fn (@TypeOf(ctx)) void,
+) error{ ChildTimedOut, ChildWaitFailed }!void {
+    switch (classifyWindowsChildWait(wait_res)) {
+        .exited => {
+            join_pipes_fn(ctx);
+            return;
+        },
+        .timed_out => {
+            terminate_fn(ctx);
+            join_pipes_fn(ctx);
+            reap_fn(ctx);
+            return error.ChildTimedOut;
+        },
+        .wait_failed => {
+            terminate_fn(ctx);
+            join_pipes_fn(ctx);
+            reap_fn(ctx);
+            return error.ChildWaitFailed;
+        },
+    }
+}
+
 fn runChildBounded(
     allocator: std.mem.Allocator,
     argv: []const []const u8,
@@ -801,23 +840,45 @@ fn runChildBounded(
         return err;
     };
 
-    var timed_out = false;
     if (builtin.os.tag == .windows) {
+        const WindowsWaitContext = struct {
+            child: *std.process.Child,
+            stdout_thread: std.Thread,
+            stderr_thread: std.Thread,
+
+            fn terminate(self: *@This()) void {
+                _ = u.c.TerminateProcess(@ptrCast(self.child.id), 1);
+            }
+
+            fn joinPipes(self: *@This()) void {
+                self.stdout_thread.join();
+                self.stderr_thread.join();
+            }
+
+            fn reap(self: *@This()) void {
+                _ = self.child.wait() catch {};
+            }
+        };
+        var wait_ctx = WindowsWaitContext{
+            .child = &child,
+            .stdout_thread = stdout_thread,
+            .stderr_thread = stderr_thread,
+        };
         const wait_res = u.c.WaitForSingleObject(@ptrCast(child.id), timeout_ms);
-        if (wait_res == u.c.WAIT_TIMEOUT) {
-            timed_out = true;
-            _ = u.c.TerminateProcess(@ptrCast(child.id), 1);
-        }
-    }
-
-    stdout_thread.join();
-    stderr_thread.join();
-
-    if (timed_out) {
-        _ = child.wait() catch {};
-        if (stdout_collector.output.len != 0) allocator.free(stdout_collector.output);
-        if (stderr_collector.output.len != 0) allocator.free(stderr_collector.output);
-        return error.ChildTimedOut;
+        awaitWindowsChildOutcome(
+            wait_res,
+            &wait_ctx,
+            WindowsWaitContext.terminate,
+            WindowsWaitContext.joinPipes,
+            WindowsWaitContext.reap,
+        ) catch |err| {
+            if (stdout_collector.output.len != 0) allocator.free(stdout_collector.output);
+            if (stderr_collector.output.len != 0) allocator.free(stderr_collector.output);
+            return err;
+        };
+    } else {
+        stdout_thread.join();
+        stderr_thread.join();
     }
 
     const term = child.wait() catch |err| {
@@ -2097,4 +2158,88 @@ test "compile personal L1 response classification maps exit codes 2 and 20 to HT
     try std.testing.expectEqualStrings("T7 gate failed", detail_field.?);
 
     try std.testing.expect(extractPersonalL1ErrorDetail("not-json") == null);
+}
+
+test "Windows bounded child wait terminates and reaps on WAIT_FAILED and unexpected results" {
+    try std.testing.expectEqual(WindowsChildWaitAction.exited, classifyWindowsChildWait(c.WAIT_OBJECT_0));
+    try std.testing.expectEqual(WindowsChildWaitAction.timed_out, classifyWindowsChildWait(c.WAIT_TIMEOUT));
+    try std.testing.expectEqual(WindowsChildWaitAction.wait_failed, classifyWindowsChildWait(c.WAIT_FAILED));
+    try std.testing.expectEqual(WindowsChildWaitAction.wait_failed, classifyWindowsChildWait(c.WAIT_ABANDONED));
+    try std.testing.expectEqual(WindowsChildWaitAction.wait_failed, classifyWindowsChildWait(0x1234));
+
+    const Step = enum { terminate, join_pipes, reap };
+    const MockWaitContext = struct {
+        steps: [3]Step = undefined,
+        len: usize = 0,
+
+        fn record(self: *@This(), step: Step) void {
+            self.steps[self.len] = step;
+            self.len += 1;
+        }
+
+        fn terminate(self: *@This()) void {
+            self.record(.terminate);
+        }
+
+        fn joinPipes(self: *@This()) void {
+            self.record(.join_pipes);
+        }
+
+        fn reap(self: *@This()) void {
+            self.record(.reap);
+        }
+
+        fn slice(self: *const @This()) []const Step {
+            return self.steps[0..self.len];
+        }
+    };
+
+    var ok_ctx = MockWaitContext{};
+    try awaitWindowsChildOutcome(
+        c.WAIT_OBJECT_0,
+        &ok_ctx,
+        MockWaitContext.terminate,
+        MockWaitContext.joinPipes,
+        MockWaitContext.reap,
+    );
+    try std.testing.expectEqualSlices(Step, &.{.join_pipes}, ok_ctx.slice());
+
+    var timeout_ctx = MockWaitContext{};
+    try std.testing.expectError(
+        error.ChildTimedOut,
+        awaitWindowsChildOutcome(
+            c.WAIT_TIMEOUT,
+            &timeout_ctx,
+            MockWaitContext.terminate,
+            MockWaitContext.joinPipes,
+            MockWaitContext.reap,
+        ),
+    );
+    try std.testing.expectEqualSlices(Step, &.{ .terminate, .join_pipes, .reap }, timeout_ctx.slice());
+
+    var failed_ctx = MockWaitContext{};
+    try std.testing.expectError(
+        error.ChildWaitFailed,
+        awaitWindowsChildOutcome(
+            c.WAIT_FAILED,
+            &failed_ctx,
+            MockWaitContext.terminate,
+            MockWaitContext.joinPipes,
+            MockWaitContext.reap,
+        ),
+    );
+    try std.testing.expectEqualSlices(Step, &.{ .terminate, .join_pipes, .reap }, failed_ctx.slice());
+
+    var unexpected_ctx = MockWaitContext{};
+    try std.testing.expectError(
+        error.ChildWaitFailed,
+        awaitWindowsChildOutcome(
+            c.WAIT_ABANDONED,
+            &unexpected_ctx,
+            MockWaitContext.terminate,
+            MockWaitContext.joinPipes,
+            MockWaitContext.reap,
+        ),
+    );
+    try std.testing.expectEqualSlices(Step, &.{ .terminate, .join_pipes, .reap }, unexpected_ctx.slice());
 }
