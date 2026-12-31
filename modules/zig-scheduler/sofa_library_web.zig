@@ -1298,38 +1298,162 @@ const PipeCollector = struct {
     output: []u8 = &.{},
     failed: bool = false,
 
-    fn run(self: *PipeCollector) void {
-        defer self.done.store(true, .release);
-        var list = std.ArrayList(u8).init(self.allocator);
-        errdefer list.deinit();
+    fn runWindows(self: *PipeCollector, list: *std.ArrayList(u8)) void {
+        if (builtin.os.tag != .windows) unreachable;
+        const io_event = u.c.CreateEventW(null, 1, 0, null) orelse {
+            self.failed = true;
+            return;
+        };
+        defer _ = u.c.CloseHandle(io_event);
+
         var scratch: [4096]u8 = undefined;
         while (true) {
             if (self.stop.load(.acquire)) break;
-            if (builtin.os.tag != .windows) {
-                var poll_timeout_ms: i32 = 20;
+            if (self.deadline_ns) |dl| {
+                if (std.time.nanoTimestamp() >= dl) {
+                    self.timed_out = true;
+                    break;
+                }
+            }
+
+            _ = u.c.ResetEvent(io_event);
+            var overlapped = std.mem.zeroes(u.c.OVERLAPPED);
+            overlapped.hEvent = io_event;
+            var bytes_read: u.c.DWORD = 0;
+
+            const ok = u.c.ReadFile(
+                @ptrCast(self.file.handle),
+                &scratch,
+                @intCast(scratch.len),
+                &bytes_read,
+                &overlapped,
+            );
+            if (ok != 0) {
+                if (bytes_read == 0) break;
+                const n: usize = @intCast(bytes_read);
+                if (list.items.len < self.max_bytes) {
+                    const take = @min(n, self.max_bytes - list.items.len);
+                    list.appendSlice(scratch[0..take]) catch {
+                        self.failed = true;
+                        return;
+                    };
+                }
+                continue;
+            }
+
+            const err_code = u.c.GetLastError();
+            if (err_code == u.c.ERROR_BROKEN_PIPE or err_code == u.c.ERROR_HANDLE_EOF) break;
+            if (err_code == u.c.ERROR_OPERATION_ABORTED) {
+                if (self.stop.load(.acquire)) break;
+                self.failed = true;
+                return;
+            }
+            if (err_code != u.c.ERROR_IO_PENDING) {
+                if (self.stop.load(.acquire)) break;
+                self.failed = true;
+                return;
+            }
+
+            var pending_done = false;
+            var cancel_and_break = false;
+            while (true) {
+                if (self.stop.load(.acquire)) {
+                    cancel_and_break = true;
+                    break;
+                }
+                var wait_ms: u32 = 20;
                 if (self.deadline_ns) |dl| {
                     const now_ns = std.time.nanoTimestamp();
                     if (now_ns >= dl) {
                         self.timed_out = true;
+                        cancel_and_break = true;
                         break;
                     }
                     const remaining_ms = @divTrunc(dl - now_ns, std.time.ns_per_ms);
-                    poll_timeout_ms = @intCast(@min(@as(i128, 20), @max(@as(i128, 1), remaining_ms)));
+                    wait_ms = @intCast(@min(@as(i128, 20), @max(@as(i128, 1), remaining_ms)));
                 }
-                var fds = [_]std.posix.pollfd{.{
-                    .fd = self.file.handle,
-                    .events = std.posix.POLL.IN,
-                    .revents = 0,
-                }};
-                const ready = std.posix.poll(&fds, poll_timeout_ms) catch {
-                    if (self.stop.load(.acquire)) break;
+                const wait_res = u.c.WaitForSingleObject(io_event, wait_ms);
+                if (wait_res == u.c.WAIT_OBJECT_0) {
+                    pending_done = true;
+                    break;
+                }
+                if (wait_res == u.c.WAIT_TIMEOUT) continue;
+
+                _ = u.c.CancelIoEx(@ptrCast(self.file.handle), &overlapped);
+                var discarded: u.c.DWORD = 0;
+                _ = u.c.GetOverlappedResult(@ptrCast(self.file.handle), &overlapped, &discarded, 1);
+                self.failed = true;
+                return;
+            }
+
+            if (cancel_and_break) {
+                _ = u.c.CancelIoEx(@ptrCast(self.file.handle), &overlapped);
+                var discarded: u.c.DWORD = 0;
+                _ = u.c.GetOverlappedResult(@ptrCast(self.file.handle), &overlapped, &discarded, 1);
+                break;
+            }
+
+            if (pending_done) {
+                bytes_read = 0;
+                if (u.c.GetOverlappedResult(@ptrCast(self.file.handle), &overlapped, &bytes_read, 0) == 0) {
+                    const ov_err = u.c.GetLastError();
+                    if (ov_err == u.c.ERROR_BROKEN_PIPE or ov_err == u.c.ERROR_HANDLE_EOF) break;
+                    if (ov_err == u.c.ERROR_OPERATION_ABORTED and self.stop.load(.acquire)) break;
                     self.failed = true;
                     return;
-                };
-                if (ready == 0) continue;
+                }
+                if (bytes_read == 0) break;
+                const n: usize = @intCast(bytes_read);
+                if (list.items.len < self.max_bytes) {
+                    const take = @min(n, self.max_bytes - list.items.len);
+                    list.appendSlice(scratch[0..take]) catch {
+                        self.failed = true;
+                        return;
+                    };
+                }
             }
+        }
+    }
+
+    fn run(self: *PipeCollector) void {
+        defer self.done.store(true, .release);
+        var list = std.ArrayList(u8).init(self.allocator);
+        defer list.deinit();
+        if (builtin.os.tag == .windows) {
+            self.runWindows(&list);
+            if (self.failed) return;
+            self.output = list.toOwnedSlice() catch {
+                self.failed = true;
+                return;
+            };
+            return;
+        }
+        var scratch: [4096]u8 = undefined;
+        while (true) {
+            if (self.stop.load(.acquire)) break;
+            var poll_timeout_ms: i32 = 20;
+            if (self.deadline_ns) |dl| {
+                const now_ns = std.time.nanoTimestamp();
+                if (now_ns >= dl) {
+                    self.timed_out = true;
+                    break;
+                }
+                const remaining_ms = @divTrunc(dl - now_ns, std.time.ns_per_ms);
+                poll_timeout_ms = @intCast(@min(@as(i128, 20), @max(@as(i128, 1), remaining_ms)));
+            }
+            var fds = [_]std.posix.pollfd{.{
+                .fd = self.file.handle,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }};
+            const ready = std.posix.poll(&fds, poll_timeout_ms) catch {
+                if (self.stop.load(.acquire)) break;
+                self.failed = true;
+                return;
+            };
+            if (ready == 0) continue;
             const n = self.file.read(&scratch) catch |err| {
-                if (builtin.os.tag != .windows and err == error.WouldBlock) {
+                if (err == error.WouldBlock) {
                     if (self.stop.load(.acquire)) break;
                     continue;
                 }
@@ -1547,13 +1671,13 @@ fn runChildBoundedWithCancel(
         .file = child.stdout.?,
         .allocator = allocator,
         .max_bytes = max_output_bytes,
-        .deadline_ns = if (builtin.os.tag == .windows) null else deadline_ns,
+        .deadline_ns = deadline_ns,
     };
     var stderr_collector = PipeCollector{
         .file = child.stderr.?,
         .allocator = allocator,
         .max_bytes = max_output_bytes,
-        .deadline_ns = if (builtin.os.tag == .windows) null else deadline_ns,
+        .deadline_ns = deadline_ns,
     };
     const stdout_thread = std.Thread.spawn(.{}, PipeCollector.run, .{&stdout_collector}) catch |err| {
         if (cancel_scan_id) |scan_id_val| _ = clearScanChildAndCheckCancelled(scan_id_val);
