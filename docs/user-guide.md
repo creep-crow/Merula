@@ -35,7 +35,7 @@ If a source below you changes tone during a handoff and you have CPU headroom, c
 
 ### Head tracking and Windows spatial sound
 
-Tracking is off by default. In **Head tracking (restart required)**, pick a **Tracker source** first (this checks **Enable head tracking** automatically), configure its settings, save and restart playback. Face the screen, wait for a fresh sample and choose **Recenter now** or press `Ctrl+Alt+H` on the configuration page. The shortcut is local to that page. After 100 ms without a sample the renderer eases toward neutral. It smoothly reacquires the pose when reports resume.
+Tracking is off by default. In **Head tracking (restart required)**, pick a **Tracker source** first (this checks **Enable head tracking** automatically), configure its settings, save and restart playback. Face the screen, wait for a fresh sample and choose **Recenter now** or press `Ctrl+Alt+H` on the Configuration page or in the Observatory **Signal path** panel (`#signalPathRecenter`) while head tracking is active. After 100 ms without a sample the renderer eases toward neutral. It smoothly reacquires the pose when reports resume.
 
 | Source | Setup |
 |---|---|
@@ -48,9 +48,33 @@ With WASAPI shared output, the configuration page and tray warn if Windows Sonic
 
 ### Device sample rate
 
-Rendering, EQ, delay and recording stay at 48 kHz. For ASIO or WASAPI exclusive, choose a rate the device supports from 44.1, 48 or 96 kHz. For WASAPI shared, **Follow Windows mix rate** saves `48000` and follows the endpoint's stereo mix at any of those three rates. If you specify 44.1 or 96 kHz, the mix must match.
+Rendering, EQ, delay and recording stay at 48 kHz. For ASIO or WASAPI exclusive, choose a rate the device supports from 44.1, 48, 88.2, 96, 176.4 or 192 kHz. For WASAPI shared, **Follow Windows mix rate** saves `48000` and follows the endpoint's stereo mix across those six rates. If you specify any explicit non-automatic rate, the Windows mix rate must match.
 
 After startup or recovery, compare **Device request** with **Reported device rate** in **Signal path**. Saving checks the configuration. The driver confirms the rate when the device opens.
+
+### SOFA libraries and catalog downloads
+
+In Configuration under **Head and room profiles**, use the **SOFA libraries** panel to scan local folders of `.sofa` files into `binaural.sofaLibrary` (up to 256 entries across `listener`, `reference-5128`, `reference-711`, `room`, `simulation`, and `unknown` roles) for quick-pick selection. To fetch external datasets without bundling third-party files in Merula, expand **Download extended SOFA libraries (optional)**, review and acknowledge the upstream license terms, optionally choose a destination folder and automatic library scan, and click **Download selected libraries**. Library scans and downloads update immediately; switching to a newly selected head or room profile applies live with **Apply Live**.
+
+### Blind ear-selection wizard
+
+From the **SOFA libraries** panel, click **Start wizard** to open the **Blind ear-selection wizard** and audition candidate SOFA profiles in blind A/B rounds. Choose the round count (default 7), select **Built-in spatial audition (WAV)** or **Live session A/B preview**, and optionally enable **Lock active headphone calibration** to keep headphone EQ fixed during testing. Use `1`/`A`, `2`/`B`, and `Space` to play options (`Esc` cancels). Applying the winning profile updates `binaural.sofaFile` and applies live with **Apply Live**.
+
+### Headphone calibration and FR curve compiler
+
+Under **Headphone calibration** (`outputProcessing.headphoneCalibration`), set the calibration **Headphone calibration source** (`bypass`, `model-5128`, or `personal`), FIR `.wav` file, SHA-256 digest, and **Compensation policy** (`auto`, `bypass-on-brir`, or `force-apply`). To build a calibration FIR from measured headphone frequency response (`.csv` or `.txt`, up to 512 KiB per file and 1 MiB combined), open **FR curve to calibration FIR**, load a primary/left FR file (plus an optional right-ear or custom target file), pick a curve mode, FIR tap count (default 2048), and **Speaker target preset** (**Flat** 0/0 dB—recommended with Mode 2 room coupling/preference tilt or Mode 3 BRIR—**Studio nearfield monitor**, **Domestic listening-room speaker**, **Cinema / Atmos room speaker**, or **Custom speaker target**), then click **Compile FR to calibration FIR**. Compilation populates the L/R calibration FIR and digest, and saving with **Apply Live** stages the calibration in the running session without restarting playback.
+
+### Mode 2 room coupling and preference tilt
+
+In **Hybrid spatial** mode, adjust **Room low-end coupling & wet DI (0–1)** (`binaural.drrFrComp`, 0–1, default 0) to apply loudspeaker directivity `DI(f)` strictly to room reflections (wet path only) and compute sub-Schroeder (<200 Hz) low-end room coupling from room dimensions, RT60, room level, and front protection while keeping direct sound flat (0 dB) above 500 Hz. Use **Monitor preference tilt (dB/oct)** (`binaural.preferenceTiltDbPerOct`, −1.2 to +0.6 dB/oct, default 0, 1 kHz pivot) for optional subjective broadband tonal balance. Both controls apply only in Hybrid spatial mode, bypass LFE and measured BRIR, and take effect live with **Apply Live** without restarting playback.
+
+### Low-latency scheduling
+
+In **Hybrid spatial** mode, expand **Acoustic geometry** and set **Low-latency mode** (`binaural.lowLatencyMode`) to **Automatic** (`auto`, default), **Standard** (`standard`), or **Just in time** (`jit`). Selecting `jit` requires head tracking to be enabled (`headTracking.enabled: true`); renderer DSP, BRIR, HpTF, and recording stay on the 48 kHz source timeline. Changing `lowLatencyMode` applies live with **Apply Live** when head tracking is already active, while enabling head tracking for `jit` requires saving and restarting playback.
+
+### Observatory Binaspect panel
+
+When binaural telemetry is active in Observatory (`http://127.0.0.1:8867/#live`), expand **Binaspect** (`#binaspectPanel`) in the side inspector to inspect live binaural diagnostics. The panel reports the active tap point (`binaural-output / post-binaural-pre-hptf`, `post-hptf`, `pre-binaural`, `post-binaural`, `pre-hptf`, `post-output-processing`, `render-ready`, `device-output`, or `analysis-output`), headphone calibration status (source, compensation policy, and active/inactive state), gate validity ratio, direct head-tracking pose status, low/high-band interaural correlation, spectral entropy, peak width, HOA input and IAMF ingress status, and ITD/ILR histograms. Binaspect is a live read-only telemetry view and updates automatically without restarting playback.
 
 See the [renderer guide](../modules/binaural-renderer/README.md) and [measurement limits](binaural/VALIDATION.md) for profile formats and handoff tests.
 
