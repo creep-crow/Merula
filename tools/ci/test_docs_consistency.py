@@ -142,6 +142,37 @@ def extract_core_script_entrypoints(candidate_text: str) -> list[str]:
     return sorted(set(ps_scripts + py_scripts))
 
 
+def extract_workflow_job_ids(workflow_text: str) -> list[str]:
+    """Return top-level job IDs declared under `jobs:` in a GitHub Actions workflow."""
+    job_ids: list[str] = []
+    in_jobs = False
+    job_indent: int | None = None
+
+    for line in workflow_text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+
+        indent = len(line) - len(line.lstrip(" "))
+        if not in_jobs:
+            if indent == 0 and re.match(r"^jobs\s*:\s*(?:#.*)?$", stripped):
+                in_jobs = True
+            continue
+
+        if indent == 0:
+            break
+
+        if job_indent is None:
+            job_indent = indent
+
+        if indent == job_indent:
+            match = re.match(r"^([A-Za-z0-9_-]+)\s*:\s*(?:#.*)?$", stripped)
+            if match:
+                job_ids.append(match.group(1))
+
+    return job_ids
+
+
 class DocsConsistencyTests(unittest.TestCase):
     def test_relative_links_and_heading_anchors_resolve(self) -> None:
         heading_cache: dict[Path, set[str]] = {}
@@ -331,6 +362,56 @@ class DocsConsistencyTests(unittest.TestCase):
             dll_env_match.start(),
             zig_build_match.start(),
             "AGENTS.md must set $env:NSP_RENDER_BRIDGE_TEST_DLL before running ./modules/zig-scheduler/Build.ps1",
+        )
+
+        # 5. Windows workflow job IDs in .github/workflows/windows-build.yml
+        windows_build_yml = (
+            ROOT / ".github" / "workflows" / "windows-build.yml"
+        ).read_text(encoding="utf-8")
+        windows_job_ids = extract_workflow_job_ids(windows_build_yml)
+        self.assertTrue(
+            windows_job_ids,
+            "Expected top-level jobs in .github/workflows/windows-build.yml",
+        )
+        for doc_name, doc_text in (("AGENTS.md", agents_md), ("docs/ci.md", ci_md)):
+            for job_id in windows_job_ids:
+                self.assertIn(
+                    f"`{job_id}`",
+                    doc_text,
+                    f"{doc_name} is missing Windows workflow job ID '{job_id}'",
+                )
+            self.assertNotIn(
+                "test-shards",
+                doc_text,
+                f"{doc_name} still references removed Windows workflow job 'test-shards'",
+            )
+
+    def test_extract_workflow_job_ids(self) -> None:
+        sample = """
+name: Sample
+on: [push]
+
+jobs:
+  # Leading comment
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      run_build: true
+  build-and-lint:
+    needs: changes
+    steps:
+      - name: Run
+        run: |
+          echo "nested: value"
+  source-and-contracts: # inline comment
+    needs: [changes, build-and-lint]
+trailing-top-level:
+  ignored-key:
+    value: 1
+"""
+        self.assertEqual(
+            extract_workflow_job_ids(sample),
+            ["changes", "build-and-lint", "source-and-contracts"],
         )
 
     def test_binaural_sample_rates_runtime_and_docs_parity(self) -> None:

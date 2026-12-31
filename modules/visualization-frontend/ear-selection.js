@@ -13,6 +13,13 @@ const clone = value => value == null ? value : structuredClone(value);
 const SAFE_CLUSTER_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const PATH_LIKE = /[\\/:]|\.sofa(?:$|[?#])/i;
 const SCHEDULES = Object.freeze({6: 3, 7: 4, 8: 5});
+const PRIOR_VARIANCE = 2.0;
+const MIN_VARIANCE = 0.05;
+const TIMBRE_WEIGHT = 1.25;
+const MIN_RUNNER_UP_MARGIN = 0.25;
+const MIN_RUNNER_UP_PROB = 0.58;
+const MIN_CONTROL_MARGIN = 0.35;
+const MIN_CONTROL_PROB = 0.60;
 
 // Keep the perceived-direction choices aligned with the hidden localization
 // targets. The previous five-item list omitted the cardinal and lower
@@ -32,6 +39,66 @@ export const EAR_DIRECTION_OPTIONS = Object.freeze([
   Object.freeze({value: 'below', azimuthDeg: 0, elevationDeg: -35, distanceM: 1.8, key: 'below'}),
 ]);
 const REGIONS = Object.freeze(EAR_DIRECTION_OPTIONS.map(option => option.value));
+const DIRECTION_BY_REGION = new Map(EAR_DIRECTION_OPTIONS.map(option => [option.value, option]));
+
+const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
+const sigmoid = x => 1 / (1 + Math.exp(-clamp(x, -30, 30)));
+
+function normalCdf(z) {
+  const x = clamp(z, -8, 8) / Math.SQRT2;
+  const sign = x < 0 ? -1 : 1;
+  const ax = Math.abs(x);
+  const t = 1 / (1 + 0.3275911 * ax);
+  const poly = (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+  const erf = sign * (1 - poly * Math.exp(-ax * ax));
+  return 0.5 * (1 + erf);
+}
+
+function directionToUnitVector(azimuthDeg, elevationDeg) {
+  const az = (azimuthDeg * Math.PI) / 180;
+  const el = (elevationDeg * Math.PI) / 180;
+  const cosEl = Math.cos(el);
+  return [cosEl * Math.cos(az), cosEl * Math.sin(az), Math.sin(el)];
+}
+
+function resolveDirectionCoords(direction) {
+  if (!direction) return null;
+  const preset = direction.region ? DIRECTION_BY_REGION.get(direction.region) : null;
+  const azimuthDeg = Number.isFinite(Number(direction.azimuthDeg))
+    ? Number(direction.azimuthDeg)
+    : preset?.azimuthDeg;
+  const elevationDeg = Number.isFinite(Number(direction.elevationDeg))
+    ? Number(direction.elevationDeg)
+    : preset?.elevationDeg;
+  if (!Number.isFinite(azimuthDeg) || !Number.isFinite(elevationDeg)) return null;
+  return {azimuthDeg, elevationDeg};
+}
+
+export function scoreDirectionAccuracy(perceived, target) {
+  if (!perceived || !target) return null;
+  const perceivedCoords = resolveDirectionCoords(perceived);
+  const targetCoords = resolveDirectionCoords(target);
+  if (!perceivedCoords || !targetCoords) {
+    if (perceived.region && target.region) {
+      const exact = perceived.region === target.region;
+      return {accuracy: exact ? 1 : 0, angularErrorDeg: exact ? 0 : 180, frontBackError: false, elevationErrorDeg: 0};
+    }
+    return null;
+  }
+  const uP = directionToUnitVector(perceivedCoords.azimuthDeg, perceivedCoords.elevationDeg);
+  const uT = directionToUnitVector(targetCoords.azimuthDeg, targetCoords.elevationDeg);
+  const dot = clamp(uP[0] * uT[0] + uP[1] * uT[1] + uP[2] * uT[2], -1, 1);
+  const exactCoords = perceivedCoords.azimuthDeg === targetCoords.azimuthDeg && perceivedCoords.elevationDeg === targetCoords.elevationDeg;
+  const angularErrorDeg = exactCoords ? 0 : (Math.acos(dot) * 180) / Math.PI;
+  const frontBackError = (uT[0] > 0.15 && uP[0] < -0.15) || (uT[0] < -0.15 && uP[0] > 0.15);
+  const elevationErrorDeg = Math.abs(perceivedCoords.elevationDeg - targetCoords.elevationDeg);
+  const elevationSignFlip = targetCoords.elevationDeg * perceivedCoords.elevationDeg < 0;
+  const base = Math.max(0, 1 - angularErrorDeg / 180);
+  const frontBackPenalty = frontBackError ? 0.35 : 0;
+  const elevationPenalty = Math.min(0.45, (elevationErrorDeg / 90) * 0.45) + (elevationSignFlip ? 0.15 : 0);
+  const accuracy = clamp(base - frontBackPenalty - elevationPenalty, 0, 1);
+  return {accuracy, angularErrorDeg, frontBackError, elevationErrorDeg};
+}
 
 function safeClusterId(value) {
   const text = String(value ?? '');
@@ -101,6 +168,10 @@ export class EarSelection {
     this.initialBaseline = clone(config.baseline ?? this.current);
     this.localizationScores = new Map();
     this.timbreScores = new Map();
+    this.observedLocalizationScore = 0;
+    this.observedTimbreScore = 0;
+    this.localizationPosterior = new Map();
+    this.timbrePosterior = new Map();
     this.holdoutAnswers = [];
     this.holdoutPair = null;
   }
@@ -111,6 +182,115 @@ export class EarSelection {
     const option = EAR_DIRECTION_OPTIONS.find(item => item.value === region);
     return {azimuthDeg: option.azimuthDeg, elevationDeg: option.elevationDeg, distanceM: option.distanceM, region};
   }
+  #initPosteriors() {
+    this.localizationPosterior = new Map();
+    this.timbrePosterior = new Map();
+    this.localizationScores = new Map();
+    this.timbreScores = new Map();
+    this.observedLocalizationScore = 0;
+    this.observedTimbreScore = 0;
+    const init = candidate => {
+      if (!candidate) return;
+      const id = candidateKey(candidate);
+      if (!this.localizationPosterior.has(id)) this.localizationPosterior.set(id, {mean: 0, variance: PRIOR_VARIANCE, observations: 0});
+      if (!this.timbrePosterior.has(id)) this.timbrePosterior.set(id, {mean: 0, variance: PRIOR_VARIANCE, observations: 0});
+    };
+    for (const candidate of this.comparableCandidates()) init(candidate);
+    init(this.current);
+  }
+  #posteriorState(map, clusterId) {
+    let state = map.get(clusterId);
+    if (!state) {
+      state = {mean: 0, variance: PRIOR_VARIANCE, observations: 0};
+      map.set(clusterId, state);
+    }
+    return state;
+  }
+  #combinedPosterior(clusterId) {
+    const loc = this.#posteriorState(this.localizationPosterior, clusterId);
+    const tim = this.#posteriorState(this.timbrePosterior, clusterId);
+    return {
+      mean: loc.mean + TIMBRE_WEIGHT * tim.mean,
+      variance: loc.variance + (TIMBRE_WEIGHT * TIMBRE_WEIGHT) * tim.variance,
+      observations: loc.observations + tim.observations,
+    };
+  }
+  #updateBradleyTerry(map, scoreMap, selectedId, otherId, outcome, weight) {
+    if (!selectedId || !otherId || selectedId === otherId) return;
+    const w = clamp(Number(weight) || 0, 0, 1);
+    if (w <= 0) return;
+    const y = clamp(Number(outcome), 0, 1);
+    const a = this.#posteriorState(map, selectedId);
+    const b = this.#posteriorState(map, otherId);
+    const p = sigmoid(a.mean - b.mean);
+    const g = w * (y - p);
+    const h = w * p * (1 - p);
+    const denom = 1 + h * (a.variance + b.variance);
+    a.mean += (a.variance * g) / denom;
+    b.mean -= (b.variance * g) / denom;
+    a.variance = Math.max(MIN_VARIANCE, a.variance * (1 - (a.variance * h) / denom));
+    b.variance = Math.max(MIN_VARIANCE, b.variance * (1 - (b.variance * h) / denom));
+    a.observations += 1;
+    b.observations += 1;
+    scoreMap.set(selectedId, a.mean);
+    scoreMap.set(otherId, b.mean);
+  }
+  #expectedInfoGain(aState, bState) {
+    const vPair = aState.variance + bState.variance;
+    const kappa = 1 / Math.sqrt(1 + (Math.PI / 8) * vPair);
+    const pPred = sigmoid(kappa * (aState.mean - bState.mean));
+    return 0.5 * Math.log(1 + pPred * (1 - pPred) * vPair);
+  }
+  #selectInformativePair(pool, phase) {
+    if (pool.length <= 1) return pool.slice();
+    const ranked = pool
+      .map(candidate => {
+        const id = candidateKey(candidate);
+        const combined = this.#combinedPosterior(id);
+        const loc = this.#posteriorState(this.localizationPosterior, id);
+        return {candidate, id, combined, loc, tieBreak: this.random()};
+      })
+      .sort((a, b) => b.combined.mean - a.combined.mean || a.tieBreak - b.tieBreak);
+
+    if (phase === 'timbre') {
+      const finalists = ranked.slice(0, Math.min(2, ranked.length)).map(item => item.candidate);
+      return this.random() < 0.5 ? finalists : finalists.slice().reverse();
+    }
+
+    const maxUcb = Math.max(...ranked.map(item => item.combined.mean + Math.sqrt(item.combined.variance)));
+    let bestPair = [ranked[0].candidate, ranked[1].candidate];
+    let bestAcquisition = -Infinity;
+    for (let i = 0; i < ranked.length; i += 1) {
+      for (let j = i + 1; j < ranked.length; j += 1) {
+        const a = ranked[i];
+        const b = ranked[j];
+        const eig = this.#expectedInfoGain(a.loc, b.loc);
+        const aUcb = a.combined.mean + Math.sqrt(a.combined.variance);
+        const bUcb = b.combined.mean + Math.sqrt(b.combined.variance);
+        const topRelevance = Math.exp(((aUcb + bUcb) * 0.5 - maxUcb) * 1.25);
+        const unplayedBoost = (a.loc.observations === 0 && b.loc.observations === 0) ? 1.5
+          : (a.loc.observations === 0 || b.loc.observations === 0) ? 1.15 : 1.0;
+        const acquisition = eig * topRelevance * unplayedBoost + this.random() * 1e-6;
+        if (acquisition > bestAcquisition) {
+          bestAcquisition = acquisition;
+          bestPair = [a.candidate, b.candidate];
+        }
+      }
+    }
+    return this.random() < 0.5 ? bestPair : bestPair.slice().reverse();
+  }
+  #selectHoldoutLeader(pool, control) {
+    const controlId = control ? candidateKey(control) : null;
+    const eligible = controlId ? pool.filter(item => candidateKey(item) !== controlId) : pool.slice();
+    const candidates = eligible.length ? eligible : pool.slice();
+    return candidates
+      .map(candidate => {
+        const id = candidateKey(candidate);
+        const combined = this.#combinedPosterior(id);
+        return {candidate, id, score: combined.mean};
+      })
+      .sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
+  }
   start(now = Date.now()) {
     this.startedAt = now;
     this.finishedAt = null;
@@ -119,8 +299,7 @@ export class EarSelection {
     this.phase = 'localization';
     this.winner = null;
     this.decision = null;
-    this.localizationScores = new Map();
-    this.timbreScores = new Map();
+    this.#initPosteriors();
     this.holdoutAnswers = [];
     this.holdoutPair = null;
     return this.nextRound();
@@ -132,18 +311,22 @@ export class EarSelection {
     const phase = this.#roundPhase(index);
     const pool = this.comparableCandidates();
     if (!pool.length) return null;
-    const order = pool.map(candidate => ({candidate, order: this.random()})).sort((a, b) => a.order - b.order).map(item => item.candidate);
     const control = this.current;
     let pair;
+    let swapped = false;
     if (phase === 'holdout') {
       if (!this.holdoutPair) {
-        const candidate = control ? (order.find(item => candidateKey(item) !== candidateKey(control)) ?? order[0]) : order[0];
-        this.holdoutPair = control ? [candidate, control] : order.slice(0, 2);
-        if (this.holdoutPair.length < 2) this.holdoutPair = [this.holdoutPair[0], this.holdoutPair[0]];
+        const ranked = this.#selectHoldoutLeader(pool, control);
+        const leader = ranked[0]?.candidate ?? pool[0];
+        this.holdoutPair = control
+          ? [leader, control]
+          : [leader, ranked[1]?.candidate ?? leader];
       }
-      pair = (index - SCHEDULES[this.roundLimit]) % 2 === 1 ? this.holdoutPair.slice().reverse() : this.holdoutPair.slice();
+      const holdoutIndex = index - SCHEDULES[this.roundLimit] - 1;
+      swapped = holdoutIndex % 2 === 1;
+      pair = swapped ? this.holdoutPair.slice().reverse() : this.holdoutPair.slice();
     } else {
-      pair = order.slice(0, Math.min(2, order.length));
+      pair = this.#selectInformativePair(pool, phase);
       if (pair.length === 1 && control && candidateKey(pair[0]) !== candidateKey(control)) pair.push(control);
     }
     if (pair.length < 2) pair = [pair[0], pair[0]];
@@ -154,7 +337,7 @@ export class EarSelection {
       slotOrder: pair.map(candidateKey),
       startedAt: Date.now(),
       ...(phase === 'localization' ? {target: null, targetHidden: true, region: null} : {}),
-      ...(phase === 'holdout' ? {swapped: (index - SCHEDULES[this.roundLimit]) % 2 === 1} : {}),
+      ...(phase === 'holdout' ? {swapped} : {}),
     };
     if (phase === 'localization') Object.defineProperty(round, '_target', {value: this.#direction(index), enumerable: false, writable: true});
     this.rounds.push(round);
@@ -167,13 +350,33 @@ export class EarSelection {
     const index = typeof choice === 'object' && choice !== null ? round.options.findIndex(option => candidateKey(option) === candidateKey(choice)) : typeof choice === 'string' ? (choice.toUpperCase() === 'B' ? 1 : 0) : Number(choice);
     const selected = round.options[index];
     if (!selected) throw new RangeError('Unknown selection');
-    const value = Number.isFinite(Number(score)) ? Math.max(0, Math.min(1, Number(score))) : 0;
+    const other = round.options[index === 0 ? 1 : 0] ?? selected;
+    const value = Number.isFinite(Number(score)) ? clamp(Number(score), 0, 1) : 0;
     const answer = {round: round.index, phase: round.phase, selectedClusterId: selected.clusterId, selected: selected.clusterId, score: value, at};
     const perceived = directionAnswer(perceivedDirection);
-    if (perceived) answer.perceivedDirection = perceived;
+    let directionScore = null;
+    if (perceived) {
+      answer.perceivedDirection = perceived;
+      if (round.phase === 'localization' && round._target) {
+        directionScore = scoreDirectionAccuracy(perceived, round._target);
+        if (directionScore) {
+          answer.localizationAccuracy = directionScore.accuracy;
+          answer.angularErrorDeg = directionScore.angularErrorDeg;
+          answer.frontBackError = directionScore.frontBackError;
+          answer.elevationErrorDeg = directionScore.elevationErrorDeg;
+        }
+      }
+    }
     this.answers.push(answer);
-    if (round.phase === 'localization') this.localizationScores.set(selected.clusterId, (this.localizationScores.get(selected.clusterId) ?? 0) + value);
-    if (round.phase === 'timbre') this.timbreScores.set(selected.clusterId, (this.timbreScores.get(selected.clusterId) ?? 0) + value);
+    if (round.phase === 'localization') {
+      const outcome = directionScore ? directionScore.accuracy : 1;
+      this.observedLocalizationScore += value * outcome;
+      this.#updateBradleyTerry(this.localizationPosterior, this.localizationScores, selected.clusterId, other.clusterId, outcome, value);
+    }
+    if (round.phase === 'timbre') {
+      this.observedTimbreScore += value;
+      this.#updateBradleyTerry(this.timbrePosterior, this.timbreScores, selected.clusterId, other.clusterId, 1, value);
+    }
     if (round.phase === 'holdout') this.holdoutAnswers.push(selected.clusterId);
     if (this.rounds.length >= this.roundLimit) {
       this.finishedAt = at;
@@ -183,18 +386,46 @@ export class EarSelection {
     }
     return {done: false, round: this.nextRound(), answer: clone(answer)};
   }
-  #score(clusterId) { return (this.localizationScores.get(clusterId) ?? 0) + (this.timbreScores.get(clusterId) ?? 0) * 1.25; }
+  #score(clusterId) { return this.#combinedPosterior(clusterId).mean; }
+  #credibleWinProbability(aId, bId) {
+    const a = this.#combinedPosterior(aId);
+    const b = this.#combinedPosterior(bId);
+    const std = Math.sqrt(Math.max(1e-9, a.variance + b.variance));
+    return normalCdf((a.mean - b.mean) / std);
+  }
   #decide() {
-    const ids = new Set([...this.localizationScores.keys(), ...this.timbreScores.keys()]);
+    const ids = new Set([
+      ...this.localizationPosterior.keys(),
+      ...this.timbrePosterior.keys(),
+      ...this.localizationScores.keys(),
+      ...this.timbreScores.keys(),
+    ]);
     if (this.current) ids.add(candidateKey(this.current));
-    const ranked = [...ids].map(clusterId => ({clusterId, score: this.#score(clusterId)})).sort((a, b) => b.score - a.score || a.clusterId.localeCompare(b.clusterId));
+    const ranked = [...ids]
+      .map(clusterId => {
+        const combined = this.#combinedPosterior(clusterId);
+        return {clusterId, score: combined.mean, variance: combined.variance};
+      })
+      .sort((a, b) => b.score - a.score || a.clusterId.localeCompare(b.clusterId));
     const top = ranked[0];
     const second = ranked[1];
     const margin = top && second ? top.score - second.score : top?.score ?? 0;
     const controlId = this.current ? candidateKey(this.current) : null;
     const holdoutConsistent = this.holdoutAnswers.length === 0 || (top && this.holdoutAnswers.every(id => id === top.clusterId));
     const tied = Boolean(top && second && Math.abs(margin) < 1e-9);
-    if (!top || tied || !holdoutConsistent || margin < 0.5 || (controlId && top.clusterId === controlId)) {
+    const runnerUpProb = top && second ? this.#credibleWinProbability(top.clusterId, second.clusterId) : 1;
+    const controlScore = controlId ? this.#score(controlId) : 0;
+    const controlMargin = top && controlId ? top.score - controlScore : top?.score ?? 0;
+    const controlProb = top && controlId && top.clusterId !== controlId ? this.#credibleWinProbability(top.clusterId, controlId) : 1;
+    if (
+      !top
+      || tied
+      || !holdoutConsistent
+      || top.score <= 0
+      || margin < MIN_RUNNER_UP_MARGIN
+      || runnerUpProb < MIN_RUNNER_UP_PROB
+      || (controlId && (top.clusterId === controlId || controlMargin < MIN_CONTROL_MARGIN || controlProb < MIN_CONTROL_PROB))
+    ) {
       this.decision = 'keep-current';
       this.winner = this.current ? clone(this.current) : null;
       return;
@@ -206,6 +437,8 @@ export class EarSelection {
     if (this.phase !== 'complete') return null;
     return {
       rounds: this.rounds.map(round => ({index: round.index, phase: round.phase, options: clone(round.options), target: round._target ? clone(round._target) : null, answer: clone(this.answers.find(item => item.round === round.index) ?? null)})),
+      localizationScore: this.observedLocalizationScore,
+      timbreScore: this.observedTimbreScore,
       localizationScores: Object.fromEntries(this.localizationScores),
       timbreScores: Object.fromEntries(this.timbreScores),
       holdoutConsistent: this.holdoutAnswers.length === 0 || this.holdoutAnswers.every(id => id === candidateKey(this.winner)),
@@ -221,8 +454,8 @@ export class EarSelection {
       mode: 'blind-ear-selection',
       roundCount: this.answers.length,
       rounds: this.answers.map(item => ({round: item.round, phase: item.phase, selectedClusterId: safeClusterId(item.selectedClusterId) ?? 'cluster-0', score: item.score})),
-      localizationScore: [...this.localizationScores.values()].reduce((sum, value) => sum + value, 0),
-      timbreScore: [...this.timbreScores.values()].reduce((sum, value) => sum + value, 0),
+      localizationScore: this.observedLocalizationScore,
+      timbreScore: this.observedTimbreScore,
       holdoutConsistent: Boolean(holdoutConsistent),
       decision: this.decision ?? (this.phase === 'cancelled' ? 'cancelled' : 'keep-current'),
       winnerClusterId: this.decision === 'select-candidate' ? candidateKey(this.winner) : this.decision === 'cancelled' ? null : 'control',
