@@ -1275,23 +1275,37 @@ const PipeCollector = struct {
     file: std.fs.File,
     allocator: std.mem.Allocator,
     max_bytes: usize,
+    deadline_ns: ?i128 = null,
     stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    timed_out: bool = false,
     output: []u8 = &.{},
     failed: bool = false,
 
     fn run(self: *PipeCollector) void {
+        defer self.done.store(true, .release);
         var list = std.ArrayList(u8).init(self.allocator);
         errdefer list.deinit();
         var scratch: [4096]u8 = undefined;
         while (true) {
             if (self.stop.load(.acquire)) break;
             if (builtin.os.tag != .windows) {
+                var poll_timeout_ms: i32 = 20;
+                if (self.deadline_ns) |dl| {
+                    const now_ns = std.time.nanoTimestamp();
+                    if (now_ns >= dl) {
+                        self.timed_out = true;
+                        break;
+                    }
+                    const remaining_ms = @divTrunc(dl - now_ns, std.time.ns_per_ms);
+                    poll_timeout_ms = @intCast(@min(@as(i128, 20), @max(@as(i128, 1), remaining_ms)));
+                }
                 var fds = [_]std.posix.pollfd{.{
                     .fd = self.file.handle,
                     .events = std.posix.POLL.IN,
                     .revents = 0,
                 }};
-                const ready = std.posix.poll(&fds, 20) catch {
+                const ready = std.posix.poll(&fds, poll_timeout_ms) catch {
                     if (self.stop.load(.acquire)) break;
                     self.failed = true;
                     return;
@@ -1479,15 +1493,19 @@ fn runChildBoundedWithCancel(
         }
     }
 
+    const deadline_ns: i128 = std.time.nanoTimestamp() + @as(i128, timeout_ms) * std.time.ns_per_ms;
+
     var stdout_collector = PipeCollector{
         .file = child.stdout.?,
         .allocator = allocator,
         .max_bytes = max_output_bytes,
+        .deadline_ns = if (builtin.os.tag == .windows) null else deadline_ns,
     };
     var stderr_collector = PipeCollector{
         .file = child.stderr.?,
         .allocator = allocator,
         .max_bytes = max_output_bytes,
+        .deadline_ns = if (builtin.os.tag == .windows) null else deadline_ns,
     };
     const stdout_thread = std.Thread.spawn(.{}, PipeCollector.run, .{&stdout_collector}) catch |err| {
         if (cancel_scan_id) |scan_id_val| _ = clearScanChildAndCheckCancelled(scan_id_val);
@@ -1585,7 +1603,6 @@ fn runChildBoundedWithCancel(
             if (!cancelled) wait_failed = true;
             terminateChildProcess(active_child);
         } else {
-            const deadline_ns: i128 = std.time.nanoTimestamp() + @as(i128, timeout_ms) * std.time.ns_per_ms;
             while (true) {
                 if (cancel_scan_id) |scan_id_val| {
                     scan_mutex.lock();
@@ -1662,8 +1679,42 @@ fn runChildBoundedWithCancel(
         return error.ChildWaitFailed;
     }
 
+    if (builtin.os.tag != .windows) {
+        // Direct child has exited and been reaped, but a detached grandchild
+        // (e.g. setsid) may still hold stdout/stderr pipe write ends open.
+        // Bound reader shutdown by deadline_ns and scan cancellation.
+        while (!stdout_collector.done.load(.acquire) or !stderr_collector.done.load(.acquire)) {
+            if (cancel_scan_id) |scan_id_val| {
+                if (isScanCancelled(scan_id_val)) {
+                    cancelled = true;
+                    break;
+                }
+            }
+            const now_ns = std.time.nanoTimestamp();
+            if (now_ns >= deadline_ns) {
+                timed_out = true;
+                break;
+            }
+            const remaining_ns = deadline_ns - now_ns;
+            const sleep_ns: u64 = @intCast(@min(remaining_ns, 5 * std.time.ns_per_ms));
+            if (sleep_ns > 0) std.time.sleep(sleep_ns);
+        }
+        if (cancelled or timed_out) {
+            stdout_collector.stop.store(true, .release);
+            stderr_collector.stop.store(true, .release);
+        }
+    }
+
     stdout_thread.join();
     stderr_thread.join();
+
+    if (builtin.os.tag != .windows and (cancelled or timed_out or stdout_collector.timed_out or stderr_collector.timed_out)) {
+        closePosixChildHandles(&child);
+        if (stdout_collector.output.len != 0) allocator.free(stdout_collector.output);
+        if (stderr_collector.output.len != 0) allocator.free(stderr_collector.output);
+        if (cancelled) return error.ChildCancelled;
+        return error.ChildTimedOut;
+    }
 
     const term: std.process.Child.Term = if (builtin.os.tag == .windows)
         finishWindowsChildSignaled(&child)
@@ -3703,6 +3754,90 @@ test "runChildBounded does not hang if detached POSIX grandchild keeps pipe open
 
     try std.testing.expectError(error.ChildTimedOut, result);
     try std.testing.expect(elapsed_ms >= 200 and elapsed_ms < 5000);
+}
+
+test "runChildBounded does not hang when POSIX child exits immediately and detached grandchild keeps pipe open" {
+    if (builtin.os.tag == .windows) return;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realpathAlloc(u.a, ".");
+    defer u.a.free(home);
+
+    // 1. Timeout path: direct child exits 0 immediately while a setsid grandchild
+    // keeps stdout/stderr pipe write ends open.
+    {
+        const pid_file = try u.join(&.{ home, "detached-exit0-timeout.pid" });
+        defer u.a.free(pid_file);
+        const cmd = try u.fmt("setsid /bin/sleep 15 & echo $! > \"{s}\"; exit 0", .{pid_file});
+        defer u.a.free(cmd);
+        const argv = [_][]const u8{ "/bin/sh", "-c", cmd };
+
+        const start_ms = std.time.milliTimestamp();
+        const result = runChildBounded(u.a, &argv, 64 * 1024, 250);
+        const elapsed_ms = std.time.milliTimestamp() - start_ms;
+
+        if (u.read(pid_file)) |pid_text| {
+            defer u.a.free(pid_text);
+            const trimmed = std.mem.trim(u8, pid_text, " \r\n\t");
+            if (std.fmt.parseInt(std.posix.pid_t, trimmed, 10)) |gc_pid| {
+                if (gc_pid > 1) std.posix.kill(gc_pid, std.posix.SIG.KILL) catch {};
+            } else |_| {}
+        } else |_| {}
+
+        try std.testing.expectError(error.ChildTimedOut, result);
+        try std.testing.expect(elapsed_ms >= 200 and elapsed_ms < 5000);
+    }
+
+    // 2. Cancel path: direct child exits 0 immediately while a setsid grandchild
+    // keeps pipes open, and cancelScan stops the pipe readers promptly.
+    {
+        const pid_file = try u.join(&.{ home, "detached-exit0-cancel.pid" });
+        defer u.a.free(pid_file);
+        const cmd = try u.fmt("setsid /bin/sleep 15 & echo $! > \"{s}\"; exit 0", .{pid_file});
+        defer u.a.free(cmd);
+        const argv = [_][]const u8{ "/bin/sh", "-c", cmd };
+
+        const cancel_id = scanId();
+        try registerRunningScan(cancel_id, null);
+        const CancelRunner = struct {
+            id: u64,
+            pid_file: []const u8,
+            fn run(self: *@This()) void {
+                var iter: usize = 0;
+                while (iter < 100) : (iter += 1) {
+                    if (std.fs.openFileAbsolute(self.pid_file, .{})) |f| {
+                        f.close();
+                        break;
+                    } else |_| {
+                        std.time.sleep(10 * std.time.ns_per_ms);
+                    }
+                }
+                std.time.sleep(50 * std.time.ns_per_ms);
+                const id_text = std.fmt.allocPrint(u.a, "{d}", .{self.id}) catch return;
+                defer u.a.free(id_text);
+                if (cancelScan(id_text) catch null) |status| u.a.free(status);
+            }
+        };
+        var cancel_ctx = CancelRunner{ .id = cancel_id, .pid_file = pid_file };
+        const cancel_thread = try std.Thread.spawn(.{}, CancelRunner.run, .{&cancel_ctx});
+        defer cancel_thread.join();
+
+        const start_ms = std.time.milliTimestamp();
+        const result = runChildBoundedWithCancel(u.a, &argv, 64 * 1024, 10_000, cancel_id);
+        const elapsed_ms = std.time.milliTimestamp() - start_ms;
+
+        if (u.read(pid_file)) |pid_text| {
+            defer u.a.free(pid_text);
+            const trimmed = std.mem.trim(u8, pid_text, " \r\n\t");
+            if (std.fmt.parseInt(std.posix.pid_t, trimmed, 10)) |gc_pid| {
+                if (gc_pid > 1) std.posix.kill(gc_pid, std.posix.SIG.KILL) catch {};
+            } else |_| {}
+        } else |_| {}
+
+        try std.testing.expectError(error.ChildCancelled, result);
+        try std.testing.expect(elapsed_ms < 5000);
+    }
 }
 
 test "SOFA library manifest and entry revisions stay synchronized across multi-library mutations" {
