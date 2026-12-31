@@ -741,7 +741,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/bin/merula_binaural_inspect.rs",
-      "sha256": "51e84225a096e1a07fa1efe6d7fc9cc851e6f60c431059be6722a26b170bdd75"
+      "sha256": "43bdf4968ee753c88ba32e6c1ea5fa8fc1a19de90918cb1f1161229d34f9628c"
     },
     {
       "path": "modules/binaural-renderer/src/brir.rs",
