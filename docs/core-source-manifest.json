@@ -29,7 +29,7 @@
     },
     {
       "path": "AGENTS.md",
-      "sha256": "0342ceac00d33c039c6b96515cf6238a5bf64e4b42ca07452708ba0d6f8c0612"
+      "sha256": "fc826cd0a7b7de2324c24257d0d287e31679720a22179d72313e5961b47d9710"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -53,7 +53,7 @@
     },
     {
       "path": "MODIFICATIONS.md",
-      "sha256": "f6a306f941cbb31252434a05270f71f41e16bb5ce50319f32421df35b29bfecc"
+      "sha256": "3e7429b150e501aebb96af3ca36c7f1dbc50bbc68c44395d995ba24f6da9e050"
     },
     {
       "path": "NOTICE",
@@ -1742,10 +1742,6 @@
     {
       "path": "modules/fsa-integration/native/audio_layout.h",
       "sha256": "33e4ea29c0e248bd556fc89cf90e858a2412f4c8e3a9d67c27928b9d8f5c6a01"
-    },
-    {
-      "path": "modules/fsa-integration/native/build.ps1",
-      "sha256": "cc65cf994b80b2b9d33eb66bf089a0af494b0c76a533dc1208851e37edf5f682"
     },
     {
       "path": "modules/fsa-integration/native/capture_profile.h",
