@@ -741,7 +741,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/bin/merula_binaural_inspect.rs",
-      "sha256": "51e84225a096e1a07fa1efe6d7fc9cc851e6f60c431059be6722a26b170bdd75"
+      "sha256": "2729f1e3ee5595b84373f23e8f77e5598054a447b901c314aeaba81ad29b5f21"
     },
     {
       "path": "modules/binaural-renderer/src/brir.rs",
@@ -841,15 +841,21 @@
     },
     {
       "path": "modules/binaural-renderer/src/hptf.rs",
-      "sha256": "2387910efa835df05a71885e0bbe163ff34cdb33c385de003bea88578ed6aecf"
+      "sha256": "27bd6c0561ff66e6231268f464f46ea3da018fc914da72891b85db57c08dc29e"
+    },
+    {
+      "path": "modules/binaural-renderer/src/hptf/fir_finalize.rs",
+      "origin": "public-maintained",
+      "revision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "sha256": "095ce4bc78e3b59d6ddfd39db9e3ff59dc6d1e0b931ae425efecd734ca904d87"
     },
     {
       "path": "modules/binaural-renderer/src/hptf/fr_compile.rs",
-      "sha256": "5502573adaaf950c6c88f19006acac3024cefb3b75161d4d5cb422a42fd7e9ac"
+      "sha256": "9dbd57b4ab0737c1b71ef468106f6ce54d0240ae497cb22891d50acba60fc859"
     },
     {
       "path": "modules/binaural-renderer/src/hptf/l1_personal.rs",
-      "sha256": "490bfb20a88985f0a964d5efb1f8f83aeb38e36cac19848ecc68d6bec37c947a"
+      "sha256": "48dfd0ef01551cabeba900ccafa6fb7ab90c0fbe698a97b65761626219b4f749"
     },
     {
       "path": "modules/binaural-renderer/src/hrtf.rs",
@@ -1061,7 +1067,7 @@
     },
     {
       "path": "modules/binaural-renderer/tests/fr_compile_tests.rs",
-      "sha256": "95d8af79f980887fa36bbacbddc9444c8d0dce62a2d3c4c2fceaffbc2bc296ee"
+      "sha256": "56306dd0c81fe0168e8d3bbde8aa4b9f8b6335f3e9dac8dca709406b6a3e63c1"
     },
     {
       "path": "modules/binaural-renderer/tests/mode_alignment.rs",
@@ -1137,7 +1143,7 @@
     },
     {
       "path": "modules/binaural-renderer/tests/phase3_calibration.rs",
-      "sha256": "6833bcbac2895247402700fbf9dec9f20c3230dbf95db1018d3995ad9594b10a"
+      "sha256": "96f254348c4ef893353f2cd0a1424151fe8768338e6468adce28405e4034be5a"
     },
     {
       "path": "modules/binaural-renderer/tests/phase3_sofa_library.rs",
@@ -4005,7 +4011,7 @@
     },
     {
       "path": "modules/visualization-frontend/configuration.js",
-      "sha256": "2bf7fb8f2b3faadee0ca5cbe2fe6026b002a3c3c37537ab37a1dbeb575936539"
+      "sha256": "0965574d8434c69a51193027038344ec764f04571d91fda9f178004b2aa9a001"
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -4205,7 +4211,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-configuration-page.js",
-      "sha256": "724037c77b0b23dfa70a09be29d60fe125bb321f986bb1dd5403ed3909a1f970"
+      "sha256": "7f1e15b9bdaed41ca0532db35b2fbc4191a91bd1e333d24b2c26a044833756c5"
     },
     {
       "path": "modules/visualization-frontend/test-configuration.js",
@@ -4641,7 +4647,7 @@
     },
     {
       "path": "modules/zig-scheduler/sofa_library_web.zig",
-      "sha256": "8aa5e6c57eb6f8670b8f21f485bf5a5d61c9e3ed2b25b60f15f5f6f9926f3a64"
+      "sha256": "1c122a0232cff3c3b4572c3e17b1538f4045f9912d26a939ac8a39be99ca0efc"
     },
     {
       "path": "modules/zig-scheduler/stop_proof.zig",

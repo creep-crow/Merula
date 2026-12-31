@@ -192,4 +192,163 @@ fn personal_l1_reports_seal_leak_without_discarding_measurement() {
     .unwrap();
     assert!(result.seal_leak_left || result.seal_leak_right);
     assert_eq!(result.left.len(), PersonalL1Options::default().taps);
+    assert!(result.t7_left.passed && result.t7_right.passed);
+    assert!(result.t7_left.max_gain_db <= 0.0 && result.t7_right.max_gain_db <= 0.0);
+}
+
+#[test]
+fn personal_l1_applies_shared_preamp_and_passes_t7_on_boosted_notch() {
+    use nsp_binaural::hptf::{
+        PersonalHpIrInput, PersonalL1Options, calibrate_personal_l1, verify_t7_fir,
+    };
+    let freqs: Vec<f32> = (0..120)
+        .map(|i| 20.0 * (20_000.0 / 20.0_f32).powf(i as f32 / 119.0))
+        .collect();
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    for reseating in 0..5 {
+        let jitter = (reseating as f32 - 2.0) * 0.35;
+        let l_vals: Vec<f32> = freqs
+            .iter()
+            .map(|&hz| {
+                let dip = if (200.0..=500.0).contains(&hz) {
+                    -10.0
+                } else {
+                    0.0
+                };
+                dip + jitter * (hz / 1_000.0).ln().sin()
+            })
+            .collect();
+        let r_vals: Vec<f32> = freqs
+            .iter()
+            .map(|&hz| {
+                let dip = if (200.0..=500.0).contains(&hz) {
+                    -6.0
+                } else {
+                    0.0
+                };
+                dip - jitter * (hz / 1_000.0).ln().cos()
+            })
+            .collect();
+        left.push(FrequencyResponse::new(freqs.clone(), l_vals).unwrap());
+        right.push(FrequencyResponse::new(freqs.clone(), r_vals).unwrap());
+    }
+    let cal = calibrate_personal_l1(
+        &PersonalHpIrInput::new(left, right),
+        PersonalL1Options::default(),
+    )
+    .unwrap();
+    assert!(
+        cal.preamp_db < 0.0,
+        "expected negative preamp_db, got {}",
+        cal.preamp_db
+    );
+    for fir in [&cal.left, &cal.right] {
+        let report = verify_t7_fir(fir, cal.preamp_db);
+        assert!(report.passed, "report={report:?}");
+        assert!(
+            report.max_gain_db <= 0.0,
+            "max_gain_db={}",
+            report.max_gain_db
+        );
+    }
+}
+
+#[test]
+fn compile_personal_l1_cli_accepts_large_10_reseating_payload_and_passes_t7() {
+    use nsp_binaural::hptf::verify_t7_fir;
+    use std::process::Command;
+
+    let freqs: Vec<f32> = (0..400)
+        .map(|i| 20.0 * (20_000.0 / 20.0_f32).powf(i as f32 / 399.0))
+        .collect();
+    let make_ear = |sign: f32| -> String {
+        let curves: Vec<String> = (0..5)
+            .map(|reseating| {
+                let jitter = (reseating as f32 - 2.0) * 0.4 * sign;
+                let freq_json = freqs
+                    .iter()
+                    .map(|f| format!("{f:.4}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let db_json = freqs
+                    .iter()
+                    .map(|&hz| {
+                        let dip = if (180.0..=450.0).contains(&hz) {
+                            -9.0
+                        } else {
+                            0.0
+                        };
+                        format!("{:.4}", dip + jitter * (hz / 1_000.0).ln().sin())
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("{{\"frequenciesHz\":[{freq_json}],\"db\":[{db_json}]}}")
+            })
+            .collect();
+        format!("[{}]", curves.join(","))
+    };
+    let payload = format!(
+        "{{\"sensitivity\":\"nominal\",\"beta\":0.2,\"taps\":2048,\"sampleRate\":48000,\"left\":{},\"right\":{}}}",
+        make_ear(1.0),
+        make_ear(-1.0)
+    );
+    assert!(
+        payload.len() > 64 * 1024 && payload.len() < 1024 * 1024,
+        "expected payload > 64 KiB, got {} bytes",
+        payload.len()
+    );
+
+    let dir = std::env::temp_dir().join(format!("merula-l1-cli-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let req_path = dir.join("request.json");
+    let wav_path = dir.join("personal-l1.wav");
+    std::fs::write(&req_path, &payload).unwrap();
+
+    let status = Command::new(env!("CARGO_BIN_EXE_merula-binaural-inspect"))
+        .args([
+            "compile-personal-l1",
+            "--request",
+            req_path.to_str().unwrap(),
+            "--output",
+            wav_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        status.status.success(),
+        "cli failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&status.stdout),
+        String::from_utf8_lossy(&status.stderr)
+    );
+
+    let wav_bytes = std::fs::read(&wav_path).unwrap();
+    assert_eq!(&wav_bytes[0..4], b"RIFF");
+    assert_eq!(&wav_bytes[8..12], b"WAVE");
+    assert_eq!(u16::from_le_bytes(wav_bytes[20..22].try_into().unwrap()), 3);
+    assert_eq!(u16::from_le_bytes(wav_bytes[22..24].try_into().unwrap()), 2);
+    let data = &wav_bytes[44..];
+    assert_eq!(data.len(), 2048 * 2 * 4);
+    let mut left_fir = Vec::with_capacity(2048);
+    let mut right_fir = Vec::with_capacity(2048);
+    for frame in data.chunks_exact(8) {
+        left_fir.push(f32::from_le_bytes(frame[0..4].try_into().unwrap()));
+        right_fir.push(f32::from_le_bytes(frame[4..8].try_into().unwrap()));
+    }
+    let left_report = verify_t7_fir(&left_fir, 0.0);
+    let right_report = verify_t7_fir(&right_fir, 0.0);
+    // Verify using the realized 1 kHz gain (shared negative preamp) and <= 0.0 dB peak.
+    let shared_1khz = left_report.gain_1khz_db;
+    assert!((left_report.gain_1khz_db - right_report.gain_1khz_db).abs() < 0.05);
+    for fir in [&left_fir, &right_fir] {
+        let report = verify_t7_fir(fir, shared_1khz);
+        assert!(report.passed, "report={report:?}");
+        assert!(
+            report.max_gain_db <= 0.0,
+            "expected max_gain_db <= 0.0, got {}",
+            report.max_gain_db
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

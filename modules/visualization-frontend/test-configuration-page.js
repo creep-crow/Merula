@@ -69,6 +69,7 @@ class Element {
  remove(){if(this.parentElement)this.parentElement.children=this.parentElement.children.filter(c=>c!==this);}
  addEventListener(key,fn){(this._listenerLists??={})[key]??=[];this._listenerLists[key].push(fn);this.listeners[key]=(...args)=>{let out;for(const handler of [...this._listenerLists[key]])out=handler(...args);return out;};}
  removeEventListener(key,fn){const list=this._listenerLists?.[key];if(!list)return;this._listenerLists[key]=list.filter(h=>h!==fn);if(this._listenerLists[key].length===0)delete this.listeners[key];}
+ dispatchEvent(event){let target=this;while(target){target.listeners[event.type]?.(event);if(!event.bubbles)break;target=target.parentElement;}return true;}
  querySelectorAll(selector){const result=[];const attrMatches=selector.startsWith('[')?[...selector.matchAll(/\[([^=\]]+)(?:="([^"]*)")?\]/g)]:null;for(const child of this.children){const match=selector==='[data-path]'?Boolean(child.dataset.path):attrMatches?.length?attrMatches.every(([,attr,expected])=>{const actual=attr.startsWith('data-')?(child.dataset[attr.slice(5).replace(/-([a-z])/g,(_,c)=>c.toUpperCase())]??child.attrs[attr]):child.attrs[attr];return expected===undefined?actual!==undefined:String(actual)===expected;}):selector.startsWith('.')?String(child.className||child.attrs.class||'').split(/\s+/).includes(selector.slice(1)):child.tag===selector;if(match)result.push(child);result.push(...child.querySelectorAll(selector));}return result;}
  querySelector(selector){return this.querySelectorAll(selector)[0]??null;}
 }
@@ -2045,10 +2046,13 @@ try{
   const studioDigest='fedcba9876543210'.repeat(4);
   compileResponse={ok:true,source:'personal',firFile:'D:/compiled/studio.wav',digest:studioDigest,reference:'Studio Reference (speaker target +3.5/-1.5 dB shelf)',compensationPolicy:'auto',channels:1,sampleRateHz:48000,taps:4096,preampDb:-3.25,detectedFormat:'AutoEq CSV',detectedRig:'5128',curveMode:'raw-5128',shelfPreset:'studio-nearfield',warnings:['Low-frequency extrapolation'],t7:{preOnsetDb:-240,maxGainDb:-0.2,gain1khzDb:-3.25,minPhase:true,passed:true}};
   const compileButton=frPanel().querySelector('[data-fr-compile="true"]');
+  const l1Panel=()=>element('fields').querySelector('.personal-l1-compiler');
+  assert.equal(l1Panel().hidden,true,'Personal L1 panel starts hidden before compileFr switches source to personal');
   await compileButton.listeners.click();
   assert.equal(compilePosts.at(-1).url,'/api/web/binaural/calibration/compile-fr');
   assert.deepEqual(compilePosts.at(-1).body,{format:'auto',curveMode:'raw-5128',leftText,leftFilename:'Studio Reference.csv',rightText:null,rightFilename:null,targetText:null,targetFilename:null,targetIsInverse:false,shelfPreset:'studio-nearfield',bassShelfDb:3.5,bassShelfHz:160,trebleShelfDb:-1.5,trebleShelfHz:3000,shelfQ:0.55,taps:4096,maxBoostDb:6.0,name:'Studio Reference'});
   assert.equal(input('outputProcessing.headphoneCalibration.source').value,'personal');
+  assert.equal(l1Panel().hidden,false,'compileFr dispatches change so l1Panel is shown when source becomes personal');
   assert.equal(input('outputProcessing.headphoneCalibration.firFile').value,'D:/compiled/studio.wav');
   assert.equal(input('outputProcessing.headphoneCalibration.digest').value,studioDigest);
   assert.equal(input('outputProcessing.headphoneCalibration.reference').value,'Studio Reference (speaker target +3.5/-1.5 dB shelf)');
@@ -2063,6 +2067,15 @@ try{
   validatePlayback(compiledDraft);
   await submit();
   assert.deepEqual(playback.outputProcessing.headphoneCalibration,compiledDraft.outputProcessing.headphoneCalibration);
+  // Switching back to model-5128 via compileFr hides l1Panel immediately.
+  compileResponse={...compileResponse,source:'model-5128'};
+  await compileButton.listeners.click();
+  assert.equal(input('outputProcessing.headphoneCalibration.source').value,'model-5128');
+  assert.equal(l1Panel().hidden,true,'compileFr dispatches change so l1Panel is hidden when source becomes model-5128');
+  compileResponse={...compileResponse,source:'personal'};
+  await compileButton.listeners.click();
+  assert.equal(input('outputProcessing.headphoneCalibration.source').value,'personal');
+  assert.equal(l1Panel().hidden,false,'compileFr re-shows l1Panel when source returns to personal');
   // A compiler failure is announced without overwriting the existing result.
   const calibrationBeforeFailure=structuredClone(playback.outputProcessing.headphoneCalibration);
   compileNextError={status:400,body:{detail:'FR data has no usable frequency rows'}};

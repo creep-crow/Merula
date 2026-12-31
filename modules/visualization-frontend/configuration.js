@@ -3259,6 +3259,8 @@ function renderFrCompiler(container){
     const input=findInput(`outputProcessing.headphoneCalibration.${key}`);if(!input)continue;
     input.value=value==null?'':String(value);input._fieldEdited=true;clearFieldError(input);
    }
+   const sourceInput=findInput('outputProcessing.headphoneCalibration.source');
+   if(sourceInput)triggerControlEvent(sourceInput,'change');
    draft.result=response;frCompilerStatus(draft,frCompilerResponseSummary(response,draft),'live');
    syncStatusUi();
    markDirty();

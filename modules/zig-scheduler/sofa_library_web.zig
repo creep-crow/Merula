@@ -890,6 +890,63 @@ fn classifyCompileResponse(exit_code: ?u8, stdout: []const u8) CompileResponseCl
     return .unavailable;
 }
 
+fn compilePersonalL1OutputPath(output_dir: []const u8, nonce: [16]u8) ![]u8 {
+    const filename = try u.fmt("personal-l1-{s}.wav", .{std.fmt.fmtSliceHexLower(&nonce)});
+    defer u.a.free(filename);
+    return std.fs.path.join(u.a, &.{ output_dir, filename });
+}
+
+fn classifyPersonalL1Response(exit_code: ?u8, stdout: []const u8) CompileResponseClass {
+    const trimmed = std.mem.trim(u8, stdout, " \r\n\t");
+    const parsed = u.parse(trimmed) catch {
+        return if (exit_code != null and (exit_code.? == 2 or exit_code.? == 20))
+            .rejected_fallback
+        else if (exit_code != null and exit_code.? == 0)
+            .protocol_error
+        else
+            .unavailable;
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) {
+        return if (exit_code != null and (exit_code.? == 2 or exit_code.? == 20))
+            .rejected_fallback
+        else if (exit_code != null and exit_code.? == 0)
+            .protocol_error
+        else
+            .unavailable;
+    }
+    if (exit_code) |code| switch (code) {
+        0 => return if (u.field(parsed.value, "firFile") == .string and
+            u.field(parsed.value, "digest") == .string)
+            .success
+        else
+            .protocol_error,
+        2, 20 => return if (u.field(parsed.value, "ok") == .bool and
+            !u.field(parsed.value, "ok").bool and
+            u.field(parsed.value, "error") == .string)
+            .rejected_json
+        else
+            .rejected_fallback,
+        else => return .unavailable,
+    };
+    return .unavailable;
+}
+
+fn extractPersonalL1ErrorDetail(stdout: []const u8) ?[]u8 {
+    const trimmed = std.mem.trim(u8, stdout, " \r\n\t");
+    if (trimmed.len == 0) return null;
+    const parsed = u.parse(trimmed) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    if (u.field(parsed.value, "detail") == .string) {
+        return u.a.dupe(u8, u.field(parsed.value, "detail").string) catch null;
+    }
+    if (u.field(parsed.value, "reason") == .string) {
+        return u.a.dupe(u8, u.field(parsed.value, "reason").string) catch null;
+    }
+    return null;
+}
+
 fn compileFr(ctx: RequestContext, stream: std.net.Stream, method: []const u8, body: []const u8) !void {
     if (!std.mem.eql(u8, method, "POST")) {
         try send(stream, 405, .{ .@"error" = "MethodNotAllowed" });
@@ -1646,7 +1703,7 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
         try std.fs.cwd().makePath(output_dir);
         var nonce_bytes: [16]u8 = undefined;
         std.crypto.random.bytes(&nonce_bytes);
-        const output_path = try u.fmt("{s}\\personal-l1-{s}.wav", .{ output_dir, std.fmt.fmtSliceHexLower(&nonce_bytes) });
+        const output_path = try compilePersonalL1OutputPath(output_dir, nonce_bytes);
         defer u.a.free(output_path);
         const request_path = try u.fmt("{s}.json", .{output_path});
         defer u.a.free(request_path);
@@ -1656,23 +1713,65 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
         defer u.remove(request_path);
         var keep_output = false;
         defer if (!keep_output) u.remove(output_path);
-        try request.value.object.put("request", .{ .string = try request.arena.allocator().dupe(u8, request_path) });
-        try request.value.object.put("output", .{ .string = try request.arena.allocator().dupe(u8, output_path) });
-        const request_json = try u.json(request.value);
-        defer u.a.free(request_json);
-        const reply = inspect(ctx, "compile-personal-l1", request_json) catch |err| switch (err) {
-            error.BinauralInspectTimeout => {
-                try send(stream, 504, .{ .@"error" = "BinauralInspectTimeout" });
-                return true;
-            },
-            else => null,
-        } orelse {
-            try send(stream, 502, .{ .@"error" = "CalibrationCompilerUnavailable" });
+
+        const executable = inspectExecutable(ctx) catch {
+            try send(stream, 502, .{ .ok = false, .@"error" = "CalibrationCompilerUnavailable", .detail = "Failed to execute calibration compiler" });
             return true;
         };
-        keep_output = true;
-        defer u.a.free(reply);
-        try backend.sendResponse(stream, 200, "application/json; charset=utf-8", reply);
+        defer u.a.free(executable);
+        var argv = std.ArrayList([]const u8).init(u.a);
+        defer argv.deinit();
+        const is_batch = isBatchWrapper(executable);
+        if (is_batch) {
+            if (hasShellMetacharacters(executable) or hasShellMetacharacters(request_path) or hasShellMetacharacters(output_path)) {
+                try send(stream, 502, .{ .ok = false, .@"error" = "CalibrationCompilerUnavailable", .detail = "Unsafe batch wrapper argument" });
+                return true;
+            }
+            try argv.append("cmd.exe");
+            try argv.append("/c");
+        }
+        try argv.append(executable);
+        try argv.append("compile-personal-l1");
+        try argv.append("--request");
+        try argv.append(request_path);
+        try argv.append("--output");
+        try argv.append(output_path);
+
+        const result = runChildBounded(u.a, argv.items, 4 * 1024 * 1024, child_timeout_ms) catch |err| switch (err) {
+            error.ChildTimedOut => {
+                try send(stream, 504, .{ .ok = false, .@"error" = "CalibrationCompilerTimeout", .detail = "Calibration compiler timed out" });
+                return true;
+            },
+            else => {
+                try send(stream, 502, .{ .ok = false, .@"error" = "CalibrationCompilerUnavailable", .detail = "Failed to execute calibration compiler" });
+                return true;
+            },
+        };
+        defer if (result.stdout.len != 0) u.a.free(result.stdout);
+        defer if (result.stderr.len != 0) u.a.free(result.stderr);
+        const trimmed = std.mem.trim(u8, result.stdout, " \r\n\t");
+        const response_class = switch (result.term) {
+            .Exited => |code| classifyPersonalL1Response(code, trimmed),
+            else => classifyPersonalL1Response(null, trimmed),
+        };
+        switch (response_class) {
+            .success => {
+                keep_output = true;
+                try backend.sendResponse(stream, 200, "application/json; charset=utf-8", trimmed);
+            },
+            .rejected_json => try backend.sendResponse(stream, 400, "application/json; charset=utf-8", trimmed),
+            .rejected_fallback => {
+                const detail = extractPersonalL1ErrorDetail(trimmed);
+                defer if (detail) |text| u.a.free(text);
+                try send(stream, 400, .{
+                    .ok = false,
+                    .@"error" = "CalibrationCompileFailed",
+                    .detail = detail orelse "Personal L1 calibration compilation rejected",
+                });
+            },
+            .protocol_error => try send(stream, 502, .{ .ok = false, .@"error" = "CalibrationCompilerProtocolError", .detail = "Compiler returned unexpected payload" }),
+            .unavailable => try send(stream, 502, .{ .ok = false, .@"error" = "CalibrationCompilerUnavailable", .detail = "Failed to execute calibration compiler" }),
+        }
         return true;
     }
     if (std.mem.startsWith(u8, tail, "libraries/scan/")) {
@@ -1961,4 +2060,41 @@ test "compile FR response classification maps compiler contracts" {
     try std.testing.expect(!isSafeCustomDestination("\\\\server\\share\\sofa"));
     try std.testing.expect(!isSafeCustomDestination("D:\\merula\\..\\escape"));
     try std.testing.expect(!isSafeCustomDestination("D:\\sofa & whoami"));
+}
+
+test "compile personal L1 output path uses platform-native join without hardcoded backslashes" {
+    const nonce = [_]u8{ 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10 };
+    const output_path = try compilePersonalL1OutputPath("calibrations-dir", nonce);
+    defer u.a.free(output_path);
+    const expected = try std.fs.path.join(u.a, &.{ "calibrations-dir", "personal-l1-0123456789abcdeffedcba9876543210.wav" });
+    defer u.a.free(expected);
+    try std.testing.expectEqualStrings(expected, output_path);
+    if (builtin.os.tag != .windows) {
+        try std.testing.expect(std.mem.indexOfScalar(u8, output_path, '\\') == null);
+    }
+}
+
+test "compile personal L1 response classification maps exit codes 2 and 20 to HTTP 400" {
+    try std.testing.expectEqual(.success, classifyPersonalL1Response(0, " {\"firFile\":\"/tmp/l1.wav\",\"digest\":\"abc\",\"taps\":2048}\n"));
+    try std.testing.expectEqual(.protocol_error, classifyPersonalL1Response(0, "{\"ok\":false}"));
+    try std.testing.expectEqual(.protocol_error, classifyPersonalL1Response(0, "not-json"));
+    try std.testing.expectEqual(.rejected_json, classifyPersonalL1Response(2, "{\"ok\":false,\"error\":\"InvalidRequest\",\"detail\":\"too large\"}"));
+    try std.testing.expectEqual(.rejected_json, classifyPersonalL1Response(20, "{\"ok\":false,\"error\":\"T7GateFailed\",\"detail\":\"peak > 0\"}"));
+    try std.testing.expectEqual(.rejected_fallback, classifyPersonalL1Response(2, "{\"type\":\"error\",\"reason\":\"exactly five reseatings are required per ear\"}"));
+    try std.testing.expectEqual(.rejected_fallback, classifyPersonalL1Response(20, "{\"type\":\"error\",\"reason\":\"minimum-phase FIR failed the T7 pre-onset, gain, anchor, or phase gate\"}"));
+    try std.testing.expectEqual(.rejected_fallback, classifyPersonalL1Response(20, "not-json"));
+    try std.testing.expectEqual(.unavailable, classifyPersonalL1Response(1, "{\"type\":\"error\",\"reason\":\"crash\"}"));
+    try std.testing.expectEqual(.unavailable, classifyPersonalL1Response(null, "{\"firFile\":\"x\",\"digest\":\"y\"}"));
+
+    const detail_reason = extractPersonalL1ErrorDetail("{\"type\":\"error\",\"reason\":\"exactly five reseatings are required per ear\"}");
+    defer if (detail_reason) |text| u.a.free(text);
+    try std.testing.expect(detail_reason != null);
+    try std.testing.expectEqualStrings("exactly five reseatings are required per ear", detail_reason.?);
+
+    const detail_field = extractPersonalL1ErrorDetail("{\"ok\":false,\"detail\":\"T7 gate failed\"}");
+    defer if (detail_field) |text| u.a.free(text);
+    try std.testing.expect(detail_field != null);
+    try std.testing.expectEqualStrings("T7 gate failed", detail_field.?);
+
+    try std.testing.expect(extractPersonalL1ErrorDetail("not-json") == null);
 }

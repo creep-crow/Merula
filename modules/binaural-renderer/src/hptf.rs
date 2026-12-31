@@ -2,8 +2,10 @@
 use rustfft::{FftPlanner, num_complex::Complex32 as C};
 use std::f64::consts::PI;
 use std::fmt;
+pub mod fir_finalize;
 pub mod fr_compile;
 pub mod l1_personal;
+pub use fir_finalize::*;
 pub use fr_compile::*;
 pub use l1_personal::*;
 
@@ -948,35 +950,18 @@ fn smooth_and_limit(
             narrow[i] * (1. - blend) + wide[i] * blend
         })
         .collect::<Vec<_>>();
+    let anchor_index = nearest_anchor_index(frequencies_hz);
+    reanchor_at_index(&mut output, anchor_index);
     for value in &mut output {
         *value = value.min(options.max_boost_db);
     }
-    if let Some(anchor_index) = frequencies_hz
-        .iter()
-        .enumerate()
-        .min_by(|left, right| {
-            (left.1 - ANCHOR_HZ)
-                .abs()
-                .total_cmp(&(right.1 - ANCHOR_HZ).abs())
-        })
-        .map(|(index, _)| index)
-    {
-        let anchor_value = output[anchor_index];
-        for value in &mut output {
-            *value -= anchor_value;
-        }
-    }
-    for _ in 0..2 {
-        for i in 1..output.len() {
-            let max_delta = options.max_slope_db_per_octave
-                * (frequencies_hz[i] / frequencies_hz[i - 1]).log2();
-            output[i] = output[i].clamp(output[i - 1] - max_delta, output[i - 1] + max_delta);
-        }
-        for i in (0..output.len() - 1).rev() {
-            let max_delta = options.max_slope_db_per_octave
-                * (frequencies_hz[i + 1] / frequencies_hz[i]).log2();
-            output[i] = output[i].clamp(output[i + 1] - max_delta, output[i + 1] + max_delta);
-        }
+    apply_slope_limits(frequencies_hz, &mut output, options.max_slope_db_per_octave);
+    // Re-anchor after slope limiting (constant shift preserves slope limits)
+    // and re-clamp boost (1-Lipschitz contraction preserves slope limits and
+    // keeps the 0 dB anchor intact when max_boost_db >= 0).
+    reanchor_at_index(&mut output, anchor_index);
+    for value in &mut output {
+        *value = value.min(options.max_boost_db);
     }
     let band_min = frequencies_hz[0].max(MIN_FREQUENCY_HZ);
     let band_max = frequencies_hz
@@ -1005,6 +990,68 @@ fn smooth_and_limit(
         output[index] *= taper;
     }
     output
+}
+
+fn nearest_anchor_index(frequencies_hz: &[f32]) -> Option<usize> {
+    frequencies_hz
+        .iter()
+        .enumerate()
+        .min_by(|left, right| {
+            (left.1 - ANCHOR_HZ)
+                .abs()
+                .total_cmp(&(right.1 - ANCHOR_HZ).abs())
+        })
+        .map(|(index, _)| index)
+}
+
+fn reanchor_at_index(values: &mut [f32], anchor_index: Option<usize>) {
+    if let Some(index) = anchor_index {
+        let anchor_value = values[index];
+        for value in &mut *values {
+            *value -= anchor_value;
+        }
+        values[index] = 0.0;
+    }
+}
+
+fn apply_slope_limits(frequencies_hz: &[f32], output: &mut [f32], max_slope_db_per_octave: f32) {
+    if output.len() < 2 {
+        return;
+    }
+    for _ in 0..2 {
+        for i in 1..output.len() {
+            let max_delta =
+                max_slope_db_per_octave * (frequencies_hz[i] / frequencies_hz[i - 1]).log2();
+            output[i] = output[i].clamp(output[i - 1] - max_delta, output[i - 1] + max_delta);
+        }
+        for i in (0..output.len() - 1).rev() {
+            let max_delta =
+                max_slope_db_per_octave * (frequencies_hz[i + 1] / frequencies_hz[i]).log2();
+            output[i] = output[i].clamp(output[i + 1] - max_delta, output[i + 1] + max_delta);
+        }
+    }
+}
+
+pub(crate) fn enforce_post_anchor_guardrails(
+    frequencies_hz: &[f32],
+    values: &mut [f32],
+    options: &CalibrationOptions,
+) {
+    let anchor_index = nearest_anchor_index(frequencies_hz);
+    reanchor_at_index(values, anchor_index);
+    for value in &mut *values {
+        *value = value.min(options.max_boost_db);
+    }
+    apply_slope_limits(frequencies_hz, values, options.max_slope_db_per_octave);
+    reanchor_at_index(values, anchor_index);
+    for (value, &frequency) in values.iter_mut().zip(frequencies_hz) {
+        let limit = if frequency > 10_000.0 {
+            options.max_boost_db * 0.5
+        } else {
+            options.max_boost_db
+        };
+        *value = value.min(limit);
+    }
 }
 
 pub(crate) fn apply_l0_guardrails(
@@ -1172,6 +1219,49 @@ mod tests {
         for (freq, pair) in GRID.windows(2).zip(result.gain_db.windows(2)) {
             let max_delta = 18. * (freq[1] / freq[0]).log2() + 1e-3;
             assert!((pair[1] - pair[0]).abs() <= max_delta);
+        }
+    }
+
+    #[test]
+    fn steep_midband_drop_respects_max_boost_and_1khz_anchor() {
+        let grid: Vec<f32> = (-240..=240)
+            .map(|i| 1_000.0 * 2f32.powf(i as f32 / 48.0))
+            .filter(|hz| (20.0..=20_000.0).contains(hz))
+            .collect();
+        let anchor_index = grid
+            .iter()
+            .position(|&hz| (hz - 1_000.0).abs() < 1e-3)
+            .unwrap();
+        // Steep midband step around 1 kHz: -25 dB at/below 1 kHz, +5 dB above 1 kHz.
+        let values: Vec<f32> = grid
+            .iter()
+            .map(|&hz| if hz <= 1_000.0 { -25.0 } else { 5.0 })
+            .collect();
+        let options = CalibrationOptions::default();
+        let output = smooth_and_limit(&grid, &values, &options);
+        assert!(
+            output[anchor_index].abs() < 1e-5,
+            "anchor={}",
+            output[anchor_index]
+        );
+        let peak = output.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            peak <= options.max_boost_db + 1e-4,
+            "expected peak <= {}, got {peak}",
+            options.max_boost_db
+        );
+        for (freq, pair) in grid.windows(2).zip(output.windows(2)) {
+            if freq[1] < 8_000.0 {
+                let max_delta = options.max_slope_db_per_octave * (freq[1] / freq[0]).log2() + 1e-3;
+                assert!(
+                    (pair[1] - pair[0]).abs() <= max_delta,
+                    "slope exceeded between {} Hz and {} Hz: delta={} > max_delta={}",
+                    freq[0],
+                    freq[1],
+                    (pair[1] - pair[0]).abs(),
+                    max_delta
+                );
+            }
         }
     }
 }

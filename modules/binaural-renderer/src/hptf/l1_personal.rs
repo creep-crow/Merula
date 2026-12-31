@@ -3,7 +3,10 @@
 //! This module is deliberately independent from the renderer.  It performs
 //! validation, robust statistics and FIR staging on the control thread.  The
 //! renderer only receives an already committed FIR.
-use super::{CalibrationCurve, CalibrationOptions, FrequencyResponse, apply_l0_guardrails};
+use super::{
+    CalibrationOptions, FirFinalizeError, FrequencyResponse, T7Report, apply_l0_guardrails,
+    finalize_minimum_phase_firs,
+};
 use std::fmt;
 
 /// Five measurements of one ear, taken after independent reseatings.
@@ -66,6 +69,7 @@ pub enum PersonalCalibrationError {
     IdenticalReseatings,
     InvalidOptions,
     FftDesignFailed,
+    T7GateFailed,
 }
 impl fmt::Display for PersonalCalibrationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -77,6 +81,9 @@ impl fmt::Display for PersonalCalibrationError {
             Self::IdenticalReseatings => "reseatings are copied or have insufficient variance",
             Self::InvalidOptions => "personal calibration options are invalid",
             Self::FftDesignFailed => "minimum-phase FIR design failed",
+            Self::T7GateFailed => {
+                "minimum-phase FIR failed the T7 pre-onset, gain, anchor, or phase gate"
+            }
         })
     }
 }
@@ -90,6 +97,9 @@ pub struct PersonalL1Calibration {
     pub right: Vec<f32>,
     pub left_target: FrequencyResponse,
     pub right_target: FrequencyResponse,
+    pub preamp_db: f32,
+    pub t7_left: T7Report,
+    pub t7_right: T7Report,
     pub seal_leak_left: bool,
     pub seal_leak_right: bool,
     pub options: PersonalL1Options,
@@ -328,25 +338,42 @@ pub fn calibrate_personal_l1(
         apply_l0_guardrails(&working_grid, &right_db, &CalibrationOptions::default());
     let left_target = response(working_grid.clone(), guarded_left.clone())?;
     let right_target = response(working_grid.clone(), guarded_right.clone())?;
-    let left = CalibrationCurve {
-        frequencies_hz: working_grid.clone(),
-        gain_db: guarded_left,
-        reference_residual_db: None,
-    }
-    .minimum_phase_fir(options.taps)
-    .ok_or(PersonalCalibrationError::FftDesignFailed)?;
-    let right = CalibrationCurve {
-        frequencies_hz: working_grid,
-        gain_db: guarded_right,
-        reference_residual_db: None,
-    }
-    .minimum_phase_fir(options.taps)
-    .ok_or(PersonalCalibrationError::FftDesignFailed)?;
+    let finalized = finalize_minimum_phase_firs(
+        &[
+            (&working_grid, &guarded_left),
+            (&working_grid, &guarded_right),
+        ],
+        options.taps,
+    )
+    .map_err(|error| match error {
+        FirFinalizeError::NonFinite => PersonalCalibrationError::NonFinite,
+        FirFinalizeError::EmptyInput | FirFinalizeError::SynthesisFailed => {
+            PersonalCalibrationError::FftDesignFailed
+        }
+        FirFinalizeError::T7GateFailed => PersonalCalibrationError::T7GateFailed,
+    })?;
+    let mut channels = finalized.channels.into_iter();
+    let left = channels
+        .next()
+        .ok_or(PersonalCalibrationError::FftDesignFailed)?;
+    let right = channels
+        .next()
+        .ok_or(PersonalCalibrationError::FftDesignFailed)?;
+    let mut reports = finalized.reports.into_iter();
+    let t7_left = reports
+        .next()
+        .ok_or(PersonalCalibrationError::T7GateFailed)?;
+    let t7_right = reports
+        .next()
+        .ok_or(PersonalCalibrationError::T7GateFailed)?;
     Ok(PersonalL1Calibration {
         left,
         right,
         left_target,
         right_target,
+        preamp_db: finalized.preamp_db,
+        t7_left,
+        t7_right,
         seal_leak_left: leak_l,
         seal_leak_right: leak_r,
         options,
