@@ -540,6 +540,11 @@ fn coverage_for_directions(dirs: &[[f32; 3]], rows: &[sofa::Measurement]) -> Cov
     }
 }
 
+struct ErbDftTable {
+    cos: [[f64; 128]; ERB_BANDS],
+    sin: [[f64; 128]; ERB_BANDS],
+}
+
 fn erb_centers() -> [f64; ERB_BANDS] {
     let mut out = [0.; ERB_BANDS];
     let erb_rate = |f: f64| 21.4 * (1.0 + 0.00437 * f).log10();
@@ -551,42 +556,46 @@ fn erb_centers() -> [f64; ERB_BANDS] {
     }
     out
 }
-type ErbBasis = [[(f64, f64); 128]; ERB_BANDS];
-
-fn erb_basis() -> &'static ErbBasis {
-    static BASIS: OnceLock<Box<ErbBasis>> = OnceLock::new();
-    BASIS.get_or_init(|| {
+fn erb_dft_table() -> &'static ErbDftTable {
+    static TABLE: OnceLock<ErbDftTable> = OnceLock::new();
+    TABLE.get_or_init(|| {
         let centers = erb_centers();
-        let mut table = Box::new([[(0.0, 0.0); 128]; ERB_BANDS]);
-        for band_index in 0..ERB_BANDS {
-            let step = std::f64::consts::TAU * centers[band_index] / SAMPLE_RATE;
+        let mut cos = [[0.0; 128]; ERB_BANDS];
+        let mut sin = [[0.0; 128]; ERB_BANDS];
+        for (band_index, &freq) in centers.iter().enumerate() {
+            let step = std::f64::consts::TAU * freq / SAMPLE_RATE;
             for sample_index in 0..128 {
                 let phase = step * sample_index as f64;
-                table[band_index][sample_index] = (phase.cos(), -phase.sin());
+                cos[band_index][sample_index] = phase.cos();
+                sin[band_index][sample_index] = phase.sin();
             }
         }
-        table
+        ErbDftTable { cos, sin }
     })
 }
 
-fn response_db_with_basis(ir: &[f32; 128], basis: &[(f64, f64); 128]) -> f32 {
-    let mut real = 0.;
-    let mut imaginary = 0.;
-    for sample_index in 0..128 {
-        let sample = f64::from(ir[sample_index]);
-        let (c, neg_s) = basis[sample_index];
-        real += sample * c;
-        imaginary += sample * neg_s;
+fn erb_response_db(ir: &[f32; 128], table: &ErbDftTable) -> [f32; ERB_BANDS] {
+    let mut out = [0.0; ERB_BANDS];
+    for band_index in 0..ERB_BANDS {
+        let mut real = 0.;
+        let mut imaginary = 0.;
+        let cos_row = &table.cos[band_index];
+        let sin_row = &table.sin[band_index];
+        for (sample_index, &sample) in ir.iter().enumerate() {
+            real += f64::from(sample) * cos_row[sample_index];
+            imaginary -= f64::from(sample) * sin_row[sample_index];
+        }
+        out[band_index] = (20. * (real.hypot(imaginary).max(1e-12).log10())) as f32;
     }
-    (20. * (real.hypot(imaginary).max(1e-12).log10())) as f32
+    out
 }
 
-fn broadband_from_bands(bands: &[f32; ERB_BANDS]) -> f32 {
-    let power = bands
+fn broadband_db(erb_db: &[f32; ERB_BANDS]) -> f32 {
+    let power = erb_db
         .iter()
         .map(|&db| 10f64.powf(f64::from(db) / 10.0))
         .sum::<f64>()
-        / ERB_BANDS as f64;
+        / erb_db.len() as f64;
     (10.0 * power.max(1e-12).log10()) as f32
 }
 
@@ -596,7 +605,7 @@ fn compute_features(
     kernels: &[crate::hrtf::Kernel],
     itds: &[f32],
 ) -> HrtfFeatures {
-    let basis = erb_basis();
+    let table = erb_dft_table();
     let mut cells = Vec::with_capacity(kernels.len());
     let mut weights = Vec::with_capacity(kernels.len());
     let sum = areas
@@ -607,14 +616,10 @@ fn compute_features(
         .max(1e-12);
     for direction_index in 0..kernels.len() {
         let kernel = &kernels[direction_index];
-        let mut left = [0.; ERB_BANDS];
-        let mut right = [0.; ERB_BANDS];
-        for band_index in 0..ERB_BANDS {
-            left[band_index] = response_db_with_basis(&kernel.ears[0], &basis[band_index]);
-            right[band_index] = response_db_with_basis(&kernel.ears[1], &basis[band_index]);
-        }
-        let l_broad = broadband_from_bands(&left);
-        let r_broad = broadband_from_bands(&right);
+        let left = erb_response_db(&kernel.ears[0], table);
+        let right = erb_response_db(&kernel.ears[1], table);
+        let l_broad = broadband_db(&left);
+        let r_broad = broadband_db(&right);
         let itd = itds.get(direction_index).copied().unwrap_or(kernel.itd) * 1_000_000.
             / SAMPLE_RATE as f32;
         cells.push(DirectionalFeatures {
@@ -1885,6 +1890,124 @@ mod tests {
         let f = compute_features(&[[1., 0., 0.], [0., 1., 0.]], &[1., 1.], &[k, k], &[0., 0.]);
         assert_eq!(f.values.len(), 58);
         assert!(f.values.iter().all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn compute_features_matches_previous_erb_dft_bit_for_bit() {
+        fn old_response_db(ir: &[f32; 128], freq: f64) -> f32 {
+            let step = std::f64::consts::TAU * freq / SAMPLE_RATE;
+            let mut real = 0.;
+            let mut imaginary = 0.;
+            for (sample_index, &sample) in ir.iter().enumerate() {
+                let phase = step * sample_index as f64;
+                real += f64::from(sample) * phase.cos();
+                imaginary += f64::from(sample) * -phase.sin();
+            }
+            (20. * (real.hypot(imaginary).max(1e-12).log10())) as f32
+        }
+
+        fn old_broadband_db(ir: &[f32; 128], centers: &[f64; ERB_BANDS]) -> f32 {
+            let power = centers
+                .iter()
+                .map(|&f| 10f64.powf(f64::from(old_response_db(ir, f)) / 10.0))
+                .sum::<f64>()
+                / ERB_BANDS as f64;
+            (10.0 * power.max(1e-12).log10()) as f32
+        }
+
+        // Verify the cached DFT table preserves the exact f64 phase operation order
+        // (`step = TAU * freq / SAMPLE_RATE; phase = step * sample_index`).
+        let centers = erb_centers();
+        let table = erb_dft_table();
+        for (band_index, &freq) in centers.iter().enumerate() {
+            let step = std::f64::consts::TAU * freq / SAMPLE_RATE;
+            for sample_index in 0..128 {
+                let phase = step * sample_index as f64;
+                assert_eq!(
+                    table.cos[band_index][sample_index].to_bits(),
+                    phase.cos().to_bits(),
+                    "cos mismatch at band {band_index}, sample {sample_index}"
+                );
+                assert_eq!(
+                    (-table.sin[band_index][sample_index]).to_bits(),
+                    (-phase.sin()).to_bits(),
+                    "sin mismatch at band {band_index}, sample {sample_index}"
+                );
+            }
+        }
+
+        let mut active_a = crate::hrtf::Kernel::default();
+        let mut active_b = crate::hrtf::Kernel::default();
+        for tap in 0..128 {
+            let t = tap as f32;
+            let env = (-t * 0.045).exp();
+            active_a.ears[0][tap] = env * (0.19 * t + 0.3).sin() + 0.25 * env * (0.61 * t).cos();
+            active_a.ears[1][tap] =
+                0.7 * env * (0.19 * t - 0.8).sin() - 0.15 * env * (0.83 * t).cos();
+            active_b.ears[0][tap] =
+                0.5 * (-t * 0.03).exp() * (0.37 * t).cos() + if tap == 7 { 0.9 } else { 0.0 };
+            active_b.ears[1][tap] = 1.1 * (-t * 0.05).exp() * (0.29 * t + 1.1).sin()
+                + if tap == 12 { -0.6 } else { 0.0 };
+        }
+        let silent = crate::hrtf::Kernel::default();
+        let mut near_zero = crate::hrtf::Kernel::default();
+        near_zero.ears[0][0] = 1e-16;
+        near_zero.ears[1][5] = -1e-16;
+
+        let dirs = [
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [-1.0, 0.0, 0.0],
+        ];
+        let areas = [1.5, 2.25, 0.75, 1.0];
+        let kernels = [active_a, active_b, silent, near_zero];
+        let itds = [12.5, -8.25, 0.0, 0.5];
+
+        let cached = compute_features(&dirs, &areas, &kernels, &itds);
+        let mut max_abs_diff = 0.0f32;
+        let mut expected_values = [0.0f32; 58];
+
+        for (index, kernel) in kernels.iter().enumerate() {
+            let cell = &cached.direction_features[index];
+            let l_broad = old_broadband_db(&kernel.ears[0], &centers);
+            let r_broad = old_broadband_db(&kernel.ears[1], &centers);
+            let expected_ild = l_broad - r_broad;
+            max_abs_diff = max_abs_diff.max((cell.ild_db - expected_ild).abs());
+            assert_eq!(cell.ild_db.to_bits(), expected_ild.to_bits());
+
+            let mut expected_left = [0.0f32; ERB_BANDS];
+            let mut expected_right = [0.0f32; ERB_BANDS];
+            for band_index in 0..ERB_BANDS {
+                expected_left[band_index] = old_response_db(&kernel.ears[0], centers[band_index]);
+                expected_right[band_index] = old_response_db(&kernel.ears[1], centers[band_index]);
+                max_abs_diff = max_abs_diff
+                    .max((cell.left_erb_db[band_index] - expected_left[band_index]).abs())
+                    .max((cell.right_erb_db[band_index] - expected_right[band_index]).abs());
+                assert_eq!(
+                    cell.left_erb_db[band_index].to_bits(),
+                    expected_left[band_index].to_bits()
+                );
+                assert_eq!(
+                    cell.right_erb_db[band_index].to_bits(),
+                    expected_right[band_index].to_bits()
+                );
+            }
+
+            let weight = cached.weights[index];
+            expected_values[0] += weight * cell.itd_us;
+            expected_values[1] += weight * expected_ild;
+            for band_index in 0..ERB_BANDS {
+                expected_values[2 + band_index] += weight * expected_left[band_index];
+                expected_values[30 + band_index] += weight * expected_right[band_index];
+            }
+        }
+
+        for i in 0..58 {
+            max_abs_diff = max_abs_diff.max((cached.values[i] - expected_values[i]).abs());
+            assert_eq!(cached.values[i].to_bits(), expected_values[i].to_bits());
+        }
+        assert_eq!(max_abs_diff, 0.0);
     }
 
     #[test]
