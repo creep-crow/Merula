@@ -4329,7 +4329,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-weak-field.js",
-      "sha256": "606af6b05866c45cc17b3947035850ec3980ef3eb957ad14e082a9b8a6902de8"
+      "sha256": "e95f2ddeefaaf5f8feefbdf1f445c7e1c863d44cc3af46021f1fd13f224b4612"
     },
     {
       "path": "modules/visualization-frontend/tokens.css",
@@ -4357,7 +4357,7 @@
     },
     {
       "path": "modules/visualization-frontend/weak-field.js",
-      "sha256": "6c60dafeb92e7917a26ecdc03f7ee4c15cc45b4120910f177583d71aac0946b7"
+      "sha256": "f5f837d7f9f69893bf411f7757b8c3aae2e75cf9d8ad4754a0ee6f77db956493"
     },
     {
       "path": "modules/zig-scheduler/Build.ps1",
