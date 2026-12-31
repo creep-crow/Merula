@@ -683,27 +683,61 @@ fn runInspectWithTimeout(argv: []const []const u8, timeout_ms: c.DWORD) !std.pro
         cleanup_ctx.terminateAndReapBounded();
         return error.BinauralInspectFailed;
     }, .max_bytes = 1024 * 1024 };
-    const stdout_thread = std.Thread.spawn(.{}, PipeReader.run, .{&stdout_reader}) catch {
-        var cleanup_ctx = WindowsChildCleanupContext{ .child = &child };
-        cleanup_ctx.terminateAndReapBounded();
-        return error.BinauralInspectFailed;
-    };
-    const stderr_thread = std.Thread.spawn(.{}, PipeReader.run, .{&stderr_reader}) catch {
-        var cleanup_ctx = WindowsChildCleanupContext{
-            .child = &child,
-            .stdout_stop = &stdout_reader.stop,
-            .stdout_thread = stdout_thread,
-        };
-        cleanup_ctx.terminateAndReapBounded();
-        if (stdout_reader.bytes) |bytes| u.a.free(bytes);
-        return error.BinauralInspectFailed;
-    };
     var wait_ctx = WindowsChildCleanupContext{
         .child = &child,
         .stdout_stop = &stdout_reader.stop,
         .stderr_stop = &stderr_reader.stop,
-        .stdout_thread = stdout_thread,
-        .stderr_thread = stderr_thread,
+    };
+    const InspectSpawnContext = struct {
+        wait_ctx: *WindowsChildCleanupContext,
+        stdout_reader: *PipeReader,
+        stderr_reader: *PipeReader,
+
+        fn spawnStdout(self: *@This()) anyerror!void {
+            self.wait_ctx.stdout_thread = try std.Thread.spawn(.{}, PipeReader.run, .{self.stdout_reader});
+        }
+
+        fn spawnStderr(self: *@This()) anyerror!void {
+            self.wait_ctx.stderr_thread = try std.Thread.spawn(.{}, PipeReader.run, .{self.stderr_reader});
+        }
+
+        fn terminate(self: *@This()) bool {
+            return self.wait_ctx.terminate();
+        }
+
+        fn closePipes(self: *@This()) void {
+            self.wait_ctx.closePipes();
+        }
+
+        fn joinPipes(self: *@This()) void {
+            self.wait_ctx.joinPipes();
+        }
+
+        fn boundedWaitReap(self: *@This(), timeout: c.DWORD) c.DWORD {
+            return self.wait_ctx.boundedWaitReap(timeout);
+        }
+
+        fn closeProcessHandles(self: *@This()) void {
+            self.wait_ctx.closeProcessHandles();
+        }
+    };
+    var spawn_ctx = InspectSpawnContext{
+        .wait_ctx = &wait_ctx,
+        .stdout_reader = &stdout_reader,
+        .stderr_reader = &stderr_reader,
+    };
+    spawnBoundedPipeReaders(
+        &spawn_ctx,
+        InspectSpawnContext.spawnStdout,
+        InspectSpawnContext.spawnStderr,
+        InspectSpawnContext.terminate,
+        InspectSpawnContext.closePipes,
+        InspectSpawnContext.joinPipes,
+        InspectSpawnContext.boundedWaitReap,
+        InspectSpawnContext.closeProcessHandles,
+    ) catch {
+        if (stdout_reader.bytes) |bytes| u.a.free(bytes);
+        return error.BinauralInspectFailed;
     };
     const wait_result = c.WaitForSingleObject(@ptrCast(child.id), timeout_ms);
     awaitWindowsChildOutcome(
@@ -843,6 +877,40 @@ fn runBoundedTerminateAndReap(
     close_process_handles_fn(ctx);
 }
 
+fn spawnBoundedPipeReaders(
+    ctx: anytype,
+    comptime spawn_stdout_fn: fn (@TypeOf(ctx)) anyerror!void,
+    comptime spawn_stderr_fn: fn (@TypeOf(ctx)) anyerror!void,
+    comptime terminate_fn: fn (@TypeOf(ctx)) bool,
+    comptime close_pipes_fn: fn (@TypeOf(ctx)) void,
+    comptime join_pipes_fn: fn (@TypeOf(ctx)) void,
+    comptime bounded_wait_reap_fn: fn (@TypeOf(ctx), c.DWORD) c.DWORD,
+    comptime close_process_handles_fn: fn (@TypeOf(ctx)) void,
+) anyerror!void {
+    spawn_stdout_fn(ctx) catch |err| {
+        runBoundedTerminateAndReap(
+            ctx,
+            terminate_fn,
+            close_pipes_fn,
+            join_pipes_fn,
+            bounded_wait_reap_fn,
+            close_process_handles_fn,
+        );
+        return err;
+    };
+    spawn_stderr_fn(ctx) catch |err| {
+        runBoundedTerminateAndReap(
+            ctx,
+            terminate_fn,
+            close_pipes_fn,
+            join_pipes_fn,
+            bounded_wait_reap_fn,
+            close_process_handles_fn,
+        );
+        return err;
+    };
+}
+
 fn awaitWindowsChildOutcome(
     wait_res: c.DWORD,
     ctx: anytype,
@@ -968,38 +1036,62 @@ fn runChildBounded(
         .allocator = allocator,
         .max_bytes = max_output_bytes,
     };
-    const stdout_thread = std.Thread.spawn(.{}, PipeCollector.run, .{&stdout_collector}) catch |err| {
-        if (builtin.os.tag == .windows) {
-            var cleanup_ctx = WindowsChildCleanupContext{ .child = &child };
-            cleanup_ctx.terminateAndReapBounded();
-        } else {
-            _ = child.kill() catch {};
-        }
-        return err;
-    };
-    const stderr_thread = std.Thread.spawn(.{}, PipeCollector.run, .{&stderr_collector}) catch |err| {
-        if (builtin.os.tag == .windows) {
-            var cleanup_ctx = WindowsChildCleanupContext{
-                .child = &child,
-                .stdout_stop = &stdout_collector.stop,
-                .stdout_thread = stdout_thread,
-            };
-            cleanup_ctx.terminateAndReapBounded();
-        } else {
-            _ = child.kill() catch {};
-            stdout_thread.join();
-        }
-        if (stdout_collector.output.len != 0) allocator.free(stdout_collector.output);
-        return err;
-    };
-
     if (builtin.os.tag == .windows) {
         var wait_ctx = WindowsChildCleanupContext{
             .child = &child,
             .stdout_stop = &stdout_collector.stop,
             .stderr_stop = &stderr_collector.stop,
-            .stdout_thread = stdout_thread,
-            .stderr_thread = stderr_thread,
+        };
+        const BoundedSpawnContext = struct {
+            wait_ctx: *WindowsChildCleanupContext,
+            stdout_collector: *PipeCollector,
+            stderr_collector: *PipeCollector,
+
+            fn spawnStdout(self: *@This()) anyerror!void {
+                self.wait_ctx.stdout_thread = try std.Thread.spawn(.{}, PipeCollector.run, .{self.stdout_collector});
+            }
+
+            fn spawnStderr(self: *@This()) anyerror!void {
+                self.wait_ctx.stderr_thread = try std.Thread.spawn(.{}, PipeCollector.run, .{self.stderr_collector});
+            }
+
+            fn terminate(self: *@This()) bool {
+                return self.wait_ctx.terminate();
+            }
+
+            fn closePipes(self: *@This()) void {
+                self.wait_ctx.closePipes();
+            }
+
+            fn joinPipes(self: *@This()) void {
+                self.wait_ctx.joinPipes();
+            }
+
+            fn boundedWaitReap(self: *@This(), timeout: c.DWORD) c.DWORD {
+                return self.wait_ctx.boundedWaitReap(timeout);
+            }
+
+            fn closeProcessHandles(self: *@This()) void {
+                self.wait_ctx.closeProcessHandles();
+            }
+        };
+        var spawn_ctx = BoundedSpawnContext{
+            .wait_ctx = &wait_ctx,
+            .stdout_collector = &stdout_collector,
+            .stderr_collector = &stderr_collector,
+        };
+        spawnBoundedPipeReaders(
+            &spawn_ctx,
+            BoundedSpawnContext.spawnStdout,
+            BoundedSpawnContext.spawnStderr,
+            BoundedSpawnContext.terminate,
+            BoundedSpawnContext.closePipes,
+            BoundedSpawnContext.joinPipes,
+            BoundedSpawnContext.boundedWaitReap,
+            BoundedSpawnContext.closeProcessHandles,
+        ) catch |err| {
+            if (stdout_collector.output.len != 0) allocator.free(stdout_collector.output);
+            return err;
         };
         const wait_res = u.c.WaitForSingleObject(@ptrCast(child.id), timeout_ms);
         awaitWindowsChildOutcome(
@@ -1016,6 +1108,16 @@ fn runChildBounded(
             return err;
         };
     } else {
+        const stdout_thread = std.Thread.spawn(.{}, PipeCollector.run, .{&stdout_collector}) catch |err| {
+            _ = child.kill() catch {};
+            return err;
+        };
+        const stderr_thread = std.Thread.spawn(.{}, PipeCollector.run, .{&stderr_collector}) catch |err| {
+            _ = child.kill() catch {};
+            stdout_thread.join();
+            if (stdout_collector.output.len != 0) allocator.free(stdout_collector.output);
+            return err;
+        };
         stdout_thread.join();
         stderr_thread.join();
     }
@@ -2477,6 +2579,219 @@ test "Windows bounded child wait closes pipes before join and reaps boundedly on
                 WindowsChildCleanupContext.joinPipes,
                 WindowsChildCleanupContext.boundedWaitReap,
                 WindowsChildCleanupContext.closeProcessHandles,
+            ),
+        );
+        try std.testing.expect(child.stdout == null);
+        try std.testing.expect(wait_ctx.stdout_thread == null);
+        if (collector.output.len != 0) std.testing.allocator.free(collector.output);
+    }
+}
+
+test "Windows bounded child reader spawn failure terminates and reaps process handles" {
+    const Step = enum {
+        spawn_stdout,
+        spawn_stderr,
+        terminate,
+        close_pipes,
+        join_pipes,
+        bounded_wait_reap,
+        close_process_handles,
+    };
+    const MockSpawnContext = struct {
+        fail_stdout: bool = false,
+        fail_stderr: bool = false,
+        terminate_ok: bool = true,
+        stdout_started: bool = false,
+        stdout_joined: bool = false,
+        last_reap_timeout_ms: ?c.DWORD = null,
+        steps: [8]Step = undefined,
+        len: usize = 0,
+
+        fn record(self: *@This(), step: Step) void {
+            self.steps[self.len] = step;
+            self.len += 1;
+        }
+
+        fn spawnStdout(self: *@This()) anyerror!void {
+            self.record(.spawn_stdout);
+            if (self.fail_stdout) return error.SystemResources;
+            self.stdout_started = true;
+        }
+
+        fn spawnStderr(self: *@This()) anyerror!void {
+            self.record(.spawn_stderr);
+            if (self.fail_stderr) return error.SystemResources;
+        }
+
+        fn terminate(self: *@This()) bool {
+            self.record(.terminate);
+            return self.terminate_ok;
+        }
+
+        fn closePipes(self: *@This()) void {
+            self.record(.close_pipes);
+        }
+
+        fn joinPipes(self: *@This()) void {
+            self.record(.join_pipes);
+            if (self.stdout_started) self.stdout_joined = true;
+        }
+
+        fn boundedWaitReap(self: *@This(), timeout_ms: c.DWORD) c.DWORD {
+            self.record(.bounded_wait_reap);
+            self.last_reap_timeout_ms = timeout_ms;
+            return c.WAIT_OBJECT_0;
+        }
+
+        fn closeProcessHandles(self: *@This()) void {
+            self.record(.close_process_handles);
+        }
+
+        fn slice(self: *const @This()) []const Step {
+            return self.steps[0..self.len];
+        }
+    };
+
+    var stdout_fail_ctx = MockSpawnContext{ .fail_stdout = true };
+    try std.testing.expectError(
+        error.SystemResources,
+        spawnBoundedPipeReaders(
+            &stdout_fail_ctx,
+            MockSpawnContext.spawnStdout,
+            MockSpawnContext.spawnStderr,
+            MockSpawnContext.terminate,
+            MockSpawnContext.closePipes,
+            MockSpawnContext.joinPipes,
+            MockSpawnContext.boundedWaitReap,
+            MockSpawnContext.closeProcessHandles,
+        ),
+    );
+    try std.testing.expect(!stdout_fail_ctx.stdout_started);
+    try std.testing.expectEqual(@as(?c.DWORD, child_reap_timeout_ms), stdout_fail_ctx.last_reap_timeout_ms);
+    try std.testing.expectEqualSlices(
+        Step,
+        &.{ .spawn_stdout, .terminate, .close_pipes, .join_pipes, .bounded_wait_reap, .close_process_handles },
+        stdout_fail_ctx.slice(),
+    );
+
+    var stderr_fail_ctx = MockSpawnContext{ .fail_stderr = true };
+    try std.testing.expectError(
+        error.SystemResources,
+        spawnBoundedPipeReaders(
+            &stderr_fail_ctx,
+            MockSpawnContext.spawnStdout,
+            MockSpawnContext.spawnStderr,
+            MockSpawnContext.terminate,
+            MockSpawnContext.closePipes,
+            MockSpawnContext.joinPipes,
+            MockSpawnContext.boundedWaitReap,
+            MockSpawnContext.closeProcessHandles,
+        ),
+    );
+    try std.testing.expect(stderr_fail_ctx.stdout_started);
+    try std.testing.expect(stderr_fail_ctx.stdout_joined);
+    try std.testing.expectEqual(@as(?c.DWORD, child_reap_timeout_ms), stderr_fail_ctx.last_reap_timeout_ms);
+    try std.testing.expectEqualSlices(
+        Step,
+        &.{ .spawn_stdout, .spawn_stderr, .terminate, .close_pipes, .join_pipes, .bounded_wait_reap, .close_process_handles },
+        stderr_fail_ctx.slice(),
+    );
+
+    var stderr_fail_term_fail_ctx = MockSpawnContext{ .fail_stderr = true, .terminate_ok = false };
+    try std.testing.expectError(
+        error.SystemResources,
+        spawnBoundedPipeReaders(
+            &stderr_fail_term_fail_ctx,
+            MockSpawnContext.spawnStdout,
+            MockSpawnContext.spawnStderr,
+            MockSpawnContext.terminate,
+            MockSpawnContext.closePipes,
+            MockSpawnContext.joinPipes,
+            MockSpawnContext.boundedWaitReap,
+            MockSpawnContext.closeProcessHandles,
+        ),
+    );
+    try std.testing.expect(stderr_fail_term_fail_ctx.stdout_joined);
+    try std.testing.expectEqual(@as(?c.DWORD, null), stderr_fail_term_fail_ctx.last_reap_timeout_ms);
+    try std.testing.expectEqualSlices(
+        Step,
+        &.{ .spawn_stdout, .spawn_stderr, .terminate, .close_pipes, .join_pipes, .close_process_handles },
+        stderr_fail_term_fail_ctx.slice(),
+    );
+
+    if (builtin.os.tag == .windows) {
+        var read_handle: c.HANDLE = null;
+        var write_handle: c.HANDLE = null;
+        try std.testing.expect(u.c.CreatePipe(&read_handle, &write_handle, null, 0) != 0);
+        defer _ = u.c.CloseHandle(write_handle);
+
+        const dummy_proc = u.c.CreateEventW(null, 1, 0, null);
+        try std.testing.expect(dummy_proc != null);
+        const dummy_thread = u.c.CreateEventW(null, 1, 0, null);
+        try std.testing.expect(dummy_thread != null);
+
+        var child = std.process.Child.init(&.{"dummy"}, std.testing.allocator);
+        child.id = @ptrCast(dummy_proc.?);
+        child.thread_handle = @ptrCast(dummy_thread.?);
+        child.stdout = .{ .handle = @ptrCast(read_handle.?) };
+
+        var collector = PipeCollector{
+            .file = child.stdout.?,
+            .allocator = std.testing.allocator,
+            .max_bytes = 1024,
+        };
+        var wait_ctx = WindowsChildCleanupContext{
+            .child = &child,
+            .stdout_stop = &collector.stop,
+        };
+        const RealSpawnFailContext = struct {
+            wait_ctx: *WindowsChildCleanupContext,
+            collector: *PipeCollector,
+
+            fn spawnStdout(self: *@This()) anyerror!void {
+                self.wait_ctx.stdout_thread = try std.Thread.spawn(.{}, PipeCollector.run, .{self.collector});
+                std.time.sleep(20 * std.time.ns_per_ms);
+            }
+
+            fn spawnStderr(_: *@This()) anyerror!void {
+                return error.SystemResources;
+            }
+
+            fn terminate(self: *@This()) bool {
+                return self.wait_ctx.terminate();
+            }
+
+            fn closePipes(self: *@This()) void {
+                self.wait_ctx.closePipes();
+            }
+
+            fn joinPipes(self: *@This()) void {
+                self.wait_ctx.joinPipes();
+            }
+
+            fn boundedWaitReap(self: *@This(), timeout: c.DWORD) c.DWORD {
+                return self.wait_ctx.boundedWaitReap(timeout);
+            }
+
+            fn closeProcessHandles(self: *@This()) void {
+                self.wait_ctx.closeProcessHandles();
+            }
+        };
+        var real_ctx = RealSpawnFailContext{
+            .wait_ctx = &wait_ctx,
+            .collector = &collector,
+        };
+        try std.testing.expectError(
+            error.SystemResources,
+            spawnBoundedPipeReaders(
+                &real_ctx,
+                RealSpawnFailContext.spawnStdout,
+                RealSpawnFailContext.spawnStderr,
+                RealSpawnFailContext.terminate,
+                RealSpawnFailContext.closePipes,
+                RealSpawnFailContext.joinPipes,
+                RealSpawnFailContext.boundedWaitReap,
+                RealSpawnFailContext.closeProcessHandles,
             ),
         );
         try std.testing.expect(child.stdout == null);
