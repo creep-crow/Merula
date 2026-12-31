@@ -1030,6 +1030,13 @@ fn spawnPosixInNewProcessGroup(
     child.err_pipe = null;
 }
 
+fn terminatePosixProcessGroup(active: ActiveChild) void {
+    if (builtin.os.tag == .windows) return;
+    if (active.id > 1) {
+        std.posix.kill(-active.id, std.posix.SIG.KILL) catch {};
+    }
+}
+
 fn terminateChildProcess(active: ActiveChild) void {
     if (builtin.os.tag == .windows) {
         if (active.job) |job| {
@@ -1037,9 +1044,7 @@ fn terminateChildProcess(active: ActiveChild) void {
         }
         _ = u.c.TerminateProcess(@ptrCast(active.id), 1);
     } else {
-        if (active.id > 1) {
-            std.posix.kill(-active.id, std.posix.SIG.KILL) catch {};
-        }
+        terminatePosixProcessGroup(active);
         if (active.id > 0) {
             std.posix.kill(active.id, std.posix.SIG.KILL) catch {};
         }
@@ -1472,6 +1477,10 @@ fn reapPosixProcessBounded(child: *std.process.Child, active: ActiveChild, alrea
             const sleep_ns: u64 = @intCast(@min(remaining_ns, 5 * std.time.ns_per_ms));
             if (sleep_ns > 0) std.time.sleep(sleep_ns);
         }
+    } else {
+        // Direct child was already reaped, but same-process-group grandchildren
+        // may still be running and holding inherited pipes open.
+        terminatePosixProcessGroup(active);
     }
     child.id = undefined;
 }
@@ -1752,6 +1761,10 @@ fn runChildBoundedWithCancel(
         stderr_collector.stop.store(true, .release);
         if (builtin.os.tag == .windows) {
             cancelWindowsPipeCollectors(&stdout_collector, &stderr_collector, child.stdout.?, child.stderr.?);
+        } else if (posix_reaped_term != null) {
+            // Direct child has already been reaped, so terminate any remaining
+            // same-process-group grandchildren by -pgid before joining readers.
+            terminatePosixProcessGroup(active_child);
         }
     }
 
@@ -1762,6 +1775,9 @@ fn runChildBoundedWithCancel(
         if (builtin.os.tag == .windows) {
             _ = finishWindowsChildSignaled(&child);
         } else {
+            if (posix_reaped_term != null) {
+                terminatePosixProcessGroup(active_child);
+            }
             closePosixChildHandles(&child);
         }
         if (stdout_collector.output.len != 0) allocator.free(stdout_collector.output);
@@ -3891,6 +3907,106 @@ test "runChildBounded does not hang when POSIX child exits immediately and detac
 
         try std.testing.expectError(error.ChildCancelled, result);
         try std.testing.expect(elapsed_ms < 5000);
+    }
+}
+
+test "runChildBounded kills same-pgid POSIX grandchild when direct child exits first" {
+    if (builtin.os.tag == .windows) return;
+
+    const assertPidDead = struct {
+        fn check(pid: std.posix.pid_t) !void {
+            errdefer if (pid > 1) std.posix.kill(pid, std.posix.SIG.KILL) catch {};
+            var dead = false;
+            var iter: usize = 0;
+            while (iter < 50) : (iter += 1) {
+                if (std.posix.kill(pid, 0)) |_| {
+                    std.time.sleep(10 * std.time.ns_per_ms);
+                } else |err| switch (err) {
+                    error.ProcessNotFound => {
+                        dead = true;
+                        break;
+                    },
+                    else => return err,
+                }
+            }
+            try std.testing.expect(dead);
+        }
+    }.check;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realpathAlloc(u.a, ".");
+    defer u.a.free(home);
+
+    // 1. Timeout path: direct child exits 0 immediately while a same-pgid
+    // grandchild inherits stdout/stderr pipes. On reader timeout with
+    // posix_reaped_term != null, the process group must be killed so sleep exits.
+    {
+        const pid_file = try u.join(&.{ home, "samepgid-exit0-timeout.pid" });
+        defer u.a.free(pid_file);
+        const cmd = try u.fmt("/bin/sleep 30 & echo $! > \"{s}\"; exit 0", .{pid_file});
+        defer u.a.free(cmd);
+        const argv = [_][]const u8{ "/bin/sh", "-c", cmd };
+
+        const start_ms = std.time.milliTimestamp();
+        const result = runChildBounded(u.a, &argv, 64 * 1024, 250);
+        const elapsed_ms = std.time.milliTimestamp() - start_ms;
+
+        try std.testing.expectError(error.ChildTimedOut, result);
+        try std.testing.expect(elapsed_ms >= 200 and elapsed_ms < 5000);
+
+        const pid_text = try u.read(pid_file);
+        defer u.a.free(pid_text);
+        const gc_pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, pid_text, " \r\n\t"), 10);
+        try assertPidDead(gc_pid);
+    }
+
+    // 2. Cancel path: direct child exits 0 immediately while a same-pgid
+    // grandchild keeps stdout/stderr pipes open, and cancelScan cancels after
+    // waitpid has already reaped the shell. The process group must still be killed.
+    {
+        const pid_file = try u.join(&.{ home, "samepgid-exit0-cancel.pid" });
+        defer u.a.free(pid_file);
+        const cmd = try u.fmt("/bin/sleep 30 & echo $! > \"{s}\"; exit 0", .{pid_file});
+        defer u.a.free(cmd);
+        const argv = [_][]const u8{ "/bin/sh", "-c", cmd };
+
+        const cancel_id = scanId();
+        try registerRunningScan(cancel_id, null);
+        const CancelRunner = struct {
+            id: u64,
+            pid_file: []const u8,
+            fn run(self: *@This()) void {
+                var iter: usize = 0;
+                while (iter < 100) : (iter += 1) {
+                    if (std.fs.openFileAbsolute(self.pid_file, .{})) |f| {
+                        f.close();
+                        break;
+                    } else |_| {
+                        std.time.sleep(10 * std.time.ns_per_ms);
+                    }
+                }
+                std.time.sleep(50 * std.time.ns_per_ms);
+                const id_text = std.fmt.allocPrint(u.a, "{d}", .{self.id}) catch return;
+                defer u.a.free(id_text);
+                if (cancelScan(id_text) catch null) |status| u.a.free(status);
+            }
+        };
+        var cancel_ctx = CancelRunner{ .id = cancel_id, .pid_file = pid_file };
+        const cancel_thread = try std.Thread.spawn(.{}, CancelRunner.run, .{&cancel_ctx});
+        defer cancel_thread.join();
+
+        const start_ms = std.time.milliTimestamp();
+        const result = runChildBoundedWithCancel(u.a, &argv, 64 * 1024, 10_000, cancel_id);
+        const elapsed_ms = std.time.milliTimestamp() - start_ms;
+
+        try std.testing.expectError(error.ChildCancelled, result);
+        try std.testing.expect(elapsed_ms < 5000);
+
+        const pid_text = try u.read(pid_file);
+        defer u.a.free(pid_text);
+        const gc_pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, pid_text, " \r\n\t"), 10);
+        try assertPidDead(gc_pid);
     }
 }
 
