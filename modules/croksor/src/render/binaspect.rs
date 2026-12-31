@@ -699,6 +699,8 @@ fn run_worker(shared: Arc<Shared>) {
     let mut buf = vec![Complex::new(0.0_f32, 0.0); ANALYSIS_SIZE];
     let mut iacc_left = vec![0.0_f32; ANALYSIS_SIZE];
     let mut iacc_right = vec![0.0_f32; ANALYSIS_SIZE];
+    let mut iacc_workspace =
+        nsp_binaural::metrics::IaccWorkspace::with_capacity(ANALYSIS_SIZE, ANALYSIS_SIZE / 4);
     let mut snapshot = NativeBinaspectSnapshotV2::default();
     macro_rules! publish_window {
         () => {{
@@ -818,11 +820,7 @@ fn run_worker(shared: Arc<Shared>) {
                 entropy_sum += metrics.entropy;
                 zero_lag_sum += metrics.zero_lag_ic;
                 let (iacc_l, iacc_r) = stereo.analysis_window(&mut iacc_left, &mut iacc_right);
-                let iacc = nsp_binaural::metrics::true_lag_iacc_channels(
-                    iacc_l,
-                    iacc_r,
-                    ANALYSIS_SIZE / 4,
-                );
+                let iacc = iacc_workspace.compute_channels(iacc_l, iacc_r, ANALYSIS_SIZE / 4);
                 iacc_sum += f64::from(iacc.value);
                 iacc_lag_sum += f64::from(iacc.lag_frames);
             }
