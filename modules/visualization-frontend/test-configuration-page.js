@@ -2062,6 +2062,7 @@ try{
   assert.deepEqual(compilePosts.at(-1).body,{format:'auto',curveMode:'raw-5128',leftText,leftFilename:'Studio Reference.csv',rightText:null,rightFilename:null,targetText:null,targetFilename:null,targetIsInverse:false,shelfPreset:'studio-nearfield',bassShelfDb:3.5,bassShelfHz:160,trebleShelfDb:-1.5,trebleShelfHz:3000,shelfQ:0.55,taps:4096,maxBoostDb:6.0,name:'Studio Reference'});
   assert.equal(input('outputProcessing.headphoneCalibration.source').value,'personal');
   assert.equal(l1Panel().hidden,false,'compileFr dispatches change so l1Panel is shown when source becomes personal');
+  assert.equal(frPanel().open,false,'compileFr keeps frPanel collapsed when source becomes personal');
   assert.equal(input('outputProcessing.headphoneCalibration.firFile').value,'D:/compiled/studio.wav');
   assert.equal(input('outputProcessing.headphoneCalibration.digest').value,studioDigest);
   assert.equal(input('outputProcessing.headphoneCalibration.reference').value,'Studio Reference (speaker target +3.5/-1.5 dB shelf)');
@@ -2076,15 +2077,17 @@ try{
   validatePlayback(compiledDraft);
   await submit();
   assert.deepEqual(playback.outputProcessing.headphoneCalibration,compiledDraft.outputProcessing.headphoneCalibration);
-  // Switching back to model-5128 via compileFr hides l1Panel immediately.
+  // Switching back to model-5128 via compileFr hides l1Panel and opens frPanel immediately.
   compileResponse={...compileResponse,source:'model-5128'};
   await compileButton.listeners.click();
   assert.equal(input('outputProcessing.headphoneCalibration.source').value,'model-5128');
   assert.equal(l1Panel().hidden,true,'compileFr dispatches change so l1Panel is hidden when source becomes model-5128');
+  assert.equal(frPanel().open,true,'compileFr opens frPanel when source becomes model-5128');
   compileResponse={...compileResponse,source:'personal'};
   await compileButton.listeners.click();
   assert.equal(input('outputProcessing.headphoneCalibration.source').value,'personal');
   assert.equal(l1Panel().hidden,false,'compileFr re-shows l1Panel when source returns to personal');
+  assert.equal(frPanel().open,false,'compileFr collapses frPanel when source returns to personal');
   // A compiler failure is announced without overwriting the existing result.
   const calibrationBeforeFailure=structuredClone(playback.outputProcessing.headphoneCalibration);
   compileNextError={status:400,body:{detail:'FR data has no usable frequency rows'}};
