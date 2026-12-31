@@ -1,6 +1,7 @@
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! DSP configuration only. Runtime PCM processing belongs to Rust.
 const std = @import("std");
+const json_value = @import("json_value.zig");
 pub const max_eq_bands: usize = 16;
 pub const max_eq_tail_frames: u32 = 96000;
 
@@ -243,6 +244,20 @@ pub const TestSignalWaveform = enum(u32) {
             .sine => "sine",
         };
     }
+
+    pub fn fromRaw(raw: u32) ?TestSignalWaveform {
+        return switch (raw) {
+            @intFromEnum(TestSignalWaveform.pink) => .pink,
+            @intFromEnum(TestSignalWaveform.white) => .white,
+            @intFromEnum(TestSignalWaveform.sine) => .sine,
+            else => null,
+        };
+    }
+
+    pub fn nameFromRaw(raw: u32) []const u8 {
+        const wf = fromRaw(raw) orelse TestSignalWaveform.pink;
+        return wf.toName();
+    }
 };
 
 pub const TestSignalConfig = extern struct {
@@ -271,3 +286,56 @@ pub const TestSignalConfig = extern struct {
         }
     }
 };
+
+pub const TestSignalParseOptions = struct {
+    max_channels: u32 = 32,
+    require_waveform: bool = true,
+    require_active_flag: bool = true,
+    parse_lease: bool = true,
+};
+
+pub const ParsedTestSignalRequest = struct {
+    config: TestSignalConfig,
+    waveform: TestSignalWaveform = .pink,
+    lease_seconds: u64 = test_signal_default_lease_seconds,
+};
+
+pub fn parseTestSignalRequest(v: json_value.Value, options: TestSignalParseOptions) !ParsedTestSignalRequest {
+    if (v != .object) return error.InvalidTestSignalConfig;
+    if (options.require_active_flag) {
+        const active = json_value.yes(json_value.field(v, "active"));
+        if (!active) {
+            return .{
+                .config = .{ .active = 0 },
+                .waveform = .pink,
+                .lease_seconds = test_signal_default_lease_seconds,
+            };
+        }
+    }
+    const wf_val = json_value.field(v, "waveform");
+    const wf_str = if (!options.require_waveform and wf_val == .null) "pink" else try json_value.string(wf_val);
+    const wf = TestSignalWaveform.fromName(wf_str) orelse return error.InvalidTestSignalWaveform;
+    const channel = std.math.cast(u32, try json_value.number(json_value.field(v, "channel"))) orelse return error.InvalidTestSignalChannel;
+    const freq_val = json_value.field(v, "frequencyHz");
+    const freq = if (freq_val == .null) 1000.0 else try json_value.float(freq_val);
+    const level_val = json_value.field(v, "levelDbfs");
+    const level = if (level_val == .null) test_signal_default_level_dbfs else try json_value.float(level_val);
+    const lease_seconds: u64 = if (options.parse_lease) blk: {
+        const lease_val = json_value.field(v, "leaseSeconds");
+        const raw_lease = if (lease_val == .null) test_signal_default_lease_seconds else try json_value.number(lease_val);
+        break :blk std.math.clamp(raw_lease, 1, test_signal_default_lease_seconds);
+    } else test_signal_default_lease_seconds;
+    const cfg = TestSignalConfig{
+        .active = 1,
+        .waveform = @intFromEnum(wf),
+        .channel = channel,
+        .frequency_hz = freq,
+        .level_dbfs = level,
+    };
+    try cfg.validate(options.max_channels);
+    return .{
+        .config = cfg,
+        .waveform = wf,
+        .lease_seconds = lease_seconds,
+    };
+}
