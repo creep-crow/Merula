@@ -1679,7 +1679,7 @@
     },
     {
       "path": "modules/fsa-integration/Build-Integration.ps1",
-      "sha256": "13e4c54ae881e432ccd8eaa51a8ca6441bc4532f91e3b141fe43563666a0249c"
+      "sha256": "06f53a4c745b1d03c90871ed99538777ce1b2ae40f32227d287a6ff971b15bd4"
     },
     {
       "path": "modules/fsa-integration/Configure-Scheduler.ps1",
@@ -1739,7 +1739,7 @@
     },
     {
       "path": "modules/fsa-integration/native/audio_layout.c",
-      "sha256": "3ec04eb96599dfa63357557732f20a40e1ed93a2ead960d112b594df5660bfc7"
+      "sha256": "e122e7316673048b28fb709e3b4a35d3617103c19b9984beaec1777e08126e0a"
     },
     {
       "path": "modules/fsa-integration/native/audio_layout.h",
@@ -1763,7 +1763,7 @@
     },
     {
       "path": "modules/fsa-integration/native/final_spatial_audio.c",
-      "sha256": "730216f04b8c2d63e849c9aa93df4d151cb48dd06bb04ddb4f87a8f39a1a0eda"
+      "sha256": "55d4aee805d96c774efb38f7413a168dbce695a019807b1c298cb6adb088b160"
     },
     {
       "path": "modules/fsa-integration/native/final_spatial_audio.manifest",
@@ -1863,7 +1863,7 @@
     },
     {
       "path": "modules/fsa-integration/native/pipeline_init.h",
-      "sha256": "5c7c08d135450be7c0c94e399bb3727befc293f3ed958bdf08a4b5301d7eebef"
+      "sha256": "9a2f8ddae82cd256417b495dd4af58b65a94cc8616a122d3d3112cb0f0d5aed5"
     },
     {
       "path": "modules/fsa-integration/native/playback_location_test.c",
@@ -1874,8 +1874,12 @@
       "sha256": "cef1c12d69a5ce3e9ca2bb5fb93105adef27500c9e3e647fcb065a164454d4f8"
     },
     {
+      "path": "modules/fsa-integration/native/probe_budget_test.c",
+      "sha256": "1909fef0e15cadb3da5eb3318994dcdb244a75d820a3a59ca3c19848eae4fb48"
+    },
+    {
       "path": "modules/fsa-integration/native/profile_store.h",
-      "sha256": "eb870b6297c013fea2437b67d8c9cc0fa5b888b0b71094054d62e66dbd549096"
+      "sha256": "a97a268e468fbc762b05d1ac204e875bf146d3575217214ed1482f2eddd22022"
     },
     {
       "path": "modules/fsa-integration/native/profile_test.c",
