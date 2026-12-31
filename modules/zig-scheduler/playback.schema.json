@@ -558,7 +558,7 @@
       "minimum": 8000,
       "maximum": 384000,
       "default": 48000,
-      "description": "Device selection in Hz. Binaural supports 44100, 48000, 88200, 96000, 176400 and 192000. For shared WASAPI the legacy value 48000 follows the system mix, while 44100 and 96000 require a matching mix. Internal rendering, DSP and recording stay at 48000 Hz."
+      "description": "Device selection in Hz. Binaural supports 44100, 48000, 88200, 96000, 176400 and 192000. For shared WASAPI the legacy value 48000 follows the system mix, while any explicit non-48000 rate requires a matching mix. Internal rendering, DSP and recording stay at 48000 Hz."
     },
     "bufferFrames": {
       "type": "integer",

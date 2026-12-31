@@ -100,7 +100,7 @@ const OpenApi = struct {
         const exclusive = std.mem.eql(u8, sink.mode, "exclusive");
         if (!exclusive and !std.mem.eql(u8, sink.mode, "shared")) return error.InvalidWasapiMode;
         const binaural = config.binauralEnabled();
-        if (config.sampleRate != 48000 and (!binaural or (config.sampleRate != 44100 and config.sampleRate != 96000)))
+        if (config.sampleRate != 48000 and (!binaural or (config.sampleRate != 44100 and config.sampleRate != 88200 and config.sampleRate != 96000 and config.sampleRate != 176400 and config.sampleRate != 192000)))
             return error.WasapiSampleRateUnsupported;
         const low_latency_tracked = binaural and exclusive and config.sampleRate == 48000 and
             (if (config.binaural) |b| b.lowLatencyMode == .jit and b.headTracking.enabled else false);
@@ -374,7 +374,7 @@ test "WASAPI v3 distinguishes shared follow, exact rates and pre-v3 compatibilit
     const id = std.unicode.utf8ToUtf16LeStringLiteral("fixture");
     for ([_]bool{ false, true }) |exclusive| {
         config.wasapi.?.mode = if (exclusive) "exclusive" else "shared";
-        for ([_]u32{ 44100, 48000, 96000 }) |rate| {
+        for ([_]u32{ 44100, 48000, 88200, 96000, 176400, 192000 }) |rate| {
             config.sampleRate = @floatFromInt(rate);
             _ = try api.open(id, &config);
             try std.testing.expectEqual(@as(u32, 3), Fake.version);
@@ -390,18 +390,18 @@ test "WASAPI v3 distinguishes shared follow, exact rates and pre-v3 compatibilit
     try std.testing.expectError(error.WasapiExclusiveEndpointOpen, api.open(id, &config));
     config.wasapi.?.mode = "shared";
     try std.testing.expectError(error.WasapiEndpointOpen, api.open(id, &config));
-    try std.testing.expectEqual(@as(u32, 9), Fake.called);
+    try std.testing.expectEqual(@as(u32, 15), Fake.called);
     Fake.hr = 0;
-    for ([_]f64{ 0, 48000.5, 88200, std.math.nan(f64) }) |rate| {
+    for ([_]f64{ 0, 32000, 48000.5, 384000, std.math.nan(f64) }) |rate| {
         config.sampleRate = rate;
         try std.testing.expectError(error.WasapiSampleRateUnsupported, api.open(id, &config));
     }
     api.v3 = null;
-    for ([_]f64{ 44100, 96000 }) |rate| {
+    for ([_]f64{ 44100, 88200, 96000, 176400, 192000 }) |rate| {
         config.sampleRate = rate;
         try std.testing.expectError(error.WasapiSampleRateUnsupported, api.open(id, &config));
     }
-    try std.testing.expectEqual(@as(u32, 9), Fake.called);
+    try std.testing.expectEqual(@as(u32, 15), Fake.called);
     config.sampleRate = 48000;
     for ([_]bool{ true, false }) |binaural| {
         // Legacy renderer settings continue to use v1/v2 even in a v3 DLL.

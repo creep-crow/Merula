@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import unittest
 from pathlib import Path
@@ -412,6 +413,156 @@ trailing-top-level:
             extract_workflow_job_ids(sample),
             ["changes", "build-and-lint", "source-and-contracts"],
         )
+
+    def test_binaural_sample_rates_runtime_and_docs_parity(self) -> None:
+        schema = json.loads(
+            (ROOT / "modules" / "zig-scheduler" / "playback.schema.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        schema_rates: list[int] | None = None
+        for rule in schema.get("allOf", []):
+            cond_renderer = (
+                rule.get("if", {})
+                .get("properties", {})
+                .get("renderer", {})
+                .get("const")
+            )
+            enum_rates = (
+                rule.get("then", {})
+                .get("properties", {})
+                .get("sampleRate", {})
+                .get("enum")
+            )
+            if cond_renderer == "binaural" and isinstance(enum_rates, list):
+                schema_rates = sorted(int(r) for r in enum_rates)
+                break
+        self.assertEqual(
+            schema_rates,
+            [44100, 48000, 88200, 96000, 176400, 192000],
+            "Expected six binaural sample rates in playback.schema.json",
+        )
+        assert schema_rates is not None
+
+        def extract_ints(pattern: str, rel_path: str) -> list[int]:
+            text = (ROOT / rel_path).read_text(encoding="utf-8")
+            match = re.search(pattern, text, re.DOTALL)
+            self.assertIsNotNone(
+                match, f"Could not locate binaural sample-rate guard in {rel_path}"
+            )
+            assert match is not None
+            return sorted(
+                set(int(v) for v in re.findall(r"\b\d{5,6}\b", match.group(0)))
+            )
+
+        runtime_guards = {
+            "modules/zig-scheduler/desktop_playback.zig": extract_ints(
+                r"if\s*\([^;]*?\)\s*return\s+error\.InvalidBinauralSampleRate;",
+                "modules/zig-scheduler/desktop_playback.zig",
+            ),
+            "modules/zig-scheduler/wasapi_control.zig": extract_ints(
+                r"if\s*\([^;]*?\)\s*return\s+error\.WasapiSampleRateUnsupported;",
+                "modules/zig-scheduler/wasapi_control.zig",
+            ),
+            "modules/zig-scheduler/asio_control.zig": extract_ints(
+                r"if\s*\([^;]*?\)\s*return\s+error\.InvalidBinauralSampleRate;",
+                "modules/zig-scheduler/asio_control.zig",
+            ),
+            "modules/audio-backends/src/wasapi_pool.cpp": extract_ints(
+                r"supportedDeviceRate\s*\([^)]*\)\s*noexcept\s*\{[^}]*\}",
+                "modules/audio-backends/src/wasapi_pool.cpp",
+            ),
+            "modules/audio-backends/src/asio_device_config.h": extract_ints(
+                r"IsBinauralAsioRate\s*\([^)]*\)\s*noexcept\s*\{[^}]*\}",
+                "modules/audio-backends/src/asio_device_config.h",
+            ),
+            "modules/visualization-frontend/configuration-model.js": extract_ints(
+                r"BINAURAL_DEVICE_RATES\s*=\s*Object\.freeze\(\[[^\]]+\]\)",
+                "modules/visualization-frontend/configuration-model.js",
+            ),
+        }
+        for rel_path, actual_rates in runtime_guards.items():
+            self.assertEqual(
+                actual_rates,
+                schema_rates,
+                f"Binaural sample rates in {rel_path} do not match playback.schema.json",
+            )
+
+        khz_tokens = [
+            f"{rate // 1000}" if rate % 1000 == 0 else f"{rate / 1000:.1f}"
+            for rate in schema_rates
+        ]
+
+        i18n_text = (
+            ROOT / "modules" / "visualization-frontend" / "i18n-messages.js"
+        ).read_text(encoding="utf-8")
+        shared_rate_lines = re.findall(
+            r"'config\.binaural\.sharedRate':\s*'([^']+)'", i18n_text
+        )
+        self.assertEqual(
+            len(shared_rate_lines),
+            2,
+            "Expected EN and ZH config.binaural.sharedRate entries in i18n-messages.js",
+        )
+        for line in shared_rate_lines:
+            for token in khz_tokens:
+                self.assertIn(
+                    token,
+                    line,
+                    f"config.binaural.sharedRate copy is missing {token} kHz: {line}",
+                )
+
+        doc_checks = [
+            (
+                "docs/user-guide.md",
+                r"### Device sample rate\n+(.*?)(?:\n### |\Z)",
+                khz_tokens,
+            ),
+            (
+                "docs/user-guide.zh-CN.md",
+                r"### 设备采样率\n+(.*?)(?:\n### |\Z)",
+                khz_tokens,
+            ),
+            (
+                "modules/binaural-renderer/README.md",
+                r"\|\s*设备采样率\s*\|([^\n]+)\|",
+                khz_tokens,
+            ),
+            (
+                "modules/audio-backends/README.md",
+                r"\|\s*Binaural WASAPI\s*\|([^\n]+)\|",
+                khz_tokens,
+            ),
+            (
+                "modules/audio-backends/README.md",
+                r"\|\s*Binaural ASIO\s*\|([^\n]+)\|",
+                khz_tokens,
+            ),
+            (
+                "modules/zig-scheduler/README.md",
+                r"## Rendering and device clocks\n+(.*?)(?:\n## |\Z)",
+                [str(r) for r in schema_rates],
+            ),
+            (
+                "docs/wasapi-diagnostics.md",
+                r"## Source and device clocks\n+(.*?)(?:\n## |\Z)",
+                [f"{r:,}" for r in schema_rates],
+            ),
+        ]
+        for rel_path, pattern, tokens in doc_checks:
+            text = (ROOT / rel_path).read_text(encoding="utf-8")
+            match = re.search(pattern, text, re.DOTALL)
+            self.assertIsNotNone(
+                match, f"Could not find binaural sample-rate section in {rel_path}"
+            )
+            assert match is not None
+            section = match.group(1)
+            for token in tokens:
+                self.assertIn(
+                    token,
+                    section,
+                    f"{rel_path} binaural sample-rate documentation is missing '{token}'",
+                )
 
 
 if __name__ == "__main__":
