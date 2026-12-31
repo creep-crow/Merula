@@ -103,6 +103,7 @@ class WindowsProvider final : public SpatialEndpointProvider {
   }
   HANDLE event() const noexcept { return signal_->event; }
   bool subscribed() const noexcept { return subscribed_; }
+  bool hasObjectCount() const noexcept { return lastObjectCount_.has_value(); }
   std::uint64_t formatGeneration() const noexcept { return formatGeneration_; }
   bool read(std::wstring_view endpoint, SpatialEndpointReading& out) const override {
     if (endpoint != endpoint_ || endpoint.empty()) return false;
@@ -228,7 +229,10 @@ struct MonitorState {
       const HANDLE events[] = {stop, provider.event()};
       constexpr DWORD kBaseCoalesceMs = 75;
       constexpr DWORD kMaxBackoffMs = 1000;
+      constexpr DWORD kBaseRetryMs = 2000;
+      constexpr DWORD kMaxRetryMs = 5000;
       DWORD coalesceMs = kBaseCoalesceMs;
+      DWORD retryMs = kBaseRetryMs;
       std::uint64_t lastFormatGen = 0;
       for (;;) {
         guard.refresh(provider, generation);
@@ -237,10 +241,17 @@ struct MonitorState {
         if (currentFormatGen != lastFormatGen) {
           lastFormatGen = currentFormatGen;
           coalesceMs = kBaseCoalesceMs;
+          retryMs = kBaseRetryMs;
         }
-        const DWORD timeout = (events[1] && provider.subscribed()) ? INFINITE : 2000;
+        const bool hasCount = provider.hasObjectCount();
+        if (hasCount) retryMs = kBaseRetryMs;
+        const DWORD timeout =
+            (events[1] && provider.subscribed() && hasCount) ? INFINITE : retryMs;
         const DWORD result = WaitForMultipleObjects(events[1] ? 2 : 1, events, FALSE, timeout);
-        if (result == WAIT_TIMEOUT) continue;
+        if (result == WAIT_TIMEOUT) {
+          if (!hasCount) retryMs = (std::min)(retryMs * 2, kMaxRetryMs);
+          continue;
+        }
         if (result == WAIT_FAILED)
           latest.store({}, std::memory_order_release);
         if (result != WAIT_OBJECT_0 + 1) break;

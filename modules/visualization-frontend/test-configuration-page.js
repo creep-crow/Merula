@@ -69,7 +69,7 @@ class Element {
  remove(){if(this.parentElement)this.parentElement.children=this.parentElement.children.filter(c=>c!==this);}
  addEventListener(key,fn){(this._listenerLists??={})[key]??=[];this._listenerLists[key].push(fn);this.listeners[key]=(...args)=>{let out;for(const handler of [...this._listenerLists[key]])out=handler(...args);return out;};}
  removeEventListener(key,fn){const list=this._listenerLists?.[key];if(!list)return;this._listenerLists[key]=list.filter(h=>h!==fn);if(this._listenerLists[key].length===0)delete this.listeners[key];}
- dispatchEvent(event){let target=this;while(target){target.listeners[event.type]?.(event);if(!event.bubbles)break;target=target.parentElement;}return true;}
+ dispatchEvent(event){let target=this;while(target){target.listeners[event?.type]?.(event);if(!event?.bubbles)break;target=target.parentElement;}return true;}
  querySelectorAll(selector){const result=[];const attrMatches=selector.startsWith('[')?[...selector.matchAll(/\[([^=\]]+)(?:="([^"]*)")?\]/g)]:null;for(const child of this.children){const match=selector==='[data-path]'?Boolean(child.dataset.path):attrMatches?.length?attrMatches.every(([,attr,expected])=>{const actual=attr.startsWith('data-')?(child.dataset[attr.slice(5).replace(/-([a-z])/g,(_,c)=>c.toUpperCase())]??child.attrs[attr]):child.attrs[attr];return expected===undefined?actual!==undefined:String(actual)===expected;}):selector.startsWith('.')?String(child.className||child.attrs.class||'').split(/\s+/).includes(selector.slice(1)):child.tag===selector;if(match)result.push(child);result.push(...child.querySelectorAll(selector));}return result;}
  querySelector(selector){return this.querySelectorAll(selector)[0]??null;}
 }
@@ -98,6 +98,9 @@ let sessionRates={},backendError=null,inputHealth=null,dataState=null;
 const compilePosts=[];
 let compileResponse={ok:true,source:'model-5128',firFile:'D:/compiled/fixture.wav',digest:'a'.repeat(64),reference:'Fixture FR'};
 let compileNextError=null;
+const l1CompilePosts=[];
+let l1CompileResponse={ok:true,result:{firFile:'D:/compiled/personal-l1.wav',digest:'1'.repeat(64),sealLeakLeft:'ok',sealLeakRight:'ok',loo:{meanLeftRmsDb:0.42,meanRightRmsDb:0.38},gainRangeDb:{minDb:-4.5,maxDb:3.2}}};
+let holdNextL1Compile=null;
 let mockEndpoints=[
  {id:'{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}',name:'Speakers (Realtek High Definition Audio)',isDefault:true},
  {id:'{0.0.0.00000000}.{aae198db-ab16-4130-aa7d-095c64105833}',name:'VB-Audio Virtual Cable',isDefault:false},
@@ -150,6 +153,12 @@ globalThis.fetch=async(url,options={})=>{
   compilePosts.push({url,headers:structuredClone(options.headers),body:JSON.parse(options.body)});
   if(compileNextError){const error=compileNextError;compileNextError=null;return {ok:false,status:error.status??400,json:async()=>error.body};}
   body=structuredClone(compileResponse);
+ }
+ else if(url.endsWith('/calibration/compile-personal-l1')){
+  assert.equal(options.method,'POST');
+  l1CompilePosts.push({url,body:JSON.parse(options.body)});
+  if(holdNextL1Compile){const gate=holdNextL1Compile;holdNextL1Compile=null;await gate;}
+  body=structuredClone(l1CompileResponse);
  }
  else if(url.endsWith('/dsp/apply')){
   const request=JSON.parse(options.body);
@@ -2082,6 +2091,88 @@ try{
   await compileButton.listeners.click();
   assert.match(frPanel().querySelector('.fr-compiler-status').textContent,/FR data has no usable frequency rows/);
   assert.deepEqual({source:input('outputProcessing.headphoneCalibration.source').value,firFile:input('outputProcessing.headphoneCalibration.firFile').value,digest:input('outputProcessing.headphoneCalibration.digest').value,reference:input('outputProcessing.headphoneCalibration.reference').value,compensationPolicy:input('outputProcessing.headphoneCalibration.compensationPolicy').value},calibrationBeforeFailure);
+  // FR shelf labels include (dB) and (Hz) units in both English and Chinese locales.
+  const prevLang=getLanguage();
+  setLanguage('en');
+  assert.match(t('config.fr.bassShelfDb'),/\(dB\)/);
+  assert.match(t('config.fr.bassShelfHz'),/\(Hz\)/);
+  assert.match(t('config.fr.trebleShelfDb'),/\(dB\)/);
+  assert.match(t('config.fr.trebleShelfHz'),/\(Hz\)/);
+  setLanguage('zh');
+  assert.match(t('config.fr.bassShelfDb'),/\(dB\)/);
+  assert.match(t('config.fr.bassShelfHz'),/\(Hz\)/);
+  assert.match(t('config.fr.trebleShelfDb'),/\(dB\)/);
+  assert.match(t('config.fr.trebleShelfHz'),/\(Hz\)/);
+  setLanguage(prevLang);
+  // Clearing bassShelfDb or trebleShelfDb raises a validation error instead of compiling with 0.
+  const postsBeforeBlank=compilePosts.length;
+  frField('bassShelfDb').value='';frField('bassShelfDb').listeners.input();
+  await compileButton.listeners.click();
+  assert.equal(compilePosts.length,postsBeforeBlank,'Blank bassShelfDb must block FR compile');
+  assert.equal(frPanel().querySelector('.fr-compiler-status').dataset.tone,'error');
+  assert.match(frPanel().querySelector('.fr-compiler-status').textContent,/-12/);
+  frField('bassShelfDb').value='0';frField('bassShelfDb').listeners.input();
+  frField('trebleShelfDb').value='   ';frField('trebleShelfDb').listeners.input();
+  await compileButton.listeners.click();
+  assert.equal(compilePosts.length,postsBeforeBlank,'Whitespace trebleShelfDb must block FR compile');
+  assert.equal(frPanel().querySelector('.fr-compiler-status').dataset.tone,'error');
+  frField('shelfPreset').value='studio-nearfield';frField('shelfPreset').listeners.change();
+  // Unified visibility sync: bypass collapses FR and hides Personal L1; FR compile to model-5128 hides Personal L1 immediately.
+  const calSource=input('outputProcessing.headphoneCalibration.source');
+  calSource.value='bypass';calSource.listeners.change();
+  assert.equal(l1Panel().hidden,true,'Personal L1 hides on bypass');
+  assert.equal(l1Panel().open,false,'Personal L1 collapses on bypass');
+  assert.equal(frPanel().open,false,'FR compiler collapses on bypass');
+  calSource.value='personal';calSource.listeners.change();
+  assert.equal(l1Panel().hidden,false,'Personal L1 is visible when source is personal');
+  assert.equal(frPanel().open,false,'FR compiler collapses when source is personal');
+  l1Panel().open=true;
+  compileResponse={ok:true,source:'model-5128',firFile:'D:/compiled/model5128.wav',digest:'b'.repeat(64),reference:'Model 5128 FR',compensationPolicy:'auto',channels:1,sampleRateHz:48000,taps:4096,preampDb:-2.0,detectedFormat:'AutoEq CSV',t7:{passed:true,maxGainDb:0,gain1khzDb:-2.0}};
+  await compileButton.listeners.click();
+  assert.equal(calSource.value,'model-5128');
+  assert.equal(l1Panel().hidden,true,'Compiling FR curve to model-5128 hides Personal L1 immediately');
+  assert.equal(l1Panel().open,false,'Personal L1 collapses after FR compile switches away from personal');
+  assert.equal(frPanel().open,true,'FR compiler stays open after compiling');
+  // Personal L1 layout, empty-input validation, live compiling status, and staleness guards.
+  calSource.value='personal';calSource.listeners.change();
+  assert.equal(l1Panel().querySelectorAll('.personal-l1-column').length,2,'Personal L1 renders dedicated Left and Right columns');
+  const l1LeftInputs=l1Panel().querySelectorAll('[data-l1-measurement="left"]');
+  const l1RightInputs=l1Panel().querySelectorAll('[data-l1-measurement="right"]');
+  const l1Compile=l1Panel().querySelector('[data-l1-compile="true"]');
+  const l1Result=l1Panel().querySelector('[data-l1-result="true"]');
+  assert.equal(l1LeftInputs.length,5);assert.equal(l1RightInputs.length,5);
+  const l1PostsBefore=l1CompilePosts.length;
+  await l1Compile.listeners.click();
+  assert.equal(l1CompilePosts.length,l1PostsBefore,'Empty Personal L1 inputs block network request');
+  assert.equal(l1Result.textContent,t('config.l1.filesRequired'));
+  assert.equal(l1Result.dataset.tone,'error');
+  l1LeftInputs[0].value='D:/meas/left1.wav';
+  await l1Compile.listeners.click();
+  assert.equal(l1CompilePosts.length,l1PostsBefore,'Missing right measurement blocks Personal L1 request');
+  assert.equal(l1Result.dataset.tone,'error');
+  l1RightInputs[0].value='D:/meas/right1.wav';
+  let releaseL1;
+  holdNextL1Compile=new Promise(resolve=>{releaseL1=resolve;});
+  const staleFirBefore=input('outputProcessing.headphoneCalibration.firFile').value;
+  const staleCompilePromise=l1Compile.listeners.click();
+  assert.equal(l1Compile.disabled,true,'Personal L1 button disables while compiling');
+  assert.equal(l1Result.textContent,t('config.l1.compiling'));
+  assert.equal(l1Result.dataset.tone,'live');
+  // Switch binaural profile mid-flight: stale response must be ignored.
+  chooseProfile('user-sofa');
+  releaseL1();
+  await staleCompilePromise;
+  assert.equal(l1Compile.disabled,false);
+  assert.equal(input('outputProcessing.headphoneCalibration.firFile').value,staleFirBefore,'Stale Personal L1 response does not overwrite calibration after profile switch');
+  // Successful Personal L1 compilation when no profile switch/reload occurs.
+  await l1Compile.listeners.click();
+  assert.equal(input('outputProcessing.headphoneCalibration.source').value,'personal');
+  assert.equal(input('outputProcessing.headphoneCalibration.firFile').value,'D:/compiled/personal-l1.wav');
+  assert.equal(input('outputProcessing.headphoneCalibration.digest').value,'1'.repeat(64));
+  assert.equal(l1Result.dataset.tone,'live');
+  assert.match(l1Result.textContent,/LOO RMS L 0\.42 dB/);
+  // Restore profile to default sadie-h7 for subsequent assertions.
+  chooseProfile('sadie-h7');
   assert.equal(input('binaural.sofaLibrary').value,'');
   change('binaural.sofaLibrary','[]');
   element('toJson').onclick();
