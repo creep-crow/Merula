@@ -3893,7 +3893,7 @@
     },
     {
       "path": "modules/visualization-frontend/app.js",
-      "sha256": "a13c226d1f8aa7a37440816063cc2a12f2bb9bbbd0ece036abc242961913350e"
+      "sha256": "0c885d18209b788184276614a10c9a17c69c16b150ba88ad128ef634be946dd1"
     },
     {
       "path": "modules/visualization-frontend/assets/README.md",
@@ -4183,7 +4183,7 @@
     },
     {
       "path": "modules/visualization-frontend/stage-overlay.js",
-      "sha256": "fb5e54e94ffee2d2d0eb9e698483a1de3d28ce2f0cef93885e080a956420449b"
+      "sha256": "b1ec53e1f966b0efa68fcf6fb8bf99a8c0c8535d188de3fe92021469422f05ec"
     },
     {
       "path": "modules/visualization-frontend/style.css",
@@ -4288,7 +4288,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-render-performance.js",
-      "sha256": "1c1142345d5c306f436d6bce5c936fec0c9255951147bf1743d0bc13a0fec094"
+      "sha256": "2fedf734d04600fe6abad4a426e99d477c4f12e68609c1c4694cb88a85766107"
     },
     {
       "path": "modules/visualization-frontend/test-sofa-library.js",
