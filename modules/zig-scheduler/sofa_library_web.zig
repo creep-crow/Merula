@@ -642,6 +642,8 @@ fn libraryExists(path: []const u8, id: []const u8) bool {
     return false;
 }
 
+/// The top-level manifest `revision` is the sole optimistic-lock token for
+/// library mutations; all library entries keep their `revision` aligned with it.
 fn removeLibrary(path: []const u8, id: []const u8, expected_revision: ?u64) !u64 {
     var lock = try config_file.WriteLock.acquire(path);
     defer lock.release();
@@ -659,6 +661,9 @@ fn removeLibrary(path: []const u8, id: []const u8, expected_revision: ?u64) !u64
         if (!std.mem.eql(u8, u.string(u.field(entry, "id")) catch "", id)) try kept.append(entry);
     }
     const revision = old_revision + 1;
+    for (kept.items) |*entry| {
+        if (entry.* == .object) try entry.*.object.put("revision", .{ .integer = @intCast(revision) });
+    }
     const output = try u.json(.{ .revision = revision, .libraries = kept.items });
     defer u.a.free(output);
     try u.write(path, output);
@@ -697,6 +702,9 @@ fn patchLibrary(path: []const u8, id: []const u8, body: []const u8) !u64 {
     }
     if (!found) return error.LibraryNotFound;
     const revision = old_revision + 1;
+    for (libraries.array.items) |*entry| {
+        if (entry.* == .object) try entry.*.object.put("revision", .{ .integer = @intCast(revision) });
+    }
     try document.value.object.put("revision", .{ .integer = @intCast(revision) });
     const output = try u.json(document.value);
     defer u.a.free(output);
@@ -1417,6 +1425,9 @@ fn upsertLibrary(path: []const u8, metadata: []const u8) !u64 {
         }
     }
     if (!replaced) try libraries.append(library.value);
+    for (libraries.items) |*entry| {
+        if (entry.* == .object) try entry.*.object.put("revision", .{ .integer = @intCast(revision) });
+    }
     const output = try u.json(.{ .revision = revision, .libraries = libraries.items });
     defer u.a.free(output);
     try u.write(path, output);
@@ -1695,7 +1706,7 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
                 defer u.a.free(summary);
                 try rememberScan(id, "complete", results, summary);
                 try parsed.value.object.put("revision", .{ .integer = @intCast(revision) });
-                try send(stream, 200, .{ .scanId = id, .status = "complete", .results = u.field(parsed.value, "results"), .summary = u.field(parsed.value, "summary"), .library = parsed.value });
+                try send(stream, 200, .{ .scanId = id, .status = "complete", .revision = revision, .results = u.field(parsed.value, "results"), .summary = u.field(parsed.value, "summary"), .library = parsed.value });
             } else {
                 try rememberScan(id, "failed", "[]", "{}");
                 try send(stream, 502, .{ .@"error" = "BinauralInspectFailed", .scanId = id, .status = "failed" });
@@ -1992,7 +2003,7 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
                 try rememberScan(scan_id, "complete", results, summary);
                 const revision = try upsertLibrary(libraries_path, normalized);
                 try parsed.value.object.put("revision", .{ .integer = @intCast(revision) });
-                try send(stream, 200, .{ .scanId = scan_id, .status = "complete", .library = parsed.value, .changed = true, .results = u.field(parsed.value, "results"), .summary = u.field(parsed.value, "summary") });
+                try send(stream, 200, .{ .scanId = scan_id, .status = "complete", .revision = revision, .library = parsed.value, .changed = true, .results = u.field(parsed.value, "results"), .summary = u.field(parsed.value, "summary") });
                 return true;
             }
         } else if (std.mem.indexOfScalar(u8, rest, '/') == null) {
@@ -2053,7 +2064,7 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
                     },
                     else => return err,
                 };
-                try send(stream, 200, .{ .revision = revision, .library = .{ .id = id } });
+                try send(stream, 200, .{ .revision = revision, .library = .{ .id = id, .revision = revision } });
                 return true;
             }
             if (std.mem.eql(u8, method, "GET")) {
@@ -2478,5 +2489,57 @@ test "classifyWindowsWaitResult distinguishes exited, timed out, and WAIT_FAILED
         try std.testing.expect(collector.failed);
         try std.testing.expect(collector.done.load(.acquire));
         try std.testing.expect(pipe_child.stdout == null);
+    }
+}
+
+test "SOFA library manifest and entry revisions stay synchronized across multi-library mutations" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const home = try temp.dir.realpathAlloc(u.a, ".");
+    defer u.a.free(home);
+    const path = try u.join(&.{ home, "sofa-libraries.json" });
+    defer u.a.free(path);
+
+    const rev1 = try upsertLibrary(path, "{\"id\":\"lib-a\",\"name\":\"Alpha\",\"enabled\":true,\"results\":[]}");
+    try std.testing.expectEqual(@as(u64, 1), rev1);
+    const rev2 = try upsertLibrary(path, "{\"id\":\"lib-b\",\"name\":\"Beta\",\"enabled\":true,\"results\":[]}");
+    try std.testing.expectEqual(@as(u64, 2), rev2);
+
+    try std.testing.expectError(error.RevisionConflict, patchLibrary(path, "lib-a", "{\"revision\":1,\"enabled\":false}"));
+    const rev3 = try patchLibrary(path, "lib-a", "{\"revision\":2,\"enabled\":false}");
+    try std.testing.expectEqual(@as(u64, 3), rev3);
+
+    const rev4 = try patchLibrary(path, "lib-a", "{\"revision\":3,\"enabled\":true}");
+    try std.testing.expectEqual(@as(u64, 4), rev4);
+
+    {
+        const saved = try u.read(path);
+        defer u.a.free(saved);
+        var doc = try u.parse(saved);
+        defer doc.deinit();
+        try std.testing.expectEqual(@as(u64, 4), try u.number(u.field(doc.value, "revision")));
+        const libraries = u.field(doc.value, "libraries");
+        try std.testing.expect(libraries == .array);
+        try std.testing.expectEqual(@as(usize, 2), libraries.array.items.len);
+        for (libraries.array.items) |entry| {
+            try std.testing.expectEqual(@as(u64, 4), try u.number(u.field(entry, "revision")));
+        }
+    }
+
+    try std.testing.expectError(error.RevisionConflict, removeLibrary(path, "lib-a", 3));
+    const rev5 = try removeLibrary(path, "lib-a", 4);
+    try std.testing.expectEqual(@as(u64, 5), rev5);
+
+    {
+        const saved = try u.read(path);
+        defer u.a.free(saved);
+        var doc = try u.parse(saved);
+        defer doc.deinit();
+        try std.testing.expectEqual(@as(u64, 5), try u.number(u.field(doc.value, "revision")));
+        const libraries = u.field(doc.value, "libraries");
+        try std.testing.expect(libraries == .array);
+        try std.testing.expectEqual(@as(usize, 1), libraries.array.items.len);
+        try std.testing.expectEqualStrings("lib-b", try u.string(u.field(libraries.array.items[0], "id")));
+        try std.testing.expectEqual(@as(u64, 5), try u.number(u.field(libraries.array.items[0], "revision")));
     }
 }
