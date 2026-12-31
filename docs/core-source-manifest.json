@@ -3889,7 +3889,7 @@
     },
     {
       "path": "modules/visualization-frontend/app.js",
-      "sha256": "d30dbcf94f701e139ebdab1d538b875388f8a619b1bb5f5455cd3f35454c8bc6"
+      "sha256": "581f53d610a4d417c3b0e243edb31f7b3b84f49b8724758de9037106459b0ef5"
     },
     {
       "path": "modules/visualization-frontend/assets/README.md",
@@ -3965,7 +3965,7 @@
     },
     {
       "path": "modules/visualization-frontend/binaspect-view.js",
-      "sha256": "318bceb54a659e6e08b728343b35d5694894588fcb693268cb343259835c9030"
+      "sha256": "ed9644fadeb429fe498cb1e9a81f963e0ba96c6172fcbc7fefeb2a5d0f525b31"
     },
     {
       "path": "modules/visualization-frontend/calibration-brush.js",
@@ -4113,7 +4113,7 @@
     },
     {
       "path": "modules/visualization-frontend/observatory.css",
-      "sha256": "0b98fadcbf84f1d52178b5bbcb502d8bb3f68ce2fe0a9b602e25365bd8ba3ed8"
+      "sha256": "58e8fb4a50e03772421ee51499ed6efe11f379e60f02d4697a98089f977f3d6a"
     },
     {
       "path": "modules/visualization-frontend/output-drafts.js",
@@ -4193,7 +4193,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-binaspect-view.js",
-      "sha256": "167c1895ef4f20dc0f8830f6b3c3c7fe8d8c0b342ad4598462223e748d154288"
+      "sha256": "a54ceb331355e5c43867a8f6ca489e4b03e45204a8662020eaa17ea12ed03eca"
     },
     {
       "path": "modules/visualization-frontend/test-calibration.js",
