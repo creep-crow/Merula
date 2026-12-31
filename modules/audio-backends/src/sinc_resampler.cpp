@@ -42,6 +42,12 @@ void HalfBandDecimateFrameAvx2(
 }  // namespace spatial::detail
 #endif
 
+#define NSP_SINC_HELPER_NS base_helpers
+#define NSP_SINC_HELPER_TARGET
+#include "sinc_resampler_helpers.h"
+#undef NSP_SINC_HELPER_TARGET
+#undef NSP_SINC_HELPER_NS
+
 namespace spatial {
 namespace {
 using coeff_t = double;
@@ -325,9 +331,40 @@ inline bool HasAvx2Fma() noexcept {
     return supported;
 }
 
-void AccumulateSpanExactSse2(
+struct ExactWeightPolicy {
+    const float* w;
+
+    inline float Scalar(std::size_t k) const noexcept { return w[k]; }
+    inline __m128 Load4(std::size_t k) const noexcept { return _mm_loadu_ps(w + k); }
+    inline __m128 Broadcast128(std::size_t k) const noexcept { return _mm_set1_ps(w[k]); }
+};
+
+struct InterpWeightPolicy {
+    const float* w0;
+    const float* w1;
+    float alpha;
+    __m128 vAlpha;
+
+    InterpWeightPolicy(const float* w0In, const float* w1In, float alphaIn) noexcept
+        : w0(w0In), w1(w1In), alpha(alphaIn), vAlpha(_mm_set1_ps(alphaIn)) {}
+
+    inline float Scalar(std::size_t k) const noexcept {
+        return w0[k] + alpha * (w1[k] - w0[k]);
+    }
+    inline __m128 Load4(std::size_t k) const noexcept {
+        const __m128 a0 = _mm_loadu_ps(w0 + k);
+        const __m128 a1 = _mm_loadu_ps(w1 + k);
+        return _mm_add_ps(a0, _mm_mul_ps(vAlpha, _mm_sub_ps(a1, a0)));
+    }
+    inline __m128 Broadcast128(std::size_t k) const noexcept {
+        return _mm_set1_ps(Scalar(k));
+    }
+};
+
+template <class WeightPolicy>
+void AccumulateSpanSse2Impl(
     const float* pcm,
-    const float* w,
+    const WeightPolicy& policy,
     std::size_t count,
     std::size_t channels,
     float* sums) noexcept {
@@ -336,23 +373,12 @@ void AccumulateSpanExactSse2(
         __m128 acc1 = _mm_setzero_ps();
         std::size_t k = 0;
         for (; k + 4 <= count; k += 4) {
-            const __m128 w4 = _mm_loadu_ps(w + k);
+            const __m128 w4 = policy.Load4(k);
             acc0 = _mm_add_ps(acc0, _mm_mul_ps(_mm_loadu_ps(pcm + k * 2), _mm_unpacklo_ps(w4, w4)));
             acc1 = _mm_add_ps(acc1, _mm_mul_ps(_mm_loadu_ps(pcm + (k + 2) * 2), _mm_unpackhi_ps(w4, w4)));
         }
         acc0 = _mm_add_ps(acc0, acc1);
-        const __m128 pairs = _mm_add_ps(acc0, _mm_movehl_ps(acc0, acc0));
-        alignas(16) float tmp[4];
-        _mm_store_ps(tmp, pairs);
-        float s0 = sums[0] + tmp[0];
-        float s1 = sums[1] + tmp[1];
-        for (; k < count; ++k) {
-            const float wk = w[k];
-            s0 += pcm[k * 2] * wk;
-            s1 += pcm[k * 2 + 1] * wk;
-        }
-        sums[0] = s0;
-        sums[1] = s1;
+        detail::base_helpers::StoreStereoPairAndTail(acc0, pcm, policy, k, count, sums);
         return;
     }
 
@@ -361,87 +387,16 @@ void AccumulateSpanExactSse2(
         __m128 accb = _mm_castsi128_ps(_mm_loadu_si64(sums + 4));
         for (std::size_t k = 0; k < count; ++k) {
             const float* p = pcm + k * 6;
-            const __m128 wk = _mm_set1_ps(w[k]);
+            const __m128 wk = policy.Broadcast128(k);
             acca = _mm_add_ps(acca, _mm_mul_ps(_mm_loadu_ps(p), wk));
             accb = _mm_add_ps(accb, _mm_mul_ps(_mm_castsi128_ps(_mm_loadu_si64(p + 4)), wk));
         }
-        _mm_storeu_ps(sums, acca);
-        alignas(16) float tmp[4];
-        _mm_store_ps(tmp, accb);
-        sums[4] = tmp[0];
-        sums[5] = tmp[1];
+        detail::base_helpers::Store6ChannelSums(sums, acca, accb);
         return;
     }
 
     for (std::size_t k = 0; k < count; ++k) {
-        const float wk = w[k];
-        const __m128 vw = _mm_set1_ps(wk);
-        const float* p = pcm + k * channels;
-        std::size_t c = 0;
-        for (; c + 4 <= channels; c += 4) {
-            _mm_storeu_ps(sums + c, _mm_add_ps(_mm_loadu_ps(sums + c), _mm_mul_ps(_mm_loadu_ps(p + c), vw)));
-        }
-        for (; c < channels; ++c) {
-            sums[c] += p[c] * wk;
-        }
-    }
-}
-
-void AccumulateSpanInterpSse2(
-    const float* pcm,
-    const float* w0,
-    const float* w1,
-    float alpha,
-    std::size_t count,
-    std::size_t channels,
-    float* sums) noexcept {
-    if (channels == 2) {
-        const __m128 vAlpha = _mm_set1_ps(alpha);
-        __m128 acc0 = _mm_setzero_ps();
-        __m128 acc1 = _mm_setzero_ps();
-        std::size_t k = 0;
-        for (; k + 4 <= count; k += 4) {
-            const __m128 a0 = _mm_loadu_ps(w0 + k);
-            const __m128 a1 = _mm_loadu_ps(w1 + k);
-            const __m128 w4 = _mm_add_ps(a0, _mm_mul_ps(vAlpha, _mm_sub_ps(a1, a0)));
-            acc0 = _mm_add_ps(acc0, _mm_mul_ps(_mm_loadu_ps(pcm + k * 2), _mm_unpacklo_ps(w4, w4)));
-            acc1 = _mm_add_ps(acc1, _mm_mul_ps(_mm_loadu_ps(pcm + (k + 2) * 2), _mm_unpackhi_ps(w4, w4)));
-        }
-        acc0 = _mm_add_ps(acc0, acc1);
-        const __m128 pairs = _mm_add_ps(acc0, _mm_movehl_ps(acc0, acc0));
-        alignas(16) float tmp[4];
-        _mm_store_ps(tmp, pairs);
-        float s0 = sums[0] + tmp[0];
-        float s1 = sums[1] + tmp[1];
-        for (; k < count; ++k) {
-            const float wk = w0[k] + alpha * (w1[k] - w0[k]);
-            s0 += pcm[k * 2] * wk;
-            s1 += pcm[k * 2 + 1] * wk;
-        }
-        sums[0] = s0;
-        sums[1] = s1;
-        return;
-    }
-
-    if (channels == 6) {
-        __m128 acca = _mm_loadu_ps(sums);
-        __m128 accb = _mm_castsi128_ps(_mm_loadu_si64(sums + 4));
-        for (std::size_t k = 0; k < count; ++k) {
-            const float* p = pcm + k * 6;
-            const __m128 wk = _mm_set1_ps(w0[k] + alpha * (w1[k] - w0[k]));
-            acca = _mm_add_ps(acca, _mm_mul_ps(_mm_loadu_ps(p), wk));
-            accb = _mm_add_ps(accb, _mm_mul_ps(_mm_castsi128_ps(_mm_loadu_si64(p + 4)), wk));
-        }
-        _mm_storeu_ps(sums, acca);
-        alignas(16) float tmp[4];
-        _mm_store_ps(tmp, accb);
-        sums[4] = tmp[0];
-        sums[5] = tmp[1];
-        return;
-    }
-
-    for (std::size_t k = 0; k < count; ++k) {
-        const float wk = w0[k] + alpha * (w1[k] - w0[k]);
+        const float wk = policy.Scalar(k);
         const __m128 vw = _mm_set1_ps(wk);
         const float* p = pcm + k * channels;
         std::size_t c = 0;
@@ -472,43 +427,36 @@ void HalfBandDecimateFrameSse2(
         }
         _mm_storeu_ps(out + c, acc);
     }
-    for (; c < channels; ++c) {
-        float acc = center[c] * centerWeight;
-        for (std::size_t j = 0; j < numOddPairs; ++j) {
-            const std::size_t off = (2 * j + 1) * channels;
-            acc += (center[-static_cast<std::ptrdiff_t>(off) + c] + center[off + c]) * oddWeights[j];
-        }
-        out[c] = acc;
-    }
+    detail::base_helpers::HalfBandDecimateTailScalar(center, centerWeight, oddWeights, numOddPairs, c, channels, out);
 }
 
 #else
 
-void AccumulateSpanExactScalar(
-    const float* pcm,
-    const float* w,
-    std::size_t count,
-    std::size_t channels,
-    float* sums) noexcept {
-    for (std::size_t k = 0; k < count; ++k) {
-        const float wk = w[k];
-        const float* p = pcm + k * channels;
-        for (std::size_t c = 0; c < channels; ++c) {
-            sums[c] += p[c] * wk;
-        }
-    }
-}
+struct ExactWeightPolicy {
+    const float* w;
 
-void AccumulateSpanInterpScalar(
+    inline float Scalar(std::size_t k) const noexcept { return w[k]; }
+};
+
+struct InterpWeightPolicy {
+    const float* w0;
+    const float* w1;
+    float alpha;
+
+    inline float Scalar(std::size_t k) const noexcept {
+        return w0[k] + alpha * (w1[k] - w0[k]);
+    }
+};
+
+template <class WeightPolicy>
+void AccumulateSpanScalarImpl(
     const float* pcm,
-    const float* w0,
-    const float* w1,
-    float alpha,
+    const WeightPolicy& policy,
     std::size_t count,
     std::size_t channels,
     float* sums) noexcept {
     for (std::size_t k = 0; k < count; ++k) {
-        const float wk = w0[k] + alpha * (w1[k] - w0[k]);
+        const float wk = policy.Scalar(k);
         const float* p = pcm + k * channels;
         for (std::size_t c = 0; c < channels; ++c) {
             sums[c] += p[c] * wk;
@@ -523,14 +471,7 @@ void HalfBandDecimateFrameScalar(
     std::size_t numOddPairs,
     std::size_t channels,
     float* out) noexcept {
-    for (std::size_t c = 0; c < channels; ++c) {
-        float acc = center[c] * centerWeight;
-        for (std::size_t j = 0; j < numOddPairs; ++j) {
-            const std::size_t off = (2 * j + 1) * channels;
-            acc += (center[-static_cast<std::ptrdiff_t>(off) + c] + center[off + c]) * oddWeights[j];
-        }
-        out[c] = acc;
-    }
+    detail::base_helpers::HalfBandDecimateTailScalar(center, centerWeight, oddWeights, numOddPairs, 0, channels, out);
 }
 
 #endif
@@ -547,9 +488,9 @@ inline void AccumulateSpanExact(
         detail::AccumulateSpanExactAvx2(pcm, w, count, channels, sums);
         return;
     }
-    AccumulateSpanExactSse2(pcm, w, count, channels, sums);
+    AccumulateSpanSse2Impl(pcm, ExactWeightPolicy{w}, count, channels, sums);
 #else
-    AccumulateSpanExactScalar(pcm, w, count, channels, sums);
+    AccumulateSpanScalarImpl(pcm, ExactWeightPolicy{w}, count, channels, sums);
 #endif
 }
 
@@ -567,9 +508,9 @@ inline void AccumulateSpanInterp(
         detail::AccumulateSpanInterpAvx2(pcm, w0, w1, alpha, count, channels, sums);
         return;
     }
-    AccumulateSpanInterpSse2(pcm, w0, w1, alpha, count, channels, sums);
+    AccumulateSpanSse2Impl(pcm, InterpWeightPolicy{w0, w1, alpha}, count, channels, sums);
 #else
-    AccumulateSpanInterpScalar(pcm, w0, w1, alpha, count, channels, sums);
+    AccumulateSpanScalarImpl(pcm, InterpWeightPolicy{w0, w1, alpha}, count, channels, sums);
 #endif
 }
 

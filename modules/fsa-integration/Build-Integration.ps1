@@ -116,6 +116,10 @@ $pcmFixture=Join-Path $destination ('pcm-format-test-'+[guid]::NewGuid().ToStrin
 New-Item -ItemType Directory -Path $pcmFixture | Out-Null
 & "$bin/pcm-format-test.exe" $pcmFixture
 if($LASTEXITCODE){throw 'PCM format tests failed'}
+& $clang @flags "$src/probe_budget_test.c" "$src/fluent_menu.c" -lole32 -luuid -lksuser -lpropsys -lshell32 -luser32 -lgdi32 -ldwmapi -luxtheme -ladvapi32 -lcomdlg32 -municode -o "$bin/probe-budget-test.exe"
+if($LASTEXITCODE){throw 'Probe budget test build failed'}
+& "$bin/probe-budget-test.exe"
+if($LASTEXITCODE){throw 'Probe budget tests failed'}
 & $clang @flags -UNDEBUG "$src/nsp_control_test.c" "$src/fluent_menu.c" -lole32 -luuid -lksuser -lpropsys -lshell32 -luser32 -lgdi32 -ldwmapi -luxtheme -ladvapi32 -lcomdlg32 -municode -o "$bin/nsp-control-test.exe"
 if($LASTEXITCODE){throw 'NSp control test build failed'}
 & "$bin/nsp-control-test.exe"

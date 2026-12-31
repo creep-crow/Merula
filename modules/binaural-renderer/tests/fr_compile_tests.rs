@@ -405,6 +405,54 @@ fn json_parser_enforces_nesting_limit_and_one_mib_request_cap() {
     assert!(large_request.len() > 512 * 1024 && large_request.len() < 1024 * 1024);
     let parsed = parse_compile_request_json(&large_request).unwrap();
     assert!(parsed.left_text.is_some() && parsed.right_text.is_some());
+
+    let oversized = format!("{{\"leftText\":\"{}\"}}", "a".repeat(1024 * 1024));
+    assert_eq!(
+        parse_compile_request_json(&oversized).unwrap_err().code,
+        "InvalidOptions"
+    );
+}
+
+#[test]
+fn json_parser_rejects_duplicate_keys_and_resource_limits() {
+    assert_eq!(
+        parse_compile_request_json(r#"{"format":"auto","format":"rew"}"#)
+            .unwrap_err()
+            .code,
+        "InvalidJson"
+    );
+
+    let too_many_members = format!(
+        "{{{}}}",
+        (0..257)
+            .map(|i| format!("\"k{i}\":0"))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    assert_eq!(
+        parse_compile_request_json(&too_many_members)
+            .unwrap_err()
+            .code,
+        "InvalidJson"
+    );
+
+    let too_many_elements = format!("{{\"x\":[{}]}}", vec!["0"; 1025].join(","));
+    assert_eq!(
+        parse_compile_request_json(&too_many_elements)
+            .unwrap_err()
+            .code,
+        "InvalidJson"
+    );
+
+    let inner = format!("[{}]", vec!["0"; 700].join(","));
+    let too_many_nodes = format!("[{}]", vec![inner.as_str(); 100].join(","));
+    assert!(too_many_nodes.len() < 1024 * 1024);
+    assert_eq!(
+        parse_compile_request_json(&too_many_nodes)
+            .unwrap_err()
+            .code,
+        "InvalidJson"
+    );
 }
 
 #[test]

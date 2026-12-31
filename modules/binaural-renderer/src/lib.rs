@@ -19,6 +19,7 @@ mod hoa_fir;
 mod hoa_input;
 pub mod hptf;
 pub mod hrtf;
+pub mod json;
 mod mesh;
 pub mod metrics;
 mod mixer;
@@ -35,6 +36,7 @@ pub mod sofa_library;
 mod solver;
 mod transfer;
 pub mod upsample;
+pub mod wav;
 pub use brir_profile::{BrirCompensation, ReferencePlane};
 pub use drr_comp::{
     DRR_COMP_PLAN_WORDS, DrrCompPlan, DrrCompPreview, prepare_drr_comp, preview_drr_fr_comp,

@@ -20,32 +20,61 @@ class ProfileError(Exception):
     pass
 
 
+def _pe_header(pe):
+    """Validate PE headers and return (opt, opt_size, nsec, magic)."""
+    if len(pe) < 0x40 or pe[:2] != b"MZ":
+        raise ProfileError("not a PE image")
+    e_lfanew = struct.unpack_from("<I", pe, 0x3C)[0]
+    if e_lfanew + 4 > len(pe) or pe[e_lfanew : e_lfanew + 4] != b"PE\0\0":
+        raise ProfileError("missing PE signature")
+    opt = e_lfanew + 24
+    if opt + 2 > len(pe):
+        raise ProfileError("truncated PE header")
+    nsec = struct.unpack_from("<H", pe, e_lfanew + 6)[0]
+    opt_size = struct.unpack_from("<H", pe, e_lfanew + 20)[0]
+    magic = struct.unpack_from("<H", pe, opt)[0]
+    if magic not in (0x10B, 0x20B):
+        raise ProfileError("unexpected optional header magic")
+    if opt_size < 2 or opt + opt_size + nsec * 40 > len(pe):
+        raise ProfileError("truncated PE section table")
+    return opt, opt_size, nsec, magic
+
+
+def pe_sections(pe):
+    """Validate PE headers and return [(name, vaddr, span, rawptr), ...]."""
+    opt, opt_size, nsec, _magic = _pe_header(pe)
+    return _sections(pe, opt, opt_size, nsec)
+
+
+def rva_to_offset(pe, rva, sections=None):
+    """Map an RVA to a file offset in a PE image, or None if outside sections."""
+    if sections is None:
+        sections = pe_sections(pe)
+    return _rva_to_offset(sections, rva)
+
+
 def read_rsds(image_path):
     """Return (guid_hex, age, pdb_name, pe) for a PE image."""
     with open(image_path, "rb") as fh:
         pe = fh.read()
-    if len(pe) < 0x40 or pe[:2] != b"MZ":
-        raise ProfileError("not a PE image")
-    e_lfanew = struct.unpack_from("<I", pe, 0x3C)[0]
-    if pe[e_lfanew : e_lfanew + 4] != b"PE\0\0":
-        raise ProfileError("missing PE signature")
-    nsec = struct.unpack_from("<H", pe, e_lfanew + 6)[0]
-    opt_size = struct.unpack_from("<H", pe, e_lfanew + 20)[0]
-    opt = e_lfanew + 24
-    magic = struct.unpack_from("<H", pe, opt)[0]
-    if magic not in (0x10B, 0x20B):
-        raise ProfileError("unexpected optional header magic")
+    opt, opt_size, nsec, magic = _pe_header(pe)
     dirs = opt + (112 if magic == 0x20B else 96)
+    if dirs + 6 * 8 + 4 > len(pe):
+        raise ProfileError("truncated PE data directories")
     dbg_rva = struct.unpack_from("<I", pe, dirs + 6 * 8)[0]
     sections = _sections(pe, opt, opt_size, nsec)
-    offset = _rva_to_offset(sections, dbg_rva)
+    offset = rva_to_offset(pe, dbg_rva, sections)
     if offset is None:
         raise ProfileError("debug directory outside any section")
+    if offset + 28 > len(pe):
+        raise ProfileError("truncated debug directory")
     size_of_data = struct.unpack_from("<I", pe, offset + 16)[0]
     raw = struct.unpack_from("<I", pe, offset + 24)[0]
     data = pe[raw : raw + size_of_data]
     if data[:4] != RSDS:
         raise ProfileError("first debug entry is not CodeView RSDS")
+    if len(data) < 24:
+        raise ProfileError("truncated CodeView RSDS record")
     d1, d2, d3 = struct.unpack_from("<IHH", data, 4)
     guid_hex = f"{d1:08X}{d2:04X}{d3:04X}{data[12:20].hex().upper()}"
     age = struct.unpack_from("<I", data, 20)[0]

@@ -34,6 +34,8 @@ ROOM_DSP_LIMIT = 14_336
 PIPELINE = "<nsp_croksor::packet::Pipeline>::with_ingress::"
 BACKEND = "<nsp_croksor::packet::backend::Backend>::"
 STAGE = "<nsp_croksor::packet::binaural::Stage>::process"
+STAGE_PROCESS_HANDOFF = "<nsp_croksor::packet::binaural::Stage>::process_with_handoff"
+STAGE_NO_HANDOFF = "nsp_croksor::packet::binaural::NoSubblockHandoff"
 DECODE = "<nsp_croksor::packet::scene_ingest::SceneIngest>::decode_sources::"
 DECODE_HELPERS = {
     "<nsp_croksor::compact_storage::CompactStorage>::reconcile_objects",
@@ -967,11 +969,26 @@ def check(symbols, records, rdata=None, *, require_phase2=False):
             "missing call or tier in incomplete power-of-two NUPOLS schedule",
         )
     tier_sets = present_tiers or TIERS
-    ingests = [
-        i
-        for i in symbols
-        if symbols[i].name.startswith(DECODE) and STAGE in symbols[i].name
-    ]
+
+    def is_stage_process_ingest(name):
+        if not name.startswith(DECODE):
+            return False
+        return (STAGE + "::" in name) or (
+            STAGE_PROCESS_HANDOFF in name and STAGE_NO_HANDOFF in name
+        )
+
+    def is_stage_process_closure(name):
+        if name.startswith(STAGE + "::{closure#"):
+            return True
+        if name.startswith(STAGE_PROCESS_HANDOFF + "::{closure#"):
+            return True
+        return (
+            name.startswith(STAGE_PROCESS_HANDOFF)
+            and STAGE_NO_HANDOFF in name
+            and "::{closure#" in name
+        )
+
+    ingests = [i for i in symbols if is_stage_process_ingest(symbols[i].name)]
     if not ingests:
         # The product's aoip-output build can inline the whole decoder into
         # Stage. Require its compact, telemetry and sample-access call sites
@@ -987,9 +1004,7 @@ def check(symbols, records, rdata=None, *, require_phase2=False):
         if phase2:
             # The decoder's render closure may be outlined. Never let a
             # sibling (e.g. an update or drain) stand in for this call.
-            hosts = {i} | {
-                n for n in graph[i] if names[n].startswith(STAGE + "::{closure#")
-            }
+            hosts = {i} | {n for n in graph[i] if is_stage_process_closure(names[n])}
             require(
                 any(names[c] == TRANSITION for h in hosts for c in graph[h]),
                 "missing SceneIngest -> Transition::render edge",

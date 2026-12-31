@@ -1207,6 +1207,132 @@ const TrackingStatus = struct {
     recenteredUs: ?u64,
 };
 
+const OutputObservation = struct {
+    headTrackingStatus: ?TrackingStatus = null,
+    spatialAudio: ?SpatialAudio = null,
+    rendererDelayFrames: ?u32 = null,
+    rendererDelayMs: ?f64 = null,
+    resamplerLookaheadSourceFrames: ?u32 = null,
+    resamplerLookaheadMs: ?f64 = null,
+    deviceSampleRate: ?f64 = null,
+    deviceRateMismatch: ?bool = null,
+    deviceBufferFrames: ?u32 = null,
+    deviceBufferMs: ?f64 = null,
+};
+
+const OutputObservationTarget = struct {
+    const OutputBackendKind = enum { none, wasapi, asio };
+
+    generation: u64,
+    session_id: []u8,
+    output_directory: []u8,
+    tracking_source: ?@import("binaural.zig").Tracker = null,
+    output_backend: OutputBackendKind = .none,
+    binaural_enabled: bool = false,
+    sample_rate: f64 = 0,
+    requested_device_sample_rate: ?f64 = null,
+    wasapi_endpoint_id: ?[]u8 = null,
+    wasapi_mode: ?[]u8 = null,
+
+    fn deinit(self: *OutputObservationTarget) void {
+        a.free(self.session_id);
+        a.free(self.output_directory);
+        if (self.wasapi_endpoint_id) |id| a.free(id);
+        if (self.wasapi_mode) |mode| a.free(mode);
+    }
+
+    fn fromSession(session: Session, generation: u64) !?OutputObservationTarget {
+        const profile = session.playback orelse return null;
+        const tracking_source = Session.trackingSource(profile);
+        const output_backend: OutputBackendKind = if (std.mem.eql(u8, profile.outputBackend, "wasapi"))
+            .wasapi
+        else if (std.mem.eql(u8, profile.outputBackend, "asio"))
+            .asio
+        else
+            .none;
+        if (tracking_source == null and output_backend == .none) return null;
+
+        const session_id = try a.dupe(u8, session.id);
+        errdefer a.free(session_id);
+        const output_directory = try a.dupe(u8, session.outputDirectory);
+        errdefer a.free(output_directory);
+        var wasapi_endpoint_id: ?[]u8 = null;
+        errdefer if (wasapi_endpoint_id) |id| a.free(id);
+        var wasapi_mode: ?[]u8 = null;
+        errdefer if (wasapi_mode) |mode| a.free(mode);
+        if (output_backend == .wasapi) {
+            if (profile.wasapi) |sink| {
+                wasapi_endpoint_id = try a.dupe(u8, sink.endpointId);
+                wasapi_mode = try a.dupe(u8, sink.mode);
+            }
+        }
+        return .{
+            .generation = generation,
+            .session_id = session_id,
+            .output_directory = output_directory,
+            .tracking_source = tracking_source,
+            .output_backend = output_backend,
+            .binaural_enabled = profile.binauralEnabled(),
+            .sample_rate = profile.sampleRate,
+            .requested_device_sample_rate = profile.requestedDeviceSampleRate(),
+            .wasapi_endpoint_id = wasapi_endpoint_id,
+            .wasapi_mode = wasapi_mode,
+        };
+    }
+
+    fn read(self: OutputObservationTarget) OutputObservation {
+        var obs = OutputObservation{};
+        if (self.tracking_source) |source| {
+            obs.headTrackingStatus = Session.readTrackingStatus(self.output_directory, source);
+        }
+        if (self.output_backend == .none) return obs;
+        const wasapi = self.output_backend == .wasapi;
+        const backend_name: []const u8 = if (wasapi) "wasapi" else "asio";
+        const file_name: []const u8 = if (wasapi) "wasapi-output.json" else "asio-output.json";
+        var report = Session.readObservationFile(self.output_directory, file_name, 1500) orelse return obs;
+        defer report.deinit();
+        const v = report.value;
+        const backend = u.string(u.field(v, "outputBackend")) catch return obs;
+        const state = u.string(u.field(v, "state")) catch return obs;
+        if (!std.mem.eql(u8, backend, backend_name) or
+            Session.rate(u.field(v, "configuredDeviceSampleRate")) != self.sample_rate or
+            Session.rate(u.field(v, "sourceSampleRate")) != output_stream.source_rate or
+            u.field(v, "failure") != .null) return obs;
+        if (wasapi) {
+            if (!std.mem.eql(u8, state, "running")) return obs;
+            const cfg = Playback{
+                .outputBackend = backend_name,
+                .renderer = if (self.binaural_enabled) "binaural" else "roar",
+                .wasapi = if (self.wasapi_endpoint_id) |endpoint_id| .{
+                    .endpointId = endpoint_id,
+                    .mode = self.wasapi_mode orelse "",
+                } else null,
+                .sampleRate = self.sample_rate,
+            };
+            obs.spatialAudio = SpatialAudio.fromReport(v, &cfg);
+        } else if (!std.mem.eql(u8, state, "waiting") and !std.mem.eql(u8, state, "playing") and
+            !std.mem.eql(u8, state, "rebuffering") and !std.mem.eql(u8, state, "draining")) return obs;
+        // Both delays use the source clock. A driver reset invalidates the
+        // SRC observation, but the host can still report the renderer delay.
+        if (Session.frameCount(u.field(v, "rendererDelayFrames"))) |delay| {
+            obs.rendererDelayFrames = delay;
+            obs.rendererDelayMs = output_stream.sourceSeconds(delay) * 1000;
+        }
+        const actual = Session.rate(u.field(v, "deviceSampleRate")) orelse return obs;
+        if (Session.frameCount(u.field(v, "resamplerLookaheadSourceFrames"))) |lookahead| {
+            obs.resamplerLookaheadSourceFrames = lookahead;
+            obs.resamplerLookaheadMs = output_stream.sourceSeconds(lookahead) * 1000;
+        }
+        const frames = Session.frameCount(u.field(v, "deviceBufferFrames")) orelse 0;
+        const clock = output_stream.DeviceClock.read(self.requested_device_sample_rate, actual, frames, true);
+        obs.deviceSampleRate = clock.rate;
+        obs.deviceRateMismatch = clock.mismatch;
+        obs.deviceBufferFrames = clock.buffer_frames;
+        obs.deviceBufferMs = clock.buffer_ms;
+        return obs;
+    }
+};
+
 const Session = struct {
     playback: ?Playback = null,
     activeConfigurationRevision: ?[]const u8 = null,
@@ -1237,8 +1363,8 @@ const Session = struct {
     resamplerLookaheadSourceFrames: ?u32 = null,
     resamplerLookaheadMs: ?f64 = null,
 
-    fn observation(self: Session, name: []const u8, max_age_ms: u32) ?std.json.Parsed(u.Value) {
-        const path = u.join(&.{ self.outputDirectory, "observed", name }) catch return null;
+    fn readObservationFile(output_directory: []const u8, name: []const u8, max_age_ms: u32) ?std.json.Parsed(u.Value) {
+        const path = u.join(&.{ output_directory, "observed", name }) catch return null;
         defer a.free(path);
         const report_handle = module_guard.openFileNoReparse(
             a,
@@ -1248,7 +1374,7 @@ const Session = struct {
             null,
             module_guard.win.OPEN_EXISTING,
             module_guard.win.FILE_ATTRIBUTE_NORMAL,
-            self.outputDirectory,
+            output_directory,
         ) catch return null;
         const file = std.fs.File{ .handle = report_handle };
         defer file.close();
@@ -1260,15 +1386,22 @@ const Session = struct {
         return u.parse(bytes) catch null;
     }
 
-    fn trackingStatus(self: Session) ?TrackingStatus {
-        const profile = self.playback orelse return null;
+    fn observation(self: Session, name: []const u8, max_age_ms: u32) ?std.json.Parsed(u.Value) {
+        return readObservationFile(self.outputDirectory, name, max_age_ms);
+    }
+
+    fn trackingSource(profile: Playback) ?@import("binaural.zig").Tracker {
         const hp = profile.binaural orelse return null;
         if (!profile.binauralEnabled() or !hp.enabled or !hp.headTracking.enabled or hp.headTracking.source == .none) return null;
-        var report = self.observation("telemetry-routing.json", 1500) orelse return null;
+        return hp.headTracking.source;
+    }
+
+    fn readTrackingStatus(output_directory: []const u8, expected_source: @import("binaural.zig").Tracker) ?TrackingStatus {
+        var report = readObservationFile(output_directory, "telemetry-routing.json", 1500) orelse return null;
         defer report.deinit();
         const tracking = u.field(report.value, "headTracking");
         const source = u.string(u.field(tracking, "source")) catch return null;
-        if (!std.mem.eql(u8, source, @tagName(hp.headTracking.source))) return null;
+        if (!std.mem.eql(u8, source, @tagName(expected_source))) return null;
         const fresh = u.field(tracking, "fresh");
         if (fresh != .bool) return null;
         var result = TrackingStatus{
@@ -1294,6 +1427,12 @@ const Session = struct {
         return result;
     }
 
+    fn trackingStatus(self: Session) ?TrackingStatus {
+        const profile = self.playback orelse return null;
+        const source = trackingSource(profile) orelse return null;
+        return readTrackingStatus(self.outputDirectory, source);
+    }
+
     fn rate(value: u.Value) ?f64 {
         const hz: f64 = switch (value) {
             .integer => @floatFromInt(value.integer),
@@ -1307,52 +1446,56 @@ const Session = struct {
         return std.math.cast(u32, u.number(value) catch return null);
     }
 
-    // Only the host opens devices. Overlay its latest observation on a copy
-    // for each status response so neither stale nor guessed rates are cached.
-    fn withOutputStatus(self: Session, running: bool) Session {
+    fn applyOutputObservation(
+        self: Session,
+        running: bool,
+        obs: ?OutputObservation,
+        obs_tracking_source: ?@import("binaural.zig").Tracker,
+    ) Session {
         var result = self;
         result.spatialAudio = null;
-        result.headTrackingStatus = if (running) self.trackingStatus() else null;
+        result.headTrackingStatus = null;
+        result.deviceSampleRate = null;
+        result.deviceBufferFrames = null;
+        result.deviceBufferMs = null;
+        result.deviceRateMismatch = null;
+        result.rendererDelayFrames = null;
+        result.rendererDelayMs = null;
+        result.resamplerLookaheadSourceFrames = null;
+        result.resamplerLookaheadMs = null;
         const profile = self.playback orelse return result;
         result.configuredDeviceSampleRate = profile.sampleRate;
         result.requestedDeviceSampleRate = profile.requestedDeviceSampleRate();
         result.deviceRatePolicy = profile.deviceRatePolicy();
         if (!running) return result;
-        const wasapi = std.mem.eql(u8, profile.outputBackend, "wasapi");
-        if (!wasapi and !std.mem.eql(u8, profile.outputBackend, "asio")) return result;
-        const name = if (wasapi) "wasapi-output.json" else "asio-output.json";
-        var report = self.observation(name, 1500) orelse return result;
-        defer report.deinit();
-        const v = report.value;
-        const backend = u.string(u.field(v, "outputBackend")) catch return result;
-        const state = u.string(u.field(v, "state")) catch return result;
-        if (!std.mem.eql(u8, backend, profile.outputBackend) or
-            rate(u.field(v, "configuredDeviceSampleRate")) != profile.sampleRate or
-            rate(u.field(v, "sourceSampleRate")) != output_stream.source_rate or
-            u.field(v, "failure") != .null) return result;
-        if (wasapi) {
-            if (!std.mem.eql(u8, state, "running")) return result;
-            result.spatialAudio = SpatialAudio.fromReport(v, &profile);
-        } else if (!std.mem.eql(u8, state, "waiting") and !std.mem.eql(u8, state, "playing") and
-            !std.mem.eql(u8, state, "rebuffering") and !std.mem.eql(u8, state, "draining")) return result;
-        // Both delays use the source clock. A driver reset invalidates the
-        // SRC observation, but the host can still report the renderer delay.
-        if (frameCount(u.field(v, "rendererDelayFrames"))) |delay| {
-            result.rendererDelayFrames = delay;
-            result.rendererDelayMs = output_stream.sourceSeconds(delay) * 1000;
+        const observed = obs orelse return result;
+        if (trackingSource(profile)) |expected_source| {
+            if (obs_tracking_source == expected_source) {
+                result.headTrackingStatus = observed.headTrackingStatus;
+            }
         }
-        const actual = rate(u.field(v, "deviceSampleRate")) orelse return result;
-        if (frameCount(u.field(v, "resamplerLookaheadSourceFrames"))) |lookahead| {
-            result.resamplerLookaheadSourceFrames = lookahead;
-            result.resamplerLookaheadMs = output_stream.sourceSeconds(lookahead) * 1000;
-        }
-        const frames = frameCount(u.field(v, "deviceBufferFrames")) orelse 0;
-        const clock = output_stream.DeviceClock.read(result.requestedDeviceSampleRate, actual, frames, true);
-        result.deviceSampleRate = clock.rate;
-        result.deviceRateMismatch = clock.mismatch;
-        result.deviceBufferFrames = clock.buffer_frames;
-        result.deviceBufferMs = clock.buffer_ms;
+        result.spatialAudio = observed.spatialAudio;
+        result.rendererDelayFrames = observed.rendererDelayFrames;
+        result.rendererDelayMs = observed.rendererDelayMs;
+        result.resamplerLookaheadSourceFrames = observed.resamplerLookaheadSourceFrames;
+        result.resamplerLookaheadMs = observed.resamplerLookaheadMs;
+        result.deviceSampleRate = observed.deviceSampleRate;
+        result.deviceRateMismatch = observed.deviceRateMismatch;
+        result.deviceBufferFrames = observed.deviceBufferFrames;
+        result.deviceBufferMs = observed.deviceBufferMs;
         return result;
+    }
+
+    // Only the host opens devices. Overlay its latest observation on a copy
+    // for each status response so neither stale nor guessed rates are cached.
+    fn withOutputStatus(self: Session, running: bool) Session {
+        if (!running) return self.applyOutputObservation(false, null, null);
+        var maybe_target = OutputObservationTarget.fromSession(self, 0) catch return self.applyOutputObservation(true, null, null);
+        if (maybe_target) |*target| {
+            defer target.deinit();
+            return self.applyOutputObservation(true, target.read(), target.tracking_source);
+        }
+        return self.applyOutputObservation(true, null, null);
     }
 
     fn deviceStartupError(self: Session) ?[]const u8 {
@@ -1969,6 +2112,7 @@ pub const Controller = struct {
     test_signal_status_cache: u.FilePollCache = .{},
     test_signal_status_dir: ?[]u8 = null,
     test_signal_status_loads: u64 = 0,
+    tick_count: u64 = 0,
     mutex: std.Thread.Mutex = .{},
     telemetry_live: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     input_health: ?InputHealth.Sample = null,
@@ -1987,6 +2131,8 @@ pub const Controller = struct {
     hook_proof_completed_generation: u64 = 0,
     hook_proof_observer: *const fn (HookProofInput, ?*anyopaque) HookObservation = defaultObserveStatusProof,
     hook_proof_observer_ctx: ?*anyopaque = null,
+    output_observation_reader: *const fn (OutputObservationTarget, ?*anyopaque) OutputObservation = defaultReadOutputObservation,
+    output_observation_reader_ctx: ?*anyopaque = null,
     const TelemetryTarget = struct {
         running: bool,
         port: u16,
@@ -2012,6 +2158,7 @@ pub const Controller = struct {
     };
     const CommandResult = union(enum) {
         immediate: []u8,
+        status: void,
         status_after_proof: ?u64,
     };
     const CommandOutcome = struct {
@@ -2492,6 +2639,7 @@ pub const Controller = struct {
         try self.tickLocked();
     }
     fn tickLocked(self: *Controller) anyerror!void {
+        self.tick_count +%= 1;
         if (self.process) |*process| {
             if (try u.done(process)) |code| {
                 const clean = code == 0 and self.reportClean(false);
@@ -3212,17 +3360,64 @@ pub const Controller = struct {
     fn defaultObserveStatusProof(input: HookProofInput, _: ?*anyopaque) HookObservation {
         return observeStatusProofWithOps(&default_status_proof_cache, input, .{});
     }
+    fn defaultReadOutputObservation(target: OutputObservationTarget, _: ?*anyopaque) OutputObservation {
+        return target.read();
+    }
     pub fn status(self: *Controller) ![]u8 {
         self.mutex.lock();
-        defer self.mutex.unlock();
-        return self.statusLocked();
-    }
-    fn statusLocked(self: *Controller) anyerror![]u8 {
+        var locked = true;
+        defer if (locked) self.mutex.unlock();
         try self.tickLocked();
+        return self.finishStatusLocked(&locked);
+    }
+    fn finishStatusLocked(self: *Controller, locked: *bool) anyerror![]u8 {
+        var maybe_target: ?OutputObservationTarget = null;
+        if (std.mem.eql(u8, self.state, "running")) {
+            if (self.session) |s| {
+                maybe_target = try OutputObservationTarget.fromSession(s, self.hook_proof_generation);
+            }
+        }
+        defer if (maybe_target) |*target| target.deinit();
+
+        var maybe_obs: ?OutputObservation = null;
+        var obs_generation: u64 = 0;
+        var obs_session_id: []const u8 = "";
+        var obs_tracking_source: ?@import("binaural.zig").Tracker = null;
+        if (maybe_target) |target| {
+            const reader = self.output_observation_reader;
+            const reader_ctx = self.output_observation_reader_ctx;
+            obs_generation = target.generation;
+            obs_session_id = target.session_id;
+            obs_tracking_source = target.tracking_source;
+            self.mutex.unlock();
+            locked.* = false;
+            const observed = reader(target, reader_ctx);
+            self.mutex.lock();
+            locked.* = true;
+            maybe_obs = observed;
+        }
+        return self.statusJsonLocked(maybe_obs, obs_generation, obs_session_id, obs_tracking_source);
+    }
+    fn statusJsonLocked(
+        self: *Controller,
+        maybe_obs: ?OutputObservation,
+        obs_generation: u64,
+        obs_session_id: []const u8,
+        obs_tracking_source: ?@import("binaural.zig").Tracker,
+    ) anyerror![]u8 {
         const running = std.mem.eql(u8, self.state, "running");
         if (!running) self.telemetry_live.store(false, .release);
         const observed = self.cachedHookObservationLocked(c.GetTickCount64());
-        const session = if (self.session) |s| s.withOutputStatus(running) else null;
+        const session: ?Session = if (self.session) |s| blk: {
+            const valid_obs: ?OutputObservation = if (running and
+                maybe_obs != null and
+                obs_generation == self.hook_proof_generation and
+                std.mem.eql(u8, s.id, obs_session_id))
+                maybe_obs
+            else
+                null;
+            break :blk s.applyOutputObservation(running, valid_obs, obs_tracking_source);
+        } else null;
         const data_state: []const u8 = if (running) (if (self.telemetry_live.load(.acquire)) "live" else "waiting-or-stale") else "disconnected";
         const preview: ?BinauralPreviewStatus = if (self.binaural_preview) |state| .{ .active = true, .previewId = state.preview_id, .baseRevision = state.base_revision, .applied = state.applied, .expiresInMs = state.expires_tick_ms -| c.GetTickCount64(), .@"error" = state.@"error" } else null;
         return u.json(.{ .backend = "ready", .scheduler = "zig", .root = self.root, .capabilities = .{ .desktopPlayback = true, .guardedStop = true, .hotOutputRouting = true, .liveDspReload = true }, .pid = c.GetCurrentProcessId(), .checkedAt = std.time.timestamp(), .sessionState = self.state, .observedCode = observed.code, .hookVerified = observed.verified, .dataState = data_state, .inputHealth = self.inputHealthLocked(running), .@"error" = self.err, .fault = self.fault, .session = session, .config = self.config, .binauralPreview = preview });
@@ -3234,6 +3429,7 @@ pub const Controller = struct {
         const result = try self.commandLocked(action, value);
         switch (result) {
             .immediate => |body| return body,
+            .status => return self.finishStatusLocked(&locked),
             .status_after_proof => |maybe_gen| {
                 if (maybe_gen) |target_gen| {
                     self.mutex.unlock();
@@ -3241,8 +3437,9 @@ pub const Controller = struct {
                     self.syncHookProofOffLock(target_gen, hook_proof_transition_wait_ms);
                     self.mutex.lock();
                     locked = true;
+                    try self.tickLocked();
                 }
-                return self.statusLocked();
+                return self.finishStatusLocked(&locked);
             },
         }
     }
@@ -3255,6 +3452,7 @@ pub const Controller = struct {
         if (exiting) self.exitRequested = true;
         const body = switch (result) {
             .immediate => |immediate_body| immediate_body,
+            .status => try self.finishStatusLocked(&locked),
             .status_after_proof => |maybe_gen| blk: {
                 if (maybe_gen) |target_gen| {
                     self.mutex.unlock();
@@ -3262,8 +3460,9 @@ pub const Controller = struct {
                     self.syncHookProofOffLock(target_gen, hook_proof_transition_wait_ms);
                     self.mutex.lock();
                     locked = true;
+                    try self.tickLocked();
                 }
-                break :blk try self.statusLocked();
+                break :blk try self.finishStatusLocked(&locked);
             },
         };
         const clean = std.mem.eql(u8, self.state, "idle") or std.mem.eql(u8, self.state, "stopped");
@@ -3281,7 +3480,7 @@ pub const Controller = struct {
         if (std.mem.eql(u8, action, "start-session") or std.mem.eql(u8, action, "stop-session") or std.mem.eql(u8, action, "recover") or std.mem.eql(u8, action, "reload-dsp")) {
             if (!std.mem.eql(u8, action, "reload-dsp") or !u.yes(u.field(value, "previewProfileOnly"))) self.clearBinauralPreview();
         }
-        if (std.mem.eql(u8, action, "status")) return .{ .immediate = try self.statusLocked() };
+        if (std.mem.eql(u8, action, "status")) return .status;
         if (std.mem.eql(u8, action, "test-signal-status")) return .{ .immediate = try self.testSignalStatusJson() };
         if (value != .object) return error.ObjectRequired;
         var sync_proof_generation: ?u64 = null;
@@ -3326,7 +3525,7 @@ pub const Controller = struct {
                 const requested = try u.json(playback);
                 defer a.free(requested);
                 if (!std.mem.eql(u8, prior, requested)) return error.ActivePlaybackConfiguration;
-                return .{ .immediate = try self.statusLocked() };
+                return .status;
             }
             if (self.process != null or (!std.mem.eql(u8, self.state, "idle") and !std.mem.eql(u8, self.state, "stopped"))) return error.RecoveryRequired;
             // Prove the installation and prepare all inputs before publishing a
@@ -5971,4 +6170,283 @@ test "normalizedStructuralJson ignores live DSP fields and detects structural ch
     try std.testing.expect(try onlyLiveDspChanged(base, live_dsp_only));
     try std.testing.expect(!std.mem.eql(u8, base_json, structural_json));
     try std.testing.expect(!try onlyLiveDspChanged(base, structural_change));
+}
+
+test "status observation reads run off-lock without blocking concurrent controller callers" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const home = try temp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    const output = try u.join(&.{ home, "sessions", "offlock-status" });
+    defer a.free(output);
+    const wasapi_path = try u.join(&.{ output, "observed", "wasapi-output.json" });
+    defer a.free(wasapi_path);
+    try u.writeJson(wasapi_path, .{
+        .outputBackend = "wasapi",
+        .state = "running",
+        .endpointId = "fixture-ep",
+        .mode = "shared",
+        .spatialAudio = SpatialAudio{ .format = .DolbyAtmosForHeadphones, .doubleSpatialization = true, .maxDynamicObjects = 30 },
+        .configuredDeviceSampleRate = @as(u32, 48000),
+        .failure = @as(?[]const u8, null),
+        .sourceSampleRate = @as(u32, 48000),
+        .deviceSampleRate = @as(u32, 96000),
+        .deviceBufferFrames = @as(u32, 480),
+        .rendererDelayFrames = @as(u32, 48),
+        .resamplerLookaheadSourceFrames = @as(u32, 144),
+    });
+
+    const DelayedReader = struct {
+        entered: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        release: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+        fn read(target: OutputObservationTarget, ctx: ?*anyopaque) OutputObservation {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const obs = target.read();
+            self.entered.store(true, .release);
+            const deadline = c.GetTickCount64() + 5000;
+            while (!self.release.load(.acquire) and c.GetTickCount64() < deadline) {
+                c.Sleep(5);
+            }
+            return obs;
+        }
+    };
+    var reader = DelayedReader{};
+
+    var controller = Controller{
+        .root = home,
+        .home = home,
+        .python = "unused",
+        .port = 0,
+        .telemetryPort = 0,
+        .state = "running",
+        .session = .{
+            .id = "offlock-status",
+            .outputDirectory = output,
+            .config = .{},
+            .ownerPid = 123,
+            .endpoint = "fixture-ep",
+            .playback = .{
+                .outputBackend = "wasapi",
+                .renderer = "binaural",
+                .sampleRate = 48000,
+                .wasapi = .{ .endpointId = "fixture-ep", .mode = "shared" },
+            },
+        },
+        .output_observation_reader = DelayedReader.read,
+        .output_observation_reader_ctx = &reader,
+    };
+    defer controller.resetTestSignalStatusCache();
+
+    const StatusWorker = struct {
+        controller: *Controller,
+        body: ?[]u8 = null,
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            var empty = u.parse("{}") catch |err| {
+                self.err = err;
+                return;
+            };
+            defer empty.deinit();
+            const outcome = self.controller.executeRequest("status", empty.value) catch |err| {
+                self.err = err;
+                return;
+            };
+            self.body = outcome.body;
+        }
+    };
+
+    var worker = StatusWorker{ .controller = &controller };
+    const thread = try std.Thread.spawn(.{}, StatusWorker.run, .{&worker});
+    var joined = false;
+    defer {
+        reader.release.store(true, .release);
+        if (!joined) thread.join();
+        if (worker.body) |body| a.free(body);
+    }
+
+    const enter_deadline = c.GetTickCount64() + 2000;
+    while (!reader.entered.load(.acquire) and c.GetTickCount64() < enter_deadline) {
+        c.Sleep(5);
+    }
+    try std.testing.expect(reader.entered.load(.acquire));
+
+    // Concurrent Controller.mutex callers must proceed while observation I/O is blocked off-lock.
+    try controller.tick();
+    var empty = try u.parse("{}");
+    defer empty.deinit();
+    const signal_reply = try controller.command("test-signal-status", empty.value);
+    defer a.free(signal_reply);
+    try std.testing.expect(signal_reply.len > 0);
+
+    reader.release.store(true, .release);
+    thread.join();
+    joined = true;
+    try std.testing.expect(worker.err == null);
+    const body = worker.body.?;
+    var parsed = try u.parse(body);
+    defer parsed.deinit();
+    const session = u.field(parsed.value, "session");
+    try std.testing.expectEqual(@as(f64, 96000), try u.float(u.field(session, "deviceSampleRate")));
+    const spatial = u.field(session, "spatialAudio");
+    try std.testing.expectEqualStrings("DolbyAtmosForHeadphones", try u.string(u.field(spatial, "format")));
+    try std.testing.expect(u.yes(u.field(spatial, "doubleSpatialization")));
+}
+
+test "status paths invoke tickLocked once and discard stale off-lock observations on stop or generation change" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const home = try temp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    const output = try u.join(&.{ home, "sessions", "single-tick" });
+    defer a.free(output);
+    const wasapi_path = try u.join(&.{ output, "observed", "wasapi-output.json" });
+    defer a.free(wasapi_path);
+    const tracking_path = try u.join(&.{ output, "observed", "telemetry-routing.json" });
+    defer a.free(tracking_path);
+    try u.writeJson(wasapi_path, .{
+        .outputBackend = "wasapi",
+        .state = "running",
+        .endpointId = "fixture-ep",
+        .mode = "shared",
+        .spatialAudio = SpatialAudio{ .format = .WindowsSonic, .doubleSpatialization = true },
+        .configuredDeviceSampleRate = @as(u32, 48000),
+        .failure = @as(?[]const u8, null),
+        .sourceSampleRate = @as(u32, 48000),
+        .deviceSampleRate = @as(u32, 96000),
+        .deviceBufferFrames = @as(u32, 480),
+        .rendererDelayFrames = @as(u32, 48),
+        .resamplerLookaheadSourceFrames = @as(u32, 144),
+    });
+    try u.writeJson(tracking_path, .{
+        .headTracking = .{
+            .source = "opentrack",
+            .fresh = true,
+            .fault = @as(?[]const u8, null),
+            .faultDetail = @as(?[]const u8, null),
+            .ageUs = @as(u64, 3000),
+        },
+    });
+
+    var controller = Controller{
+        .root = home,
+        .home = home,
+        .python = "unused",
+        .port = 0,
+        .telemetryPort = 0,
+        .state = "running",
+        .session = .{
+            .id = "single-tick",
+            .outputDirectory = output,
+            .config = .{},
+            .ownerPid = 123,
+            .endpoint = "fixture-ep",
+            .playback = .{
+                .outputBackend = "wasapi",
+                .renderer = "binaural",
+                .sampleRate = 48000,
+                .wasapi = .{ .endpointId = "fixture-ep", .mode = "shared" },
+                .binaural = .{ .headTracking = .{ .enabled = true, .source = .opentrack } },
+            },
+        },
+    };
+    defer controller.resetTestSignalStatusCache();
+
+    // 1. Verify single tickLocked execution across status(), command("status"), and executeRequest("status").
+    var empty = try u.parse("{}");
+    defer empty.deinit();
+
+    const s1 = try controller.status();
+    defer a.free(s1);
+    try std.testing.expectEqual(@as(u64, 1), controller.tick_count);
+
+    const s2 = try controller.command("status", empty.value);
+    defer a.free(s2);
+    try std.testing.expectEqual(@as(u64, 2), controller.tick_count);
+
+    const s3 = try controller.executeRequest("status", empty.value);
+    defer a.free(s3.body);
+    try std.testing.expectEqual(@as(u64, 3), controller.tick_count);
+
+    // Idempotent start-session on an active session also returns deferred .status with a single tick.
+    {
+        var idempotent_ctrl = Controller{
+            .root = home,
+            .home = home,
+            .python = "unused",
+            .port = 0,
+            .telemetryPort = 0,
+            .state = "running",
+            .session = .{
+                .id = "idempotent-start",
+                .outputDirectory = output,
+                .config = .{},
+                .ownerPid = 123,
+                .endpoint = "fixture-ep",
+            },
+        };
+        defer idempotent_ctrl.resetTestSignalStatusCache();
+        var start_req = try u.parse("{\"ownerPid\":123,\"endpoint\":\"fixture-ep\"}");
+        defer start_req.deinit();
+        const start_reply = try idempotent_ctrl.command("start-session", start_req.value);
+        defer a.free(start_reply);
+        try std.testing.expectEqual(@as(u64, 1), idempotent_ctrl.tick_count);
+    }
+
+    // 2. Stale-generation discard when the session stops mid-read.
+    const MutatingReader = struct {
+        controller: *Controller,
+        stop_session: bool,
+        saw_valid_obs: bool = false,
+
+        fn read(target: OutputObservationTarget, ctx: ?*anyopaque) OutputObservation {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const obs = target.read();
+            self.saw_valid_obs = obs.deviceSampleRate != null and obs.spatialAudio != null and obs.headTrackingStatus != null;
+            self.controller.mutex.lock();
+            if (self.stop_session) {
+                self.controller.state = "stopped";
+            }
+            self.controller.bumpHookProofGenerationLocked();
+            self.controller.mutex.unlock();
+            return obs;
+        }
+    };
+
+    // Case A: generation bumped while still running (e.g. session restarted mid-read).
+    var gen_bump = MutatingReader{ .controller = &controller, .stop_session = false };
+    controller.output_observation_reader = MutatingReader.read;
+    controller.output_observation_reader_ctx = &gen_bump;
+    const gen_reply = try controller.status();
+    defer a.free(gen_reply);
+    try std.testing.expect(gen_bump.saw_valid_obs);
+    try std.testing.expectEqual(@as(u64, 4), controller.tick_count);
+    {
+        var parsed = try u.parse(gen_reply);
+        defer parsed.deinit();
+        const session = u.field(parsed.value, "session");
+        try std.testing.expect(u.field(session, "deviceSampleRate") == .null);
+        try std.testing.expect(u.field(session, "spatialAudio") == .null);
+        try std.testing.expect(u.field(session, "headTrackingStatus") == .null);
+        try std.testing.expect(u.field(session, "rendererDelayFrames") == .null);
+    }
+
+    // Case B: session stops mid-read.
+    var stop_mid_read = MutatingReader{ .controller = &controller, .stop_session = true };
+    controller.output_observation_reader_ctx = &stop_mid_read;
+    const stop_reply = try controller.executeRequest("status", empty.value);
+    defer a.free(stop_reply.body);
+    try std.testing.expect(stop_mid_read.saw_valid_obs);
+    try std.testing.expectEqual(@as(u64, 5), controller.tick_count);
+    {
+        var parsed = try u.parse(stop_reply.body);
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("stopped", try u.string(u.field(parsed.value, "sessionState")));
+        const session = u.field(parsed.value, "session");
+        try std.testing.expect(u.field(session, "deviceSampleRate") == .null);
+        try std.testing.expect(u.field(session, "spatialAudio") == .null);
+        try std.testing.expect(u.field(session, "headTrackingStatus") == .null);
+        try std.testing.expect(u.field(session, "rendererDelayFrames") == .null);
+    }
 }
