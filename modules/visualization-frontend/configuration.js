@@ -3,6 +3,7 @@
 import {orders,getPath,setPath,prepare,numeric,parseConfigJson,finish,outputLayouts,layoutFor,deviceChannels,migrateLayout,switchRenderer,switchDeviceRate,switchTrackerSource,binauralErrors,updateSourceSelection,hasStructuralChanges,DSP_SAMPLE_RATE,BINAURAL_DEVICE_RATES,HEAD_TRACKING_DEFAULTS,EQ_FILTER_TYPES,EQ_MAX_BANDS,EQ_BOUNDS,parseEqFieldPath,validateEqNumber,validateEqConfig,getInvalidEqScopes,defaultEqConfig,compileEqBiquads,createEqEvaluator,evaluateCompiledEqSamples,parseEqFilterText,isAbsoluteFilePath,linearToDb,formatDbInput,formatMsInput,formatDelayInput,parseGainInput,parseDelayInput,DELAY_UNITS,PCM_STEREO_GAIN,validateStereoGainDb,preserveStereoGainEdit} from './configuration-model.js';
 import {bindNumber,delayNumber,eqNumbers,fieldNumber,gainNumber,pendingNumber,setNumberText,settleNumber} from './numeric.js';
 import {getLanguage,t,uiReady} from './i18n.js';
+import {formatFrCompilerError,formatSofaEntryRole} from './i18n-mappers.js';
 import {deviceRateRows,formatRecenterError,formatRuntimeTrackingState,formatTrackerFault,isRecenterShortcut,requestHeadRecenter,spatialAudioState,trackerSourceLabel} from './diagnostics.js';
 import {visuallyHideLabel,syncToggleGroup,announceStatus,addDescribedBy,removeDescribedBy} from './a11y.js';
 import {attachResponseProbe} from './eq-probe.js';
@@ -3093,7 +3094,7 @@ function frCompilerResponseSummary(response,draft){
  return lines.join('\n');
 }
 function frCompilerErrorMessage(error,response){
- return error?.body?.detail||error?.body?.error||response?.detail||response?.error||error?.message||t('config.fr.compileFailed');
+ return formatFrCompilerError(error,response);
 }
 function renderFrCompiler(container){
  const draft=frCompilerDraft();
@@ -3886,7 +3887,7 @@ function refreshSofaLibraryQuickPicks(result,targetSelect=null){
    for(const row of rows){
     const entry=libraryConfigEntry(row);if(!entry.path)continue;
     const option=document.createElement('option');option.value=JSON.stringify(entry);
-    option.textContent=`${entry.path.split(/[\\/]/).pop()||entry.path} · ${entry.role}`;
+    option.textContent=`${entry.path.split(/[\\/]/).pop()||entry.path} · ${formatSofaEntryRole(entry.role)}`;
     option.title=entry.path;option.selected=current.has(entry.path);select.append(option);
    }
    continue;
@@ -4115,8 +4116,9 @@ function renderPersonalL1Compiler(container){
    if(sourceControl){sourceControl.value='personal';sourceControl._fieldEdited=true;if(typeof globalThis.Event==='function'){sourceControl.dispatchEvent?.(new Event('input',{bubbles:true}));sourceControl.dispatchEvent?.(new Event('change',{bubbles:true}));}}
    if(fir){fir.value=working.outputProcessing.headphoneCalibration.firFile;fir._fieldEdited=true;if(typeof globalThis.Event==='function'){fir.dispatchEvent?.(new Event('input',{bubbles:true}));fir.dispatchEvent?.(new Event('change',{bubbles:true}));}}
    if(digest){digest.value=working.outputProcessing.headphoneCalibration.digest;digest._fieldEdited=true;if(typeof globalThis.Event==='function'){digest.dispatchEvent?.(new Event('input',{bubbles:true}));digest.dispatchEvent?.(new Event('change',{bubbles:true}));}}
-   const formatRms=value=>Number.isFinite(Number(value))?Number(value).toFixed(2):'n/a';
-   result.textContent=t('config.l1.result',{sealLeft:compiled?.sealLeakLeft??'n/a',sealRight:compiled?.sealLeakRight??'n/a',left:formatRms(compiled?.loo?.meanLeftRmsDb),right:formatRms(compiled?.loo?.meanRightRmsDb),min:compiled?.gainRangeDb?.minDb??'n/a',max:compiled?.gainRangeDb?.maxDb??'n/a'});
+   const unavailable=t('common.unavailable');
+   const formatRms=value=>Number.isFinite(Number(value))?Number(value).toFixed(2):unavailable;
+   result.textContent=t('config.l1.result',{sealLeft:compiled?.sealLeakLeft??unavailable,sealRight:compiled?.sealLeakRight??unavailable,left:formatRms(compiled?.loo?.meanLeftRmsDb),right:formatRms(compiled?.loo?.meanRightRmsDb),min:compiled?.gainRangeDb?.minDb??unavailable,max:compiled?.gainRangeDb?.maxDb??unavailable});
    result.dataset.tone='live';
    markDirty();
   }catch(error){

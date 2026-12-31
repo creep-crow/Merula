@@ -1,6 +1,13 @@
 // Binaspect Observatory view helpers. Rendering uses a fixed, small DOM so
 // telemetry polling updates values in place without replacing live regions.
 import {getLanguage, t} from './i18n.js';
+import {
+  formatBinaspectCalibration,
+  formatBinaspectHistogramCaption,
+  formatBinaspectIngressState,
+  formatBinaspectPoseStatus,
+  formatBinaspectTap,
+} from './i18n-mappers.js';
 
 const finite = value => Number.isFinite(value);
 const missing = () => t('common.unavailable');
@@ -147,13 +154,15 @@ function buildViewDom(container, doc) {
   }
   container.append(rowsContainer);
   const barItems = [];
+  const histogramNodes = [];
   for (const name of METRIC_NAMES) {
+    const caption = formatBinaspectHistogramCaption(name);
     const figure = doc.createElement('figure');
     figure.className = 'binaspect-histogram';
     figure.dataset.metric = name;
-    figure.setAttribute('aria-label', name);
+    figure.setAttribute('aria-label', caption);
     const label = doc.createElement('figcaption');
-    label.textContent = name;
+    label.textContent = caption;
     const bars = doc.createElement('div');
     bars.className = 'binaspect-bars';
     const items = [];
@@ -165,12 +174,14 @@ function buildViewDom(container, doc) {
     figure.append(label, bars);
     container.append(figure);
     barItems.push(items);
+    histogramNodes.push({metric: name, figure, label});
   }
   const cached = {
     heading,
     rowsContainer,
     rowLabelNodes,
     rowValues,
+    histogramNodes,
     barItems,
     locale: getLanguage(),
     buffers: [
@@ -206,14 +217,27 @@ export function renderBinaspectView(container, sample, {document: doc = globalTh
       for (let index = 0; index < labels.length; index++) {
         if (cached.rowLabelNodes[index]) cached.rowLabelNodes[index].textContent = labels[index];
       }
+      for (const node of cached.histogramNodes) {
+        const caption = formatBinaspectHistogramCaption(node.metric);
+        node.figure.setAttribute?.('aria-label', caption);
+        if (node.label) node.label.textContent = caption;
+      }
     }
   }
-  const hoa = summary.hoaInput && typeof summary.hoaInput === 'object' ? summary.hoaInput.state ?? missing() : summary.hoaInput;
+  const tapLabel = formatBinaspectTap(summary.tap);
+  const calibrationLabel = formatBinaspectCalibration(sample?.calibration)
+    ?? formatBinaspectCalibration(sample?.headphoneCalibration)
+    ?? formatBinaspectCalibration(sample?.calibrationSource)
+    ?? formatBinaspectCalibration(summary.calibration)
+    ?? missing();
+  const poseLabel = formatBinaspectPoseStatus(summary.directPose.status);
+  const hoaLabel = formatBinaspectIngressState(summary.hoaInput);
+  const iamfLabel = formatBinaspectIngressState(summary.iamfIngress);
   const values = [
-    String(summary.tap), String(summary.calibration), String(summary.gate), summary.directPose.status,
+    tapLabel, calibrationLabel, String(summary.gate), poseLabel,
     signed(summary.peakWidthUs, 1, ' µs'), signed(summary.interauralCorrelationLow, 3),
     signed(summary.interauralCorrelationHigh, 3), signed(summary.spectralEntropy, 3),
-    String(hoa), summary.iamfIngress?.state ?? missing(),
+    hoaLabel, iamfLabel,
   ];
   for (let index = 0; index < values.length; index++) {
     const value = values[index];
