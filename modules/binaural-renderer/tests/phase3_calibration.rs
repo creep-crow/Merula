@@ -245,3 +245,44 @@ fn parsers_share_fr_compile_semantics_for_bom_target_diffuse_rigs_and_errors() {
     let copied = report;
     assert_eq!(summary, copied);
 }
+
+#[test]
+fn legacy_parsers_distinguish_target_diffuse_from_compensation_diffuse() {
+    let csv_target = "# Target: diffuse\nfrequency,raw\n20,0\n1000,0\n20000,0\n";
+    let csv_comp = "# Compensation: diffuse\nfrequency,raw\n20,0\n1000,0\n20000,0\n";
+    assert_eq!(
+        parse_autoeq_csv(csv_target).unwrap().compensation,
+        CompensationState::None
+    );
+    assert_eq!(
+        parse_autoeq_csv(csv_target).unwrap(),
+        parse_fr_text(csv_target, "csv", None).unwrap()
+    );
+    assert_eq!(
+        parse_autoeq_csv(csv_comp).unwrap().compensation,
+        CompensationState::DiffuseField
+    );
+    assert_eq!(
+        parse_autoeq_csv(csv_comp).unwrap(),
+        parse_fr_text(csv_comp, "csv", None).unwrap()
+    );
+
+    let rew_target = "* Target: diffuse\n20 0\n1000 0\n20000 0\n";
+    let rew_comp = "* Compensation: diffuse\n20 0\n1000 0\n20000 0\n";
+    assert_eq!(
+        parse_rew_txt(rew_target).unwrap().compensation,
+        CompensationState::None
+    );
+    assert_eq!(
+        parse_rew_txt(rew_target).unwrap(),
+        parse_fr_text(rew_target, "txt", None).unwrap()
+    );
+    assert_eq!(
+        parse_rew_txt(rew_comp).unwrap().compensation,
+        CompensationState::DiffuseField
+    );
+    assert_eq!(
+        parse_rew_txt(rew_comp).unwrap(),
+        parse_fr_text(rew_comp, "txt", None).unwrap()
+    );
+}

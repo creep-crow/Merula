@@ -307,10 +307,24 @@ fn map_fr_compile_error(error: FrCompileError) -> CalibrationError {
     }
 }
 
+/// Parses an AutoEq-style CSV frequency-response export via [`parse_fr_text`].
+///
+/// Compatibility note: `target: diffuse` / `target: df` declares a target curve
+/// for an uncompensated measurement and maps to [`CompensationState::None`],
+/// whereas `compensation: diffuse` / `eq: diffuse` / `equalization: diffuse`
+/// declares an already diffuse-field-compensated measurement and maps to
+/// [`CompensationState::DiffuseField`].
 pub fn parse_autoeq_csv(text: &str) -> Result<Hptf5128Import, CalibrationError> {
     parse_fr_text(text, "csv", None).map_err(map_fr_compile_error)
 }
 
+/// Parses a REW text frequency-response export via [`parse_fr_text`].
+///
+/// Compatibility note: `target: diffuse` / `target: df` declares a target curve
+/// for an uncompensated measurement and maps to [`CompensationState::None`],
+/// whereas `compensation: diffuse` / `eq: diffuse` / `equalization: diffuse`
+/// declares an already diffuse-field-compensated measurement and maps to
+/// [`CompensationState::DiffuseField`].
 pub fn parse_rew_txt(text: &str) -> Result<Hptf5128Import, CalibrationError> {
     parse_fr_text(text, "txt", None).map_err(map_fr_compile_error)
 }
@@ -1065,6 +1079,48 @@ mod tests {
         assert_eq!(
             parse_rew_txt("20 1\n1000 bad\n"),
             Err(CalibrationError::MismatchedGrid)
+        );
+    }
+
+    #[test]
+    fn legacy_parsers_distinguish_target_diffuse_from_compensation_diffuse() {
+        let csv_target = "# Target: diffuse\nfrequency,raw\n20,0\n1000,0\n20000,0\n";
+        let csv_target_df = "# Target: DF\nfrequency,raw\n20,0\n1000,0\n20000,0\n";
+        let csv_comp = "# Compensation: diffuse\nfrequency,raw\n20,0\n1000,0\n20000,0\n";
+        let csv_eq = "# EQ: diffuse\nfrequency,raw\n20,0\n1000,0\n20000,0\n";
+
+        assert_eq!(
+            parse_autoeq_csv(csv_target).unwrap().compensation,
+            CompensationState::None
+        );
+        assert_eq!(
+            parse_autoeq_csv(csv_target_df).unwrap().compensation,
+            CompensationState::None
+        );
+        assert_eq!(
+            parse_autoeq_csv(csv_comp).unwrap().compensation,
+            CompensationState::DiffuseField
+        );
+        assert_eq!(
+            parse_autoeq_csv(csv_eq).unwrap().compensation,
+            CompensationState::DiffuseField
+        );
+
+        let rew_target = "* Target: diffuse\n20 0\n1000 0\n20000 0\n";
+        let rew_comp = "* Compensation: diffuse\n20 0\n1000 0\n20000 0\n";
+        let rew_comp_df = "* Compensation: DF\n20 0\n1000 0\n20000 0\n";
+
+        assert_eq!(
+            parse_rew_txt(rew_target).unwrap().compensation,
+            CompensationState::None
+        );
+        assert_eq!(
+            parse_rew_txt(rew_comp).unwrap().compensation,
+            CompensationState::DiffuseField
+        );
+        assert_eq!(
+            parse_rew_txt(rew_comp_df).unwrap().compensation,
+            CompensationState::DiffuseField
         );
     }
 

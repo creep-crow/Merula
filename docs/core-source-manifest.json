@@ -841,7 +841,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/hptf.rs",
-      "sha256": "51f66d9da5451b9eb8aad46bd5c75a17174a385429f031ba20688bcda9247a8e"
+      "sha256": "cdde86f29c4d7a7f5bd71c093ec32e81dd121f7c437ba2afecf2754a69d9a956"
     },
     {
       "path": "modules/binaural-renderer/src/hptf/fr_compile.rs",
@@ -1137,7 +1137,7 @@
     },
     {
       "path": "modules/binaural-renderer/tests/phase3_calibration.rs",
-      "sha256": "facc89b75f863dd1946798188463f4759ade7810c126212a0f665fac56a4529e"
+      "sha256": "07ec8357c8ecaa6d7d0baa371149e56059071986c55c8ecd1518a9319672ccee"
     },
     {
       "path": "modules/binaural-renderer/tests/phase3_sofa_library.rs",
