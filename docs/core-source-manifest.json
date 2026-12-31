@@ -4699,7 +4699,7 @@
     },
     {
       "path": "modules/zig-scheduler/web_host.zig",
-      "sha256": "14a9e50c8d32ca9f8c0ccd95fa884ed8202ae90c4eefdb764fcdc6b4eb1f5638"
+      "sha256": "4e155fdb715f45e255cbec43832de41c86fd47fdcbb089d7b1e1a9483af34953"
     },
     {
       "path": "ruff.toml",

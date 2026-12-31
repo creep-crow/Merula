@@ -918,7 +918,7 @@ fn pollProfiles(ctx: Context, ticket: u64) void {
     settleProfiles(ctx, ticket, observed.value) catch {};
 }
 
-const DspApplyResponse = struct {
+const PlaybackApplyBase = struct {
     id: []const u8 = "playback",
     path: []const u8,
     exists: bool = true,
@@ -933,91 +933,78 @@ const DspApplyResponse = struct {
     activeConfigurationRevision: ?[]const u8 = null,
     pendingConfigurationRevision: ?[]const u8 = null,
     dspReloadError: ?[]const u8 = null,
+};
+
+const DspApplyExtra = struct {
     soloActive: bool = false,
 };
-const TransientDspApplyResponse = struct {
-    id: []const u8 = "playback",
-    path: []const u8,
-    exists: bool,
-    revision: []const u8,
-    config: u.Value,
-    validationError: ?[]const u8 = null,
-    validationErrorDetail: ?ValidationErrorDetail = null,
-    formDefaults: FormDefaults,
-    apply: []const u8 = "next-session",
-    appliedLive: bool = false,
-    pendingLive: bool = false,
-    activeConfigurationRevision: ?[]const u8 = null,
-    pendingConfigurationRevision: ?[]const u8 = null,
-    dspReloadError: ?[]const u8 = null,
+
+const TransientDspApplyExtra = struct {
     transient: bool = true,
     soloActive: bool = false,
 };
-const PresetActivationResponse = struct {
-    id: []const u8 = "playback",
+
+const PresetActivationExtra = struct {
     preset: []const u8,
-    path: []const u8,
-    exists: bool = true,
-    revision: []const u8,
-    config: u.Value,
-    validationError: ?[]const u8 = null,
-    validationErrorDetail: ?ValidationErrorDetail = null,
-    formDefaults: FormDefaults,
-    apply: []const u8 = "next-session",
-    appliedLive: bool = false,
-    pendingLive: bool = false,
     requiresRestart: bool = false,
     liveCompatible: ?bool = null,
-    activeConfigurationRevision: ?[]const u8 = null,
-    pendingConfigurationRevision: ?[]const u8 = null,
-    dspReloadError: ?[]const u8 = null,
 };
-fn buildDspApplyResponse(path: []const u8, rev: []const u8, config: u.Value, suggestions: FormDefaults, reload: LiveReloadResult, solo_active: bool) DspApplyResponse {
-    return .{
-        .path = path,
-        .revision = rev,
-        .config = config,
-        .formDefaults = suggestions,
-        .apply = reload.apply_state,
-        .appliedLive = reload.applied_live,
-        .pendingLive = reload.pending_live,
-        .activeConfigurationRevision = reload.active_rev,
-        .pendingConfigurationRevision = reload.pending_rev,
-        .dspReloadError = reload.dsp_err,
-        .soloActive = solo_active,
+
+fn PlaybackApplyResponse(comptime Extra: type) type {
+    comptime {
+        if (@typeInfo(Extra) != .Struct) {
+            @compileError("PlaybackApplyResponse Extra type must be a struct");
+        }
+        for (std.meta.fields(Extra)) |extra_field| {
+            if (@hasField(PlaybackApplyBase, extra_field.name)) {
+                @compileError("PlaybackApplyResponse extra field collides with PlaybackApplyBase: " ++ extra_field.name);
+            }
+        }
+    }
+    return struct {
+        base: PlaybackApplyBase,
+        extra: Extra,
+
+        pub fn jsonStringify(self: @This(), stream: anytype) !void {
+            try stream.beginObject();
+            inline for (std.meta.fields(PlaybackApplyBase)) |field| {
+                try stream.objectField(field.name);
+                try stream.write(@field(self.base, field.name));
+            }
+            inline for (std.meta.fields(Extra)) |field| {
+                try stream.objectField(field.name);
+                try stream.write(@field(self.extra, field.name));
+            }
+            try stream.endObject();
+        }
     };
 }
-fn buildTransientDspApplyResponse(path: []const u8, exists: bool, rev: []const u8, config: u.Value, suggestions: FormDefaults, reload: LiveReloadResult, solo_active: bool) TransientDspApplyResponse {
+
+fn buildPlaybackApplyResponse(
+    comptime Extra: type,
+    path: []const u8,
+    exists: bool,
+    rev: []const u8,
+    config: u.Value,
+    suggestions: FormDefaults,
+    reload: LiveReloadResult,
+    extra: Extra,
+) PlaybackApplyResponse(Extra) {
     return .{
-        .path = path,
-        .exists = exists,
-        .revision = rev,
-        .config = config,
-        .formDefaults = suggestions,
-        .apply = reload.apply_state,
-        .appliedLive = reload.applied_live,
-        .pendingLive = reload.pending_live,
-        .activeConfigurationRevision = reload.active_rev,
-        .pendingConfigurationRevision = reload.pending_rev,
-        .dspReloadError = reload.dsp_err,
-        .soloActive = solo_active,
-    };
-}
-fn buildPresetActivationResponse(preset: []const u8, path: []const u8, rev: []const u8, config: u.Value, suggestions: FormDefaults, reload: LiveReloadResult, requires_restart: bool, live_compatible: ?bool) PresetActivationResponse {
-    return .{
-        .preset = preset,
-        .path = path,
-        .revision = rev,
-        .config = config,
-        .formDefaults = suggestions,
-        .apply = reload.apply_state,
-        .appliedLive = reload.applied_live,
-        .pendingLive = reload.pending_live,
-        .requiresRestart = requires_restart,
-        .liveCompatible = live_compatible,
-        .activeConfigurationRevision = reload.active_rev,
-        .pendingConfigurationRevision = reload.pending_rev,
-        .dspReloadError = reload.dsp_err,
+        .base = .{
+            .path = path,
+            .exists = exists,
+            .revision = rev,
+            .config = config,
+            .formDefaults = suggestions,
+            .apply = reload.apply_state,
+            .appliedLive = reload.applied_live,
+            .pendingLive = reload.pending_live,
+            .activeConfigurationRevision = reload.active_rev,
+            .pendingConfigurationRevision = reload.pending_rev,
+            .dspReloadError = reload.dsp_err,
+        },
+        .extra = extra,
     };
 }
 fn putConfig(ctx: Context, id: []const u8, bytes: []const u8, stream: std.net.Stream) !void {
@@ -1129,9 +1116,9 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
             const live_rev = backend_status.active_revision orelse parsed.value.revision;
             var reload = LiveReloadResult.request(ctx, live_playback, live_rev, true) catch return send(stream, 409, .{ .@"error" = "DspReloadFailed" });
             defer reload.deinit();
-            return send(stream, 200, buildTransientDspApplyResponse(path, prior.bytes != null, parsed.value.revision, parsed.value.config.root, suggestions, reload, any_solo));
+            return send(stream, 200, buildPlaybackApplyResponse(TransientDspApplyExtra, path, prior.bytes != null, parsed.value.revision, parsed.value.config.root, suggestions, reload, .{ .soloActive = any_solo }));
         }
-        return send(stream, 200, buildTransientDspApplyResponse(path, prior.bytes != null, parsed.value.revision, parsed.value.config.root, suggestions, .{}, any_solo));
+        return send(stream, 200, buildPlaybackApplyResponse(TransientDspApplyExtra, path, prior.bytes != null, parsed.value.revision, parsed.value.config.root, suggestions, .{}, .{ .soloActive = any_solo }));
     }
     const new_rev = revision(encoded);
     if (active_matches_live) {
@@ -1147,13 +1134,13 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
                 .dspReloadError = reload.dsp_err,
             });
         }
-        return send(stream, 200, buildDspApplyResponse(path, &new_rev, parsed.value.config.root, suggestions, reload, any_solo));
+        return send(stream, 200, buildPlaybackApplyResponse(DspApplyExtra, path, true, &new_rev, parsed.value.config.root, suggestions, reload, .{ .soloActive = any_solo }));
     }
     writeWithRevisionCheck(path, parsed.value.revision, false, encoded) catch |err| switch (err) {
         error.RevisionConflict => return send(stream, 409, .{ .@"error" = "RevisionConflict" }),
         else => return err,
     };
-    try send(stream, 200, buildDspApplyResponse(path, &new_rev, parsed.value.config.root, suggestions, .{}, any_solo));
+    try send(stream, 200, buildPlaybackApplyResponse(DspApplyExtra, path, true, &new_rev, parsed.value.config.root, suggestions, .{}, .{ .soloActive = any_solo }));
 }
 const RecenterError = struct {
     code: []const u8,
@@ -1902,7 +1889,7 @@ fn activatePreset(ctx: Context, raw_name: []const u8, bytes: []const u8, stream:
                     return send(stream, 409, .{ .@"error" = @errorName(err) });
                 if (err != error.DspReloadFailed) return err;
                 const failed_reload = LiveReloadResult{ .apply_state = "live-failed", .active_rev = backend_status.active_revision, .dsp_err = "DspReloadFailed" };
-                return send(stream, 200, buildPresetActivationResponse(name, path, &new_rev, preset_json.value.root, suggestions, failed_reload, false, true));
+                return send(stream, 200, buildPlaybackApplyResponse(PresetActivationExtra, path, true, &new_rev, preset_json.value.root, suggestions, failed_reload, .{ .preset = name, .requiresRestart = false, .liveCompatible = true }));
             };
             defer reload.deinit();
             if (reload.rolled_back) {
@@ -1911,20 +1898,20 @@ fn activatePreset(ctx: Context, raw_name: []const u8, bytes: []const u8, stream:
                     .dspReloadError = reload.dsp_err,
                 });
             }
-            return send(stream, 200, buildPresetActivationResponse(name, path, &new_rev, preset_json.value.root, suggestions, reload, false, true));
+            return send(stream, 200, buildPlaybackApplyResponse(PresetActivationExtra, path, true, &new_rev, preset_json.value.root, suggestions, reload, .{ .preset = name, .requiresRestart = false, .liveCompatible = true }));
         }
         writeWithRevisionCheck(path, parsed_req.value.revision, true, preset_bytes) catch |err| switch (err) {
             error.RevisionConflict => return send(stream, 409, .{ .@"error" = "RevisionConflict" }),
             else => return err,
         };
         const restart_reload = LiveReloadResult{ .apply_state = "restart-required", .active_rev = backend_status.active_revision };
-        return send(stream, 200, buildPresetActivationResponse(name, path, &new_rev, preset_json.value.root, suggestions, restart_reload, true, false));
+        return send(stream, 200, buildPlaybackApplyResponse(PresetActivationExtra, path, true, &new_rev, preset_json.value.root, suggestions, restart_reload, .{ .preset = name, .requiresRestart = true, .liveCompatible = false }));
     }
     writeWithRevisionCheck(path, parsed_req.value.revision, true, preset_bytes) catch |err| switch (err) {
         error.RevisionConflict => return send(stream, 409, .{ .@"error" = "RevisionConflict" }),
         else => return err,
     };
-    try send(stream, 200, buildPresetActivationResponse(name, path, &new_rev, preset_json.value.root, suggestions, .{}, false, null));
+    try send(stream, 200, buildPlaybackApplyResponse(PresetActivationExtra, path, true, &new_rev, preset_json.value.root, suggestions, .{}, .{ .preset = name, .requiresRestart = false, .liveCompatible = null }));
 }
 fn fsaSnapshot(ctx: Context) ?c.FSA_WebSnapshot {
     if (ctx.isolated_preview) return null;
@@ -3278,4 +3265,171 @@ test "activatePreset releases WriteLock before BackendStatus.query and publishLi
     try std.testing.expect(std.mem.indexOf(u8, resp, "\"appliedLive\":true") != null);
     try std.testing.expect(!test_hooks.ipc_saw_lock_held.load(.acquire));
     try std.testing.expectEqual(@as(usize, 0), test_hooks.active_write_locks.load(.acquire));
+}
+
+fn expectExactObjectKeys(obj: std.json.ObjectMap, expected: []const []const u8) !void {
+    try std.testing.expectEqual(expected.len, obj.count());
+    for (expected) |key| {
+        try std.testing.expect(obj.contains(key));
+    }
+}
+
+test "PlaybackApplyResponse serializes flat JSON keys and explicit nulls for all variants" {
+    const base_keys = [_][]const u8{
+        "id",
+        "path",
+        "exists",
+        "revision",
+        "config",
+        "validationError",
+        "validationErrorDetail",
+        "formDefaults",
+        "apply",
+        "appliedLive",
+        "pendingLive",
+        "activeConfigurationRevision",
+        "pendingConfigurationRevision",
+        "dspReloadError",
+    };
+    const dsp_keys = base_keys ++ [_][]const u8{"soloActive"};
+    const transient_keys = dsp_keys ++ [_][]const u8{"transient"};
+    const preset_keys = base_keys ++ [_][]const u8{ "preset", "requiresRestart", "liveCompatible" };
+
+    var cfg = try u.parse("{\"renderer\":\"binaural\"}");
+    defer cfg.deinit();
+
+    const suggestions = FormDefaults{
+        .stereoDownmixFilter = null,
+        .pcmCapture = .{ .captureDll = null, .ingressDll = null, .inputEndpointId = null },
+        .wasapiUpmix = .{ .dllPath = null, .modelPath = null, .freeSurroundDll = null, .cpuFallbackDll = null },
+    };
+
+    // 1. Persisted DSP apply response: exact 15 keys, exists: true, explicit nulls.
+    {
+        const resp = buildPlaybackApplyResponse(
+            DspApplyExtra,
+            "C:\\merula\\playback.json",
+            true,
+            "rev-1",
+            cfg.value,
+            suggestions,
+            .{
+                .apply_state = "live-applied",
+                .applied_live = true,
+                .active_rev = "rev-1",
+            },
+            .{ .soloActive = true },
+        );
+        const encoded = try u.json(resp);
+        defer a.free(encoded);
+        var parsed = try u.parse(encoded);
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try expectExactObjectKeys(obj, &dsp_keys);
+        try std.testing.expect(!obj.contains("base"));
+        try std.testing.expect(!obj.contains("extra"));
+        try std.testing.expect(!obj.contains("transient"));
+        try std.testing.expect(!obj.contains("preset"));
+        try std.testing.expectEqualStrings("playback", obj.get("id").?.string);
+        try std.testing.expectEqual(true, obj.get("exists").?.bool);
+        try std.testing.expectEqual(true, obj.get("appliedLive").?.bool);
+        try std.testing.expectEqual(false, obj.get("pendingLive").?.bool);
+        try std.testing.expectEqual(true, obj.get("soloActive").?.bool);
+        try std.testing.expect(obj.get("validationError").? == .null);
+        try std.testing.expect(obj.get("validationErrorDetail").? == .null);
+        try std.testing.expectEqualStrings("rev-1", obj.get("activeConfigurationRevision").?.string);
+        try std.testing.expect(obj.get("pendingConfigurationRevision").? == .null);
+        try std.testing.expect(obj.get("dspReloadError").? == .null);
+    }
+
+    // 2. Transient DSP apply response: exact 16 keys, exists: false preserved, transient: true.
+    {
+        const resp = buildPlaybackApplyResponse(
+            TransientDspApplyExtra,
+            "C:\\merula\\playback.json",
+            false,
+            "rev-missing",
+            cfg.value,
+            suggestions,
+            .{},
+            .{ .soloActive = false },
+        );
+        const encoded = try u.json(resp);
+        defer a.free(encoded);
+        var parsed = try u.parse(encoded);
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try expectExactObjectKeys(obj, &transient_keys);
+        try std.testing.expect(!obj.contains("preset"));
+        try std.testing.expectEqual(false, obj.get("exists").?.bool);
+        try std.testing.expectEqual(true, obj.get("transient").?.bool);
+        try std.testing.expectEqual(false, obj.get("soloActive").?.bool);
+        try std.testing.expectEqualStrings("next-session", obj.get("apply").?.string);
+        try std.testing.expect(obj.get("activeConfigurationRevision").? == .null);
+        try std.testing.expect(obj.get("pendingConfigurationRevision").? == .null);
+        try std.testing.expect(obj.get("dspReloadError").? == .null);
+    }
+
+    // 3. Preset activation response: exact 17 keys, exists: true, liveCompatible: null emitted explicitly.
+    {
+        const resp = buildPlaybackApplyResponse(
+            PresetActivationExtra,
+            "C:\\merula\\playback.json",
+            true,
+            "rev-2",
+            cfg.value,
+            suggestions,
+            .{},
+            .{ .preset = "Studio", .requiresRestart = false, .liveCompatible = null },
+        );
+        const encoded = try u.json(resp);
+        defer a.free(encoded);
+        var parsed = try u.parse(encoded);
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try expectExactObjectKeys(obj, &preset_keys);
+        try std.testing.expect(!obj.contains("soloActive"));
+        try std.testing.expect(!obj.contains("transient"));
+        try std.testing.expectEqual(true, obj.get("exists").?.bool);
+        try std.testing.expectEqualStrings("Studio", obj.get("preset").?.string);
+        try std.testing.expectEqual(false, obj.get("requiresRestart").?.bool);
+        try std.testing.expect(obj.get("liveCompatible").? == .null);
+        try std.testing.expect(obj.get("validationError").? == .null);
+        try std.testing.expect(obj.get("validationErrorDetail").? == .null);
+        try std.testing.expect(obj.get("activeConfigurationRevision").? == .null);
+        try std.testing.expect(obj.get("pendingConfigurationRevision").? == .null);
+        try std.testing.expect(obj.get("dspReloadError").? == .null);
+    }
+
+    // 4. Preset activation response with populated optional fields and liveCompatible: false.
+    {
+        const resp = buildPlaybackApplyResponse(
+            PresetActivationExtra,
+            "C:\\merula\\playback.json",
+            true,
+            "rev-3",
+            cfg.value,
+            suggestions,
+            .{
+                .apply_state = "live-failed",
+                .active_rev = "rev-2",
+                .pending_rev = "rev-3",
+                .dsp_err = "DspReloadFailed",
+            },
+            .{ .preset = "Cinema", .requiresRestart = true, .liveCompatible = false },
+        );
+        const encoded = try u.json(resp);
+        defer a.free(encoded);
+        var parsed = try u.parse(encoded);
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try expectExactObjectKeys(obj, &preset_keys);
+        try std.testing.expectEqualStrings("Cinema", obj.get("preset").?.string);
+        try std.testing.expectEqual(true, obj.get("requiresRestart").?.bool);
+        try std.testing.expectEqual(false, obj.get("liveCompatible").?.bool);
+        try std.testing.expectEqualStrings("live-failed", obj.get("apply").?.string);
+        try std.testing.expectEqualStrings("rev-2", obj.get("activeConfigurationRevision").?.string);
+        try std.testing.expectEqualStrings("rev-3", obj.get("pendingConfigurationRevision").?.string);
+        try std.testing.expectEqualStrings("DspReloadFailed", obj.get("dspReloadError").?.string);
+    }
 }
