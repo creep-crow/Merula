@@ -564,6 +564,8 @@ fn libraryExists(path: []const u8, id: []const u8) bool {
     return false;
 }
 
+/// The top-level manifest `revision` is the sole optimistic-lock token for
+/// library mutations; all library entries keep their `revision` aligned with it.
 fn removeLibrary(path: []const u8, id: []const u8, expected_revision: ?u64) !u64 {
     var lock = try config_file.WriteLock.acquire(path);
     defer lock.release();
@@ -581,6 +583,9 @@ fn removeLibrary(path: []const u8, id: []const u8, expected_revision: ?u64) !u64
         if (!std.mem.eql(u8, u.string(u.field(entry, "id")) catch "", id)) try kept.append(entry);
     }
     const revision = old_revision + 1;
+    for (kept.items) |*entry| {
+        if (entry.* == .object) try entry.*.object.put("revision", .{ .integer = @intCast(revision) });
+    }
     const output = try u.json(.{ .revision = revision, .libraries = kept.items });
     defer u.a.free(output);
     try u.write(path, output);
@@ -619,6 +624,9 @@ fn patchLibrary(path: []const u8, id: []const u8, body: []const u8) !u64 {
     }
     if (!found) return error.LibraryNotFound;
     const revision = old_revision + 1;
+    for (libraries.array.items) |*entry| {
+        if (entry.* == .object) try entry.*.object.put("revision", .{ .integer = @intCast(revision) });
+    }
     try document.value.object.put("revision", .{ .integer = @intCast(revision) });
     const output = try u.json(document.value);
     defer u.a.free(output);
@@ -1014,6 +1022,60 @@ const WindowsChildCleanupContext = struct {
     }
 };
 
+fn PosixChildCleanupContext(comptime ChildType: type, comptime ThreadType: type) type {
+    return struct {
+        child: *ChildType,
+        stdout_stop: ?*std.atomic.Value(bool) = null,
+        stderr_stop: ?*std.atomic.Value(bool) = null,
+        stdout_thread: ?ThreadType = null,
+        stderr_thread: ?ThreadType = null,
+
+        fn terminate(self: *@This()) bool {
+            if (ChildType == std.process.Child) {
+                std.posix.kill(self.child.id, std.posix.SIG.KILL) catch {};
+            } else {
+                self.child.killSigkill();
+            }
+            return true;
+        }
+
+        fn closePipes(self: *@This()) void {
+            if (self.stdout_stop) |stop| stop.store(true, .release);
+            if (self.stderr_stop) |stop| stop.store(true, .release);
+            if (self.child.stdout) |*stdout_file| {
+                stdout_file.close();
+                self.child.stdout = null;
+            }
+            if (self.child.stderr) |*stderr_file| {
+                stderr_file.close();
+                self.child.stderr = null;
+            }
+            if (self.child.stdin) |*stdin_file| {
+                stdin_file.close();
+                self.child.stdin = null;
+            }
+        }
+
+        fn joinPipes(self: *@This()) void {
+            if (self.stdout_thread) |*thread| {
+                thread.join();
+                self.stdout_thread = null;
+            }
+            if (self.stderr_thread) |*thread| {
+                thread.join();
+                self.stderr_thread = null;
+            }
+        }
+
+        fn boundedWaitReap(self: *@This(), _: c.DWORD) c.DWORD {
+            _ = self.child.wait() catch {};
+            return c.WAIT_OBJECT_0;
+        }
+
+        fn closeProcessHandles(_: *@This()) void {}
+    };
+}
+
 fn runChildBounded(
     allocator: std.mem.Allocator,
     argv: []const []const u8,
@@ -1108,63 +1170,47 @@ fn runChildBounded(
             return err;
         };
     } else {
+        const PosixCleanup = PosixChildCleanupContext(std.process.Child, std.Thread);
+        var wait_ctx = PosixCleanup{
+            .child = &child,
+            .stdout_stop = &stdout_collector.stop,
+            .stderr_stop = &stderr_collector.stop,
+        };
         const PosixSpawnContext = struct {
-            child: *std.process.Child,
+            wait_ctx: *PosixCleanup,
             stdout_collector: *PipeCollector,
             stderr_collector: *PipeCollector,
-            stdout_thread: ?std.Thread = null,
-            stderr_thread: ?std.Thread = null,
 
             fn spawnStdout(self: *@This()) anyerror!void {
-                self.stdout_thread = try std.Thread.spawn(.{}, PipeCollector.run, .{self.stdout_collector});
+                self.wait_ctx.stdout_thread = try std.Thread.spawn(.{}, PipeCollector.run, .{self.stdout_collector});
             }
 
             fn spawnStderr(self: *@This()) anyerror!void {
-                self.stderr_thread = try std.Thread.spawn(.{}, PipeCollector.run, .{self.stderr_collector});
+                self.wait_ctx.stderr_thread = try std.Thread.spawn(.{}, PipeCollector.run, .{self.stderr_collector});
             }
 
             fn terminate(self: *@This()) bool {
-                std.posix.kill(self.child.id, std.posix.SIG.KILL) catch {};
-                return true;
+                return self.wait_ctx.terminate();
             }
 
             fn closePipes(self: *@This()) void {
-                self.stdout_collector.stop.store(true, .release);
-                self.stderr_collector.stop.store(true, .release);
-                if (self.child.stdout) |*stdout_file| {
-                    stdout_file.close();
-                    self.child.stdout = null;
-                }
-                if (self.child.stderr) |*stderr_file| {
-                    stderr_file.close();
-                    self.child.stderr = null;
-                }
-                if (self.child.stdin) |*stdin_file| {
-                    stdin_file.close();
-                    self.child.stdin = null;
-                }
+                self.wait_ctx.closePipes();
             }
 
             fn joinPipes(self: *@This()) void {
-                if (self.stdout_thread) |thread| {
-                    thread.join();
-                    self.stdout_thread = null;
-                }
-                if (self.stderr_thread) |thread| {
-                    thread.join();
-                    self.stderr_thread = null;
-                }
+                self.wait_ctx.joinPipes();
             }
 
-            fn boundedWaitReap(self: *@This(), _: c.DWORD) c.DWORD {
-                _ = self.child.wait() catch {};
-                return c.WAIT_OBJECT_0;
+            fn boundedWaitReap(self: *@This(), timeout: c.DWORD) c.DWORD {
+                return self.wait_ctx.boundedWaitReap(timeout);
             }
 
-            fn closeProcessHandles(_: *@This()) void {}
+            fn closeProcessHandles(self: *@This()) void {
+                self.wait_ctx.closeProcessHandles();
+            }
         };
         var posix_ctx = PosixSpawnContext{
-            .child = &child,
+            .wait_ctx = &wait_ctx,
             .stdout_collector = &stdout_collector,
             .stderr_collector = &stderr_collector,
         };
@@ -1179,9 +1225,10 @@ fn runChildBounded(
             PosixSpawnContext.closeProcessHandles,
         ) catch |err| {
             if (stdout_collector.output.len != 0) allocator.free(stdout_collector.output);
+            if (stderr_collector.output.len != 0) allocator.free(stderr_collector.output);
             return err;
         };
-        posix_ctx.joinPipes();
+        wait_ctx.joinPipes();
     }
 
     const term = child.wait() catch |err| {
@@ -1603,6 +1650,9 @@ fn upsertLibrary(path: []const u8, metadata: []const u8) !u64 {
         }
     }
     if (!replaced) try libraries.append(library.value);
+    for (libraries.items) |*entry| {
+        if (entry.* == .object) try entry.*.object.put("revision", .{ .integer = @intCast(revision) });
+    }
     const output = try u.json(.{ .revision = revision, .libraries = libraries.items });
     defer u.a.free(output);
     try u.write(path, output);
@@ -1879,7 +1929,7 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
                 defer u.a.free(summary);
                 try rememberScan(id, "complete", results, summary);
                 try parsed.value.object.put("revision", .{ .integer = @intCast(revision) });
-                try send(stream, 200, .{ .scanId = id, .status = "complete", .results = u.field(parsed.value, "results"), .summary = u.field(parsed.value, "summary"), .library = parsed.value });
+                try send(stream, 200, .{ .scanId = id, .status = "complete", .revision = revision, .results = u.field(parsed.value, "results"), .summary = u.field(parsed.value, "summary"), .library = parsed.value });
             } else {
                 try rememberScan(id, "failed", "[]", "{}");
                 try send(stream, 502, .{ .@"error" = "BinauralInspectFailed", .scanId = id, .status = "failed" });
@@ -2218,7 +2268,7 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
                 try rememberScan(scan_id, "complete", results, summary);
                 const revision = try upsertLibrary(libraries_path, normalized);
                 try parsed.value.object.put("revision", .{ .integer = @intCast(revision) });
-                try send(stream, 200, .{ .scanId = scan_id, .status = "complete", .library = parsed.value, .changed = true, .results = u.field(parsed.value, "results"), .summary = u.field(parsed.value, "summary") });
+                try send(stream, 200, .{ .scanId = scan_id, .status = "complete", .revision = revision, .library = parsed.value, .changed = true, .results = u.field(parsed.value, "results"), .summary = u.field(parsed.value, "summary") });
                 return true;
             }
         } else if (std.mem.indexOfScalar(u8, rest, '/') == null) {
@@ -2279,7 +2329,7 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
                     },
                     else => return err,
                 };
-                try send(stream, 200, .{ .revision = revision, .library = .{ .id = id } });
+                try send(stream, 200, .{ .revision = revision, .library = .{ .id = id, .revision = revision } });
                 return true;
             }
             if (std.mem.eql(u8, method, "GET")) {
@@ -2859,5 +2909,330 @@ test "Windows bounded child reader spawn failure terminates and reaps process ha
         try std.testing.expect(child.stdout == null);
         try std.testing.expect(wait_ctx.stdout_thread == null);
         if (collector.output.len != 0) std.testing.allocator.free(collector.output);
+    }
+}
+
+test "POSIX bounded child reader spawn failure kills closes pipes joins and waits to reap" {
+    const Step = enum {
+        spawn_stdout,
+        spawn_stderr,
+        kill_sigkill,
+        close_stdout,
+        close_stderr,
+        close_stdin,
+        join_stdout,
+        child_wait,
+    };
+    const StepLog = struct {
+        steps: [12]Step = undefined,
+        len: usize = 0,
+
+        fn record(self: *@This(), step: Step) void {
+            self.steps[self.len] = step;
+            self.len += 1;
+        }
+
+        fn slice(self: *const @This()) []const Step {
+            return self.steps[0..self.len];
+        }
+    };
+    const MockPipe = struct {
+        log: *StepLog,
+        step: Step,
+
+        fn close(self: *@This()) void {
+            self.log.record(self.step);
+        }
+    };
+    const MockThread = struct {
+        log: *StepLog,
+
+        fn join(self: *@This()) void {
+            self.log.record(.join_stdout);
+        }
+    };
+    const MockPosixChild = struct {
+        log: *StepLog,
+        stdout: ?MockPipe = null,
+        stderr: ?MockPipe = null,
+        stdin: ?MockPipe = null,
+        waited: bool = false,
+
+        fn killSigkill(self: *@This()) void {
+            self.log.record(.kill_sigkill);
+        }
+
+        fn wait(self: *@This()) !void {
+            self.log.record(.child_wait);
+            self.waited = true;
+        }
+    };
+    const MockCleanup = PosixChildCleanupContext(MockPosixChild, MockThread);
+    const MockPosixSpawnContext = struct {
+        cleanup: *MockCleanup,
+        log: *StepLog,
+        fail_stdout: bool = false,
+        fail_stderr: bool = false,
+
+        fn spawnStdout(self: *@This()) anyerror!void {
+            self.log.record(.spawn_stdout);
+            if (self.fail_stdout) return error.SystemResources;
+            self.cleanup.stdout_thread = .{ .log = self.log };
+        }
+
+        fn spawnStderr(self: *@This()) anyerror!void {
+            self.log.record(.spawn_stderr);
+            if (self.fail_stderr) return error.SystemResources;
+        }
+
+        fn terminate(self: *@This()) bool {
+            return self.cleanup.terminate();
+        }
+
+        fn closePipes(self: *@This()) void {
+            self.cleanup.closePipes();
+        }
+
+        fn joinPipes(self: *@This()) void {
+            self.cleanup.joinPipes();
+        }
+
+        fn boundedWaitReap(self: *@This(), timeout: c.DWORD) c.DWORD {
+            return self.cleanup.boundedWaitReap(timeout);
+        }
+
+        fn closeProcessHandles(self: *@This()) void {
+            self.cleanup.closeProcessHandles();
+        }
+    };
+
+    // Case 1: stdout reader spawn failure kills child, closes pipes, and reaps via child.wait().
+    {
+        var log = StepLog{};
+        var stdout_stop = std.atomic.Value(bool).init(false);
+        var stderr_stop = std.atomic.Value(bool).init(false);
+        var child = MockPosixChild{
+            .log = &log,
+            .stdout = .{ .log = &log, .step = .close_stdout },
+            .stderr = .{ .log = &log, .step = .close_stderr },
+            .stdin = .{ .log = &log, .step = .close_stdin },
+        };
+        var cleanup = MockCleanup{
+            .child = &child,
+            .stdout_stop = &stdout_stop,
+            .stderr_stop = &stderr_stop,
+        };
+        var spawn_ctx = MockPosixSpawnContext{
+            .cleanup = &cleanup,
+            .log = &log,
+            .fail_stdout = true,
+        };
+        try std.testing.expectError(
+            error.SystemResources,
+            spawnBoundedPipeReaders(
+                &spawn_ctx,
+                MockPosixSpawnContext.spawnStdout,
+                MockPosixSpawnContext.spawnStderr,
+                MockPosixSpawnContext.terminate,
+                MockPosixSpawnContext.closePipes,
+                MockPosixSpawnContext.joinPipes,
+                MockPosixSpawnContext.boundedWaitReap,
+                MockPosixSpawnContext.closeProcessHandles,
+            ),
+        );
+        try std.testing.expect(stdout_stop.load(.acquire));
+        try std.testing.expect(stderr_stop.load(.acquire));
+        try std.testing.expect(child.stdout == null);
+        try std.testing.expect(child.stderr == null);
+        try std.testing.expect(child.stdin == null);
+        try std.testing.expect(cleanup.stdout_thread == null);
+        try std.testing.expect(child.waited);
+        try std.testing.expectEqualSlices(
+            Step,
+            &.{ .spawn_stdout, .kill_sigkill, .close_stdout, .close_stderr, .close_stdin, .child_wait },
+            log.slice(),
+        );
+    }
+
+    // Case 2: stderr reader spawn failure kills child, closes pipes, joins stdout thread, and reaps via child.wait().
+    {
+        var log = StepLog{};
+        var stdout_stop = std.atomic.Value(bool).init(false);
+        var stderr_stop = std.atomic.Value(bool).init(false);
+        var child = MockPosixChild{
+            .log = &log,
+            .stdout = .{ .log = &log, .step = .close_stdout },
+            .stderr = .{ .log = &log, .step = .close_stderr },
+            .stdin = .{ .log = &log, .step = .close_stdin },
+        };
+        var cleanup = MockCleanup{
+            .child = &child,
+            .stdout_stop = &stdout_stop,
+            .stderr_stop = &stderr_stop,
+        };
+        var spawn_ctx = MockPosixSpawnContext{
+            .cleanup = &cleanup,
+            .log = &log,
+            .fail_stderr = true,
+        };
+        try std.testing.expectError(
+            error.SystemResources,
+            spawnBoundedPipeReaders(
+                &spawn_ctx,
+                MockPosixSpawnContext.spawnStdout,
+                MockPosixSpawnContext.spawnStderr,
+                MockPosixSpawnContext.terminate,
+                MockPosixSpawnContext.closePipes,
+                MockPosixSpawnContext.joinPipes,
+                MockPosixSpawnContext.boundedWaitReap,
+                MockPosixSpawnContext.closeProcessHandles,
+            ),
+        );
+        try std.testing.expect(stdout_stop.load(.acquire));
+        try std.testing.expect(stderr_stop.load(.acquire));
+        try std.testing.expect(child.stdout == null);
+        try std.testing.expect(child.stderr == null);
+        try std.testing.expect(child.stdin == null);
+        try std.testing.expect(cleanup.stdout_thread == null);
+        try std.testing.expect(child.waited);
+        try std.testing.expectEqualSlices(
+            Step,
+            &.{ .spawn_stdout, .spawn_stderr, .kill_sigkill, .close_stdout, .close_stderr, .close_stdin, .join_stdout, .child_wait },
+            log.slice(),
+        );
+    }
+
+    if (builtin.os.tag != .windows) {
+        var child = std.process.Child.init(&.{ "/bin/sleep", "60" }, std.testing.allocator);
+        child.stdin_behavior = .Ignore;
+        child.stdout_behavior = .Pipe;
+        child.stderr_behavior = .Pipe;
+        try child.spawn();
+        const pid = child.id;
+
+        var stdout_collector = PipeCollector{
+            .file = child.stdout.?,
+            .allocator = std.testing.allocator,
+            .max_bytes = 1024,
+        };
+        var stderr_collector = PipeCollector{
+            .file = child.stderr.?,
+            .allocator = std.testing.allocator,
+            .max_bytes = 1024,
+        };
+        const RealPosixCleanup = PosixChildCleanupContext(std.process.Child, std.Thread);
+        var wait_ctx = RealPosixCleanup{
+            .child = &child,
+            .stdout_stop = &stdout_collector.stop,
+            .stderr_stop = &stderr_collector.stop,
+        };
+        const RealPosixSpawnFail = struct {
+            wait_ctx: *RealPosixCleanup,
+            stdout_collector: *PipeCollector,
+
+            fn spawnStdout(self: *@This()) anyerror!void {
+                self.wait_ctx.stdout_thread = try std.Thread.spawn(.{}, PipeCollector.run, .{self.stdout_collector});
+                std.time.sleep(20 * std.time.ns_per_ms);
+            }
+
+            fn spawnStderr(_: *@This()) anyerror!void {
+                return error.SystemResources;
+            }
+
+            fn terminate(self: *@This()) bool {
+                return self.wait_ctx.terminate();
+            }
+
+            fn closePipes(self: *@This()) void {
+                self.wait_ctx.closePipes();
+            }
+
+            fn joinPipes(self: *@This()) void {
+                self.wait_ctx.joinPipes();
+            }
+
+            fn boundedWaitReap(self: *@This(), timeout: c.DWORD) c.DWORD {
+                return self.wait_ctx.boundedWaitReap(timeout);
+            }
+
+            fn closeProcessHandles(self: *@This()) void {
+                self.wait_ctx.closeProcessHandles();
+            }
+        };
+        var real_ctx = RealPosixSpawnFail{
+            .wait_ctx = &wait_ctx,
+            .stdout_collector = &stdout_collector,
+        };
+        try std.testing.expectError(
+            error.SystemResources,
+            spawnBoundedPipeReaders(
+                &real_ctx,
+                RealPosixSpawnFail.spawnStdout,
+                RealPosixSpawnFail.spawnStderr,
+                RealPosixSpawnFail.terminate,
+                RealPosixSpawnFail.closePipes,
+                RealPosixSpawnFail.joinPipes,
+                RealPosixSpawnFail.boundedWaitReap,
+                RealPosixSpawnFail.closeProcessHandles,
+            ),
+        );
+        try std.testing.expect(child.stdout == null);
+        try std.testing.expect(child.stderr == null);
+        try std.testing.expect(wait_ctx.stdout_thread == null);
+        try std.testing.expectError(error.ProcessNotFound, std.posix.kill(pid, 0));
+        if (stdout_collector.output.len != 0) std.testing.allocator.free(stdout_collector.output);
+        if (stderr_collector.output.len != 0) std.testing.allocator.free(stderr_collector.output);
+    }
+}
+
+test "SOFA library manifest and entry revisions stay synchronized across multi-library mutations" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const home = try temp.dir.realpathAlloc(u.a, ".");
+    defer u.a.free(home);
+    const path = try u.join(&.{ home, "sofa-libraries.json" });
+    defer u.a.free(path);
+
+    const rev1 = try upsertLibrary(path, "{\"id\":\"lib-a\",\"name\":\"Alpha\",\"enabled\":true,\"results\":[]}");
+    try std.testing.expectEqual(@as(u64, 1), rev1);
+    const rev2 = try upsertLibrary(path, "{\"id\":\"lib-b\",\"name\":\"Beta\",\"enabled\":true,\"results\":[]}");
+    try std.testing.expectEqual(@as(u64, 2), rev2);
+
+    try std.testing.expectError(error.RevisionConflict, patchLibrary(path, "lib-a", "{\"revision\":1,\"enabled\":false}"));
+    const rev3 = try patchLibrary(path, "lib-a", "{\"revision\":2,\"enabled\":false}");
+    try std.testing.expectEqual(@as(u64, 3), rev3);
+
+    const rev4 = try patchLibrary(path, "lib-a", "{\"revision\":3,\"enabled\":true}");
+    try std.testing.expectEqual(@as(u64, 4), rev4);
+
+    {
+        const saved = try u.read(path);
+        defer u.a.free(saved);
+        var doc = try u.parse(saved);
+        defer doc.deinit();
+        try std.testing.expectEqual(@as(u64, 4), try u.number(u.field(doc.value, "revision")));
+        const libraries = u.field(doc.value, "libraries");
+        try std.testing.expect(libraries == .array);
+        try std.testing.expectEqual(@as(usize, 2), libraries.array.items.len);
+        for (libraries.array.items) |entry| {
+            try std.testing.expectEqual(@as(u64, 4), try u.number(u.field(entry, "revision")));
+        }
+    }
+
+    try std.testing.expectError(error.RevisionConflict, removeLibrary(path, "lib-a", 3));
+    const rev5 = try removeLibrary(path, "lib-a", 4);
+    try std.testing.expectEqual(@as(u64, 5), rev5);
+
+    {
+        const saved = try u.read(path);
+        defer u.a.free(saved);
+        var doc = try u.parse(saved);
+        defer doc.deinit();
+        try std.testing.expectEqual(@as(u64, 5), try u.number(u.field(doc.value, "revision")));
+        const libraries = u.field(doc.value, "libraries");
+        try std.testing.expect(libraries == .array);
+        try std.testing.expectEqual(@as(usize, 1), libraries.array.items.len);
+        try std.testing.expectEqualStrings("lib-b", try u.string(u.field(libraries.array.items[0], "id")));
+        try std.testing.expectEqual(@as(u64, 5), try u.number(u.field(libraries.array.items[0], "revision")));
     }
 }
