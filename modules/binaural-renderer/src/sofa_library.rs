@@ -831,7 +831,7 @@ pub fn cluster_candidates(
         dist[right * n + left] = d;
     }
     for i in 0..n {
-        dist[i * n + i] = auditory_distance(&pool[i], &pool[i]).unwrap_or(0.0);
+        dist[i * n + i] = auditory_distance(&pool[i], &pool[i]).unwrap_or(f32::MAX);
     }
     let cluster_count = max_candidates.min(n);
     let mut medoid_indices: Vec<usize> = (0..cluster_count).collect();
@@ -2695,7 +2695,8 @@ mod tests {
             entries.push(synthetic_subject(idx, &grid, itd, ild, erb));
         }
 
-        // Verify bit-for-bit parity of cosine-prefiltered auditory_distance.
+        // Verify exact f32::to_bits() parity of cosine-prefiltered auditory_distance
+        // on grids where each direction has a unique minimum-angle match.
         for left in 0..entries.len() {
             for right in 0..entries.len() {
                 let fast = auditory_distance(&entries[left], &entries[right]);
@@ -2708,48 +2709,98 @@ mod tests {
             }
         }
 
+        fn assert_cluster_plans_equal(fast: &ClusterPlan, expected: &ClusterPlan) {
+            match (fast, expected) {
+                (
+                    ClusterPlan::Clustered { candidates: fast },
+                    ClusterPlan::Clustered {
+                        candidates: expected,
+                    },
+                ) => {
+                    assert_eq!(fast.len(), expected.len());
+                    for (got, want) in fast.iter().zip(expected.iter()) {
+                        assert_eq!(got.cluster_id, want.cluster_id);
+                        assert_eq!(got.eligible_elevation, want.eligible_elevation);
+                        assert_eq!(got.horizontal_ring_only, want.horizontal_ring_only);
+                        assert_eq!(got.entry.subject_id, want.entry.subject_id);
+                        assert_eq!(got.entry.content_sha256, want.entry.content_sha256);
+                    }
+                }
+                (
+                    ClusterPlan::Bypassed { reason: fast },
+                    ClusterPlan::Bypassed { reason: expected },
+                ) => {
+                    assert_eq!(fast, expected);
+                }
+                (got, want) => {
+                    panic!("ClusterPlan variant mismatch: got={got:?}, want={want:?}");
+                }
+            }
+        }
+
         // Verify exact ClusterPlan parity across multiple max_candidates and current exclusions.
         for max_candidates in [2, 3, 4] {
             for current in [None, Some(entries[0].sha256_hex.as_str())] {
                 let fast_plan = cluster_candidates(&entries, max_candidates, current);
                 let ref_plan = uncached_cluster_candidates(&entries, max_candidates, current);
-                match (fast_plan, ref_plan) {
-                    (
-                        ClusterPlan::Clustered { candidates: fast },
-                        ClusterPlan::Clustered {
-                            candidates: expected,
-                        },
-                    ) => {
-                        assert_eq!(fast.len(), expected.len());
-                        for (got, want) in fast.iter().zip(expected.iter()) {
-                            assert_eq!(got.cluster_id, want.cluster_id);
-                            assert_eq!(got.eligible_elevation, want.eligible_elevation);
-                            assert_eq!(got.horizontal_ring_only, want.horizontal_ring_only);
-                            assert_eq!(got.entry.subject_id, want.entry.subject_id);
-                            assert_eq!(got.entry.content_sha256, want.entry.content_sha256);
-                        }
-                    }
-                    (
-                        ClusterPlan::Bypassed { reason: fast },
-                        ClusterPlan::Bypassed { reason: expected },
-                    ) => {
-                        assert_eq!(fast, expected);
-                    }
-                    (got, want) => panic!(
-                        "ClusterPlan variant mismatch for k={max_candidates}: got={got:?}, want={want:?}"
-                    ),
-                }
+                assert_cluster_plans_equal(&fast_plan, &ref_plan);
             }
         }
 
-        // Verify early ClusterPlan::Bypassed when a subject lacks shared cell coverage.
+        // Verify early ClusterPlan::Bypassed when a subject has <3 directions (self-distance=None).
         let disjoint = synthetic_subject(99, &[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], 0.0, 0.0, 0.0);
+        assert!(auditory_distance(&disjoint, &disjoint).is_none());
         let mut with_disjoint = entries[..3].to_vec();
         with_disjoint.push(disjoint);
+        let fast_disjoint = cluster_candidates(&with_disjoint, 2, None);
+        let ref_disjoint = uncached_cluster_candidates(&with_disjoint, 2, None);
+        assert_cluster_plans_equal(&fast_disjoint, &ref_disjoint);
         assert!(matches!(
-            cluster_candidates(&with_disjoint, 2, None),
+            fast_disjoint,
             ClusterPlan::Bypassed { reason } if reason == "insufficient shared measured-cell coverage"
         ));
+
+        // Verify early ClusterPlan::Bypassed when a subject has zero weights (self-distance=None).
+        let mut zero_weight = synthetic_subject(98, &base_grid, 10.0, 0.5, 0.2);
+        zero_weight.features.as_mut().unwrap().weights.fill(0.0);
+        assert!(auditory_distance(&zero_weight, &zero_weight).is_none());
+        let mut with_zero_weight = entries[..3].to_vec();
+        with_zero_weight.push(zero_weight);
+        let fast_zero_weight = cluster_candidates(&with_zero_weight, 2, None);
+        let ref_zero_weight = uncached_cluster_candidates(&with_zero_weight, 2, None);
+        assert_cluster_plans_equal(&fast_zero_weight, &ref_zero_weight);
+        assert!(matches!(
+            fast_zero_weight,
+            ClusterPlan::Bypassed { reason } if reason == "insufficient shared measured-cell coverage"
+        ));
+
+        // Verify diagonal self-distance=None parity when all off-diagonal pairs are Some(_).
+        // Non-unit directions (norm 0.5 vs norm 2.0) yield dot(self, self) = 0.25 (> 5 deg,
+        // so self-distance is None) while off-diagonal dot(0.5, 2.0) = 1.0 (0 deg, Some).
+        // With unwrap_or(f32::MAX), PAM rejects degen_self as a medoid just like the uncached
+        // reference; unwrap_or(0.0) would treat degen_self as zero self-cost and select it.
+        let half_axes = [[0.5, 0.0, 0.0], [0.0, 0.5, 0.0], [0.0, 0.0, 0.5]];
+        let double_axes = [[2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 2.0]];
+        let degen_self = synthetic_subject(0, &half_axes, 0.0, 0.0, 0.0);
+        let peer_b = synthetic_subject(1, &double_axes, -100.0, -4.0, -3.0);
+        let peer_c = synthetic_subject(2, &double_axes, 100.0, 4.0, 3.0);
+        assert!(auditory_distance(&degen_self, &degen_self).is_none());
+        assert!(auditory_distance(&peer_b, &peer_b).is_some());
+        assert!(auditory_distance(&peer_c, &peer_c).is_some());
+        assert!(auditory_distance(&degen_self, &peer_b).is_some());
+        assert!(auditory_distance(&degen_self, &peer_c).is_some());
+        assert!(auditory_distance(&peer_b, &peer_c).is_some());
+        let degen_pool = vec![degen_self, peer_b, peer_c];
+        let fast_degen = cluster_candidates(&degen_pool, 1, None);
+        let ref_degen = uncached_cluster_candidates(&degen_pool, 1, None);
+        assert_cluster_plans_equal(&fast_degen, &ref_degen);
+        match fast_degen {
+            ClusterPlan::Clustered { candidates } => {
+                assert_eq!(candidates.len(), 1);
+                assert_eq!(candidates[0].entry.subject_id, "subj-01");
+            }
+            other => panic!("expected Clustered plan for degen_pool, got {other:?}"),
+        }
     }
 
     #[test]
