@@ -330,6 +330,28 @@ int main() {
     expect(source.objectReads.load() == objectReadsAfterFail + 1,
            "same-format event after recovery unexpectedly re-queried cached object count");
   }
+  // A failed objectCount() query on a subscribed endpoint must retry on a bounded
+  // timeout without ConfigurationChanged and return to idle once a count is cached.
+  source.format = kSonic;
+  source.count = -1;
+  {
+    SpatialEndpointMonitor timeoutRecover(kId, false);
+    await(timeoutRecover, 2, -1, true);
+    expect(source.capture().Get() != nullptr,
+           "timeout recovery monitor did not subscribe to ConfigurationChanged");
+    const auto objectReadsAfterFail = source.objectReads.load();
+    source.count = 16;
+    await(timeoutRecover, 2, 16, true, false, false, 5000);
+    expect(source.objectReads.load() == objectReadsAfterFail + 1,
+           "timeout recovery did not retry objectCount exactly once");
+    const auto objectReadsAfterRecover = source.objectReads.load();
+    const auto readsAfterRecover = source.reads.load();
+    Sleep(2200);
+    expect(source.objectReads.load() == objectReadsAfterRecover,
+           "monitor kept re-querying objectCount after timeout recovery");
+    expect(source.reads.load() == readsAfterRecover,
+           "subscribed monitor kept polling WinRT format after timeout recovery");
+  }
   source.blockReads = true;
   source.releaseReads = false;
   const auto teardownStart = GetTickCount64();

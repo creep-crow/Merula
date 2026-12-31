@@ -254,8 +254,7 @@ cannot run on Linux.
 To build `Merula.exe` and run all FSA native C tests locally (including
 `nsp-control-test.exe` and `audio-layout-test.exe` with no arguments), use
 `./modules/fsa-integration/Build-Integration.ps1` (pass `-FsaOnly` to skip
-rebuilding Zig scheduler, telemetry, and managed hook dependencies); do not use
-the deprecated legacy `modules/fsa-integration/native/build.ps1` script.
+rebuilding Zig scheduler, telemetry, and managed hook dependencies).
 
 Croksor feature and profile coverage split:
 
