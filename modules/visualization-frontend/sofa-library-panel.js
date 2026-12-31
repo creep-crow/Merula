@@ -1,4 +1,4 @@
-﻿import SofaLibraryClient, {isLibraryEntryAccepted, libraryEntryStatusLabel, normalizeLibraryEntryRole} from './sofa-library.js';
+import SofaLibraryClient, {isLibraryEntryAccepted, libraryEntryStatusLabel, normalizeLibraryEntryRole} from './sofa-library.js';
 import {t} from './i18n.js';
 
 const append = (parent, ...children) => parent?.append?.(...children);
@@ -348,7 +348,9 @@ export class SofaLibraryPanel {
       append(row, title, summary, controls);
       const entryList = el('ul', '', {className: 'sofa-library-entries'});
       for (const entry of entries) {
-        const item = el('li', `${entry.path ?? ''} · ${role(entry)} · ${libraryEntryStatusLabel(entry)}`);
+        const item = el('li');
+        const pathLabel = el('span', `${entry.path ?? ''} · ${role(entry)} · ${libraryEntryStatusLabel(entry)}`, {className: 'sofa-library-entry-path'});
+        append(item, pathLabel);
         if (accepted(entry)) {
           const use = el('button', t('config.sofaLibrary.useProfile'), {type: 'button', dataset: {'sofaLibraryAction': 'use'}});
           use?.addEventListener?.('click', () => this.setProfile(entry));

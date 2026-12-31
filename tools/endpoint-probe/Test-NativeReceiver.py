@@ -2,14 +2,12 @@
 """Owned-process contract tests. Python callback is a test spy, never production."""
 
 import ctypes as C
-import importlib.util
-import pathlib
 import threading
-import time
-import json
 import types
 import unittest
 import sys
+
+import probe_harness
 
 MMCSS = "--mmcss" in sys.argv
 if MMCSS:
@@ -19,10 +17,7 @@ if "--receiver-dll" in sys.argv:
     i = sys.argv.index("--receiver-dll")
     DLL = sys.argv.pop(i + 1)
     sys.argv.pop(i)
-HERE = pathlib.Path(__file__).parent
-spec = importlib.util.spec_from_file_location("receiver", HERE / "Native-Receiver.py")
-module = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(module)
+module = probe_harness.load_sibling("receiver", "Native-Receiver.py")
 Submit = C.CFUNCTYPE(
     C.c_int, C.c_void_p, C.c_uint64, C.c_uint32, C.c_void_p, C.c_size_t
 )
@@ -60,46 +55,21 @@ class Tests(unittest.TestCase):
 
         self.addCleanup(cleanup_receiver)
         self.rx.start()
-        self.lib = self.rx.transport.lib
-        self.lib.nsp_link_send.argtypes = [
-            C.c_void_p,
-            C.c_char_p,
-            C.c_uint32,
-            C.c_char_p,
-            C.c_uint32,
-        ]
-        self.lib.nsp_link_send.restype = C.c_int
-        self.writer = self.lib.nsp_link_open(
-            self.rx.config["name"], self.rx.config["event"], 0
-        )
-        self.assertTrue(self.writer)
+        self.writer = probe_harness.RingWriter(self.rx.transport.lib, self.rx.config)
+        self.addCleanup(self.writer.close)
 
     def tearDown(self):
         self.release.set()
-        self.lib.nsp_link_close(self.writer)
+        self.writer.close()
         self.rx.finish()
 
     def send(self, seq, **change):
-        now = time.perf_counter_ns()
-        d = dict(
-            block="0x123",
-            sequence=seq,
-            count=1,
-            framesUniform=480,
-            captureQpcNs=now,
-            copyDoneQpcNs=now,
-            sendQpcNs=now,
-        )
-        d.update(change)
-        header = json.dumps(d).encode()
+        header = probe_harness.build_ring_header(seq, **change)
         data = bytes([seq % 251]) * 1952
-        return self.lib.nsp_link_send(self.writer, header, len(header), data, len(data))
+        return self.writer.send(header, data)
 
     def until(self, predicate):
-        deadline = time.monotonic() + 3
-        while not predicate() and time.monotonic() < deadline:
-            time.sleep(0.001)
-        self.assertTrue(predicate())
+        self.assertTrue(probe_harness.wait_until(predicate))
 
     def test_slot_held_until_submit_returns(self):
         self.release.clear()
