@@ -130,3 +130,154 @@ assert.equal(added, 1);
 assert.equal(removed, 1);
 delete globalThis.window;
 console.log('PASS wizard candidate playback, direction capture, and key-handler cleanup');
+
+// 6-candidate noiseless convergence across 100 seeds (default 7 rounds and 8 rounds)
+const sixCandidates = Array.from({length: 6}, (_, i) => ({clusterId: `cluster-${i}`, sofaPath: `C:/private/head-${i}.sofa`}));
+const trueStrength = {'cluster-0': 0, 'cluster-1': 1, 'cluster-2': 2, 'cluster-3': 3, 'cluster-4': 4, 'cluster-5': 5, 'control': -1};
+const oppositeDirection = {
+  'front-left': 'back-right',
+  'front': 'back',
+  'front-right': 'back-left',
+  'left': 'right',
+  'right': 'left',
+  'back-left': 'front-right',
+  'back': 'front',
+  'back-right': 'front-left',
+  'elevated-front': 'below',
+  'elevated-back': 'below',
+  'below': 'elevated-front',
+};
+
+for (const roundBudget of [7, 8]) {
+  let trueBestCount = 0;
+  let falseKeepCount = 0;
+  let nonLeaderHoldouts = 0;
+  for (let seed = 1; seed <= 100; seed += 1) {
+    const selection = new EarSelection({
+      candidates: sixCandidates,
+      current: {clusterId: 'control', sofaPath: 'C:/private/current.sofa'},
+      rounds: roundBudget,
+      seed,
+    });
+    let currentRound = selection.start(1000 + seed);
+    let preHoldoutLeader = null;
+    while (currentRound) {
+      if (currentRound.phase === 'holdout' && preHoldoutLeader === null) {
+        const ranked = sixCandidates
+          .map(candidate => ({
+            id: candidate.clusterId,
+            score: (selection.localizationScores.get(candidate.clusterId) ?? 0)
+              + 1.25 * (selection.timbreScores.get(candidate.clusterId) ?? 0),
+          }))
+          .sort((left, right) => right.score - left.score || left.id.localeCompare(right.id));
+        preHoldoutLeader = ranked[0].id;
+        const holdoutIds = currentRound.options.map(option => option.clusterId);
+        if (!holdoutIds.includes(preHoldoutLeader) || !holdoutIds.includes('control')) {
+          nonLeaderHoldouts += 1;
+        }
+      }
+      const [optA, optB] = currentRound.options;
+      const pick = trueStrength[optA.clusterId] >= trueStrength[optB.clusterId] ? 0 : 1;
+      const target = selection.rounds.at(-1)._target;
+      const result = selection.answer(pick, {
+        score: 1,
+        at: 1000 + seed + selection.answers.length,
+        perceivedDirection: currentRound.phase === 'localization' ? target.region : null,
+      });
+      if (result.done) break;
+      currentRound = result.round;
+    }
+    if (selection.decision === 'keep-current') falseKeepCount += 1;
+    else if (selection.winner?.clusterId === 'cluster-5') trueBestCount += 1;
+  }
+  assert.equal(nonLeaderHoldouts, 0, `holdout must always test pre-holdout leader (${roundBudget} rounds)`);
+  assert.equal(falseKeepCount, 0, `noiseless trials must not falsely keep-current (${roundBudget} rounds)`);
+  assert.ok(trueBestCount >= 95, `expected >= 95/100 true best selections for ${roundBudget} rounds, got ${trueBestCount}`);
+}
+console.log('PASS 6-candidate 100-seed noiseless convergence and leader holdout');
+
+// Direction sensitivity: inverting perceivedDirection alters localization posteriors and decision
+function runDirectionTrial(invert) {
+  const selection = new EarSelection({
+    candidates: sixCandidates.slice(0, 2),
+    current: {clusterId: 'control', sofaPath: 'C:/private/current.sofa'},
+    rounds: 7,
+    seed: 42,
+  });
+  let currentRound = selection.start(2000);
+  while (currentRound) {
+    const pick = currentRound.options.findIndex(option => option.clusterId === 'cluster-0');
+    const target = selection.rounds.at(-1)._target;
+    const perceivedDirection = currentRound.phase === 'localization'
+      ? (invert ? oppositeDirection[target.region] : target.region)
+      : null;
+    const result = selection.answer(pick < 0 ? 0 : pick, {score: 1, perceivedDirection});
+    if (result.done) break;
+    currentRound = result.round;
+  }
+  return selection;
+}
+const accurateTrial = runDirectionTrial(false);
+const invertedTrial = runDirectionTrial(true);
+assert.equal(accurateTrial.decision, 'select-candidate');
+assert.equal(accurateTrial.winner.clusterId, 'cluster-0');
+assert.ok(accurateTrial.localizationScores.get('cluster-0') > 0);
+assert.ok(invertedTrial.localizationScores.get('cluster-0') < 0);
+assert.notEqual(invertedTrial.decision, accurateTrial.decision);
+assert.equal(invertedTrial.decision, 'keep-current');
+
+// Noisy / inconsistent holdout responses conservatively return keep-current
+const inconsistent = new EarSelection({
+  candidates: sixCandidates,
+  current: {clusterId: 'control', sofaPath: 'C:/private/current.sofa'},
+  rounds: 7,
+  seed: 29,
+});
+let noisyRound = inconsistent.start(3000);
+let holdoutSeen = 0;
+while (noisyRound) {
+  const target = inconsistent.rounds.at(-1)._target;
+  let pick = 0;
+  if (noisyRound.phase === 'holdout') {
+    holdoutSeen += 1;
+    // Contradictory holdout answers: pick leader first, then control on swapped round
+    const leaderSlot = noisyRound.options.findIndex(option => option.clusterId !== 'control');
+    const controlSlot = noisyRound.options.findIndex(option => option.clusterId === 'control');
+    pick = holdoutSeen === 1 ? leaderSlot : controlSlot;
+  } else {
+    const [optA, optB] = noisyRound.options;
+    pick = trueStrength[optA.clusterId] >= trueStrength[optB.clusterId] ? 0 : 1;
+  }
+  const result = inconsistent.answer(pick, {
+    score: 1,
+    perceivedDirection: noisyRound.phase === 'localization' ? target.region : null,
+  });
+  if (result.done) break;
+  noisyRound = result.round;
+}
+assert.equal(inconsistent.decision, 'keep-current');
+assert.equal(inconsistent.telemetrySummary().holdoutConsistent, false);
+console.log('PASS direction sensitivity and conservative noisy/inconsistent holdout');
+
+// Wizard seeding: consecutive starts produce distinct seeds unless explicit seed is supplied
+const seedWizard = new EarSelectionWizard({
+  container: null,
+  client: {auditionAudio: async () => null, selectionSummary: async () => {}},
+  candidates: sixCandidates,
+  current: {clusterId: 'control', sofaPath: 'C:/private/current.sofa'},
+  candidatesFromServer: true,
+});
+const observedSeeds = new Set();
+for (let i = 0; i < 6; i += 1) {
+  await seedWizard.start(7, 'wav');
+  observedSeeds.add(seedWizard.selection.seed);
+}
+assert.ok(observedSeeds.size >= 5, `expected distinct random seeds across starts, got ${observedSeeds.size}`);
+
+await seedWizard.start(7, 'wav', false, 0x12345678);
+const explicitFirstSeed = seedWizard.selection.seed;
+const explicitFirstOrder = seedWizard.round.slotOrder.slice();
+await seedWizard.start(7, 'wav', false, 0x12345678);
+assert.equal(seedWizard.selection.seed, explicitFirstSeed);
+assert.deepEqual(seedWizard.round.slotOrder, explicitFirstOrder);
+console.log('PASS wizard per-session random seeding and explicit deterministic seed override');

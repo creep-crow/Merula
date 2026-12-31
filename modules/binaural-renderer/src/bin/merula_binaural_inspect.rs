@@ -18,7 +18,8 @@ use nsp_binaural::hptf::{
 };
 use nsp_binaural::sofa_library;
 use nsp_binaural::{
-    AtomicHeadPoseSlot, BinauralConfig, BinauralEngine, ObjectSlice, SceneFrame, cartesian,
+    AtomicHeadPoseSlot, BinauralConfig, BinauralEngine, DecoderMode, ObjectSlice, SceneFrame,
+    cartesian,
 };
 
 fn json_escape(value: &str) -> String {
@@ -784,6 +785,46 @@ fn compile_personal_l1(args: &[String]) -> i32 {
     0
 }
 
+fn apply_audition_hybrid_config(
+    root: &sofa_library::JsonValue,
+    config: &mut BinauralConfig,
+) -> Result<(), &'static str> {
+    if let Some(value) = field(root, "decoder") {
+        match value {
+            sofa_library::JsonValue::Null => {}
+            sofa_library::JsonValue::String(mode) => {
+                config.hybrid.decoder = match mode.as_str() {
+                    "bimagls" => DecoderMode::BiMagLs,
+                    "magls-pc" => DecoderMode::MagLsPc,
+                    _ => return Err("invalid decoder"),
+                };
+            }
+            _ => return Err("invalid decoder"),
+        }
+    }
+    if let Some(value) = field(root, "nearFieldDvf") {
+        match value {
+            sofa_library::JsonValue::Null => {}
+            sofa_library::JsonValue::Bool(enabled) => {
+                config.hybrid.near_field_dvf = *enabled;
+            }
+            _ => return Err("invalid nearFieldDvf"),
+        }
+    }
+    if let Some(value) = field(root, "headRadiusMm") {
+        match value {
+            sofa_library::JsonValue::Null => {}
+            sofa_library::JsonValue::Number(mm)
+                if mm.is_finite() && (70.0..=110.0).contains(mm) =>
+            {
+                config.hybrid.head_radius_m = (*mm / 1000.0) as f32;
+            }
+            _ => return Err("invalid headRadiusMm"),
+        }
+    }
+    Ok(())
+}
+
 fn render_audition(args: &[String]) -> i32 {
     let request = match arg_value(args, "--request") {
         Some(p) => PathBuf::from(p),
@@ -835,6 +876,10 @@ fn render_audition(args: &[String]) -> i32 {
     };
     config.hybrid.sofa_path = text_field(&root, "sofaPath");
     config.hybrid.reference = false;
+    if let Err(reason) = apply_audition_hybrid_config(&root, &mut config) {
+        emit_error(reason);
+        return 2;
+    }
     let mut fir = None;
     let hptf_applied = match field(&root, "hptf") {
         None | Some(sofa_library::JsonValue::Null) => false,
@@ -1138,5 +1183,47 @@ mod tests {
                 .all(|value| value.abs() <= 0.89125)
         );
         assert!((left[0] / right[0] - 1.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn audition_hybrid_config_applies_valid_settings() {
+        let request = sofa_library::parse_json_bounded(
+            r#"{"decoder":"magls-pc","nearFieldDvf":false,"headRadiusMm":95.5}"#,
+        )
+        .unwrap();
+        let mut config = BinauralConfig::default();
+        apply_audition_hybrid_config(&request, &mut config).unwrap();
+        assert_eq!(config.hybrid.decoder, DecoderMode::MagLsPc);
+        assert!(!config.hybrid.near_field_dvf);
+        assert!((config.hybrid.head_radius_m - 0.0955).abs() < 1e-6);
+
+        let bimagls = sofa_library::parse_json_bounded(
+            r#"{"decoder":"bimagls","nearFieldDvf":true,"headRadiusMm":70.0}"#,
+        )
+        .unwrap();
+        apply_audition_hybrid_config(&bimagls, &mut config).unwrap();
+        assert_eq!(config.hybrid.decoder, DecoderMode::BiMagLs);
+        assert!(config.hybrid.near_field_dvf);
+        assert!((config.hybrid.head_radius_m - 0.070).abs() < 1e-6);
+    }
+
+    #[test]
+    fn audition_hybrid_config_rejects_invalid_settings() {
+        for bad in [
+            r#"{"decoder":"invalid"}"#,
+            r#"{"decoder":42}"#,
+            r#"{"nearFieldDvf":"true"}"#,
+            r#"{"nearFieldDvf":1}"#,
+            r#"{"headRadiusMm":69.9}"#,
+            r#"{"headRadiusMm":110.1}"#,
+            r#"{"headRadiusMm":"88"}"#,
+        ] {
+            let request = sofa_library::parse_json_bounded(bad).unwrap();
+            let mut config = BinauralConfig::default();
+            assert!(
+                apply_audition_hybrid_config(&request, &mut config).is_err(),
+                "expected error for {bad}"
+            );
+        }
     }
 }

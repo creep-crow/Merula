@@ -16,8 +16,23 @@ const make = (tag, text = '', attrs = {}) => {
 };
 const errorText = error => error?.message || t('config.earWizard.playFailed');
 
+function randomSessionSeed(previousSeed = null) {
+  let seed;
+  if (typeof globalThis.crypto?.getRandomValues === 'function') {
+    const buf = new Uint32Array(1);
+    globalThis.crypto.getRandomValues(buf);
+    seed = buf[0] >>> 0;
+  } else {
+    seed = ((Math.floor(Math.random() * 0x100000000) ^ (Date.now() & 0xffffffff)) >>> 0);
+  }
+  if (previousSeed !== null && seed === (previousSeed >>> 0)) {
+    seed = (seed ^ 0x9E3779B9) >>> 0;
+  }
+  return seed;
+}
+
 export class EarSelectionWizard {
-  constructor({container, client = new SofaLibraryClient(), candidates = [], current = null, baseline = current, onApply = () => {}, onCancel = () => {}, config = null, candidatesFromServer = false} = {}) {
+  constructor({container, client = new SofaLibraryClient(), candidates = [], current = null, baseline = current, onApply = () => {}, onCancel = () => {}, config = null, candidatesFromServer = false, seed = null} = {}) {
     this.container = container;
     this.client = client;
     this.current = current;
@@ -25,6 +40,8 @@ export class EarSelectionWizard {
     this.onApply = onApply;
     this.onCancel = onCancel;
     this.config = config;
+    this.defaultSeed = seed;
+    this.lastSessionSeed = null;
     this.selection = null;
     this.round = null;
     this.auditionMode = 'wav';
@@ -88,7 +105,7 @@ export class EarSelectionWizard {
     else this.render();
     return this;
   }
-  async start(rounds = 7, auditionMode = 'wav', lockHptf = false) {
+  async start(rounds = 7, auditionMode = 'wav', lockHptf = false, seed = null) {
     this.auditionMode = auditionMode;
     this.lockHptf = Boolean(lockHptf);
     if (!this.serverCandidatesAttempted && typeof this.client?.candidates === 'function') {
@@ -106,7 +123,12 @@ export class EarSelectionWizard {
         this.previewNotice = errorText(error);
       }
     }
-    this.selection = new EarSelection({candidates: this.candidates, current: this.current, baseline: this.baseline, rounds});
+    const explicitSeed = seed ?? this.defaultSeed;
+    const sessionSeed = explicitSeed !== null && explicitSeed !== undefined
+      ? (Number(explicitSeed) >>> 0)
+      : randomSessionSeed(this.lastSessionSeed);
+    this.lastSessionSeed = sessionSeed;
+    this.selection = new EarSelection({candidates: this.candidates, current: this.current, baseline: this.baseline, rounds, seed: sessionSeed});
     this.round = this.selection.start();
     if (auditionMode === 'live-preview') {
       this.previewId = `preview-${Date.now()}-${Math.random().toString(16).slice(2)}`;

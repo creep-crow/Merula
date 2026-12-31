@@ -741,7 +741,8 @@
     },
     {
       "path": "modules/binaural-renderer/src/bin/merula_binaural_inspect.rs",
-      "sha256": "51e84225a096e1a07fa1efe6d7fc9cc851e6f60c431059be6722a26b170bdd75"
+      "sha256": "b3129dcc022ecdc030bf8a17b77f89414216a5a20606ed838fa228b4ab93ef44",
+      "bytes": 43967
     },
     {
       "path": "modules/binaural-renderer/src/brir.rs",
@@ -1141,7 +1142,8 @@
     },
     {
       "path": "modules/binaural-renderer/tests/phase3_sofa_library.rs",
-      "sha256": "85458ca9545847961d53627e525ff72044a2ceb76e3b59b1ff370c9e19c32ec0"
+      "sha256": "ec66762242faf3199cbc19cca51eb963db726cf79a2bc6ea639448afdc4a9e4f",
+      "bytes": 6566
     },
     {
       "path": "modules/binaural-renderer/tests/realtime_floor.rs",
@@ -4017,11 +4019,13 @@
     },
     {
       "path": "modules/visualization-frontend/ear-selection-wizard.js",
-      "sha256": "d523a5d26be8c1a3fef85e1105489ef9e6883609baf366feea15cbbeca239975"
+      "sha256": "812cdc2866fc76ec82ae099a68bc4f34f245d0e051f032b1f8d6147ce58ada76",
+      "bytes": 18031
     },
     {
       "path": "modules/visualization-frontend/ear-selection.js",
-      "sha256": "efe9e104cdc7619bae6ba106d853f183e36cae6d5f687c4c862d4fb9a4c33b69"
+      "sha256": "c1d5212f0e2a5aceb91df9143851b37adce7ca617c8c8c705586bcfa37ac6324",
+      "bytes": 23607
     },
     {
       "path": "modules/visualization-frontend/eq-probe.js",
@@ -4221,7 +4225,8 @@
     },
     {
       "path": "modules/visualization-frontend/test-ear-selection.js",
-      "sha256": "fcd8f94382825197b80bc473c794d9e3b4a703e27a424c2935d208cf4a10ae39"
+      "sha256": "158b93f1c774356840936292de425f21d42823682d4fb488653e485dff2d7263",
+      "bytes": 13849
     },
     {
       "path": "modules/visualization-frontend/test-eq-probe.js",
