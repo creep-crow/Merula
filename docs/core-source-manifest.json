@@ -4973,7 +4973,7 @@
     },
     {
       "path": "tools/endpoint-probe/Multi-Stream.py",
-      "sha256": "c468fe377b9dbfae81c03a24b6f15408e788e1f5d1caf2d75e7914ab11a2ae8f"
+      "sha256": "4f40f9b8cff2e24a66a8aa47117887f9affbe5d1cb8eef722f35d19497eaf16b"
     },
     {
       "path": "tools/endpoint-probe/Native-FixtureHost.c",
@@ -4981,7 +4981,7 @@
     },
     {
       "path": "tools/endpoint-probe/Native-Receiver.py",
-      "sha256": "2ac5c002946a732e234eeebe4b0e492dbc44ece876a5616276cfde8b30a60437"
+      "sha256": "529af6f4172fad989fec86de39c6b73f3d57635c13993c58f626d11606b90d40"
     },
     {
       "path": "tools/endpoint-probe/Native-Roar.py",
@@ -5005,23 +5005,27 @@
     },
     {
       "path": "tools/endpoint-probe/Test-MultiStream.py",
-      "sha256": "0146329d051b313c68bbf3d6437dcf2803b2278d65b843d2bc89b70bd2b4409c"
+      "sha256": "844c2bd98ac5c96cd39dbbe2526cdcb8de5529c73d597b5f8890eb2e1011d867"
     },
     {
       "path": "tools/endpoint-probe/Test-NativeReceiver.py",
-      "sha256": "ff56428f2b77980f1bb7ee21a83524b6d2f7b80507e0100e6323167ab00161f0"
+      "sha256": "93a69839b49ec29dd4e500fddd75eca0f91dc51a121f46e28b15c4bfaeb4713e"
     },
     {
       "path": "tools/endpoint-probe/Test-NativeSend.py",
-      "sha256": "ca3da8dc764674ec098f60fa258abeb2c152a27cc16599344c2be4ed9daafcf3"
+      "sha256": "36441ef0d221a719b9c39f9a28ab6175b441d8aabbc900217453307fd9f8748b"
     },
     {
       "path": "tools/endpoint-probe/Test-PriorityReceiver.py",
-      "sha256": "6a55c862063fce7819c07e81661861ffd8f56cb0a1356e2d34db8dd41344db35"
+      "sha256": "4fb5b1a1a6e57ebafa5b28787cb001cb273d8e3395e54fdc87c4aa60fbec1545"
     },
     {
       "path": "tools/endpoint-probe/Test-Telemetry.py",
-      "sha256": "5c182d7ac2dbc9be8704882419c0fc4dd9b1acdec50c5362110db525e45c47ee"
+      "sha256": "d06fd0658c3ebb0d5fa486974b1112eed1f85cc0c83e78f6e7f911be8766d8ce"
+    },
+    {
+      "path": "tools/endpoint-probe/probe_harness.py",
+      "sha256": "2cd2d44eca94d101dec2691aa6a1ee325c624538bd21284d412d722dc9a2e74c"
     },
     {
       "path": "tools/mat-capture/GenerateNspMft.py",

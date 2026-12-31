@@ -1,9 +1,6 @@
 # Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Owned ring -> Rust metadata policy -> real Rust renderers. No audiodg hook."""
 
-import ctypes as C
-import importlib.util
-import json
 import pathlib
 import struct
 import tempfile
@@ -11,23 +8,15 @@ import time
 import unittest
 import sys
 
+import probe_harness
+
 FULL = "--full-timing" in sys.argv
 if FULL:
     sys.argv.remove("--full-timing")
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-HERE = pathlib.Path(__file__).parent
-
-
-def load(name, file):
-    spec = importlib.util.spec_from_file_location(name, HERE / file)
-    m = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(m)
-    return m
-
-
-native = load("priority_native", "Native-Roar.py")
-receiver = load("priority_receiver", "Native-Receiver.py")
+native = probe_harness.load_sibling("priority_native", "Native-Roar.py")
+receiver = probe_harness.load_sibling("priority_receiver", "Native-Receiver.py")
 DLL = ROOT / "build/telemetry-objects/release/nsp_croksor.dll"
 
 
@@ -48,27 +37,13 @@ class Tests(unittest.TestCase):
             full_timing=FULL,
         )
         self.rx.start()
-        self.lib = self.rx.transport.lib
-        self.lib.nsp_link_send.argtypes = [
-            C.c_void_p,
-            C.c_char_p,
-            C.c_uint32,
-            C.c_char_p,
-            C.c_uint32,
-        ]
-        self.lib.nsp_link_send.restype = C.c_int
-        self.writer = self.lib.nsp_link_open(
-            self.rx.config["name"], self.rx.config["event"], 0
-        )
-        self.assertTrue(self.writer)
+        self.writer = probe_harness.RingWriter(self.rx.transport.lib, self.rx.config)
         self.sent = 0
         self.clock = time.perf_counter_ns() - 5_000_000_000
         self.addCleanup(self.cleanup)
 
     def cleanup(self):
-        if self.writer:
-            self.lib.nsp_link_close(self.writer)
-            self.writer = None
+        self.writer.close()
         self.rx.finish()
         for p in self.pipelines:
             p.finish()
@@ -76,33 +51,20 @@ class Tests(unittest.TestCase):
 
     def send(self, block, seq, types=(2,), advance_ms=10, expect_error=False):
         self.clock += int(advance_ms * 1e6)
-        record = dict(
-            block=hex(block),
-            sequence=seq,
-            count=len(types),
-            framesUniform=480,
-            captureQpcNs=self.clock,
-            copyDoneQpcNs=self.clock,
-            sendQpcNs=self.clock,
-        )
         properties = b"".join(
             struct.pack("<4I4f", slot + 1, 480, typ, 4, 1, 0, -2, 1)
             for slot, typ in enumerate(types)
         )
         pcm = struct.pack("<480f", *([0.01] * 480)) * len(types)
         raw = properties + pcm
-        header = json.dumps(record).encode()
-        self.assertEqual(
-            self.lib.nsp_link_send(self.writer, header, len(header), raw, len(raw)), 0
+        header = probe_harness.build_ring_header(
+            seq, block=hex(block), count=len(types), qpc_ns=self.clock
         )
+        self.assertEqual(self.writer.send(header, raw), 0)
         self.sent += 1
-        deadline = time.monotonic() + 3
-        while (
-            self.rx.received < self.sent
-            and not self.rx.errors
-            and time.monotonic() < deadline
-        ):
-            time.sleep(0.001)
+        probe_harness.wait_until(
+            lambda: self.rx.received >= self.sent or bool(self.rx.errors)
+        )
         if expect_error:
             self.assertTrue(self.rx.errors)
         else:
