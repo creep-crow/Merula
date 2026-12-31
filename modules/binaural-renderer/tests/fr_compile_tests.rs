@@ -466,3 +466,44 @@ fn parse_autoeq_csv_parse_rew_txt_and_parse_fr_text_have_exact_parity() {
         parse_fr_text(gras_45ca, "txt", None).unwrap()
     );
 }
+
+#[test]
+fn parser_skips_trailing_metadata_lines_in_rew_and_autoeq_exports() {
+    use nsp_binaural::hptf::{parse_autoeq_csv, parse_rew_txt};
+
+    let rew = "* Model: HD600\n* Rig: B&K 5128\n* Freq(Hz) SPL(dB) Phase(degrees)\n20.0 1.5 -30\n1000.0 0.0 0\n20000.0 -2.0 45\nMin: 20 Hz\nMax: 20000 Hz\nSmoothing = 1/12 octave\nNotes: exported from REW (raw SPL)\nNotes:\n";
+    let rew_via_fr = parse_fr_text(rew, "txt", None).unwrap();
+    let rew_via_auto = parse_fr_text(rew, "auto", Some("hd600.txt")).unwrap();
+    let rew_via_legacy = parse_rew_txt(rew).unwrap();
+    assert_eq!(rew_via_fr, rew_via_auto);
+    assert_eq!(rew_via_fr, rew_via_legacy);
+    assert_eq!(
+        rew_via_fr.response.frequencies_hz,
+        vec![20.0, 1000.0, 20000.0]
+    );
+    assert_eq!(rew_via_fr.response.db, vec![1.5, 0.0, -2.0]);
+    assert_eq!(rew_via_fr.model.as_deref(), Some("HD600"));
+
+    let autoeq = "# Model: HD650\n# Rig: GRAS 45CA\nfrequency,raw,error\n20.0,-1.0,0.0\n1000.0,0.0,0.0\n20000.0,1.25,0.0\nMin: 20 Hz\nNotes: AutoEq export, smoothed\nSource=AutoEq\nNotes:\n";
+    let csv_via_fr = parse_fr_text(autoeq, "csv", None).unwrap();
+    let csv_via_auto = parse_fr_text(autoeq, "auto", Some("hd650.csv")).unwrap();
+    let csv_via_legacy = parse_autoeq_csv(autoeq).unwrap();
+    assert_eq!(csv_via_fr, csv_via_auto);
+    assert_eq!(csv_via_fr, csv_via_legacy);
+    assert_eq!(
+        csv_via_fr.response.frequencies_hz,
+        vec![20.0, 1000.0, 20000.0]
+    );
+    assert_eq!(csv_via_fr.response.db, vec![-1.0, 0.0, 1.25]);
+    assert_eq!(csv_via_fr.model.as_deref(), Some("HD650"));
+
+    for bad_trailing in [
+        "frequency,raw\n20,1\n1000,0\ntrailing garbage\n",
+        "frequency,raw\n20,1\n1000,bad=value\n",
+        "frequency,raw\n20,1\n1000:2.0\n",
+        "20 1\n1000 bad\n",
+    ] {
+        let error = parse_fr_text(bad_trailing, "auto", None).unwrap_err();
+        assert_eq!(error.code, "MismatchedGrid", "{bad_trailing}");
+    }
+}

@@ -845,7 +845,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/hptf/fr_compile.rs",
-      "sha256": "5ec4a317147a84a3853e9eb8115a3181a0742be6c06007cefceaa1e600b2cc0f"
+      "sha256": "f681d77fa61c3dd8ca1fbe03b6b16a55b2948f078de8e0d6de34c97830b5249d"
     },
     {
       "path": "modules/binaural-renderer/src/hptf/l1_personal.rs",
@@ -1061,7 +1061,7 @@
     },
     {
       "path": "modules/binaural-renderer/tests/fr_compile_tests.rs",
-      "sha256": "651ee3a83201b7fae619bc7d4a7935f2e1a563e620fd8a4b004c6ff4fefd409b"
+      "sha256": "905c762476be211232cb1de45608c62d5f4262d6f887dd5de8de15799c5efc3e"
     },
     {
       "path": "modules/binaural-renderer/tests/mode_alignment.rs",
@@ -1137,7 +1137,7 @@
     },
     {
       "path": "modules/binaural-renderer/tests/phase3_calibration.rs",
-      "sha256": "07ec8357c8ecaa6d7d0baa371149e56059071986c55c8ecd1518a9319672ccee"
+      "sha256": "68f8c9d2265e3ec9da44dff0019214c0f069ca91d9e678bc95d36339bfd8bc54"
     },
     {
       "path": "modules/binaural-renderer/tests/phase3_sofa_library.rs",

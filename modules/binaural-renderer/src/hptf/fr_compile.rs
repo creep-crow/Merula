@@ -479,6 +479,18 @@ fn parse_metadata_robust(
     (model, pad, anc_mode, side, rig, compensation)
 }
 
+fn is_trailing_metadata_line(line: &str, fields: &[&str]) -> bool {
+    let Some((key, _)) = line.split_once([':', '=']) else {
+        return false;
+    };
+    let key = key.trim();
+    !key.is_empty()
+        && key.parse::<f32>().is_err()
+        && fields
+            .first()
+            .is_none_or(|field| field.parse::<f32>().is_err())
+}
+
 fn parse_fr_input_internal(
     text: &str,
     requested: &str,
@@ -504,6 +516,9 @@ fn parse_fr_input_internal(
                 columns = choose_columns(&fields)?;
                 have_columns = true;
             }
+            continue;
+        }
+        if saw_data && is_trailing_metadata_line(candidate, &fields) {
             continue;
         }
         if fields.len() < 2 {

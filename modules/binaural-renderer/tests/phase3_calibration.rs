@@ -286,3 +286,33 @@ fn legacy_parsers_distinguish_target_diffuse_from_compensation_diffuse() {
         parse_fr_text(rew_comp, "txt", None).unwrap()
     );
 }
+
+#[test]
+fn legacy_parsers_skip_trailing_metadata_lines() {
+    let csv = "# Model: HD600\nfrequency,raw\n20,-1.5\n1000,0.0\n20000,1.5\nMin: 20 Hz\nNotes: AutoEq export\nSource=AutoEq\n";
+    let parsed_csv = parse_autoeq_csv(csv).unwrap();
+    assert_eq!(
+        parsed_csv.response.frequencies_hz,
+        vec![20.0, 1000.0, 20000.0]
+    );
+    assert_eq!(parsed_csv.response.db, vec![-1.5, 0.0, 1.5]);
+    assert_eq!(parsed_csv, parse_fr_text(csv, "csv", None).unwrap());
+
+    let rew = "* Model: HD600\n* Freq(Hz) SPL(dB)\n20 -1.5\n1000 0.0\n20000 1.5\nMin: 20 Hz\nNotes: REW export\nSmoothing = 1/12\n";
+    let parsed_rew = parse_rew_txt(rew).unwrap();
+    assert_eq!(
+        parsed_rew.response.frequencies_hz,
+        vec![20.0, 1000.0, 20000.0]
+    );
+    assert_eq!(parsed_rew.response.db, vec![-1.5, 0.0, 1.5]);
+    assert_eq!(parsed_rew, parse_fr_text(rew, "txt", None).unwrap());
+
+    assert_eq!(
+        parse_autoeq_csv("frequency,raw\n20,0\n1000,0\nnot metadata\n"),
+        Err(CalibrationError::MismatchedGrid)
+    );
+    assert_eq!(
+        parse_rew_txt("20 0\n1000 0\n1000:2.0\n"),
+        Err(CalibrationError::MismatchedGrid)
+    );
+}
