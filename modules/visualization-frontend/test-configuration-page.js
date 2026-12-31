@@ -7594,3 +7594,223 @@ console.log('PASS mobile popover grid reset, 44px touch targets, and jump bar ov
  }
 }
 console.log('PASS decoupled draft collection preserves Save for Next Restart on incomplete structural edits and Apply Live on invalid live-DSP edits');
+
+// Dedicated contract test for SOFA quick-pick sync, disabled-library filtering, BRIR panel mounting, and cross-mode write guards.
+{
+ const previousLanguage=getLanguage();
+ setLanguage('en');
+ const jsonHeaders={get:k=>k.toLowerCase()==='content-type'?'application/json':null};
+ const flush=()=>new Promise(resolve=>prior.setTimeout(resolve,0));
+ const optionValues=select=>select.children.map(option=>option.value).filter(Boolean);
+ const libraryOptionPaths=select=>optionValues(select).map(value=>JSON.parse(value).path);
+
+ const map=new Map();
+ const el=id=>{if(!map.has(id))map.set(id,new Element());return map.get(id);};
+ el('configForm').append(el('fields'));
+ el('savePresetInline').hidden=true;
+ el('savePresetAs').setAttribute('aria-expanded','false');
+
+ let libraries=[
+  {
+   id:'lib-enabled',
+   name:'Enabled Pack',
+   revision:'rev-1',
+   enabled:true,
+   results:[
+    {path:'D:/sofa/head-a.sofa',role:'human_hrtf',duplicate:false},
+    {path:'D:/sofa/room-a.sofa',role:'room_brir',duplicate:false},
+   ],
+  },
+  {
+   id:'lib-disabled',
+   name:'Disabled Pack',
+   revision:'rev-2',
+   enabled:false,
+   results:[
+    {path:'D:/sofa/head-disabled.sofa',role:'human_hrtf',duplicate:false},
+    {path:'D:/sofa/room-disabled.sofa',role:'room_brir',duplicate:false},
+   ],
+  },
+ ];
+ let catalogPoll=0;
+ let curCfg={
+  renderer:'binaural',mode:'olr',outputBackend:'wasapi',outputLayout:'2.0',sourcePolicy:'fixed',sourceStream:0,
+  bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',
+  sampleRate:48000,bufferFrames:256,clockSync:false,prebufferFrames:512,drainTimeoutMs:200,master:1,
+  wasapi:{endpointId:'ep-1',mode:'shared',periodFrames:480},
+  binaural:{mode:'hybrid',equalLoudnessMatch:true,externalization:0.7,rt60MidS:0.4,lfeGainDb:0,decoder:'bimagls',sofaFile:'D:/sofa/head-a.sofa',brirFile:'D:/sofa/existing-room.sofa',sofaLibrary:[{path:'D:/sofa/head-a.sofa',role:'listener'}]},
+  outputProcessing:{bypass:false,trim:[1,1],delayFrames:[0,0]},
+ };
+
+ globalThis.document={getElementById:el,createElement:tag=>new Element(tag),hidden:false,documentElement:{lang:'en',dataset:{theme:'dark'}},baseURI:'http://127.0.0.1/'};
+ globalThis.window={addEventListener(){}};
+ const timers=new Set();
+ globalThis.setTimeout=(fn,delay)=>{
+  if(delay>1000)return 0;
+  const id=prior.setTimeout(()=>{timers.delete(id);fn();},0);
+  timers.add(id);
+  return id;
+ };
+ globalThis.clearTimeout=id=>{timers.delete(id);prior.clearTimeout(id);};
+ globalThis.setInterval=()=>0;
+ globalThis.clearInterval=()=>{};
+ globalThis.fetch=async(url,options={})=>{
+  const method=(options.method??'GET').toUpperCase();
+  if(url.endsWith('/bootstrap'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({token:'tok-sofa'})};
+  if(url.endsWith('/drivers'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({drivers:[{name:'Fixture ASIO',driver:'asio:{fixture}'}]})};
+  if(url.endsWith('/endpoints'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({endpoints:[{id:'ep-1',name:'Headphones'}]})};
+  if(url.endsWith('/status'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({fsa:{known:true,stale:false,message:'ok',endpoint:'ep-1'},backend:null,activeConfigurationRevision:null,pendingConfigurationRevision:null,dspReloadError:null})};
+  if(url.endsWith('/presets')&&method==='GET')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({presets:[]})};
+  if(url.endsWith('/config/playback')&&method==='GET')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/playback.json',revision:'sofa-rev-1',config:structuredClone(curCfg),raw:JSON.stringify(curCfg),validationError:null,validationErrorDetail:null,formDefaults})};
+  if(url.endsWith('/binaural/libraries')&&method==='GET')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({libraries:structuredClone(libraries)})};
+  if(url.endsWith('/binaural/catalog')&&method==='GET')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({defaultRoot:'D:/sofa-catalog',packs:[{id:'pack-room',name:'Room Pack',subjectCount:2,sampleRateHz:48000,approxSizeMb:12,region:'Global',license:'CC0',commercialSafe:true}]})};
+  if(url.endsWith('/binaural/catalog/download')&&method==='POST'){
+   catalogPoll=0;
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({downloadId:'dl-1',status:'downloading'})};
+  }
+  if(url.endsWith('/binaural/catalog/download/dl-1')&&method==='GET'){
+   catalogPoll++;
+   if(catalogPoll===1)return {ok:true,status:200,headers:jsonHeaders,json:async()=>({downloadId:'dl-1',status:'downloading',completed:1,total:2})};
+   libraries=[...libraries,{id:'lib-catalog',name:'Room Pack',revision:'rev-cat',enabled:true,results:[{path:'D:/sofa/room-catalog.sofa',role:'room_brir',duplicate:false}]}];
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({downloadId:'dl-1',status:'complete',completed:2,total:2})};
+  }
+  if(url.endsWith('/binaural/libraries/scan')&&method==='POST'){
+   const body=JSON.parse(options.body);
+   const created={id:'lib-scanned',name:body.name||'Scanned',revision:'rev-scan',enabled:true,results:[{path:'D:/sofa/head-b.sofa',role:'human_hrtf',duplicate:false},{path:'D:/sofa/room-b.sofa',role:'room_brir',duplicate:false}]};
+   libraries=[...libraries.filter(l=>l.id!==created.id),created];
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({library:structuredClone(created)})};
+  }
+  if(url.includes('/binaural/libraries/')&&url.endsWith('/rescan')&&method==='POST'){
+   const id=decodeURIComponent(url.slice(url.indexOf('/binaural/libraries/')+'/binaural/libraries/'.length,-'/rescan'.length));
+   libraries=libraries.map(lib=>lib.id===id?{...lib,revision:'rev-rescanned',results:[...lib.results,{path:'D:/sofa/room-rescanned.sofa',role:'room_brir',duplicate:false}]}:lib);
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({ok:true})};
+  }
+  if(url.includes('/binaural/libraries/')&&method==='PATCH'){
+   const id=decodeURIComponent(url.slice(url.indexOf('/binaural/libraries/')+'/binaural/libraries/'.length));
+   const patch=JSON.parse(options.body);
+   libraries=libraries.map(lib=>lib.id===id?{...lib,enabled:patch.enabled,revision:`${lib.revision}-t`}:lib);
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({ok:true})};
+  }
+  if(url.includes('/binaural/libraries/')&&method==='DELETE'){
+   const id=decodeURIComponent(url.slice(url.indexOf('/binaural/libraries/')+'/binaural/libraries/'.length));
+   libraries=libraries.filter(lib=>lib.id!==id);
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({ok:true})};
+  }
+  throw Error(`Unexpected sofa-sync API ${method} ${url}`);
+ };
+
+ try{
+  await import(new URL('./configuration.js',import.meta.url).href+`?sofa-sync=${Date.now()}-${Math.random()}`);
+  await flush();await flush();
+  const byPath=p=>el('fields').querySelectorAll('[data-path]').find(n=>n.dataset.path===p);
+  const quickPick=r=>el('fields').querySelector(`[data-sofa-quick-pick="${r}"]`);
+  const panelEl=()=>el('fields').querySelector('[data-section="sofa-library"]');
+
+  // 1. Hybrid mode initial render: disabled library excluded from head & library quick-picks, active head selection preserved.
+  assert.ok(panelEl(),'SofaLibraryPanel mounts in hybrid mode');
+  assert.ok(el('fields').querySelector('[data-section="ear-selection-wizard"]'),'Ear selection wizard host mounts in hybrid mode');
+  assert.ok(panelEl().querySelector('[data-sofa-library-action="wizard"]'),'Wizard trigger button renders in hybrid mode');
+  assert.deepEqual(optionValues(quickPick('head')),['D:/sofa/head-a.sofa']);
+  assert.equal(quickPick('head').value,'D:/sofa/head-a.sofa','Initial head quick-pick preserves active sofaFile');
+  assert.deepEqual(libraryOptionPaths(quickPick('library')),['D:/sofa/head-a.sofa','D:/sofa/room-a.sofa']);
+
+  // 2. Hybrid mode cross-mode guard: clicking Use profile on a room entry does not mutate brirFile or dirty the form.
+  const dirtyBeforeRoomClick=el('dirtyState').textContent;
+  const hybridRoomUse=panelEl().querySelectorAll('[data-sofa-library-action="use"]').find(btn=>btn.dataset.sofaEntryRole==='room');
+  assert.ok(hybridRoomUse,'Room Use profile button renders in panel');
+  assert.equal(hybridRoomUse.disabled,true,'Room Use profile button is disabled in hybrid mode');
+  assert.equal(hybridRoomUse.attrs.title,t('config.sofaLibrary.roomRequiresBrir'));
+  hybridRoomUse.listeners.click();
+  el('toJson').onclick();
+  assert.equal(JSON.parse(el('rawConfig').value).binaural.brirFile,'D:/sofa/existing-room.sofa','Room click in hybrid mode does not mutate hidden brirFile');
+  assert.equal(el('dirtyState').textContent,dirtyBeforeRoomClick,'Room click in hybrid mode does not mark form dirty');
+
+  // 3. Scanning a new library in hybrid mode immediately updates head and library quick-picks while preserving active head selection.
+  const pathInput=panelEl().querySelector('[data-sofa-library-input="path"]');
+  const form=panelEl().querySelector('[data-sofa-library-form="true"]');
+  pathInput.value='D:/sofa/new-pack';
+  pathInput.listeners.input();
+  await form.listeners.submit({preventDefault(){}});
+  await flush();
+  assert.deepEqual(optionValues(quickPick('head')),['D:/sofa/head-a.sofa','D:/sofa/head-b.sofa']);
+  assert.equal(quickPick('head').value,'D:/sofa/head-a.sofa','Head quick-pick preserves active selection after scan');
+  assert.deepEqual(libraryOptionPaths(quickPick('library')),['D:/sofa/head-a.sofa','D:/sofa/room-a.sofa','D:/sofa/head-b.sofa','D:/sofa/room-b.sofa']);
+
+  // 4. Disabling lib-enabled removes its entries from quick-picks without clearing existing custom binaural.sofaFile.
+  const enabledRow=panelEl().querySelectorAll('[data-library-id="lib-enabled"]')[0];
+  await enabledRow.querySelector('[data-sofa-library-action="toggle"]').listeners.click();
+  await flush();
+  assert.deepEqual(optionValues(quickPick('head')),['D:/sofa/head-b.sofa']);
+  assert.equal(quickPick('head').value,'','Disabled entry is deselected in quick-pick dropdown');
+  assert.equal(byPath('binaural.sofaFile').value,'D:/sofa/head-a.sofa','Disabling library does not clear existing custom sofaFile path');
+
+  // Re-enable lib-enabled before switching to BRIR mode.
+  const reenableRow=panelEl().querySelectorAll('[data-library-id="lib-enabled"]')[0];
+  await reenableRow.querySelector('[data-sofa-library-action="toggle"]').listeners.click();
+  await flush();
+
+  // 5. Switch to crossfeed mode: SofaLibraryPanel must NOT mount.
+  const modeSelect=byPath('binaural.mode');
+  modeSelect.value='crossfeed';
+  modeSelect.listeners.change();
+  await flush();
+  assert.equal(panelEl(),null,'crossfeed mode does not mount SofaLibraryPanel');
+
+  // 6. Switch to BRIR mode: SofaLibraryPanel mounts without Ear Selection Wizard, disabled libraries excluded from room quick-pick.
+  byPath('binaural.mode').value='brir';
+  byPath('binaural.mode').listeners.change();
+  await flush();await flush();
+  assert.ok(panelEl(),'SofaLibraryPanel mounts in BRIR mode');
+  assert.equal(el('fields').querySelector('[data-section="ear-selection-wizard"]'),null,'Ear selection wizard host is omitted in BRIR mode');
+  assert.equal(panelEl().querySelector('[data-sofa-library-action="wizard"]'),null,'Wizard trigger button is omitted in BRIR mode');
+  assert.deepEqual(optionValues(quickPick('room')),['D:/sofa/room-a.sofa','D:/sofa/room-b.sofa']);
+
+  // 7. BRIR mode cross-mode guard: clicking Use profile on a head entry does not mutate sofaFile or call markDirty.
+  el('dirtyState').textContent='clean-sentinel';
+  const brirHeadUse=panelEl().querySelectorAll('[data-sofa-library-action="use"]').find(btn=>btn.dataset.sofaEntryRole==='head');
+  assert.ok(brirHeadUse,'Head Use profile button renders in BRIR panel');
+  assert.equal(brirHeadUse.disabled,true,'Head Use profile button is disabled in BRIR mode');
+  assert.equal(brirHeadUse.attrs.title,t('config.sofaLibrary.headRequiresHybrid'));
+  brirHeadUse.listeners.click();
+  el('toJson').onclick();
+  assert.equal(JSON.parse(el('rawConfig').value).binaural.sofaFile,'D:/sofa/head-a.sofa','Head click in BRIR mode does not mutate hidden sofaFile');
+  assert.equal(el('dirtyState').textContent,'clean-sentinel','Head click in BRIR mode does not call markDirty');
+
+  // 8. Rescanning, catalog downloading, and removing in BRIR mode immediately update the room quick-pick.
+  const brirRow=panelEl().querySelectorAll('[data-library-id="lib-enabled"]')[0];
+  await brirRow.querySelector('[data-sofa-library-action="rescan"]').listeners.click();
+  await flush();
+  assert.ok(optionValues(quickPick('room')).includes('D:/sofa/room-rescanned.sofa'),'Rescan updates room quick-pick immediately');
+
+  const packBox=panelEl().querySelector('[data-sofa-catalog-pack="pack-room"]');
+  const ackBox=panelEl().querySelector('[data-sofa-catalog-ack="true"]');
+  packBox.checked=true;packBox.listeners.change();
+  ackBox.checked=true;ackBox.listeners.change();
+  await panelEl().querySelector('[data-sofa-catalog-action="download"]').listeners.click();
+  for(let i=0;i<6;i++)await flush();
+  assert.ok(optionValues(quickPick('room')).includes('D:/sofa/room-catalog.sofa'),'Catalog download updates room quick-pick immediately');
+
+  // Clicking Use profile on a room entry in BRIR mode populates binaural.brirFile and marks dirty.
+  const brirRoomUse=panelEl().querySelectorAll('[data-sofa-library-action="use"]').find(btn=>btn.dataset.sofaEntryRole==='room');
+  assert.equal(brirRoomUse.disabled,false,'Room Use profile button is enabled in BRIR mode');
+  brirRoomUse.listeners.click();
+  assert.equal(byPath('binaural.brirFile').value,'D:/sofa/room-a.sofa','Room Use profile populates binaural.brirFile in BRIR mode');
+  assert.notEqual(el('dirtyState').textContent,'clean-sentinel','Room Use profile marks form dirty in BRIR mode');
+
+  // Removing lib-scanned updates room quick-pick immediately while keeping active room-a.sofa selected.
+  const scannedRow=panelEl().querySelectorAll('[data-library-id="lib-scanned"]')[0];
+  await scannedRow.querySelector('[data-sofa-library-action="remove"]').listeners.click();
+  await flush();
+  assert.equal(optionValues(quickPick('room')).includes('D:/sofa/room-b.sofa'),false,'Removed library entries disappear from room quick-pick');
+  assert.equal(quickPick('room').value,'D:/sofa/room-a.sofa','Active room quick-pick selection is preserved after removing another library');
+ }finally{
+  for(const id of timers)prior.clearTimeout(id);
+  timers.clear();
+  setLanguage(previousLanguage);
+  for(const [key,value]of Object.entries(prior)){
+   if(value===undefined)delete globalThis[key];
+   else globalThis[key]=value;
+  }
+ }
+}
+console.log('PASS SOFA quick-pick sync, disabled-library filtering, BRIR panel mounting, and cross-mode profile write guards');

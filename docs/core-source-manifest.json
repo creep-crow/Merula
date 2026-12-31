@@ -4005,7 +4005,8 @@
     },
     {
       "path": "modules/visualization-frontend/configuration.js",
-      "sha256": "2bf7fb8f2b3faadee0ca5cbe2fe6026b002a3c3c37537ab37a1dbeb575936539"
+      "sha256": "a2e182d58f45e9a3326e0ca5b05b7969a4340ca2b838595f476fb76264a53a07",
+      "bytes": 360062
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -4045,7 +4046,8 @@
     },
     {
       "path": "modules/visualization-frontend/i18n-messages.js",
-      "sha256": "2f3560c490ddcfc290498e5ebc8b38a448726f07e5b6a6634c37b5068795f8f1"
+      "sha256": "f1967af6c3809bcd148cbf08329062e2585a37da1a54aaec19be7fcad18d82a4",
+      "bytes": 229613
     },
     {
       "path": "modules/visualization-frontend/i18n.js",
@@ -4149,7 +4151,8 @@
     },
     {
       "path": "modules/visualization-frontend/sofa-library-panel.js",
-      "sha256": "d685cd8c2699522aa5dbe22709dc55b840f53d511e1cf6377d33e9debbbc1f36"
+      "sha256": "5bd08027a73a40e82f3ecaf230713b67647c853dc7f6207b312208e25bb1dfad",
+      "bytes": 22542
     },
     {
       "path": "modules/visualization-frontend/sofa-library.js",
@@ -4157,7 +4160,8 @@
     },
     {
       "path": "modules/visualization-frontend/sofa-wizard.css",
-      "sha256": "f46cf5753376795dadfe5adb24913b7aa7721a4378a2571896dd274932a2fe4f"
+      "sha256": "c531aba2e507c9545c75756a8171e31bfb0e25350779950ec5f6843c7923030a",
+      "bytes": 5584
     },
     {
       "path": "modules/visualization-frontend/spatial-pattern.js",
@@ -4205,7 +4209,8 @@
     },
     {
       "path": "modules/visualization-frontend/test-configuration-page.js",
-      "sha256": "724037c77b0b23dfa70a09be29d60fe125bb321f986bb1dd5403ed3909a1f970"
+      "sha256": "4de17250f6a636a2c398ab7ac0826ef8abdb8a228c564d380561c712105c1734",
+      "bytes": 516903
     },
     {
       "path": "modules/visualization-frontend/test-configuration.js",
@@ -4281,7 +4286,8 @@
     },
     {
       "path": "modules/visualization-frontend/test-sofa-library.js",
-      "sha256": "0999274fba42e7f2ad8109caed670ca4f1730617ded760bd41dcfcf61b16560f"
+      "sha256": "e1d7cd24a7b1a7794d1cc08a9d3a2ba6eba8d4a06a5ae80bebb51d00442e711e",
+      "bytes": 16084
     },
     {
       "path": "modules/visualization-frontend/test-spatial-pattern.js",

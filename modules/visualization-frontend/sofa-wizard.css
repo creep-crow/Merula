@@ -1,4 +1,4 @@
-﻿/* Dense SOFA and ear-selection workspace surfaces. */
+/* Dense SOFA and ear-selection workspace surfaces. */
 .sofa-library-panel,
 .ear-selection-wizard {
   grid-column: 1 / -1;
@@ -68,6 +68,17 @@
   padding-block: 0.45rem;
   font-variant-numeric: tabular-nums;
 }
+.sofa-library-entry-meta {
+  display: grid;
+  gap: 0.2rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.sofa-library-mode-hint,
+.sofa-library-notice {
+  margin: 0;
+  color: var(--ink-secondary);
+}
 .sofa-library-panel button,
 .ear-selection-wizard button {
   min-height: 44px;
@@ -80,6 +91,12 @@
 }
 .sofa-library-panel button:hover,
 .ear-selection-wizard button:hover { transform: translateY(-1px); }
+.sofa-library-panel button:disabled,
+.ear-selection-wizard button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  transform: none;
+}
 .sofa-library-panel button:focus-visible,
 .ear-selection-wizard button:focus-visible,
 .sofa-library-panel input:focus-visible,

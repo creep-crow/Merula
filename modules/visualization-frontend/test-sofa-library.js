@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {SofaLibraryClient, isLibraryEntryAccepted, libraryEntryStatusLabel, normalizeImportEntry, normalizeLibraryEntryRole, summarizeScanResults} from './sofa-library.js';
-import {SofaLibraryPanel} from './sofa-library-panel.js';
+import {SofaLibraryPanel, isLibraryRoleApplicableForMode} from './sofa-library-panel.js';
 
 assert.deepEqual(normalizeImportEntry('C:/耳机/test.sofa'), {path: 'C:/耳机/test.sofa', kind: 'file'});
 assert.deepEqual(normalizeImportEntry({path: 'C:/rooms', directory: true}), {path: 'C:/rooms', kind: 'directory', size: undefined});
@@ -174,3 +174,120 @@ assert.deepEqual(JSON.parse(startReq.options.body), {
 const cancelRes = await catalogClient.cancelCatalogDownload('9001');
 assert.equal(cancelRes.status, 'cancelling');
 console.log('SOFA catalog download and progress contract tests passed');
+
+// Cross-mode applicability, setProfile guards, disabled button feedback, and hybrid-only wizard button.
+assert.equal(isLibraryRoleApplicableForMode('head', 'hybrid'), true);
+assert.equal(isLibraryRoleApplicableForMode('room', 'hybrid'), false);
+assert.equal(isLibraryRoleApplicableForMode('room', 'brir'), true);
+assert.equal(isLibraryRoleApplicableForMode('head', 'brir'), false);
+assert.equal(isLibraryRoleApplicableForMode('head', 'crossfeed'), false);
+assert.equal(isLibraryRoleApplicableForMode('room', 'crossfeed'), false);
+assert.equal(isLibraryRoleApplicableForMode({role: 'human_hrtf'}, 'hybrid'), true);
+assert.equal(isLibraryRoleApplicableForMode({role: 'room_brir'}, 'brir'), true);
+
+{
+  class MockNode {
+    constructor(tag = 'div') {
+      this.tag = tag;
+      this.tagName = tag.toUpperCase();
+      this.children = [];
+      this.dataset = {};
+      this.attrs = {};
+      this.listeners = {};
+      this.textContent = '';
+      this.disabled = false;
+    }
+    append(...nodes) {
+      for (const n of nodes) {
+        if (!n) continue;
+        this.children.push(n);
+      }
+    }
+    replaceChildren(...nodes) {
+      this.children = [];
+      this.append(...nodes);
+    }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    addEventListener(type, fn) { this.listeners[type] = fn; }
+    findAll(pred) {
+      const out = [];
+      for (const c of this.children) {
+        if (pred(c)) out.push(c);
+        out.push(...c.findAll(pred));
+      }
+      return out;
+    }
+  }
+  const prevDoc = globalThis.document;
+  globalThis.document = {createElement: tag => new MockNode(tag)};
+  try {
+    const headEntry = {path: 'D:/sofas/head.sofa', role: 'human_hrtf', duplicate: false};
+    const roomEntry = {path: 'D:/sofas/room.sofa', role: 'room_brir', duplicate: false};
+    const mockLibs = [{id: 'lib-1', name: 'Mixed', revision: 'r1', enabled: true, results: [headEntry, roomEntry]}];
+
+    // Hybrid mode: room blocked, head allowed, wizard button rendered.
+    const hybridConfig = {binaural: {mode: 'hybrid', sofaFile: null, brirFile: 'D:/sofas/keep-room.sofa'}};
+    let hybridChanges = 0;
+    const hybridHost = new MockNode('div');
+    const hybridPanel = new SofaLibraryPanel({
+      container: hybridHost,
+      client: {libraries: async () => ({libraries: mockLibs})},
+      getConfig: () => hybridConfig,
+      onChange: () => { hybridChanges += 1; },
+      onStartWizard: () => {},
+    });
+    await hybridPanel.refresh(true);
+    const hybridUseButtons = hybridHost.findAll(n => n.dataset.sofaLibraryAction === 'use');
+    const hybridHeadBtn = hybridUseButtons.find(n => n.dataset.sofaEntryRole === 'head');
+    const hybridRoomBtn = hybridUseButtons.find(n => n.dataset.sofaEntryRole === 'room');
+    assert.equal(hybridHeadBtn.disabled, false);
+    assert.equal(hybridRoomBtn.disabled, true);
+    assert.equal(hybridRoomBtn.dataset.modeMismatch, 'true');
+    assert.ok(hybridRoomBtn.attrs.title.includes('BRIR'));
+    assert.equal(hybridHost.findAll(n => n.dataset.sofaLibraryAction === 'wizard').length, 1);
+
+    assert.equal(hybridPanel.setProfile(roomEntry), false);
+    assert.equal(hybridConfig.binaural.brirFile, 'D:/sofas/keep-room.sofa');
+    assert.equal(hybridChanges, 0);
+    assert.equal(hybridHost.findAll(n => n.dataset.sofaLibraryNotice === 'true').length, 1);
+
+    assert.equal(hybridPanel.setProfile(headEntry), true);
+    assert.equal(hybridConfig.binaural.sofaFile, 'D:/sofas/head.sofa');
+    assert.equal(hybridChanges, 1);
+    assert.equal(hybridHost.findAll(n => n.dataset.sofaLibraryNotice === 'true').length, 0);
+
+    // BRIR mode: head blocked, room allowed, wizard button omitted.
+    const brirConfig = {binaural: {mode: 'brir', sofaFile: 'D:/sofas/keep-head.sofa', brirFile: null}};
+    let brirChanges = 0;
+    const brirHost = new MockNode('div');
+    const brirPanel = new SofaLibraryPanel({
+      container: brirHost,
+      client: {libraries: async () => ({libraries: mockLibs})},
+      getConfig: () => brirConfig,
+      onChange: () => { brirChanges += 1; },
+      onStartWizard: () => {},
+    });
+    await brirPanel.refresh(true);
+    const brirUseButtons = brirHost.findAll(n => n.dataset.sofaLibraryAction === 'use');
+    const brirHeadBtn = brirUseButtons.find(n => n.dataset.sofaEntryRole === 'head');
+    const brirRoomBtn = brirUseButtons.find(n => n.dataset.sofaEntryRole === 'room');
+    assert.equal(brirRoomBtn.disabled, false);
+    assert.equal(brirHeadBtn.disabled, true);
+    assert.equal(brirHeadBtn.dataset.modeMismatch, 'true');
+    assert.ok(brirHeadBtn.attrs.title.includes('Hybrid'));
+    assert.equal(brirHost.findAll(n => n.dataset.sofaLibraryAction === 'wizard').length, 0);
+
+    assert.equal(brirPanel.setProfile(headEntry), false);
+    assert.equal(brirConfig.binaural.sofaFile, 'D:/sofas/keep-head.sofa');
+    assert.equal(brirChanges, 0);
+    assert.equal(brirHost.findAll(n => n.dataset.sofaLibraryNotice === 'true').length, 1);
+
+    assert.equal(brirPanel.setProfile(roomEntry), true);
+    assert.equal(brirConfig.binaural.brirFile, 'D:/sofas/room.sofa');
+    assert.equal(brirChanges, 1);
+  } finally {
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+  }
+}
+console.log('SOFA panel cross-mode write guard and wizard scoping tests passed');
