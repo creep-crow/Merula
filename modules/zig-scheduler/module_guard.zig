@@ -2849,6 +2849,7 @@ test "resolveConfinedDirectoryNoReparse enforces root confinement and rejects ju
         try tmp.dir.makePath("Home/sofa-libraries");
         try tmp.dir.makePath("home");
         try tmp.dir.writeFile(.{ .sub_path = "Home/not-a-dir.txt", .data = "x" });
+        try tmp.dir.writeFile(.{ .sub_path = "Home/sofa-libraries/nested-file.txt", .data = "x" });
         try tmp.dir.makePath("outside");
 
         const home_path = try tmp.dir.realpathAlloc(alloc, "Home");
@@ -2859,6 +2860,8 @@ test "resolveConfinedDirectoryNoReparse enforces root confinement and rejects ju
         defer alloc.free(existing_sub);
         const regular_file = try tmp.dir.realpathAlloc(alloc, "Home/not-a-dir.txt");
         defer alloc.free(regular_file);
+        const nested_file = try tmp.dir.realpathAlloc(alloc, "Home/sofa-libraries/nested-file.txt");
+        defer alloc.free(nested_file);
         const outside_dir = try tmp.dir.realpathAlloc(alloc, "outside");
         defer alloc.free(outside_dir);
 
@@ -2881,8 +2884,12 @@ test "resolveConfinedDirectoryNoReparse enforces root confinement and rejects ju
         try std.testing.expectError(error.UntrustedRuntimePath, resolveConfinedDirectoryNoReparse(alloc, home_path, "/"));
         try std.testing.expectError(error.UntrustedRuntimePath, resolveConfinedDirectoryNoReparse(alloc, home_path, outside_dir));
         try std.testing.expectError(error.NotDir, resolveConfinedDirectoryNoReparse(alloc, home_path, regular_file));
+        try std.testing.expectError(error.NotDir, resolveConfinedDirectoryNoReparse(alloc, home_path, nested_file));
+        const under_nested_file = try std.fmt.allocPrint(alloc, "{s}/leaf", .{nested_file});
+        defer alloc.free(under_nested_file);
+        try std.testing.expectError(error.NotDir, resolveConfinedDirectoryNoReparse(alloc, home_path, under_nested_file));
 
-        // Symlinked subdirectory or ancestor inside home is rejected.
+        // Symlinked subdirectory or ancestor inside home is rejected (including after deepest_real advances).
         const link_dir = try std.fmt.allocPrint(alloc, "{s}/link-outside", .{home_path});
         defer alloc.free(link_dir);
         try std.fs.cwd().symLink(outside_dir, link_dir, .{ .is_directory = true });
@@ -2890,6 +2897,10 @@ test "resolveConfinedDirectoryNoReparse enforces root confinement and rejects ju
         const under_link = try std.fmt.allocPrint(alloc, "{s}/nested-pack", .{link_dir});
         defer alloc.free(under_link);
         try std.testing.expectError(error.ReparsePointRejected, resolveConfinedDirectoryNoReparse(alloc, home_path, under_link));
+        const nested_link = try std.fmt.allocPrint(alloc, "{s}/nested-link", .{existing_sub});
+        defer alloc.free(nested_link);
+        try std.fs.cwd().symLink(outside_dir, nested_link, .{ .is_directory = true });
+        try std.testing.expectError(error.ReparsePointRejected, resolveConfinedDirectoryNoReparse(alloc, home_path, nested_link));
 
         // Symlinked root_dir itself is rejected.
         const link_home = try std.fmt.allocPrint(alloc, "{s}/link-home", .{outside_dir});
@@ -2976,6 +2987,7 @@ test "resolveConfinedDirectoryNoReparse enforces root confinement and rejects ju
 
     try tmp.dir.makePath("home/sofa-libraries");
     try tmp.dir.writeFile(.{ .sub_path = "home/not-a-dir.txt", .data = "x" });
+    try tmp.dir.writeFile(.{ .sub_path = "home/sofa-libraries/nested-file.txt", .data = "x" });
     try tmp.dir.makePath("outside");
 
     const home_path = try tmp.dir.realpathAlloc(alloc, "home");
@@ -2984,6 +2996,8 @@ test "resolveConfinedDirectoryNoReparse enforces root confinement and rejects ju
     defer alloc.free(existing_sub);
     const regular_file = try tmp.dir.realpathAlloc(alloc, "home/not-a-dir.txt");
     defer alloc.free(regular_file);
+    const nested_file = try tmp.dir.realpathAlloc(alloc, "home/sofa-libraries/nested-file.txt");
+    defer alloc.free(nested_file);
     const outside_dir = try tmp.dir.realpathAlloc(alloc, "outside");
     defer alloc.free(outside_dir);
 
@@ -3000,6 +3014,10 @@ test "resolveConfinedDirectoryNoReparse enforces root confinement and rejects ju
     try std.testing.expect(isWithinRootLexical(expected_existing, resolved_future));
 
     try std.testing.expectError(error.NotDir, resolveConfinedDirectoryNoReparse(alloc, home_path, regular_file));
+    try std.testing.expectError(error.NotDir, resolveConfinedDirectoryNoReparse(alloc, home_path, nested_file));
+    const under_nested_file = try std.fmt.allocPrint(alloc, "{s}\\leaf", .{nested_file});
+    defer alloc.free(under_nested_file);
+    try std.testing.expectError(error.NotDir, resolveConfinedDirectoryNoReparse(alloc, home_path, under_nested_file));
     try std.testing.expectError(error.UntrustedRuntimePath, resolveConfinedDirectoryNoReparse(alloc, home_path, outside_dir));
 
     const junction_dir = try std.fmt.allocPrint(alloc, "{s}\\junction", .{home_path});
@@ -3009,6 +3027,10 @@ test "resolveConfinedDirectoryNoReparse enforces root confinement and rejects ju
     const under_junction = try std.fmt.allocPrint(alloc, "{s}\\sub", .{junction_dir});
     defer alloc.free(under_junction);
     try std.testing.expectError(error.ReparsePointRejected, resolveConfinedDirectoryNoReparse(alloc, home_path, under_junction));
+    const nested_junction = try std.fmt.allocPrint(alloc, "{s}\\nested-junction", .{existing_sub});
+    defer alloc.free(nested_junction);
+    try runIcaclsForTest(alloc, &.{ "cmd.exe", "/c", "mklink", "/J", nested_junction, outside_dir });
+    try std.testing.expectError(error.ReparsePointRejected, resolveConfinedDirectoryNoReparse(alloc, home_path, nested_junction));
 
     // Windows TOCTOU race regression: pinning a destination directory either blocks
     // delete/rename swaps via NTFS share mode (FILE_LIST_DIRECTORY without FILE_SHARE_DELETE)

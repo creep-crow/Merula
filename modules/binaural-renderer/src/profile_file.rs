@@ -42,7 +42,7 @@ fn reserved_device(component: &str) -> bool {
 /// Leaves `\\?\UNC\...`, `\\?\Volume{...}\...`, `\\.\...`, and `\\server\share`
 /// unchanged so they remain rejected by local drive validation.
 #[cfg(windows)]
-fn normalize_windows_verbatim_drive(path: &str) -> &str {
+pub(crate) fn normalize_windows_verbatim_drive(path: &str) -> &str {
     if let Some(rest) = path.strip_prefix(r"\\?\")
         && matches!(rest.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic())
     {

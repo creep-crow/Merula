@@ -1232,17 +1232,22 @@ fn is_reparse_point(metadata: &fs::Metadata) -> bool {
 
 fn output_dir_path(raw: &Path) -> Result<PathBuf, FrCompileError> {
     let text = raw.to_string_lossy();
-    if text.trim().is_empty()
-        || text.starts_with("\\\\")
-        || text.starts_with("//")
-        || text.bytes().any(|byte| byte < 0x20)
+    #[cfg(windows)]
+    let normalized_text = crate::profile_file::normalize_windows_verbatim_drive(text.as_ref());
+    #[cfg(not(windows))]
+    let normalized_text = text.as_ref();
+    if normalized_text.trim().is_empty()
+        || normalized_text.starts_with("\\\\")
+        || normalized_text.starts_with("//")
+        || normalized_text.bytes().any(|byte| byte < 0x20)
     {
         return Err(FrCompileError::new(
             "InvalidOptions",
             "output-dir must be a non-empty local path and may not be a UNC path",
         ));
     }
-    if raw
+    let check_path = Path::new(normalized_text);
+    if check_path
         .components()
         .any(|component| component == Component::ParentDir)
     {
@@ -1251,13 +1256,13 @@ fn output_dir_path(raw: &Path) -> Result<PathBuf, FrCompileError> {
             "output-dir may not contain parent traversal segments",
         ));
     }
-    fs::create_dir_all(raw).map_err(|error| {
+    fs::create_dir_all(check_path).map_err(|error| {
         FrCompileError::new(
             "InvalidOptions",
             format!("cannot create output-dir: {error}"),
         )
     })?;
-    let symlink_meta = fs::symlink_metadata(raw).map_err(|error| {
+    let symlink_meta = fs::symlink_metadata(check_path).map_err(|error| {
         FrCompileError::new(
             "InvalidOptions",
             format!("cannot inspect output-dir: {error}"),
@@ -1269,7 +1274,7 @@ fn output_dir_path(raw: &Path) -> Result<PathBuf, FrCompileError> {
             "output-dir must be a local directory and may not be a link",
         ));
     }
-    let canonical = fs::canonicalize(raw).map_err(|error| {
+    let canonical = fs::canonicalize(check_path).map_err(|error| {
         FrCompileError::new(
             "InvalidOptions",
             format!("cannot resolve output-dir: {error}"),
