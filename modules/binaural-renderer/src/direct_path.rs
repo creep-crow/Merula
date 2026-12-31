@@ -651,14 +651,6 @@ impl Voice {
     }
 
     #[inline(never)]
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn render_cached(&mut self, input: &[f32], gain: f32, out: &mut [[f32; 2]]) {
-        let mut scratch = Scratch::default();
-        self.render_cached_with_scratch(input, gain, out, &mut scratch);
-    }
-
-    #[inline(never)]
     pub(crate) fn render_cached_with_scratch(
         &mut self,
         input: &[f32],
