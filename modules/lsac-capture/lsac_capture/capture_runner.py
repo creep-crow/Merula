@@ -111,10 +111,10 @@ def run_capture_session(
         else:
             raise RuntimeError(readiness_failure_message(failures))
         started = time.time()
-        deadline = time.monotonic() + seconds
         if on_ready is not None:
             on_ready(ctx, started)
         print(ready_marker, flush=True)
+        deadline = time.monotonic() + seconds
         while (
             not session.stop.is_set()
             and time.monotonic() < deadline

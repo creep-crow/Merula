@@ -2771,7 +2771,7 @@
     },
     {
       "path": "modules/lsac-capture/lsac_capture/capture_runner.py",
-      "sha256": "57ef38dfaa4fb87f46bd3f6ac2bc78e43ac251535b74197d919c6d7961b15e6c"
+      "sha256": "8420cb8ba13ba696db9ae990c61350563051a6f45658e11d1c8ca38872bb6c50"
     },
     {
       "path": "modules/lsac-capture/lsac_capture/core.py",
@@ -2959,7 +2959,7 @@
     },
     {
       "path": "modules/lsac-capture/tests/test_capture_runner.py",
-      "sha256": "9cf9cda82cf3740ef2aff72361c75af7052dda615588f6e73700fbf2d4481755"
+      "sha256": "316c95aaadab8e8093888e752d715e268d2a018832c844d052388d93a4969186"
     },
     {
       "path": "modules/lsac-capture/tests/test_core.py",

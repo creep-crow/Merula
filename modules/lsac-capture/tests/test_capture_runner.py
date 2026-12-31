@@ -316,6 +316,132 @@ class CaptureRunnerTests(unittest.TestCase):
             self.assertIn("producer_stuck", result["capture_failures"])
             self.assertIn("playback_not_stopped", result["capture_failures"])
 
+    def test_run_capture_session_starts_deadline_after_on_ready_and_ready_marker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out"
+            clock = [100.0]
+            tick_times = []
+            ready_printed = False
+
+            def fake_monotonic():
+                return clock[0]
+
+            def fake_sleep(dt):
+                clock[0] += dt
+
+            def start_producers(ctx):
+                ctx.ready.set()
+                return (
+                    ctx.guard(lambda: ctx.session.stop.wait(5)),
+                    ctx.guard(lambda: ctx.session.stop.wait(5)),
+                )
+
+            def on_ready(ctx, started):
+                # Simulate slow atomic_json / file-lock retry exceeding capture seconds.
+                clock[0] += 10.0
+
+            class DelayedStdout(io.StringIO):
+                def write(self, s):
+                    nonlocal ready_printed
+                    if "READY_DELAY_TEST" in s:
+                        ready_printed = True
+                        clock[0] += 2.0
+                    return super().write(s)
+
+            def on_poll_tick(ctx):
+                self.assertTrue(ready_printed)
+                tick_times.append(clock[0])
+                return False
+
+            stdout = DelayedStdout()
+            with (
+                patch("lsac_capture.session.Session", FakeSession),
+                patch("lsac_capture.session.replay_check", return_value={"errors": []}),
+                patch(
+                    "lsac_capture.capture_runner.time.monotonic",
+                    side_effect=fake_monotonic,
+                ),
+                patch(
+                    "lsac_capture.capture_runner.time.sleep",
+                    side_effect=fake_sleep,
+                ),
+                contextlib.redirect_stdout(stdout),
+            ):
+                result = capture_runner.run_capture_session(
+                    out,
+                    {"schema": 1},
+                    5.0,
+                    start_producers=start_producers,
+                    is_ready=lambda session: True,
+                    readiness_failure_message=lambda failures: "not ready",
+                    ready_marker="READY_DELAY_TEST",
+                    build_live_status=lambda ctx, started: {"phase": "ready"},
+                    get_closed_counts=lambda: {"audio_block": 10},
+                    poll_interval=1.0,
+                    on_ready=on_ready,
+                    on_poll_tick=on_poll_tick,
+                )
+
+            self.assertEqual(result["status"], "completed")
+            self.assertIn("READY_DELAY_TEST", stdout.getvalue())
+            # 100.0 + 10.0 (on_ready) + 2.0 (ready_marker) = 112.0 start, 5.0s window -> 117.0.
+            self.assertEqual(tick_times, [112.0, 113.0, 114.0, 115.0, 116.0])
+            self.assertEqual(clock[0], 117.0)
+
+    def test_run_capture_session_on_ready_failure_skips_marker_and_marks_incomplete(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out"
+            stdout = io.StringIO()
+            poll_called = False
+
+            def start_producers(ctx):
+                ctx.ready.set()
+                return (
+                    ctx.guard(lambda: ctx.session.stop.wait(5)),
+                    ctx.guard(lambda: ctx.session.stop.wait(5)),
+                )
+
+            def failing_on_ready(ctx, started):
+                raise PermissionError("live-status.json locked")
+
+            def on_poll_tick(ctx):
+                nonlocal poll_called
+                poll_called = True
+                return False
+
+            with (
+                patch("lsac_capture.session.Session", FakeSession),
+                patch("lsac_capture.session.replay_check") as replay,
+                contextlib.redirect_stdout(stdout),
+            ):
+                with self.assertRaisesRegex(PermissionError, "live-status.json locked"):
+                    capture_runner.run_capture_session(
+                        out,
+                        {"schema": 1},
+                        5.0,
+                        start_producers=start_producers,
+                        is_ready=lambda session: True,
+                        readiness_failure_message=lambda failures: "not ready",
+                        ready_marker="READY_SHOULD_NOT_PRINT",
+                        build_live_status=lambda ctx, started: {"phase": "ready"},
+                        get_closed_counts=lambda: {"audio_block": 0},
+                        on_ready=failing_on_ready,
+                        on_poll_tick=on_poll_tick,
+                    )
+                replay.assert_not_called()
+
+            self.assertNotIn("READY_SHOULD_NOT_PRINT", stdout.getvalue())
+            self.assertFalse(poll_called)
+            result = json.loads((out / "result.json").read_text(encoding="utf-8"))
+            status = json.loads((out / "live-status.json").read_text(encoding="utf-8"))
+            self.assertEqual(result["status"], "incomplete")
+            self.assertTrue(
+                any("live-status.json locked" in f for f in result["capture_failures"])
+            )
+            self.assertEqual(status["phase"], "closed")
+
 
 class TapCaptureLifecycleTests(unittest.TestCase):
     def _make_ready_producers(self, out, stop_after_ready=True):
@@ -486,6 +612,77 @@ class TapCaptureLifecycleTests(unittest.TestCase):
             disk = json.loads((out / "result.json").read_text(encoding="utf-8"))
             self.assertEqual(disk["status"], "incomplete")
             self.assertEqual(disk["replay"]["errors"], ["audio_frame_gap"])
+
+    def test_tap_capture_on_ready_atomic_json_delay_does_not_shorten_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "tap-slow-ready"
+            fake_capture, fake_supervised = self._make_ready_producers(
+                out, stop_after_ready=False
+            )
+            clock = [50.0]
+            ready_written = False
+            poll_writes = []
+            real_sleep = time.sleep
+            real_atomic = capture_runner.atomic_json
+
+            def fake_monotonic():
+                return clock[0]
+
+            def fake_sleep(dt):
+                if not ready_written:
+                    real_sleep(0.005)
+                    return
+                clock[0] += dt
+
+            def slow_tap_atomic(path, data):
+                nonlocal ready_written
+                ready_written = True
+                # Exceed requested seconds=1.0 during READY live-status.json write.
+                clock[0] += 3.5
+                return real_atomic(path, data)
+
+            def spy_runner_atomic(path, data):
+                if (
+                    Path(path).name == "live-status.json"
+                    and data.get("phase") != "closed"
+                ):
+                    poll_writes.append(clock[0])
+                return real_atomic(path, data)
+
+            with (
+                patch("lsac_capture.session.Session", FakeSession),
+                patch(
+                    "lsac_capture.session.replay_check",
+                    return_value={"errors": []},
+                ),
+                patch("lsac_capture.tap_capture.capture", side_effect=fake_capture),
+                patch(
+                    "lsac_capture.tap_capture.supervised", side_effect=fake_supervised
+                ),
+                patch(
+                    "lsac_capture.tap_capture.atomic_json",
+                    side_effect=slow_tap_atomic,
+                ),
+                patch(
+                    "lsac_capture.capture_runner.atomic_json",
+                    side_effect=spy_runner_atomic,
+                ),
+                patch(
+                    "lsac_capture.capture_runner.time.monotonic",
+                    side_effect=fake_monotonic,
+                ),
+                patch(
+                    "lsac_capture.capture_runner.time.sleep",
+                    side_effect=fake_sleep,
+                ),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                result = tap_capture.run(out, seconds=1.0)
+
+            self.assertEqual(result["status"], "completed")
+            # 50.0 + 3.5 (on_ready) = 53.5 start; 1.0s capture at 0.25s poll -> 4 ticks.
+            self.assertEqual(poll_writes, [53.5, 53.75, 54.0, 54.25])
+            self.assertEqual(clock[0], 54.5)
 
 
 class RigCaptureLifecycleTests(unittest.TestCase):
