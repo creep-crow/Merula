@@ -39,25 +39,25 @@ PROLOGUE_BYTES = 32
 ENTRY_PROLOGUE = PROLOGUE_BYTES
 
 
+def _base_disp(pe, entry_rva, sections=None):
+    try:
+        start = pdb_symbols.rva_to_offset(pe, entry_rva, sections=sections)
+    except pdb_symbols.ProfileError as exc:
+        raise layout.LayoutError(str(exc)) from exc
+    if start is None:
+        raise layout.LayoutError("entry RVA outside every section")
+    body = pe[start : start + 0x200]
+    for j in range(2, len(body) - 6):
+        if body[j - 2] == 0x8D and (body[j - 1] & 0xC7) == 0x81:
+            disp = struct.unpack_from("<i", body, j)[0]
+            if -0x800 <= disp < 0:
+                return disp
+    return None
+
+
 def base_disp(pe, entry_rva):
     """Return the base displacement from `lea rXX,[rcx+disp]`, or None."""
-    e = struct.unpack_from("<I", pe, 0x3C)[0]
-    nsec = struct.unpack_from("<H", pe, e + 6)[0]
-    opt_size = struct.unpack_from("<H", pe, e + 20)[0]
-    base = e + 24 + opt_size
-    for i in range(nsec):
-        o = base + i * 40
-        vsize, vaddr, rawsize, rawptr = struct.unpack_from("<IIII", pe, o + 8)
-        if vaddr <= entry_rva < vaddr + max(vsize, rawsize):
-            start = rawptr + (entry_rva - vaddr)
-            body = pe[start : start + 0x200]
-            for j in range(2, len(body) - 6):
-                if body[j - 2] == 0x8D and (body[j - 1] & 0xC7) == 0x81:
-                    disp = struct.unpack_from("<i", body, j)[0]
-                    if -0x800 <= disp < 0:
-                        return disp
-            return None
-    raise layout.LayoutError("entry RVA outside every section")
+    return _base_disp(pe, entry_rva)
 
 
 ENTRY_PREFIXES = (
@@ -113,14 +113,20 @@ def pcm_section(publics, sections, pe):
         "inputVtableRva": found["vtableRva"][0],
         "contract": "lea rXX,[rcx+disp]",
     }
-    disp = base_disp(pe, found["entryRva"])
+    try:
+        pe_secs = pdb_symbols.pe_sections(pe)
+    except pdb_symbols.ProfileError as exc:
+        raise layout.LayoutError(str(exc)) from exc
+    disp = _base_disp(pe, found["entryRva"], sections=pe_secs)
     if disp is None:
         section["level"] = "unavailable"
         section["reason"] = "base displacement instruction absent"
         return section
     section["baseOffset"] = disp
     try:
-        section["prologue"] = resolve.prologue_of(pe, found["entryRva"], PROLOGUE_BYTES)
+        section["prologue"] = resolve._prologue_of(
+            pe, found["entryRva"], PROLOGUE_BYTES, sections=pe_secs
+        )
     except layout.LayoutError as exc:
         section["level"] = "address"
         section["reason"] = f"entry prologue unavailable: {exc}"
