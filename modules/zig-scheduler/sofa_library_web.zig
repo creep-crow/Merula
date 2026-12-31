@@ -866,11 +866,29 @@ fn runInspectWithTimeout(argv: []const []const u8, timeout_ms: c.DWORD) !std.pro
 
         fn run(self: *@This()) void {
             defer self.done.store(true, .release);
-            if (self.cancelled.load(.acquire)) {
-                self.failed = true;
-                return;
+            var list = std.ArrayList(u8).init(u.a);
+            defer list.deinit();
+            var scratch: [4096]u8 = undefined;
+            while (true) {
+                if (self.cancelled.load(.acquire)) {
+                    self.failed = true;
+                    return;
+                }
+                const n = readPipeChunk(self.file, &scratch) catch {
+                    self.failed = true;
+                    return;
+                };
+                if (n == 0) break;
+                if (list.items.len + n > self.max_bytes) {
+                    self.failed = true;
+                    return;
+                }
+                list.appendSlice(scratch[0..n]) catch {
+                    self.failed = true;
+                    return;
+                };
             }
-            self.bytes = self.file.readToEndAlloc(u.a, self.max_bytes) catch {
+            self.bytes = list.toOwnedSlice() catch {
                 self.failed = true;
                 return;
             };
@@ -951,6 +969,41 @@ const BoundedChildResult = struct {
     term: std.process.Child.Term,
 };
 
+const PipeReadOutcome = enum {
+    eof,
+    aborted,
+    failed,
+};
+
+fn classifyWindowsPipeReadError(win_err: u32) PipeReadOutcome {
+    const error_handle_eof: u32 = 38;
+    const error_broken_pipe: u32 = 109;
+    const error_operation_aborted: u32 = 995;
+    return switch (win_err) {
+        error_handle_eof, error_broken_pipe => .eof,
+        error_operation_aborted => .aborted,
+        else => .failed,
+    };
+}
+
+fn readPipeChunk(file: std.fs.File, buffer: []u8) !usize {
+    if (builtin.os.tag == .windows) {
+        // Call Win32 ReadFile directly instead of std.fs.File.read: Zig 0.13's
+        // std.os.windows.ReadFile retries on ERROR_OPERATION_ABORTED in an
+        // infinite loop, which defeats CancelIoEx and deadlocks CloseHandle/join.
+        var bytes_read: u.c.DWORD = 0;
+        if (u.c.ReadFile(@ptrCast(file.handle), buffer.ptr, @intCast(buffer.len), &bytes_read, null) == 0) {
+            return switch (classifyWindowsPipeReadError(u.c.GetLastError())) {
+                .eof => 0,
+                .aborted => error.OperationAborted,
+                .failed => error.PipeReadFailed,
+            };
+        }
+        return @intCast(bytes_read);
+    }
+    return file.read(buffer);
+}
+
 const PipeCollector = struct {
     file: std.fs.File,
     allocator: std.mem.Allocator,
@@ -963,14 +1016,14 @@ const PipeCollector = struct {
     fn run(self: *PipeCollector) void {
         defer self.done.store(true, .release);
         var list = std.ArrayList(u8).init(self.allocator);
-        errdefer list.deinit();
+        defer list.deinit();
         var scratch: [4096]u8 = undefined;
         while (true) {
             if (self.cancelled.load(.acquire)) {
                 self.failed = true;
                 return;
             }
-            const n = self.file.read(&scratch) catch {
+            const n = readPipeChunk(self.file, &scratch) catch {
                 self.failed = true;
                 return;
             };
@@ -2445,6 +2498,11 @@ test "classifyWindowsWaitResult distinguishes exited, timed out, and WAIT_FAILED
     try std.testing.expectEqual(@as(?anyerror, null), inspectWaitOutcomeError(.exited));
     try std.testing.expectEqual(@as(?anyerror, error.BinauralInspectTimeout), inspectWaitOutcomeError(.timed_out));
     try std.testing.expectEqual(@as(?anyerror, error.BinauralInspectFailed), inspectWaitOutcomeError(.failed));
+
+    try std.testing.expectEqual(PipeReadOutcome.eof, classifyWindowsPipeReadError(38));
+    try std.testing.expectEqual(PipeReadOutcome.eof, classifyWindowsPipeReadError(109));
+    try std.testing.expectEqual(PipeReadOutcome.aborted, classifyWindowsPipeReadError(995));
+    try std.testing.expectEqual(PipeReadOutcome.failed, classifyWindowsPipeReadError(5));
 
     if (builtin.os.tag == .windows) {
         // Verify WaitForSingleObject(null, ...) produces WAIT_FAILED -> .failed -> BinauralInspectFailed.
