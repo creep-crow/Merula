@@ -809,6 +809,47 @@ fn hrir_compensation_classification_is_explicit_and_conservative() {
     assert!(HrirCompensation::Uncompensated.permits_dfeq());
 }
 
+#[test]
+fn reused_intrinsic_delays_match_independent_extraction_on_dense_and_sparse_grids() {
+    for (label, bytes, expect_refined) in [
+        (
+            "dense sadie-h7",
+            include_bytes!("../../data/sadie-h7.sofa").as_slice(),
+            false,
+        ),
+        (
+            "sparse holdout-4oa-cap",
+            include_bytes!("../../tests/data/holdout-4oa-cap.sofa").as_slice(),
+            true,
+        ),
+    ] {
+        let profile = Profile::from_bytes(bytes.to_vec()).unwrap();
+        assert_eq!(profile.refinement().added > 0, expect_refined, "{label}");
+        assert_eq!(profile.total_itd.len(), profile.kernels.len(), "{label}");
+        let recomputed = crate::dtf::intrinsic_delay(&profile.kernels).unwrap();
+        let mut worst = 0_f32;
+        for (i, ((k, &stored_total), &inherent)) in profile
+            .kernels
+            .iter()
+            .zip(&profile.total_itd)
+            .zip(&recomputed)
+            .enumerate()
+        {
+            let expected = k.itd + inherent;
+            let delta = (stored_total - expected).abs();
+            worst = worst.max(delta);
+            assert!(
+                delta < 0.005,
+                "{label} dir {i}: stored {stored_total} vs recomputed {expected} (delta {delta})"
+            );
+        }
+        println!(
+            "{label}: {} directions, max total_itd delta {worst:.8} samples",
+            profile.kernels.len()
+        );
+    }
+}
+
 /// Reproduce the radius-slope consistency check over the official v2-2
 /// 48 kHz human subjects. No file enumeration or network access.
 #[test]

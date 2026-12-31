@@ -382,7 +382,7 @@ pub(crate) fn prepare(
     ir: &[f32],
     taps: usize,
     delays: &[[f32; 2]],
-) -> Result<(Vec<Kernel>, CommonTransferFunction), BinauralError> {
+) -> Result<(Vec<Kernel>, Vec<f32>, CommonTransferFunction), BinauralError> {
     let rows = directions.len();
     if !(1..=8192).contains(&rows)
         || !(1..=4096).contains(&taps)
@@ -431,6 +431,7 @@ pub(crate) fn prepare(
     }
 
     let mut kernels = Vec::with_capacity(rows);
+    let mut intrinsic_delays = Vec::with_capacity(rows);
     for (pair, delay) in ir.chunks_exact(2 * taps).zip(measured) {
         let mut kernel = Kernel::default();
         for (ear, response) in kernel.ears.iter_mut().zip(pair.chunks_exact(taps)) {
@@ -444,9 +445,11 @@ pub(crate) fn prepare(
             return Err(invalid("Implausible residual DTF delay"));
         }
         kernels.push(kernel);
+        intrinsic_delays.push(inherent as f32);
     }
     Ok((
         kernels,
+        intrinsic_delays,
         CommonTransferFunction {
             sample_rate_hz: crate::SAMPLE_RATE_HZ,
             fft_len: analysis.time.len(),
@@ -476,7 +479,7 @@ mod tests {
         }
         let area = [PI as f32, (3.0 * PI) as f32];
         let delay = [[48., 49.375], [9.125, 9.]];
-        let (kernels, _) = prepare(&DIRS, &area, &ir, 32, &delay).unwrap();
+        let (kernels, _, _) = prepare(&DIRS, &area, &ir, 32, &delay).unwrap();
         let norm =
             (0.25_f32 * (0.75 * 0.75 + 0.25 * 0.25) + 0.75 * (0.125 * 0.125 + 0.5 * 0.5)).sqrt();
         for ((k, lag), levels) in kernels
@@ -501,7 +504,7 @@ mod tests {
         ir[2 * taps + 2] = 0.25;
         ir[3 * taps + 3] = 0.125;
         let weights = [1.0_f32, 3.0];
-        let (kernels, ctf) = prepare(&DIRS, &weights, &ir, taps, &[[0., 0.], [0., 0.]]).unwrap();
+        let (kernels, _, ctf) = prepare(&DIRS, &weights, &ir, taps, &[[0., 0.], [0., 0.]]).unwrap();
         assert_eq!(kernels.len(), 2);
         assert_eq!(ctf.sample_rate_hz, crate::SAMPLE_RATE_HZ);
         assert_eq!(ctf.fft_len, ctf.magnitude.len().saturating_sub(1) * 2);
@@ -529,7 +532,7 @@ mod tests {
             let n = (index % taps) as f32;
             *sample = (0.07 * n + 0.13 * (index / taps) as f32).sin() * (1.0 + 0.01 * n);
         }
-        let (_, ctf) = prepare(&DIRS, &weights, &ir, taps, &[[0., 0.], [0., 0.]]).unwrap();
+        let (_, _, ctf) = prepare(&DIRS, &weights, &ir, taps, &[[0., 0.], [0., 0.]]).unwrap();
         let area = f64::from(weights.iter().sum::<f32>());
         assert_eq!(ctf.magnitude.len(), ctf.fft_len / 2 + 1);
         for (k, &magnitude) in ctf.magnitude.iter().enumerate() {
@@ -620,7 +623,7 @@ mod tests {
     fn invalid_dimensions_silence_and_implausible_delays_fail_closed() {
         let invalid = |weights: &[f32], ir: &[f32], taps, delay| {
             assert!(matches!(
-                prepare(&DIRS[..1], weights, ir, taps, &[delay]).map(|(k, _)| k),
+                prepare(&DIRS[..1], weights, ir, taps, &[delay]).map(|(k, _, _)| k),
                 Err(BinauralError::SofaLoadFailed(_))
             ));
         };

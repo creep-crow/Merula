@@ -922,55 +922,8 @@ impl Stage {
         upmix: Option<&[f32]>,
         out: &mut [f32],
     ) -> Result<Option<&'a [f32]>, String> {
-        let (low_latency_mode, frames) = self.prepare_process(out)?;
-        let last = &mut self.last;
-        let last_drr_fr_comp_bits = &mut self.last_drr_fr_comp_bits;
-        let last_preference_tilt_bits = &mut self.last_preference_tilt_bits;
-        let planar = &mut self.planar[..];
-        let engine = &mut self.engine;
-        let transition = &mut self.transition;
-        let live = &self.live;
-        let lanes = &mut self.lanes;
-        let scratch = &mut self.objects;
-        let jit_ring = &mut self.jit_ring;
-        let policy = live.hptf_compensation_policy.load(Ordering::Acquire);
-        let mut gate_start = transition.last_hptf_gate();
-        let mut gate_end = gate_start;
         let mut handoff = NoSubblockHandoff;
-        let render = |input: &SceneIngest, block: DecodedBlock<'_>| {
-            Self::render_decoded_block(
-                seq,
-                low_latency_mode,
-                frames,
-                policy,
-                last,
-                last_drr_fr_comp_bits,
-                last_preference_tilt_bits,
-                planar,
-                engine,
-                transition,
-                live,
-                lanes,
-                scratch,
-                jit_ring,
-                &mut gate_start,
-                &mut gate_end,
-                &mut handoff,
-                input,
-                block,
-            )?;
-            Ok(planar)
-        };
-        let pcm = self
-            .ingest
-            .decode_sources(seq, sources, Some(tap), unified, upmix, render)?;
-        if frames == JIT_SUBBLOCK_FRAMES && low_latency_mode != 1 {
-            jit_ring.sync_planar(seq, pcm);
-        }
-        for (i, row) in out.chunks_exact_mut(2).enumerate() {
-            row.copy_from_slice(&[pcm[i], pcm[480 + i]]);
-        }
-        self.finalize_process(seq, low_latency_mode, frames, gate_start, gate_end, out);
+        self.process_with_handoff(seq, sources, tap, unified, upmix, out, &mut handoff)?;
         Ok(Some(&self.planar[..]))
     }
     pub(super) fn render_jit_subblocks<'a, F>(
@@ -986,6 +939,28 @@ impl Stage {
     where
         F: FnMut(usize, &[f32], [f32; 2]) -> Result<(), String>,
     {
+        let mut handoff = FnSubblockHandoff::new(on_subblock);
+        self.process_with_handoff(seq, sources, tap, unified, upmix, out, &mut handoff)?;
+        if !handoff.published {
+            // A live control commit can switch low_latency_mode from 2 (jit) to
+            // 1 or 0 after the worker observes jit_direct_handoff_active() and
+            // before prepare_process() reloads the mode. Hand off the assembled
+            // 480-frame block so no audio is dropped across the transition.
+            handoff.publish(0, out, self.last_hptf_gate)?;
+        }
+        Ok(Some(&self.planar[..]))
+    }
+    #[inline(always)]
+    fn process_with_handoff<H: SubblockHandoff>(
+        &mut self,
+        seq: u64,
+        sources: &[(usize, usize, &[u8], u64)],
+        tap: &mut telemetry::Producer,
+        unified: bool,
+        upmix: Option<&[f32]>,
+        out: &mut [f32],
+        handoff: &mut H,
+    ) -> Result<(), String> {
         let (low_latency_mode, frames) = self.prepare_process(out)?;
         let last = &mut self.last;
         let last_drr_fr_comp_bits = &mut self.last_drr_fr_comp_bits;
@@ -1000,7 +975,6 @@ impl Stage {
         let policy = live.hptf_compensation_policy.load(Ordering::Acquire);
         let mut gate_start = transition.last_hptf_gate();
         let mut gate_end = gate_start;
-        let mut handoff = FnSubblockHandoff::new(on_subblock);
         let render = |input: &SceneIngest, block: DecodedBlock<'_>| {
             Self::render_decoded_block(
                 seq,
@@ -1019,7 +993,7 @@ impl Stage {
                 jit_ring,
                 &mut gate_start,
                 &mut gate_end,
-                &mut handoff,
+                handoff,
                 input,
                 block,
             )?;
@@ -1035,14 +1009,7 @@ impl Stage {
             row.copy_from_slice(&[pcm[i], pcm[480 + i]]);
         }
         self.finalize_process(seq, low_latency_mode, frames, gate_start, gate_end, out);
-        if !handoff.published {
-            // A live control commit can switch low_latency_mode from 2 (jit) to
-            // 1 or 0 after the worker observes jit_direct_handoff_active() and
-            // before prepare_process() reloads the mode. Hand off the assembled
-            // 480-frame block so no audio is dropped across the transition.
-            handoff.publish(0, out, self.last_hptf_gate)?;
-        }
-        Ok(Some(&self.planar[..]))
+        Ok(())
     }
     #[inline(always)]
     fn prepare_process(&self, out: &[f32]) -> Result<(u32, usize), String> {

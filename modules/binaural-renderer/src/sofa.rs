@@ -373,17 +373,17 @@ impl Profile {
             ));
         }
         let measured_areas = mesh.areas().to_vec();
-        let (mut kernels, common_transfer_function) =
+        let (mut kernels, mut total_itd, common_transfer_function) =
             crate::dtf::prepare(&directions, &measured_areas, &ir, taps, &delays)?;
         drop(ir);
         let measured = directions.len();
-        let refinement = crate::upsample::refine(&mut directions, &mut kernels, &mesh, radius)?;
-        if directions.len() != kernels.len() {
+        let refinement =
+            crate::upsample::refine(&mut directions, &mut kernels, &mut total_itd, &mesh, radius)?;
+        if directions.len() != kernels.len() || directions.len() != total_itd.len() {
             return Err(invalid("Inconsistent DTF grid"));
         }
         // ITD = pure delay + intrinsic FIR lag. Only the pure delay is
         // adjustable at run time, but the requested scale applies to both.
-        let mut total_itd = crate::dtf::intrinsic_delay(&kernels)?;
         for (k, total) in kernels.iter().zip(&mut total_itd) {
             *total += k.itd;
             if !total.is_finite()

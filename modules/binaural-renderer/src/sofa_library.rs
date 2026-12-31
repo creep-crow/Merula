@@ -3,6 +3,14 @@
 //! the public records below and emits its frozen JSONL representation.
 #![allow(clippy::needless_range_loop)]
 
+pub use crate::json::{
+    JSON_MAX_INPUT_BYTES, JsonValue, json_bool, json_number, json_object_field, json_string,
+    parse_json_bounded,
+};
+use crate::json::{
+    json_escape, json_object_field as object_value, json_string as string_value,
+    parse_json_bytes_bounded,
+};
 use crate::{
     profile_file::ProfileKind,
     sofa::{self, HrirCompensation, Profile, Provenance, RoomProfile},
@@ -982,114 +990,20 @@ pub fn validate_binaural(
     }
 }
 
+const HPTF_WAVE_POLICY: crate::wav::WavePolicy<'static> = crate::wav::WavePolicy {
+    max_bytes: crate::profile_file::MAX_PROFILE_BYTES as usize,
+    allowed_channels: &[1, 2],
+    sample_rate_range: 48_000..=48_000,
+    frame_count_range: 2..=65_536,
+    float_validation: crate::wav::FloatValidation::FiniteOnly,
+};
+
 fn parse_hptf_wave(bytes: &[u8]) -> Option<(u16, usize)> {
-    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        return None;
-    }
-    let mut pos = 12usize;
-    let mut fmt = None;
-    let mut data = None;
-    while pos.checked_add(8)? <= bytes.len() {
-        let id = &bytes[pos..pos + 4];
-        let len =
-            usize::try_from(u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().ok()?)).ok()?;
-        let payload = pos.checked_add(8)?;
-        let end = payload.checked_add(len)?;
-        let next = end.checked_add(len & 1)?;
-        if next > bytes.len() {
-            return None;
-        }
-        if id == b"fmt " && len >= 16 {
-            if fmt.is_some() {
-                return None;
-            }
-            fmt = Some(&bytes[payload..end]);
-        } else if id == b"data" {
-            if data.is_some() {
-                return None;
-            }
-            data = Some(&bytes[payload..end]);
-        }
-        pos = next;
-    }
-    if pos != bytes.len() {
-        return None;
-    }
-    let f = fmt?;
-    let d = data?;
-    let format = u16::from_le_bytes(f[0..2].try_into().ok()?);
-    let channels = u16::from_le_bytes(f[2..4].try_into().ok()?);
-    let rate = u32::from_le_bytes(f[4..8].try_into().ok()?);
-    let bits = u16::from_le_bytes(f[14..16].try_into().ok()?);
-    let (format, valid_bits) = if format == 0xfffe {
-        if f.len() < 40 {
-            return None;
-        }
-        let valid = u16::from_le_bytes(f[18..20].try_into().ok()?);
-        let subformat = &f[24..40];
-        let pcm = [
-            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38,
-            0x9b, 0x71,
-        ];
-        let float = [
-            0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38,
-            0x9b, 0x71,
-        ];
-        let subtype = if subformat == pcm {
-            1
-        } else if subformat == float {
-            3
-        } else {
-            return None;
-        };
-        (subtype, valid)
-    } else {
-        (format, bits)
-    };
-    if rate != 48_000 || !(channels == 1 || channels == 2) || valid_bits == 0 || valid_bits > bits {
-        return None;
-    }
-    if !((format == 1 && matches!(bits, 16 | 24 | 32)) || (format == 3 && bits == 32)) {
-        return None;
-    }
-    let bytes_per_sample = usize::from(bits / 8);
-    let frame_bytes = bytes_per_sample.checked_mul(usize::from(channels))?;
-    let block_align = u16::from_le_bytes(f[12..14].try_into().ok()?);
-    let byte_rate = u32::from_le_bytes(f[8..12].try_into().ok()?);
-    if frame_bytes == 0
-        || usize::from(block_align) != frame_bytes
-        || byte_rate != rate.checked_mul(u32::try_from(frame_bytes).ok()?)?
-        || !d.len().is_multiple_of(frame_bytes)
-    {
-        return None;
-    }
-    let taps = d.len() / frame_bytes;
-    if !(2..=65_536).contains(&taps) {
-        return None;
-    }
-    for frame in d.chunks_exact(frame_bytes) {
-        for sample in frame.chunks_exact(bytes_per_sample) {
-            let value = match (format, bits) {
-                (1, 16) => i16::from_le_bytes(sample.try_into().ok()?) as f32,
-                (1, 24) => {
-                    let raw = i32::from_le_bytes([
-                        sample[0],
-                        sample[1],
-                        sample[2],
-                        if sample[2] & 0x80 != 0 { 0xff } else { 0 },
-                    ]);
-                    raw as f32
-                }
-                (1, 32) => i32::from_le_bytes(sample.try_into().ok()?) as f32,
-                (3, 32) => f32::from_le_bytes(sample.try_into().ok()?),
-                _ => return None,
-            };
-            if !value.is_finite() {
-                return None;
-            }
-        }
-    }
-    Some((channels, taps))
+    let parsed = crate::wav::parse_riff_wave(bytes, &HPTF_WAVE_POLICY).ok()?;
+    parsed
+        .validate_samples(HPTF_WAVE_POLICY.float_validation)
+        .ok()?;
+    Some((parsed.channels(), parsed.frames()))
 }
 
 /// Bounded, root-confined path collection used by the inspection CLI.
@@ -1570,347 +1484,6 @@ fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum JsonValue {
-    Null,
-    Bool(bool),
-    Number(f64),
-    String(String),
-    Array(Vec<JsonValue>),
-    Object(Vec<(String, JsonValue)>),
-}
-
-struct JsonParser<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-    nodes: usize,
-}
-
-const JSON_MAX_DEPTH: usize = 32;
-const JSON_MAX_NODES: usize = 65_536;
-const JSON_MAX_OBJECT_MEMBERS: usize = 256;
-const JSON_MAX_ARRAY_ELEMENTS: usize = 1_024;
-const JSON_MAX_STRING_BYTES: usize = 65_536;
-pub const JSON_MAX_INPUT_BYTES: usize = 1_048_576;
-
-impl<'a> JsonParser<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self {
-            bytes,
-            pos: 0,
-            nodes: 0,
-        }
-    }
-
-    fn parse(mut self) -> Result<JsonValue, String> {
-        if self.bytes.len() > JSON_MAX_INPUT_BYTES {
-            return Err("JSON input byte limit exceeded".into());
-        }
-        std::str::from_utf8(self.bytes).map_err(|_| "JSON input is not UTF-8")?;
-        let value = self.value(0)?;
-        self.ws();
-        if self.pos == self.bytes.len() {
-            Ok(value)
-        } else {
-            Err("trailing JSON tokens".into())
-        }
-    }
-
-    fn ws(&mut self) {
-        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
-            self.pos += 1;
-        }
-    }
-
-    fn value(&mut self, depth: usize) -> Result<JsonValue, String> {
-        if depth >= JSON_MAX_DEPTH {
-            return Err("JSON nesting depth exceeded".into());
-        }
-        self.nodes = self
-            .nodes
-            .checked_add(1)
-            .ok_or("JSON node count overflow")?;
-        if self.nodes > JSON_MAX_NODES {
-            return Err("JSON node count exceeded".into());
-        }
-        self.ws();
-        match self.bytes.get(self.pos).copied() {
-            Some(b'n') => self.literal(b"null", JsonValue::Null),
-            Some(b't') => self.literal(b"true", JsonValue::Bool(true)),
-            Some(b'f') => self.literal(b"false", JsonValue::Bool(false)),
-            Some(b'"') => Ok(JsonValue::String(self.string()?)),
-            Some(b'[') => self.array(depth),
-            Some(b'{') => self.object(depth),
-            Some(b'-' | b'0'..=b'9') => self.number(),
-            _ => Err("invalid JSON value".into()),
-        }
-    }
-
-    fn literal(&mut self, token: &[u8], value: JsonValue) -> Result<JsonValue, String> {
-        if self.bytes.get(self.pos..self.pos + token.len()) == Some(token) {
-            self.pos += token.len();
-            Ok(value)
-        } else {
-            Err("invalid JSON literal".into())
-        }
-    }
-
-    fn string(&mut self) -> Result<String, String> {
-        if self.bytes.get(self.pos) != Some(&b'"') {
-            return Err("JSON string expected".into());
-        }
-        self.pos += 1;
-        let mut out = String::new();
-        while let Some(&byte) = self.bytes.get(self.pos) {
-            self.pos += 1;
-            match byte {
-                b'"' => return Ok(out),
-                b'\\' => {
-                    let escaped = *self.bytes.get(self.pos).ok_or("truncated escape")?;
-                    self.pos += 1;
-                    let ch = match escaped {
-                        b'"' => '"',
-                        b'\\' => '\\',
-                        b'/' => '/',
-                        b'b' => '\u{0008}',
-                        b'f' => '\u{000c}',
-                        b'n' => '\n',
-                        b'r' => '\r',
-                        b't' => '\t',
-                        b'u' => {
-                            let high = self.hex4()?;
-                            let code = if (0xd800..=0xdbff).contains(&high) {
-                                if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
-                                    return Err("unpaired UTF-16 surrogate".into());
-                                }
-                                self.pos += 2;
-                                let low = self.hex4()?;
-                                if !(0xdc00..=0xdfff).contains(&low) {
-                                    return Err("invalid UTF-16 surrogate pair".into());
-                                }
-                                0x10000 + ((u32::from(high) - 0xd800) << 10) + u32::from(low)
-                                    - 0xdc00
-                            } else if (0xdc00..=0xdfff).contains(&high) {
-                                return Err("unpaired UTF-16 surrogate".into());
-                            } else {
-                                u32::from(high)
-                            };
-                            char::from_u32(code).ok_or("invalid Unicode escape")?
-                        }
-                        _ => return Err("invalid JSON escape".into()),
-                    };
-                    out.push(ch);
-                }
-                0..=0x1f => return Err("control byte in JSON string".into()),
-                b if b < 0x80 => out.push(char::from(b)),
-                first => {
-                    let width = if first & 0xe0 == 0xc0 {
-                        2
-                    } else if first & 0xf0 == 0xe0 {
-                        3
-                    } else if first & 0xf8 == 0xf0 {
-                        4
-                    } else {
-                        return Err("invalid UTF-8 in JSON string".into());
-                    };
-                    let start = self.pos - 1;
-                    let end = start + width;
-                    let ch =
-                        std::str::from_utf8(self.bytes.get(start..end).ok_or("truncated UTF-8")?)
-                            .map_err(|_| "invalid UTF-8 in JSON string")?
-                            .chars()
-                            .next()
-                            .ok_or("invalid UTF-8")?;
-                    self.pos = end;
-                    out.push(ch);
-                }
-            }
-            if out.len() > JSON_MAX_STRING_BYTES {
-                return Err("JSON string byte limit exceeded".into());
-            }
-        }
-        Err("unterminated JSON string".into())
-    }
-
-    fn hex4(&mut self) -> Result<u16, String> {
-        let digits = self
-            .bytes
-            .get(self.pos..self.pos + 4)
-            .ok_or("truncated Unicode escape")?;
-        self.pos += 4;
-        digits.iter().try_fold(0u16, |value, digit| {
-            let nibble = match digit {
-                b'0'..=b'9' => digit - b'0',
-                b'a'..=b'f' => digit - b'a' + 10,
-                b'A'..=b'F' => digit - b'A' + 10,
-                _ => return Err("invalid Unicode escape".into()),
-            };
-            Ok((value << 4) | u16::from(nibble))
-        })
-    }
-
-    fn number(&mut self) -> Result<JsonValue, String> {
-        let start = self.pos;
-        if self.bytes.get(self.pos) == Some(&b'-') {
-            self.pos += 1;
-        }
-        match self.bytes.get(self.pos) {
-            Some(b'0') => self.pos += 1,
-            Some(b'1'..=b'9') => {
-                self.pos += 1;
-                while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
-                    self.pos += 1;
-                }
-            }
-            _ => return Err("invalid JSON number".into()),
-        }
-        if self.bytes.get(self.pos) == Some(&b'.') {
-            self.pos += 1;
-            let before = self.pos;
-            while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
-                self.pos += 1;
-            }
-            if before == self.pos {
-                return Err("invalid JSON fraction".into());
-            }
-        }
-        if self
-            .bytes
-            .get(self.pos)
-            .is_some_and(|b| *b == b'e' || *b == b'E')
-        {
-            self.pos += 1;
-            if self
-                .bytes
-                .get(self.pos)
-                .is_some_and(|b| *b == b'+' || *b == b'-')
-            {
-                self.pos += 1;
-            }
-            let before = self.pos;
-            while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
-                self.pos += 1;
-            }
-            if before == self.pos {
-                return Err("invalid JSON exponent".into());
-            }
-        }
-        let text =
-            std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| "invalid number")?;
-        let number = text.parse::<f64>().map_err(|_| "invalid JSON number")?;
-        if number.is_finite() {
-            Ok(JsonValue::Number(number))
-        } else {
-            Err("non-finite JSON number".into())
-        }
-    }
-
-    fn array(&mut self, depth: usize) -> Result<JsonValue, String> {
-        self.pos += 1;
-        let mut values = Vec::new();
-        self.ws();
-        if self.bytes.get(self.pos) == Some(&b']') {
-            self.pos += 1;
-            return Ok(JsonValue::Array(values));
-        }
-        loop {
-            if values.len() >= JSON_MAX_ARRAY_ELEMENTS {
-                return Err("JSON array element limit exceeded".into());
-            }
-            values.push(self.value(depth + 1)?);
-            self.ws();
-            match self.bytes.get(self.pos) {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(JsonValue::Array(values));
-                }
-                _ => return Err("invalid JSON array".into()),
-            }
-        }
-    }
-
-    fn object(&mut self, depth: usize) -> Result<JsonValue, String> {
-        self.pos += 1;
-        let mut values = Vec::new();
-        self.ws();
-        if self.bytes.get(self.pos) == Some(&b'}') {
-            self.pos += 1;
-            return Ok(JsonValue::Object(values));
-        }
-        loop {
-            if values.len() >= JSON_MAX_OBJECT_MEMBERS {
-                return Err("JSON object member limit exceeded".into());
-            }
-            self.ws();
-            let key = self.string()?;
-            if values.iter().any(|(seen, _)| *seen == key) {
-                return Err("duplicate JSON object key".into());
-            }
-            self.ws();
-            if self.bytes.get(self.pos) != Some(&b':') {
-                return Err("JSON object colon expected".into());
-            }
-            self.pos += 1;
-            values.push((key, self.value(depth + 1)?));
-            self.ws();
-            match self.bytes.get(self.pos) {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(JsonValue::Object(values));
-                }
-                _ => return Err("invalid JSON object".into()),
-            }
-        }
-    }
-}
-
-/// Parse an untrusted JSON document with the bounded limits used by the
-/// inspection and calibration protocols.
-pub fn parse_json_bounded(input: &str) -> Result<JsonValue, String> {
-    JsonParser::new(input.as_bytes()).parse()
-}
-
-fn object_value<'a>(value: &'a JsonValue, key: &str) -> Option<&'a JsonValue> {
-    match value {
-        JsonValue::Object(entries) => entries
-            .iter()
-            .find(|(name, _)| name == key)
-            .map(|(_, value)| value),
-        _ => None,
-    }
-}
-
-pub fn json_object_field<'a>(value: &'a JsonValue, key: &str) -> Option<&'a JsonValue> {
-    object_value(value, key)
-}
-
-pub fn json_string(value: Option<&JsonValue>) -> Option<&str> {
-    string_value(value)
-}
-
-pub fn json_number(value: Option<&JsonValue>) -> Option<f64> {
-    match value {
-        Some(JsonValue::Number(number)) => Some(*number),
-        _ => None,
-    }
-}
-
-pub fn json_bool(value: Option<&JsonValue>) -> Option<bool> {
-    match value {
-        Some(JsonValue::Bool(value)) => Some(*value),
-        _ => None,
-    }
-}
-
-fn string_value(value: Option<&JsonValue>) -> Option<&str> {
-    match value {
-        Some(JsonValue::String(value)) => Some(value),
-        _ => None,
-    }
-}
-
 fn validate_libraries_value(value: &JsonValue) -> Result<Vec<String>, String> {
     let revision = object_value(value, "revision").ok_or("libraries revision is required")?;
     if !matches!(revision, JsonValue::Number(_)) {
@@ -1963,7 +1536,7 @@ pub fn validate_playback_config(config: &Path, libraries: Option<&Path>) -> Vali
             };
         }
     };
-    let value = match JsonParser::new(&bytes).parse() {
+    let value = match parse_json_bytes_bounded(&bytes) {
         Ok(value) => value,
         Err(error) => {
             return ValidationReport {
@@ -2052,7 +1625,7 @@ pub fn validate_playback_config(config: &Path, libraries: Option<&Path>) -> Vali
     }
     if let Some(path) = libraries {
         match read_limited(path, 16 * 1024 * 1024)
-            .and_then(|data| JsonParser::new(&data).parse().map_err(|e| e.to_string()))
+            .and_then(|data| parse_json_bytes_bounded(&data))
             .and_then(|value| validate_libraries_value(&value))
         {
             Ok(entries) => {
@@ -2105,22 +1678,6 @@ pub fn validate_playback_config_json(
         report.ok,
         format!("{{\"ok\":{},\"checks\":[{}]}}", report.ok, checks),
     ))
-}
-
-fn json_escape(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -2437,23 +1994,19 @@ mod tests {
     #[test]
     fn playback_json_parser_is_strict_and_scoped() {
         assert!(
-            JsonParser::new(br#"{"source":"opentrack","nested":{"source":"model-5128"}}"#)
-                .parse()
+            parse_json_bounded(r#"{"source":"opentrack","nested":{"source":"model-5128"}}"#)
                 .is_ok()
         );
-        assert!(JsonParser::new(br#"{"x":1,"x":2}"#).parse().is_err());
-        let parsed = JsonParser::new(br#"{"path":"C:\u6d4b\\ears.sofa"}"#)
-            .parse()
-            .unwrap();
+        assert!(parse_json_bounded(r#"{"x":1,"x":2}"#).is_err());
+        let parsed = parse_json_bounded(r#"{"path":"C:\u6d4b\\ears.sofa"}"#).unwrap();
         let expected_path = format!("C:{}\\ears.sofa", char::from_u32(0x6d4b).unwrap());
         assert_eq!(
             string_value(object_value(&parsed, "path")),
             Some(expected_path.as_str())
         );
-        let config = JsonParser::new(
-            br#"{"binaural":{"headTracking":{"source":"opentrack"}},"outputProcessing":{"headphoneCalibration":{"source":"model-5128"}}}"#,
+        let config = parse_json_bounded(
+            r#"{"binaural":{"headTracking":{"source":"opentrack"}},"outputProcessing":{"headphoneCalibration":{"source":"model-5128"}}}"#,
         )
-        .parse()
         .unwrap();
         assert_eq!(
             string_value(object_value(
@@ -2466,15 +2019,12 @@ mod tests {
             )),
             Some("model-5128")
         );
-        let libraries = JsonParser::new(
-            br#"{"revision":3,"libraries":[{"id":"listener-a","path":"C:\\a.sofa"},{"id":"listener-b","entries":[{"path":"C:\\b.sofa"}]}]}"#,
+        let libraries = parse_json_bounded(
+            r#"{"revision":3,"libraries":[{"id":"listener-a","path":"C:\\a.sofa"},{"id":"listener-b","entries":[{"path":"C:\\b.sofa"}]}]}"#,
         )
-        .parse()
         .unwrap();
         assert_eq!(validate_libraries_value(&libraries).unwrap().len(), 2);
-        let null_libraries = JsonParser::new(br#"{"revision":3,"libraries":null}"#)
-            .parse()
-            .unwrap();
+        let null_libraries = parse_json_bounded(r#"{"revision":3,"libraries":null}"#).unwrap();
         assert!(validate_libraries_value(&null_libraries).is_err());
     }
 
@@ -2927,18 +2477,48 @@ mod tests {
     }
 
     #[test]
+    fn hptf_wave_rejects_mismatched_riff_size_block_align_and_byte_rate() {
+        let base = hptf_wave(3, 32, 1, &[0, 0, 128, 63, 0, 0, 0, 64], true);
+        assert_eq!(parse_hptf_wave(&base), Some((1, 2)));
+
+        let mut bad_riff = base.clone();
+        let wrong_size = ((bad_riff.len() - 8) as u32) + 8;
+        bad_riff[4..8].copy_from_slice(&wrong_size.to_le_bytes());
+        assert!(parse_hptf_wave(&bad_riff).is_none());
+
+        let mut bad_align = base.clone();
+        bad_align[32..34].copy_from_slice(&8u16.to_le_bytes());
+        assert!(parse_hptf_wave(&bad_align).is_none());
+
+        let mut bad_rate = base;
+        bad_rate[28..32].copy_from_slice(&96_000u32.to_le_bytes());
+        assert!(parse_hptf_wave(&bad_rate).is_none());
+
+        // HpTF uses FiniteOnly float validation (no 1e6 magnitude cap).
+        let mut large_samples = Vec::new();
+        large_samples.extend_from_slice(&1.0e6_f32.to_le_bytes());
+        large_samples.extend_from_slice(&0.0_f32.to_le_bytes());
+        let large_finite = hptf_wave(3, 32, 1, &large_samples, false);
+        assert_eq!(parse_hptf_wave(&large_finite), Some((1, 2)));
+    }
+
+    #[test]
     fn bounded_json_preserves_typed_scalars_and_rejects_limits() {
         let value = parse_json_bounded(r#"{"flag":false,"number":1.25}"#).unwrap();
         assert_eq!(json_bool(json_object_field(&value, "flag")), Some(false));
         assert_eq!(json_number(json_object_field(&value, "number")), Some(1.25));
         assert!(parse_json_bounded(&format!("{}{}", "[".repeat(33), "]".repeat(33))).is_err());
         assert!(
-            parse_json_bounded(&format!("\"{}\"", "x".repeat(JSON_MAX_STRING_BYTES + 1))).is_err()
+            parse_json_bounded(&format!(
+                "\"{}\"",
+                "x".repeat(crate::json::JsonLimits::DEFAULT.max_string_bytes + 1)
+            ))
+            .is_err()
         );
         assert!(
             parse_json_bounded(&format!(
                 "[{}]",
-                vec!["0"; JSON_MAX_ARRAY_ELEMENTS + 1].join(",")
+                vec!["0"; crate::json::JsonLimits::DEFAULT.max_array_elements + 1].join(",")
             ))
             .is_err()
         );
