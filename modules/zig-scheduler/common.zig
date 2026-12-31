@@ -80,15 +80,26 @@ fn writeAtomicUnderRoot(verified_root: ?[]const u8, path: []const u8, bytes: []c
     defer if (abs_root) |root| a.free(root);
     const effective_root: ?[]const u8 = abs_root;
 
-    if (std.fs.path.dirname(abs_path)) |parent| {
-        const clean_parent = try module_guard.ensureDirNoReparse(a, parent, effective_root);
-        a.free(clean_parent);
+    const parent = std.fs.path.dirname(abs_path) orelse return error.UntrustedRuntimePath;
+    const basename = std.fs.path.basename(abs_path);
+    if (basename.len == 0 or std.mem.eql(u8, basename, ".") or std.mem.eql(u8, basename, "..") or
+        std.mem.indexOfAny(u8, basename, "\\/:") != null or std.mem.indexOfScalar(u8, basename, 0) != null)
+    {
+        return error.InvalidDesktopPlaybackPath;
     }
-    try module_guard.rejectExistingReparsePoint(a, abs_path, effective_root);
+
+    var parent_pin = try module_guard.pinDirectoryNoReparseWindows(a, parent, effective_root);
+    defer parent_pin.deinit();
+
+    const pinned_target = try join(&.{ parent_pin.canonical_path, basename });
+    defer a.free(pinned_target);
+    try module_guard.rejectExistingReparsePoint(a, pinned_target, parent_pin.canonical_path);
 
     var nonce: [8]u8 = undefined;
     std.crypto.random.bytes(&nonce);
-    const tmp = try fmt("{s}.{s}.tmp", .{ abs_path, std.fmt.fmtSliceHexLower(&nonce) });
+    const tmp_name = try fmt("{s}.{s}.tmp", .{ basename, std.fmt.fmtSliceHexLower(&nonce) });
+    defer a.free(tmp_name);
+    const tmp = try join(&.{ parent_pin.canonical_path, tmp_name });
     defer a.free(tmp);
 
     const handle = try module_guard.openFileNoReparse(
@@ -99,7 +110,7 @@ fn writeAtomicUnderRoot(verified_root: ?[]const u8, path: []const u8, bytes: []c
         null,
         module_guard.win.CREATE_NEW,
         module_guard.win.FILE_ATTRIBUTE_NORMAL,
-        effective_root,
+        parent_pin.canonical_path,
     );
     {
         errdefer module_guard.closeHandle(handle);
@@ -108,10 +119,11 @@ fn writeAtomicUnderRoot(verified_root: ?[]const u8, path: []const u8, bytes: []c
     module_guard.closeHandle(handle);
     errdefer std.fs.cwd().deleteFile(tmp) catch {};
 
-    try module_guard.rejectExistingReparsePoint(a, abs_path, effective_root);
+    try parent_pin.verifyPinnedWindows(a, effective_root);
+    try module_guard.rejectExistingReparsePoint(a, pinned_target, parent_pin.canonical_path);
     const from = try wide(tmp);
     defer a.free(from);
-    const to = try wide(abs_path);
+    const to = try wide(pinned_target);
     defer a.free(to);
     const flags: c.DWORD = if (durable) c.MOVEFILE_REPLACE_EXISTING | c.MOVEFILE_WRITE_THROUGH else c.MOVEFILE_REPLACE_EXISTING;
     if (c.MoveFileExW(from.ptr, to.ptr, flags) == 0) return error.AtomicReplaceFailed;

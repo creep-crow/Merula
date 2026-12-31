@@ -4423,8 +4423,8 @@
     },
     {
       "path": "modules/zig-scheduler/common.zig",
-      "sha256": "b6fe4708a06d983f8d8678fe09af163f8d2cb54a865c3b9edf26f170712173a3",
-      "bytes": 35940
+      "sha256": "ba3508ebe49538fb005cf2f4b306d7973406f6121f3a2a93b65cb571462d9b88",
+      "bytes": 36633
     },
     {
       "path": "modules/zig-scheduler/config_document.zig",
@@ -4496,8 +4496,8 @@
     },
     {
       "path": "modules/zig-scheduler/module_guard.zig",
-      "sha256": "9f6ec1eba22fb30fb332690e36195f5e602f25a0dadad97500eaa9daa3bd86b3",
-      "bytes": 138175
+      "sha256": "c9bcf6a3a99eeb86fb1d562900a9d525ed62578f8ef0cf97c019463c5383f424",
+      "bytes": 142234
     },
     {
       "path": "modules/zig-scheduler/native.zig",

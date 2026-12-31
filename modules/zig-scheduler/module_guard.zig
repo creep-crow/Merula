@@ -1806,7 +1806,68 @@ pub const ConfinedDirPin = struct {
         if (!std.posix.S.ISDIR(live_st.mode)) return error.NotDir;
         if (live_st.dev != pin_st.dev or live_st.ino != pin_st.ino) return error.UntrustedRuntimePath;
     }
+
+    /// Re-verifies a Windows directory pin (including when the pinned directory
+    /// equals `required_root` or when `required_root` is null).
+    pub fn verifyPinnedWindows(self: *const ConfinedDirPin, allocator: std.mem.Allocator, required_root: ?[]const u8) !void {
+        if (builtin.os.tag != .windows) return error.UnsupportedPlatform;
+        var info: win.BY_HANDLE_FILE_INFORMATION = std.mem.zeroes(win.BY_HANDLE_FILE_INFORMATION);
+        if (win.GetFileInformationByHandle(self.handle, &info) == 0) return error.UntrustedRuntimePath;
+        if ((info.dwFileAttributes & win.FILE_ATTRIBUTE_REPARSE_POINT) != 0) return error.ReparsePointRejected;
+        if ((info.dwFileAttributes & win.FILE_ATTRIBUTE_DIRECTORY) == 0) return error.NotDir;
+
+        const handle_path = try finalPathForRuntimeHandle(allocator, self.handle);
+        defer allocator.free(handle_path);
+        if (!std.ascii.eqlIgnoreCase(handle_path, self.canonical_path)) return error.UntrustedRuntimePath;
+
+        try verifyRuntimeHandleFinalPath(allocator, self.handle, self.canonical_path, required_root);
+    }
 };
+
+/// Ensures `dir_path` exists on Windows without traversing or creating through
+/// any reparse point (verifying confinement inside `required_root` when provided,
+/// allowing `dir_path == required_root`), and returns a `ConfinedDirPin` holding
+/// an open directory handle with `FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES`
+/// and `FILE_SHARE_READ | FILE_SHARE_WRITE` (omitting `FILE_SHARE_DELETE`).
+pub fn pinDirectoryNoReparseWindows(
+    allocator: std.mem.Allocator,
+    dir_path: []const u8,
+    required_root: ?[]const u8,
+) !ConfinedDirPin {
+    if (builtin.os.tag != .windows) return error.UnsupportedPlatform;
+
+    const ensured = try ensureDirNoReparse(allocator, dir_path, required_root);
+    defer allocator.free(ensured);
+
+    const wide = try std.unicode.utf8ToUtf16LeAllocZ(allocator, ensured);
+    defer allocator.free(wide);
+    const handle = win.CreateFileW(
+        wide.ptr,
+        win.FILE_LIST_DIRECTORY | win.FILE_READ_ATTRIBUTES,
+        win.FILE_SHARE_READ | win.FILE_SHARE_WRITE,
+        null,
+        win.OPEN_EXISTING,
+        win.FILE_FLAG_BACKUP_SEMANTICS | win.FILE_FLAG_OPEN_REPARSE_POINT,
+        null,
+    );
+    if (handle == win.INVALID_HANDLE_VALUE) return error.UntrustedRuntimePath;
+    errdefer _ = win.CloseHandle(handle);
+
+    var info: win.BY_HANDLE_FILE_INFORMATION = std.mem.zeroes(win.BY_HANDLE_FILE_INFORMATION);
+    if (win.GetFileInformationByHandle(handle, &info) == 0) return error.UntrustedRuntimePath;
+    if ((info.dwFileAttributes & win.FILE_ATTRIBUTE_REPARSE_POINT) != 0) return error.ReparsePointRejected;
+    if ((info.dwFileAttributes & win.FILE_ATTRIBUTE_DIRECTORY) == 0) return error.NotDir;
+
+    try verifyRuntimeHandleFinalPath(allocator, handle, ensured, required_root);
+    const final_path = try finalPathForRuntimeHandle(allocator, handle);
+    errdefer allocator.free(final_path);
+
+    return .{
+        .allocator = allocator,
+        .canonical_path = final_path,
+        .handle = handle,
+    };
+}
 
 /// Ensures `candidate` exists strictly inside `root_dir` without traversing any
 /// reparse point or symlink, and returns a `ConfinedDirPin` holding an open
@@ -2947,4 +3008,19 @@ test "resolveConfinedDirectoryNoReparse enforces root confinement and rejects ju
         }
     }
     try std.testing.expectError(error.ReparsePointRejected, pinConfinedDirectoryNoReparse(alloc, home_path, junction_dir));
+
+    // pinDirectoryNoReparseWindows supports both root-equal and nested parent directories
+    // for confined atomic writes, while still rejecting junctions and outside-root paths.
+    var root_pin = try pinDirectoryNoReparseWindows(alloc, home_path, home_path);
+    defer root_pin.deinit();
+    try root_pin.verifyPinnedWindows(alloc, home_path);
+
+    const atomic_parent = try std.fmt.allocPrint(alloc, "{s}\\calibration\\compile", .{home_path});
+    defer alloc.free(atomic_parent);
+    var atomic_pin = try pinDirectoryNoReparseWindows(alloc, atomic_parent, home_path);
+    defer atomic_pin.deinit();
+    try atomic_pin.verifyPinnedWindows(alloc, home_path);
+
+    try std.testing.expectError(error.ReparsePointRejected, pinDirectoryNoReparseWindows(alloc, junction_dir, home_path));
+    try std.testing.expectError(error.UntrustedRuntimePath, pinDirectoryNoReparseWindows(alloc, outside_dir, home_path));
 }
