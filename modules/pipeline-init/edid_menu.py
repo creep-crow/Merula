@@ -32,7 +32,7 @@ def eligible(form, enumerator, instance):
     )
 
 
-def endpoint_binding(endpoint, previous=None):
+def endpoint_binding(endpoint):
     if not re.fullmatch(r"\{0\.0\.0\.00000000\}\.\{[0-9a-fA-F-]{36}\}", endpoint):
         raise ValueError("Invalid render endpoint identity")
     guid = endpoint.split(".")[-1]
@@ -77,33 +77,23 @@ def endpoint_binding(endpoint, previous=None):
             "Endpoint does not identify exactly one active monitor; no EDID written"
         )
     monitor = matches[0]
-    if (
-        isinstance(previous, dict)
-        and isinstance(previous.get("monitor"), str)
-        and previous["monitor"].lower() == monitor.lower()
-        and isinstance(previous.get("adapter"), str)
-        and previous["adapter"].upper().startswith("PCI\\")
-    ):
-        adapter = previous["adapter"]
-    else:
-        resolved = json.loads(
-            ps(
-                Path(__file__).with_name("Resolve-EdidAdapter.ps1"),
-                "-MonitorInstance",
-                monitor,
-                timeout=30,
-            )
+    resolved = json.loads(
+        ps(
+            Path(__file__).with_name("Resolve-EdidAdapter.ps1"),
+            "-MonitorInstance",
+            monitor,
+            timeout=30,
         )
-        if resolved["monitor"].lower() != monitor.lower() or not resolved[
-            "adapter"
-        ].upper().startswith("PCI\\"):
-            raise ValueError("Invalid monitor/GPU binding")
-        adapter = resolved["adapter"]
+    )
+    if resolved["monitor"].lower() != monitor.lower() or not resolved[
+        "adapter"
+    ].upper().startswith("PCI\\"):
+        raise ValueError("Invalid monitor/GPU binding")
     return dict(
         endpoint=endpoint,
         container=str(container),
         monitor=monitor,
-        adapter=adapter,
+        adapter=resolved["adapter"],
     )
 
 
@@ -199,7 +189,7 @@ def enable(endpoint, output):
                 "EDID already declares the requested formats; no useful override can be added"
             )
         check_default(endpoint)
-        current_binding = endpoint_binding(endpoint, previous=binding)
+        current_binding = endpoint_binding(endpoint)
         if current_binding != binding:
             raise ValueError("Device binding changed before apply")
         if existing_override:

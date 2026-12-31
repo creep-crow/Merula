@@ -3673,7 +3673,8 @@
     },
     {
       "path": "modules/pipeline-init/edid_menu.py",
-      "sha256": "2f9b18164b6e9938ecb0598b19105f09cd405596e2fbedd0a8f359063707ce34"
+      "sha256": "8a81abaea74f15cf88499f4be7464f7ef3c37f8c34de7eeef65b12fe9b0aa2a4",
+      "bytes": 8103
     },
     {
       "path": "modules/pipeline-init/edid_probe.py",
@@ -3705,7 +3706,8 @@
     },
     {
       "path": "modules/pipeline-init/test_edid_menu.py",
-      "sha256": "af821ae3f1ab5ab04b357f00bed05ecc8d6f51dce2ebf2adde52d9ece2ef89c8"
+      "sha256": "3fb116944861e7b306b9665dc26138c10d837a71097e6f43e3cf2552ee1df190",
+      "bytes": 28108
     },
     {
       "path": "modules/pipeline-init/test_edid_reload.py",

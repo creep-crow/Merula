@@ -75,7 +75,7 @@ class MenuTests(unittest.TestCase):
         self.assertEqual(values["check_default"].call_count, 2)
         self.assertEqual(
             values["endpoint_binding"].call_args_list,
-            [call(self.endpoint), call(self.endpoint, previous=self.binding)],
+            [call(self.endpoint), call(self.endpoint)],
         )
         values["wait_supported"].assert_called_once_with(self.endpoint)
         self.assertEqual(
@@ -407,7 +407,7 @@ class MenuTests(unittest.TestCase):
         self.assertIsNone(supported)
         self.assertEqual(last_error, "WinRT unavailable")
 
-    def test_endpoint_binding_dedupes_adapter_resolution_until_monitor_changes(self):
+    def test_endpoint_binding_re_resolves_adapter_when_monitor_identity_unchanged(self):
         sys.path.insert(0, str(m.ROOT / "modules/pipeline-init"))
         import edid_probe
 
@@ -421,24 +421,19 @@ class MenuTests(unittest.TestCase):
                 m.w.REG_BINARY,
             ),
         }
-        monitor_containers = {
-            "TEST\\one": str(container),
-            "TEST\\two": str(container),
-        }
 
         @contextlib.contextmanager
         def key(root, path):
             if path.endswith("Properties"):
                 yield props
             else:
-                mon = path.split("DISPLAY\\")[-1]
-                yield {"ContainerID": (monitor_containers[mon], m.w.REG_SZ)}
+                yield {"ContainerID": (str(container), m.w.REG_SZ)}
 
         monitors = [dict(active_in_desktop=True, registry_identity="TEST\\one")]
         resolve_responses = iter(
             [
                 json.dumps(dict(monitor="TEST\\one", adapter="PCI\\GPU\\1")),
-                json.dumps(dict(monitor="TEST\\two", adapter="PCI\\GPU\\2")),
+                json.dumps(dict(monitor="TEST\\one", adapter="PCI\\GPU\\2")),
             ]
         )
         with (
@@ -450,14 +445,13 @@ class MenuTests(unittest.TestCase):
             ) as ps_mock,
         ):
             first = m.endpoint_binding(self.endpoint)
-            second = m.endpoint_binding(self.endpoint, previous=first)
-            self.assertEqual(first, second)
-            self.assertEqual(ps_mock.call_count, 1)
-
-            monitors[:] = [dict(active_in_desktop=True, registry_identity="TEST\\two")]
-            third = m.endpoint_binding(self.endpoint, previous=first)
-            self.assertEqual(third["monitor"], "TEST\\two")
-            self.assertEqual(third["adapter"], "PCI\\GPU\\2")
+            second = m.endpoint_binding(self.endpoint)
+            self.assertEqual(first["monitor"], "TEST\\one")
+            self.assertEqual(first["adapter"], "PCI\\GPU\\1")
+            self.assertEqual(second["monitor"], "TEST\\one")
+            self.assertEqual(second["container"], first["container"])
+            self.assertEqual(second["adapter"], "PCI\\GPU\\2")
+            self.assertNotEqual(first, second)
             self.assertEqual(ps_mock.call_count, 2)
 
     def _run_end_to_end_enable(
@@ -466,6 +460,7 @@ class MenuTests(unittest.TestCase):
         before_supported=None,
         wait_response=None,
         mutate_container_during_plan=False,
+        mutate_adapter_during_plan=False,
         output_subdir="run",
     ):
         sys.path.insert(0, str(m.ROOT / "modules/pipeline-init"))
@@ -516,6 +511,8 @@ class MenuTests(unittest.TestCase):
             }
         )
 
+        resolve_state = {"adapter": "PCI\\TEST\\GPU"}
+
         def fake_ps(script, *args, timeout=15):
             name = Path(script).name
             ps_calls.append((name, args, timeout))
@@ -532,7 +529,9 @@ class MenuTests(unittest.TestCase):
                 if "wait-supported" in args:
                     return json.dumps(wait_payload)
             if name == "Resolve-EdidAdapter.ps1":
-                return json.dumps(dict(monitor=monitor, adapter="PCI\\TEST\\GPU"))
+                return json.dumps(
+                    dict(monitor=monitor, adapter=resolve_state["adapter"])
+                )
             if name == "Reload-Display.ps1":
                 return "reloaded"
             raise AssertionError(f"Unexpected PowerShell script: {name} {args}")
@@ -550,6 +549,8 @@ class MenuTests(unittest.TestCase):
                     str(alt_container),
                     reg.REG_SZ,
                 )
+            if mutate_adapter_during_plan:
+                resolve_state["adapter"] = "PCI\\TEST\\GPU2"
             return planned
 
         out_dir = self.output / output_subdir
@@ -575,7 +576,7 @@ class MenuTests(unittest.TestCase):
         )
         return result, ps_calls, default_com
 
-    def test_enable_spawns_at_most_four_powershell_calls_across_45s_convergence(self):
+    def test_enable_spawns_at_most_five_powershell_calls_across_45s_convergence(self):
         # Already supported: 1 PowerShell call
         res_already, calls_already, _ = self._run_end_to_end_enable(
             before_supported={
@@ -588,7 +589,7 @@ class MenuTests(unittest.TestCase):
         self.assertEqual(len(calls_already), 1)
         self.assertEqual(calls_already[0][0], "Spatial-Format.ps1")
 
-        # Immediate success: 4 PowerShell calls
+        # Immediate success: 5 PowerShell calls (with full pre-apply adapter re-verification)
         res_imm, calls_imm, default_com = self._run_end_to_end_enable(
             output_subdir="immediate"
         )
@@ -601,11 +602,12 @@ class MenuTests(unittest.TestCase):
             [
                 "Spatial-Format.ps1",
                 "Resolve-EdidAdapter.ps1",
+                "Resolve-EdidAdapter.ps1",
                 "Reload-Display.ps1",
                 "Spatial-Format.ps1",
             ],
         )
-        self.assertLessEqual(len(calls_imm), 4)
+        self.assertLessEqual(len(calls_imm), 5)
         self.assertEqual(
             calls_imm[0][1],
             (
@@ -618,7 +620,7 @@ class MenuTests(unittest.TestCase):
             ),
         )
         self.assertEqual(
-            calls_imm[3][1],
+            calls_imm[4][1],
             (
                 "-Action",
                 "wait-supported",
@@ -632,9 +634,9 @@ class MenuTests(unittest.TestCase):
                 "1000",
             ),
         )
-        self.assertEqual(calls_imm[3][2], 60)
+        self.assertEqual(calls_imm[4][2], 60)
 
-        # Simulated 45-second delayed convergence: still <= 4 PowerShell calls
+        # Simulated 45-second delayed convergence: still <= 5 PowerShell calls
         res_delayed, calls_delayed, _ = self._run_end_to_end_enable(
             wait_response={
                 "endpoint": self.endpoint,
@@ -657,9 +659,9 @@ class MenuTests(unittest.TestCase):
             {"DolbyAtmosForHomeTheater": True, "DTSXForHomeTheater": False},
         )
         self.assertEqual(res_delayed["lastQueryError"], "device busy during reload")
-        self.assertEqual(len(calls_delayed), 4)
+        self.assertEqual(len(calls_delayed), 5)
 
-        # 45-second timeout: still <= 4 PowerShell calls, diagnostics preserved
+        # 45-second timeout: still <= 5 PowerShell calls, diagnostics preserved
         res_timeout, calls_timeout, _ = self._run_end_to_end_enable(
             wait_response={
                 "endpoint": self.endpoint,
@@ -684,9 +686,9 @@ class MenuTests(unittest.TestCase):
         )
         self.assertEqual(res_timeout["lastQueryError"], "WinRT query failed")
         self.assertIn("did not become available", res_timeout["error"])
-        self.assertEqual(len(calls_timeout), 4)
+        self.assertEqual(len(calls_timeout), 5)
 
-        # ContainerID changed before apply (same monitor name): detected without re-spawning Resolve-EdidAdapter.ps1
+        # ContainerID changed before apply (same monitor name): detected before write/reload
         res_changed, calls_changed, _ = self._run_end_to_end_enable(
             mutate_container_during_plan=True,
             output_subdir="binding-changed",
@@ -697,7 +699,30 @@ class MenuTests(unittest.TestCase):
         self.assertIn("binding changed", res_changed["error"])
         self.assertEqual(
             [name for name, _, _ in calls_changed],
-            ["Spatial-Format.ps1", "Resolve-EdidAdapter.ps1"],
+            [
+                "Spatial-Format.ps1",
+                "Resolve-EdidAdapter.ps1",
+                "Resolve-EdidAdapter.ps1",
+            ],
+        )
+
+        # Monitor identity & ContainerID unchanged, but GPU parent changed before apply:
+        # re-resolved via Resolve-EdidAdapter.ps1 and rejected without writing or reloading.
+        res_gpu_changed, calls_gpu_changed, _ = self._run_end_to_end_enable(
+            mutate_adapter_during_plan=True,
+            output_subdir="gpu-parent-changed",
+        )
+        self.assertFalse(res_gpu_changed["verified"])
+        self.assertFalse(res_gpu_changed["overrideApplied"])
+        self.assertFalse(res_gpu_changed["reloaded"])
+        self.assertIn("binding changed", res_gpu_changed["error"])
+        self.assertEqual(
+            [name for name, _, _ in calls_gpu_changed],
+            [
+                "Spatial-Format.ps1",
+                "Resolve-EdidAdapter.ps1",
+                "Resolve-EdidAdapter.ps1",
+            ],
         )
 
 
