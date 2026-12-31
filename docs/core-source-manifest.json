@@ -3821,7 +3821,7 @@
     },
     {
       "path": "modules/telemetry/service.py",
-      "sha256": "3153c4db178046f691ee68479bdd7ec212c2a026afc59d00c578ad9e89bdf3f2"
+      "sha256": "e19a3eda47debfea917f990e128113958cd1911e4cf2d27211b2f1cf940e5e1c"
     },
     {
       "path": "modules/telemetry/soundscape.py",
@@ -3845,7 +3845,7 @@
     },
     {
       "path": "modules/telemetry/test_service.py",
-      "sha256": "456c898edd1f2f474fd932732a55f85a047346e064f2787c2b18c0ec92a4ff6a"
+      "sha256": "12a0119b386dd64bd9a9965d573e89ef64b0390ce3976063c7b08f0a609a835f"
     },
     {
       "path": "modules/telemetry/test_soundscape.py",
