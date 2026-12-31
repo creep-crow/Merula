@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {binaspectPoseStatus, binaspectSummary, normalizeHistogram, renderBinaspectView, TAP_LABELS} from './binaspect-view.js';
 import {directPoseTransform, DirectPoseState} from './listener-follow.js';
+import {getLanguage, setLanguage} from './i18n.js';
 import {flushMicrotasks, runAppHarness} from './test-app-harness.js';
 
 const capabilitiesJson = JSON.parse(readFileSync(new URL('../../contracts/visualization/v0/fixtures/capabilities.json', import.meta.url), 'utf8'));
@@ -56,6 +57,80 @@ assert.deepEqual(summary.itdSpectDiff, []);
 assert.equal(binaspectPoseStatus({flags: 0}), 'synthetic');
 assert.equal(binaspectPoseStatus({flags: 1}), 'measured');
 assert.equal(binaspectPoseStatus({flags: 2}), 'stale');
+
+function makeDom() {
+  const createElement = tag => {
+    const node = {
+      tagName: tag.toUpperCase(),
+      className: '',
+      textContent: '',
+      children: [],
+      attrs: {},
+      dataset: {},
+      style: {setProperty(k, v) { this[k] = v; }},
+      ownerDocument: null,
+      append(...items) { for (const item of items) { if (item && typeof item === 'object') { item.parentElement = this; item.parentNode = this; this.children.push(item); } } },
+      replaceChildren(...items) { for (const c of this.children) { c.parentElement = null; c.parentNode = null; } this.children = []; this.append(...items); },
+      classList: {
+        add(...names) { node.className = [...new Set([...node.className.split(/\s+/).filter(Boolean), ...names])].join(' '); },
+        contains(name) { return node.className.split(/\s+/).includes(name); },
+      },
+      setAttribute(name, value) { this.attrs[name] = String(value); },
+      getAttribute(name) { return this.attrs[name] ?? null; },
+      matches(sel) { return sel.startsWith('.') ? this.className.split(/\s+/).includes(sel.slice(1)) : this.tagName.toLowerCase() === sel.toLowerCase(); },
+      querySelectorAll(selector) {
+        const parts = selector.trim().split(/\s+/);
+        const matchChain = (el, chain) => {
+          if (!el.matches(chain[chain.length - 1])) return false;
+          let cur = el.parentElement;
+          let idx = chain.length - 2;
+          while (cur && idx >= 0) { if (cur.matches(chain[idx])) idx -= 1; cur = cur.parentElement; }
+          return idx < 0;
+        };
+        const out = [];
+        const walk = el => { for (const c of el.children) { if (matchChain(c, parts)) out.push(c); walk(c); } };
+        walk(this);
+        return out;
+      },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] ?? null; },
+    };
+    node.ownerDocument = doc;
+    return node;
+  };
+  const doc = {createElement};
+  return doc;
+}
+
+const prevLang = getLanguage();
+try {
+  const sample = {
+    tapPoint: 0,
+    headphoneCalibration: {source: 'model-5128', compensationPolicy: 'bypass-on-brir', active: false},
+    flags: 2,
+    validRatioQ16: 65535,
+  };
+  const sharedDoc = makeDom();
+  const sharedContainer = sharedDoc.createElement('div');
+  for (const [locale, expectedTap, expectedCal, expectedPose, expectedIamf, expectedHist] of [
+    ['en', 'Binaural output (pre-HpTF)', '5128 model / Bypass on BRIR / Inactive', 'Stale', 'Not available yet', 'Interaural time difference (ITD)'],
+    ['zh', '双耳输出（HpTF 校准前）', '5128 模型 / BRIR 时旁路 / 未启用', '已过期', '暂未实现', '双耳时间差分布 (ITD)'],
+  ]) {
+    setLanguage(locale);
+    renderBinaspectView(sharedContainer, sample, {document: sharedDoc});
+    const values = sharedContainer.querySelectorAll('.binaspect-row b');
+    assert.equal(values[0].textContent, expectedTap);
+    assert.equal(values[1].textContent, expectedCal);
+    assert.equal(values[3].textContent, expectedPose);
+    assert.equal(values[3].dataset.state, 'stale');
+    assert.equal(values[9].textContent, expectedIamf);
+    const figures = sharedContainer.querySelectorAll('.binaspect-histogram');
+    assert.equal(figures[0].dataset.metric, 'ITD_hist');
+    assert.equal(figures[0].getAttribute('aria-label'), expectedHist);
+    assert.equal(figures[0].querySelector('figcaption').textContent, expectedHist);
+  }
+} finally {
+  setLanguage(prevLang);
+}
 
 function createTrackedDocument() {
   const counters = {qsa: 0, qs: 0, styleWrites: 0, textWrites: 0, stateWrites: 0};
@@ -299,7 +374,7 @@ function makeSample(overrides = {}) {
     assert.equal(panel.open, false);
     assert.equal(view.children.length, 0, 'collapsed panel defers renderBinaspectView');
     assert.equal(styleWrites, 0, 'zero style writes while collapsed');
-    assert.equal(preview.textContent, 'measured');
+    assert.equal(preview.textContent, 'Measured');
     const initialPreviewWrites = previewWrites;
 
     // 11 Hz collapsed benchmark: 100 WS ticks + 10 HTTP poll ticks (110 ticks total).
@@ -323,7 +398,7 @@ function makeSample(overrides = {}) {
 
     // Changing pose status updates #binaspectPreview exactly once while still collapsed.
     ws.onmessage?.({data: JSON.stringify(makeSample({sequence: 250, flags: 2}))});
-    assert.equal(preview.textContent, 'stale');
+    assert.equal(preview.textContent, 'Stale');
     assert.equal(previewWrites, initialPreviewWrites + 1);
     assert.equal(styleWrites, 0);
 
@@ -333,8 +408,9 @@ function makeSample(overrides = {}) {
     assert.equal(view.children.length, 5, 'toggle open immediately renders cached sample');
     assert.equal(styleWrites, 120, 'initial open render writes 120 bars');
     const rowsContainer = view.children[1];
-    assert.equal(rowsContainer.children[3].children[1].textContent, 'stale');
-    assert.equal(rowsContainer.children[8].children[1].textContent, 'inactive');
+    assert.equal(rowsContainer.children[3].children[1].textContent, 'Stale');
+    assert.equal(rowsContainer.children[3].children[1].dataset.state, 'stale');
+    assert.equal(rowsContainer.children[8].children[1].textContent, 'Inactive');
 
     // Duplicate sequence + identical metadata skips renderBinaspectView completely.
     styleWrites = 0;
@@ -358,7 +434,7 @@ function makeSample(overrides = {}) {
       iamfIngress: {state: 'not-implemented'},
     };
     await pollEntry.fn();
-    assert.equal(rowsContainer.children[8].children[1].textContent, 'active');
+    assert.equal(rowsContainer.children[8].children[1].textContent, 'Active');
 
     // HTTP fallback sample without a valid integer sequence still updates open panel on change.
     const fallbackSample = makeSample({sequence: undefined, flags: 1, peakWidthUs: 333.3});
@@ -372,7 +448,8 @@ function makeSample(overrides = {}) {
     };
     styleWrites = 0;
     await pollEntry.fn();
-    assert.equal(rowsContainer.children[3].children[1].textContent, 'measured');
+    assert.equal(rowsContainer.children[3].children[1].textContent, 'Measured');
+    assert.equal(rowsContainer.children[3].children[1].dataset.state, 'measured');
     assert.equal(rowsContainer.children[4].children[1].textContent, '333.3 µs');
     assert.equal(styleWrites, 1, 'non-integer sequence fallback updates only the changed bar');
   } finally {
