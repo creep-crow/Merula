@@ -726,6 +726,187 @@ int main() {
                static_cast<unsigned long long>(activePacketReads),
                static_cast<unsigned long long>(activeSimTotalReads),
                static_cast<unsigned long long>(activeSteadyLocks));
+
+        // Before-and-after adaptive cadence benchmark: 8 active lanes committing every 10 ms over 2,000 ms.
+        // Confirms >= 70% reduction in QueueProbe::readCalls with zero increase in dropped packets
+        // and no regression in copiedBeforeWindowsConsumedFrames.
+        {
+            constexpr uint32_t benchTicks = 2000;
+            constexpr uint64_t tickStepNs = 1000000ULL;
+            auto resetBench = [&](uint64_t startNs) {
+                for (uint32_t lane = 0; lane < PCM_SOURCE_LIMIT; ++lane) {
+                    lanes[lane].control = {};
+                    perfCursors[lane].local = 0;
+                    perfCursors[lane].lastPacketBytes = 0;
+                    perfCursors[lane].lastValidatedNs = startNs;
+                    perfCursors[lane].ready = true;
+                    perfCursors[lane].lease = perf.pool.slots[lane].lease;
+                }
+            };
+
+            const uint64_t baseStartNs = pcm_qpc_ns();
+            resetBench(baseStartNs);
+            const uint64_t baseReads0 = perf.readCalls.load();
+            const uint64_t basePackets0 = perf.packets.load();
+            const uint64_t baseDropped0 = perf.dropped.load();
+            const uint64_t baseEarly0 = perf.early.load();
+            for (uint32_t tick = 0; tick < benchTicks; ++tick) {
+                const uint64_t tickNow = baseStartNs + static_cast<uint64_t>(tick + 1) * tickStepNs;
+                const bool emitPacket = ((tick + 1) % 10 == 0);
+                for (uint32_t lane = 0; lane < PCM_SOURCE_LIMIT; ++lane) {
+                    if (emitPacket) lanes[lane].append(static_cast<float>(lane + 1) * 0.1f, 480);
+                    const auto outcome = perf.capture_one(lane, perf.pool.slots[lane], perf.queues[lane], perfCursors[lane], tickNow);
+                    if (outcome.committed) {
+                        const uint32_t publishedIdx = (perfCursors[lane].index - 1) % PCM_SLOTS;
+                        auto& published = perf.transports[lane].ring->blocks[publishedIdx];
+                        assert(published.ready == 1 && published.descriptor.frames == 480);
+                        InterlockedExchange(&published.ready, 0);
+                    }
+                }
+            }
+            const uint64_t baselineReads = perf.readCalls.load() - baseReads0;
+            const uint64_t baselinePackets = perf.packets.load() - basePackets0;
+            const uint64_t baselineDropped = perf.dropped.load() - baseDropped0;
+            const uint64_t baselineEarly = perf.early.load() - baseEarly0;
+
+            const uint64_t cadenceStartNs = baseStartNs + static_cast<uint64_t>(benchTicks + 10) * tickStepNs;
+            resetBench(cadenceStartNs);
+            PcmCaptureCadence benchCadence;
+            for (uint32_t lane = 0; lane < PCM_SOURCE_LIMIT; ++lane)
+                benchCadence.on_reset(lane, cadenceStartNs, cadenceStartNs);
+            const uint64_t cadenceReads0 = perf.readCalls.load();
+            const uint64_t cadencePackets0 = perf.packets.load();
+            const uint64_t cadenceDropped0 = perf.dropped.load();
+            const uint64_t cadenceEarly0 = perf.early.load();
+            for (uint32_t tick = 0; tick < benchTicks; ++tick) {
+                const uint64_t tickNow = cadenceStartNs + static_cast<uint64_t>(tick + 1) * tickStepNs;
+                const bool emitPacket = ((tick + 1) % 10 == 0);
+                for (uint32_t lane = 0; lane < PCM_SOURCE_LIMIT; ++lane) {
+                    if (emitPacket) lanes[lane].append(static_cast<float>(lane + 1) * 0.1f, 480);
+                    if (!benchCadence.should_poll(lane, tickNow)) continue;
+                    const auto outcome = perf.capture_one(lane, perf.pool.slots[lane], perf.queues[lane], perfCursors[lane], tickNow);
+                    if (outcome.committed) {
+                        benchCadence.on_commit(lane, outcome.observedNs, perfCursors[lane].lastValidatedNs, outcome.burstDraining);
+                        const uint32_t publishedIdx = (perfCursors[lane].index - 1) % PCM_SLOTS;
+                        auto& published = perf.transports[lane].ring->blocks[publishedIdx];
+                        assert(published.ready == 1 && published.descriptor.frames == 480);
+                        InterlockedExchange(&published.ready, 0);
+                    } else if (outcome.reset) {
+                        benchCadence.on_reset(lane, tickNow, perfCursors[lane].lastValidatedNs);
+                    } else if (outcome.polled) {
+                        benchCadence.on_empty_poll(lane, tickNow, perfCursors[lane].lastValidatedNs);
+                    }
+                }
+            }
+            const uint64_t cadenceReads = perf.readCalls.load() - cadenceReads0;
+            const uint64_t cadencePackets = perf.packets.load() - cadencePackets0;
+            const uint64_t cadenceDropped = perf.dropped.load() - cadenceDropped0;
+            const uint64_t cadenceEarly = perf.early.load() - cadenceEarly0;
+            const double reductionPct = (1.0 - static_cast<double>(cadenceReads) / static_cast<double>(baselineReads)) * 100.0;
+
+            assert(baselinePackets == 1600 && cadencePackets == baselinePackets);
+            assert(baselineDropped == 0 && cadenceDropped == 0);
+            assert(cadenceEarly == baselineEarly);
+            assert(reductionPct >= 70.0);
+            printf("PCM 8-lane 10 ms adaptive cadence benchmark (2000 ms):\n");
+            printf("  Before (1 kHz):    readCalls=%llu, packets=%llu, dropped=%llu\n",
+                   static_cast<unsigned long long>(baselineReads),
+                   static_cast<unsigned long long>(baselinePackets),
+                   static_cast<unsigned long long>(baselineDropped));
+            printf("  After (adaptive):  readCalls=%llu, packets=%llu, dropped=%llu, reduction=%.2f%%\n",
+                   static_cast<unsigned long long>(cadenceReads),
+                   static_cast<unsigned long long>(cadencePackets),
+                   static_cast<unsigned long long>(cadenceDropped),
+                   reductionPct);
+        }
+    }
+
+    // Verify pcm_qpc_frequency() caches QueryPerformanceFrequency and pcm_qpc_ns() is monotonic.
+    {
+        LARGE_INTEGER osFreq{};
+        assert(QueryPerformanceFrequency(&osFreq) && osFreq.QuadPart > 0);
+        const uint64_t f1 = pcm_qpc_frequency();
+        const uint64_t f2 = pcm_qpc_frequency();
+        assert(f1 == static_cast<uint64_t>(osFreq.QuadPart) && f1 == f2);
+        uint64_t prev = pcm_qpc_ns();
+        for (int i = 0; i < 64; ++i) {
+            const uint64_t cur = pcm_qpc_ns();
+            assert(cur >= prev);
+            prev = cur;
+        }
+    }
+
+    // Verify idle PcmCapture::capture() performs zero timer wakeups and zero polls over > 100 ms,
+    // updates state accurately, and wakes promptly when a lane is bound and activated.
+    {
+        auto idleOwner = std::make_unique<PcmCapture>();
+        auto& idleCap = *idleOwner;
+        idleCap.multi = true;
+        idleCap.process = GetCurrentProcess();
+        idleCap.host = GetCurrentProcessId();
+        idleCap.image = capture.image;
+        idleCap.inputVtable = capture.inputVtable;
+        idleCap.baseName = L"Local\\Merula-Idle-Test-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(pcm_qpc_ns());
+        idleCap.baseEvent = idleCap.baseName + L"-event";
+        assert(idleCap.prepare(0));
+
+        idleCap.reader = std::thread([&] { idleCap.capture(); });
+        Sleep(120);
+        assert(idleCap.polls.load(std::memory_order_acquire) == 0);
+        assert(idleCap.timerWakeups.load(std::memory_order_acquire) == 0);
+        assert(idleCap.state.load(std::memory_order_acquire) == 0);
+
+        auto idleQueueOwner = std::make_unique<OwnedQueue>(idleCap.inputVtable);
+        auto& idleQueue = *idleQueueOwner;
+        idleCap.select_sources({idleQueue.info});
+        const uint64_t stateDeadline = pcm_qpc_ns() + 500000000ULL;
+        while (pcm_qpc_ns() < stateDeadline && idleCap.state.load(std::memory_order_acquire) != 1) Sleep(2);
+        assert(idleCap.state.load(std::memory_order_acquire) == 1);
+        Sleep(40);
+        assert(idleCap.polls.load(std::memory_order_acquire) == 0);
+        assert(idleCap.timerWakeups.load(std::memory_order_acquire) == 0);
+
+        assert(nsp_pcm_capture_activate_source(&idleCap, 0) == 0);
+        const uint64_t wakeDeadline = pcm_qpc_ns() + 500000000ULL;
+        while (pcm_qpc_ns() < wakeDeadline &&
+               (idleCap.polls.load(std::memory_order_acquire) == 0 ||
+                idleCap.transports[0].generation.load(std::memory_order_acquire) == 0)) {
+            Sleep(2);
+        }
+        assert(idleCap.polls.load(std::memory_order_acquire) > 0);
+        assert(idleCap.transports[0].generation.load(std::memory_order_acquire) >= 1);
+
+        idleQueue.append(0.625f, 480);
+        const uint64_t packetDeadline = pcm_qpc_ns() + 500000000ULL;
+        while (pcm_qpc_ns() < packetDeadline && idleCap.transports[0].packets.load(std::memory_order_acquire) == 0) Sleep(2);
+        assert(idleCap.transports[0].packets.load(std::memory_order_acquire) >= 1);
+        assert(idleCap.transports[0].ring->blocks[0].descriptor.frames == 480);
+        assert(idleCap.transports[0].ring->blocks[0].pcm[0] == 0.625f);
+
+        SetEvent(idleCap.stop);
+        idleCap.reader.join();
+        assert(idleCap.state.load(std::memory_order_acquire) == 3);
+
+        // Single-source mode: candidates > 1 wakes readerWake to update state to 2 while staying idle.
+        auto singleOwner = std::make_unique<PcmCapture>();
+        auto& singleCap = *singleOwner;
+        singleCap.multi = false;
+        singleCap.activatedMask = 1;
+        singleCap.reader = std::thread([&] { singleCap.capture(); });
+        Sleep(40);
+        assert(singleCap.state.load(std::memory_order_acquire) == 0);
+        assert(singleCap.polls.load(std::memory_order_acquire) == 0);
+        assert(singleCap.timerWakeups.load(std::memory_order_acquire) == 0);
+        singleCap.candidates.store(2, std::memory_order_release);
+        singleCap.wake_reader();
+        const uint64_t candDeadline = pcm_qpc_ns() + 500000000ULL;
+        while (pcm_qpc_ns() < candDeadline && singleCap.state.load(std::memory_order_acquire) != 2) Sleep(2);
+        assert(singleCap.state.load(std::memory_order_acquire) == 2);
+        assert(singleCap.polls.load(std::memory_order_acquire) == 0);
+        assert(singleCap.timerWakeups.load(std::memory_order_acquire) == 0);
+        SetEvent(singleCap.stop);
+        singleCap.reader.join();
+        assert(singleCap.state.load(std::memory_order_acquire) == 3);
     }
 
     // Verify lock-free BrowserIdentityReader fast path, 4-slot ring lookup, and ReaderState caching.

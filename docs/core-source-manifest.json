@@ -3555,11 +3555,15 @@
     },
     {
       "path": "modules/pcm-capture/Build.ps1",
-      "sha256": "0e2c9bb8bec762135322dd77dda4634a7607a51ad4214059f9567c918c0a41d8"
+      "sha256": "8303104a83e97ef5e2fceb3d806558508c263c273b40238d5c880d38fdcd6786"
     },
     {
       "path": "modules/pcm-capture/browser_identity_reader.h",
       "sha256": "7253e147a32eaa98e209ad5c5fab0c9b8450e6357014852ad94d4a58eb8f61e5"
+    },
+    {
+      "path": "modules/pcm-capture/capture_cadence_test.cpp",
+      "sha256": "da7e3a793b55583f700c3d82fba0ed1c61aa8bbeb85210f4a8c5eb08c5899a49"
     },
     {
       "path": "modules/pcm-capture/first_party_player_identity.h",
@@ -3575,7 +3579,11 @@
     },
     {
       "path": "modules/pcm-capture/pcm_capture.cpp",
-      "sha256": "6cedb24ef7a659569158eb79348d4e8a9b255115d78ec4682931a73f2e91fdcf"
+      "sha256": "2bdd514e80c62b0421760081f0d0df6e2fb5c2461fbf20af5e7332552bd78e50"
+    },
+    {
+      "path": "modules/pcm-capture/pcm_capture_cadence.h",
+      "sha256": "4a302e4e12d89987352058bdcd81279feb32e281b7b7d3b8b5d777f1689b9fe3"
     },
     {
       "path": "modules/pcm-capture/pcm_ingress.cpp",
@@ -3587,7 +3595,7 @@
     },
     {
       "path": "modules/pcm-capture/pcm_ring.h",
-      "sha256": "ca81a5ab4d9df731f3b57a61a8e59717bcdfa16b988c471fdd28898383a37397"
+      "sha256": "35f6e68c8f9ca55911b92d8caab91e3c1dfbc40f8d72edfd91d397a5b8b6d071"
     },
     {
       "path": "modules/pcm-capture/pcm_scan_gate.h",
@@ -3615,7 +3623,7 @@
     },
     {
       "path": "modules/pcm-capture/test_multi_capture.cpp",
-      "sha256": "7ae857d6b72892d9271d8694611f8da47a27b99f19f224639f420fa042a5556a"
+      "sha256": "32d21bfb705b2a3897df12b271f9ad64fe789460cf12171f6d76d4cf74a90caa"
     },
     {
       "path": "modules/pcm-capture/test_pcm_ingress_recovery.cpp",
