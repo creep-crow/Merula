@@ -48,27 +48,6 @@ export function normalizeHistogram(values, count = HISTOGRAM_BINS) {
   return out;
 }
 
-function downsampleNormalizedHistogram(values, out, sourceCount = HISTOGRAM_BINS) {
-  const hasSource = Array.isArray(values) || ArrayBuffer.isView(values);
-  const available = hasSource ? Math.min(sourceCount, values.length) : 0;
-  const columns = out.length;
-  for (let column = 0; column < columns; column++) {
-    const start = Math.floor(column * sourceCount / columns);
-    const end = Math.max(start + 1, Math.floor((column + 1) * sourceCount / columns));
-    let maximum = 0;
-    const limit = Math.min(end, available);
-    for (let index = start; index < limit; index++) {
-      const value = Number(values[index]);
-      if (finite(value)) {
-        const normalized = Math.max(0, Math.min(65535, value)) / 65535;
-        if (normalized > maximum) maximum = normalized;
-      }
-    }
-    out[column] = maximum;
-  }
-  return out;
-}
-
 function downsampleScaled(values, out, scale = 1, maxSource = HISTOGRAM_BINS) {
   const hasSource = Array.isArray(values) || ArrayBuffer.isView(values);
   const length = hasSource ? Math.min(maxSource, values.length) : 0;
@@ -98,40 +77,35 @@ export function binaspectPoseStatus(sample = {}) {
   return stale ? 'stale' : valid ? 'measured' : 'synthetic';
 }
 
-function binaspectFields(sample = {}) {
-  const pose = sample.directPose ?? sample.pose ?? {};
-  const flags = Number(sample.flags) || 0;
+export function binaspectSummary(sample = {}) {
+  const input = sample ?? {};
+  const pose = input.directPose ?? input.pose ?? {};
+  const flags = Number(input.flags) || 0;
   const stale = pose.stale === true || (flags & 0x02) !== 0;
   const valid = pose.valid === true || (flags & 0x01) !== 0;
   return {
-    sequence: Number.isSafeInteger(sample.sequence) ? sample.sequence : null,
-    tap: sample.tapName ?? sample.tap ?? (TAP_LABELS[sample.tapPoint] ?? sample.tapPoint) ?? missing(),
-    calibration: formatCalibration(sample.calibration) ?? formatCalibration(sample.headphoneCalibration) ?? formatCalibration(sample.calibrationSource) ?? missing(),
-    gate: sample.gate ?? (sample.validRatioQ16 == null ? missing() : percent(Number(sample.validRatioQ16) / 65535)),
-    interauralCorrelationLow: finite(sample.bandIcLowQ15) ? sample.bandIcLowQ15 / 32767 : null,
-    interauralCorrelationHigh: finite(sample.bandIcHighQ15) ? sample.bandIcHighQ15 / 32767 : null,
-    spectralEntropy: finite(sample.spectralEntropyQ16) ? sample.spectralEntropyQ16 / 65535 : null,
-    zeroLagCorrelation: finite(sample.zeroLagIcQ15) ? sample.zeroLagIcQ15 / 32767 : null,
-    peakWidthUs: finite(sample.peakWidthUs) ? sample.peakWidthUs : null,
+    sequence: Number.isSafeInteger(input.sequence) ? input.sequence : null,
+    tap: input.tapName ?? input.tap ?? (TAP_LABELS[input.tapPoint] ?? input.tapPoint) ?? missing(),
+    calibration: formatCalibration(input.calibration) ?? formatCalibration(input.headphoneCalibration) ?? formatCalibration(input.calibrationSource) ?? missing(),
+    gate: input.gate ?? (input.validRatioQ16 == null ? missing() : percent(Number(input.validRatioQ16) / 65535)),
+    interauralCorrelationLow: finite(input.bandIcLowQ15) ? input.bandIcLowQ15 / 32767 : null,
+    interauralCorrelationHigh: finite(input.bandIcHighQ15) ? input.bandIcHighQ15 / 32767 : null,
+    spectralEntropy: finite(input.spectralEntropyQ16) ? input.spectralEntropyQ16 / 65535 : null,
+    zeroLagCorrelation: finite(input.zeroLagIcQ15) ? input.zeroLagIcQ15 / 32767 : null,
+    peakWidthUs: finite(input.peakWidthUs) ? input.peakWidthUs : null,
     directPose: {
       quat: Array.isArray(pose.quat) ? pose.quat : [0, 0, 0, 1],
       position: Array.isArray(pose.position) ? pose.position : [0, 0, 0],
       valid,
       stale,
       status: stale ? 'stale' : valid ? 'measured' : 'synthetic',
-      ageUs: sample.poseAgeUs ?? pose.ageUs ?? null,
+      ageUs: input.poseAgeUs ?? pose.ageUs ?? null,
     },
-    hoaInput: sample.hoaInput ?? missing(),
-    iamfIngress: sample.iamfIngress ?? {state: 'not-implemented'},
-  };
-}
-
-export function binaspectSummary(sample = {}) {
-  return {
-    ...binaspectFields(sample),
-    itdHist: normalizeHistogram(sample.itdHist ?? sample.ITD_hist),
-    ilrHist: normalizeHistogram(sample.ilrHist ?? sample.ILR_hist),
-    itdSpectDiff: Array.from(sample.itdSpectDiffQ8 ?? sample.itdSpectDiff ?? sample.ITD_spect_diff ?? []).slice(0, HISTOGRAM_BINS),
+    hoaInput: input.hoaInput ?? missing(),
+    iamfIngress: input.iamfIngress ?? {state: 'not-implemented'},
+    itdHist: normalizeHistogram(input.itdHist ?? input.ITD_hist),
+    ilrHist: normalizeHistogram(input.ilrHist ?? input.ILR_hist),
+    itdSpectDiff: Array.from(input.itdSpectDiffQ8 ?? input.itdSpectDiff ?? input.ITD_spect_diff ?? []).slice(0, HISTOGRAM_BINS),
   };
 }
 
@@ -218,8 +192,7 @@ function buildViewDom(container, doc) {
 
 export function renderBinaspectView(container, sample, {document: doc = globalThis.document} = {}) {
   if (!container || !doc) return null;
-  const input = sample ?? {};
-  const summary = binaspectFields(input);
+  const summary = binaspectSummary(sample);
   if (!container.classList.contains?.('binaspect-view')) container.classList.add('binaspect-view');
   let cached = viewCache.get(container);
   if (!isCacheAttached(container, cached)) {
@@ -255,9 +228,9 @@ export function renderBinaspectView(container, sample, {document: doc = globalTh
     if (cached.rowValues[3]) cached.rowValues[3].dataset.state = poseState;
   }
   const [itdBuf, ilrBuf, diffBuf] = cached.buffers;
-  downsampleNormalizedHistogram(input.itdHist ?? input.ITD_hist, itdBuf);
-  downsampleNormalizedHistogram(input.ilrHist ?? input.ILR_hist, ilrBuf);
-  downsampleScaled(input.itdSpectDiffQ8 ?? input.itdSpectDiff ?? input.ITD_spect_diff, diffBuf, 1 / 256);
+  downsampleScaled(summary.itdHist, itdBuf, 1);
+  downsampleScaled(summary.ilrHist, ilrBuf, 1);
+  downsampleScaled(summary.itdSpectDiff, diffBuf, 1 / 256);
   for (let groupIndex = 0; groupIndex < cached.barItems.length; groupIndex++) {
     const items = cached.barItems[groupIndex];
     const columns = cached.buffers[groupIndex];

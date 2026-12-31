@@ -3965,7 +3965,7 @@
     },
     {
       "path": "modules/visualization-frontend/binaspect-view.js",
-      "sha256": "8b7859034275289bada835d109c89d237688ce0aa1008216aa5e6ce87edfe85e"
+      "sha256": "ed9644fadeb429fe498cb1e9a81f963e0ba96c6172fcbc7fefeb2a5d0f525b31"
     },
     {
       "path": "modules/visualization-frontend/calibration-brush.js",
@@ -4193,7 +4193,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-binaspect-view.js",
-      "sha256": "fe76f7eb37c66b6741197549ca4813d520dd45a32808e87e9f9882d046776c47"
+      "sha256": "a54ceb331355e5c43867a8f6ca489e4b03e45204a8662020eaa17ea12ed03eca"
     },
     {
       "path": "modules/visualization-frontend/test-calibration.js",

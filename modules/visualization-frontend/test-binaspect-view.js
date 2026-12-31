@@ -159,7 +159,15 @@ function makeSample(overrides = {}) {
   const doc = createTrackedDocument();
   const container = doc.createElement('div');
   const firstSample = makeSample();
-  renderBinaspectView(container, firstSample, {document: doc});
+  const renderedSummary = renderBinaspectView(container, firstSample, {document: doc});
+  assert.deepEqual(
+    renderedSummary,
+    binaspectSummary(firstSample),
+    'renderBinaspectView returns the full binaspectSummary contract including histogram fields',
+  );
+  assert.equal(renderedSummary.itdHist.length, 400);
+  assert.equal(renderedSummary.ilrHist.length, 400);
+  assert.equal(renderedSummary.itdSpectDiff.length, 400);
   assert.equal(container.getAttribute('aria-live'), 'polite');
   assert.equal(doc.counters.qsa, 0, 'initial build uses direct references without querySelectorAll');
   assert.equal(doc.counters.styleWrites, 120, 'initial build writes all 120 bars');
