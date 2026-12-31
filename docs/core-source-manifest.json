@@ -4673,7 +4673,7 @@
     },
     {
       "path": "modules/zig-scheduler/wasapi_control.zig",
-      "sha256": "08bd59c4caa9584a3b0beb1634d159f82d6b421097bb56d641da366ca786856a"
+      "sha256": "ba66c28b0e242dc4bdd24608aa64c51b314c4f6719f6a9e24a2691e54df193de"
     },
     {
       "path": "modules/zig-scheduler/web_host.zig",
