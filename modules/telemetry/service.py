@@ -743,90 +743,113 @@ class _SignalReports:
             return self._binaspect
 
 
+class _BinaspectEntry:
+    """Per-bkey in-flight coordination and cached encoded/deflated payloads."""
+
+    __slots__ = ("raw", "deflated", "encoding", "deflating", "active")
+
+    def __init__(self):
+        self.raw = None
+        self.deflated = None
+        self.encoding = False
+        self.deflating = False
+        self.active = 0
+
+
 class _BinaspectCache:
     """Share encoded and lazily deflated binaspect envelopes per version key."""
 
-    def __init__(self, route_id, *, debug=False):
+    def __init__(self, route_id, *, debug=False, max_entries=4):
         self._route_id = route_id
         self._debug = debug
+        self._max_entries = max(1, int(max_entries))
         self._cond = threading.Condition()
-        self._key = None
-        self._raw = None
-        self._deflated = None
-        self._encoding_key = None
-        self._deflating_key = None
+        self._entries = {}
+
+    def _prune_locked(self):
+        if len(self._entries) <= self._max_entries:
+            return
+        for key in list(self._entries):
+            if len(self._entries) <= self._max_entries:
+                break
+            if self._entries[key].active == 0:
+                del self._entries[key]
 
     def get(self, bkey, sample, *, compressed=False):
-        while True:
-            with self._cond:
-                if self._key == bkey and self._raw is not None:
-                    raw = self._raw
-                    if not compressed:
-                        return raw
-                    if self._deflated is not None:
-                        return self._deflated
-                    if self._deflating_key == bkey:
+        with self._cond:
+            entry = self._entries.get(bkey)
+            if entry is None:
+                entry = _BinaspectEntry()
+                self._entries[bkey] = entry
+            entry.active += 1
+        try:
+            while True:
+                with self._cond:
+                    if entry.raw is not None:
+                        raw = entry.raw
+                        if not compressed:
+                            return raw
+                        if entry.deflated is not None:
+                            return entry.deflated
+                        if entry.deflating:
+                            self._cond.wait()
+                            continue
+                        entry.deflating = True
+                        need_encode = False
+                    elif entry.encoding:
                         self._cond.wait()
                         continue
-                    self._deflating_key = bkey
-                    need_encode = False
-                elif self._encoding_key == bkey:
-                    self._cond.wait()
-                    continue
-                else:
-                    self._encoding_key = bkey
-                    need_encode = True
-                    raw = None
+                    else:
+                        entry.encoding = True
+                        need_encode = True
+                        raw = None
 
-            if need_encode:
+                if need_encode:
+                    try:
+                        envelope = {
+                            "schemaVersion": "0.3.0",
+                            "messageType": "binaspect",
+                            "dataOrigin": "measured",
+                            "routeId": self._route_id,
+                            **sample,
+                        }
+                        if self._debug:
+                            contract.validate(envelope)
+                        raw = encode(envelope)
+                    except BaseException:
+                        with self._cond:
+                            entry.encoding = False
+                            self._cond.notify_all()
+                        raise
+                    with self._cond:
+                        entry.raw = raw
+                        entry.encoding = False
+                        if compressed:
+                            entry.deflating = True
+                        self._cond.notify_all()
+                    if not compressed:
+                        return raw
+
                 try:
-                    envelope = {
-                        "schemaVersion": "0.3.0",
-                        "messageType": "binaspect",
-                        "dataOrigin": "measured",
-                        "routeId": self._route_id,
-                        **sample,
-                    }
-                    if self._debug:
-                        contract.validate(envelope)
-                    raw = encode(envelope)
+                    deflated = deflate_payload(raw)
                 except BaseException:
                     with self._cond:
-                        if self._encoding_key == bkey:
-                            self._encoding_key = None
+                        entry.deflating = False
                         self._cond.notify_all()
                     raise
-                superseded = False
                 with self._cond:
-                    if self._encoding_key == bkey:
-                        self._encoding_key = None
-                        self._key = bkey
-                        self._raw = raw
-                        self._deflated = None
-                        self._deflating_key = bkey if compressed else None
-                    else:
-                        superseded = True
+                    entry.deflated = deflated
+                    entry.deflating = False
                     self._cond.notify_all()
-                if not compressed:
-                    return raw
-                if superseded:
-                    return deflate_payload(raw)
-
-            try:
-                deflated = deflate_payload(raw)
-            except BaseException:
-                with self._cond:
-                    if self._deflating_key == bkey:
-                        self._deflating_key = None
-                    self._cond.notify_all()
-                raise
+                return deflated
+        finally:
             with self._cond:
-                if self._deflating_key == bkey:
-                    self._deflating_key = None
-                if self._key == bkey and self._deflated is None:
-                    self._deflated = deflated
-                self._cond.notify_all()
-            return deflated
+                entry.active -= 1
+                if entry.active == 0 and entry.raw is None:
+                    if self._entries.get(bkey) is entry:
+                        del self._entries[bkey]
+                else:
+                    self._prune_locked()
 
 
 def _device_status(report, backend, *, binaural=False):

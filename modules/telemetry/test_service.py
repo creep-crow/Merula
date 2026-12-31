@@ -350,6 +350,153 @@ class SignalReportTests(unittest.TestCase):
         )
         self.assertEqual(json.dumps(sample, sort_keys=True), expected_sample_json)
 
+    def test_binaspect_cache_interleaved_keys_preserve_per_key_single_flight(self):
+        reports = telemetry_service._SignalReports(lambda: 10.0)
+        reports.accept(_binaspect(10, version=2, flags=0x21))
+        key1, sample1 = reports.binaspect_snapshot()
+        reports.accept(_binaspect(11, version=2, flags=0x21))
+        key2, sample2 = reports.binaspect_snapshot()
+
+        encode_calls = []
+        deflate_calls = []
+        validate_calls = []
+        calls_lock = threading.Lock()
+        real_encode = telemetry_service.encode
+        real_deflate = telemetry_service.deflate_payload
+        real_validate = contract.validate
+
+        key1_encoding_started = threading.Event()
+        allow_key1_encode = threading.Event()
+
+        def spy_encode(value):
+            seq = value["sequence"]
+            with calls_lock:
+                encode_calls.append(seq)
+            if seq == 10:
+                key1_encoding_started.set()
+                if not allow_key1_encode.wait(timeout=5):
+                    raise TimeoutError("key1 encode release timed out")
+            return real_encode(value)
+
+        def spy_deflate(data):
+            with calls_lock:
+                deflate_calls.append(len(data))
+            return real_deflate(data)
+
+        def spy_validate(value):
+            with calls_lock:
+                validate_calls.append(value["sequence"])
+            return real_validate(value)
+
+        cache = telemetry_service._BinaspectCache(
+            "native-route", debug=True, max_entries=2
+        )
+        results = {}
+        errors = []
+
+        def fetch(name, bkey, sample, compressed):
+            try:
+                results[name] = cache.get(bkey, sample, compressed=compressed)
+            except BaseException as exc:
+                errors.append((name, exc))
+
+        with (
+            mock.patch.object(telemetry_service, "encode", side_effect=spy_encode),
+            mock.patch.object(
+                telemetry_service, "deflate_payload", side_effect=spy_deflate
+            ),
+            mock.patch.object(contract, "validate", side_effect=spy_validate),
+        ):
+            t_k1_a = threading.Thread(
+                target=fetch, args=("k1_a", key1, sample1, True), daemon=True
+            )
+            t_k1_a.start()
+            self.assertTrue(key1_encoding_started.wait(timeout=5))
+
+            t_k1_b = threading.Thread(
+                target=fetch, args=("k1_b", key1, sample1, True), daemon=True
+            )
+            t_k1_raw = threading.Thread(
+                target=fetch, args=("k1_raw", key1, sample1, False), daemon=True
+            )
+            t_k1_b.start()
+            t_k1_raw.start()
+
+            deadline = time.monotonic() + 5.0
+            while True:
+                with cache._cond:
+                    entry1 = cache._entries.get(key1)
+                    if entry1 is not None and entry1.active == 3:
+                        break
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.005)
+
+            # Interleave key2 requests while key1 is still encoding; key2 finishes
+            # and notifies _cond before key1 completes.
+            t_k2_comp = threading.Thread(
+                target=fetch, args=("k2_comp", key2, sample2, True), daemon=True
+            )
+            t_k2_raw = threading.Thread(
+                target=fetch, args=("k2_raw", key2, sample2, False), daemon=True
+            )
+            t_k2_comp.start()
+            t_k2_raw.start()
+            t_k2_comp.join(timeout=5)
+            t_k2_raw.join(timeout=5)
+            self.assertFalse(t_k2_comp.is_alive())
+            self.assertFalse(t_k2_raw.is_alive())
+
+            # Release key1 encoding; waiting key1 threads must reuse key1's result
+            # instead of re-encoding or re-deflating key1.
+            allow_key1_encode.set()
+            for thread in (t_k1_a, t_k1_b, t_k1_raw):
+                thread.join(timeout=5)
+                self.assertFalse(thread.is_alive())
+
+        self.assertEqual(errors, [])
+        self.assertEqual(sorted(encode_calls), [10, 11])
+        self.assertEqual(sorted(validate_calls), [10, 11])
+        self.assertEqual(len(deflate_calls), 2)
+        self.assertEqual(results["k1_a"], results["k1_b"])
+        self.assertEqual(
+            telemetry_service.inflate_payload(results["k1_a"], 65536),
+            results["k1_raw"],
+        )
+        self.assertEqual(
+            telemetry_service.inflate_payload(results["k2_comp"], 65536),
+            results["k2_raw"],
+        )
+        self.assertEqual(json.loads(results["k1_raw"])["sequence"], 10)
+        self.assertEqual(json.loads(results["k2_raw"])["sequence"], 11)
+
+        # Bounded cache prunes idle entries beyond max_entries.
+        reports.accept(_binaspect(12, version=2, flags=0x21))
+        key3, sample3 = reports.binaspect_snapshot()
+        cache.get(key3, sample3, compressed=False)
+        with cache._cond:
+            self.assertEqual(len(cache._entries), 2)
+            self.assertIn(key2, cache._entries)
+            self.assertIn(key3, cache._entries)
+
+        # Failed encode cleans up its empty entry and allows subsequent retries.
+        reports.accept(_binaspect(13, version=2, flags=0x21))
+        key4, sample4 = reports.binaspect_snapshot()
+        attempts = [0]
+
+        def flaky_encode(value):
+            attempts[0] += 1
+            if attempts[0] == 1:
+                raise RuntimeError("transient encode failure")
+            return real_encode(value)
+
+        with mock.patch.object(telemetry_service, "encode", side_effect=flaky_encode):
+            with self.assertRaisesRegex(RuntimeError, "transient encode failure"):
+                cache.get(key4, sample4, compressed=False)
+            with cache._cond:
+                self.assertNotIn(key4, cache._entries)
+            recovered = cache.get(key4, sample4, compressed=False)
+            self.assertEqual(json.loads(recovered)["sequence"], 13)
+
     def test_direct_udp_auth_fallback_without_disk_or_audio_and_snapshot_isolation(
         self,
     ):
