@@ -741,7 +741,8 @@
     },
     {
       "path": "modules/binaural-renderer/src/bin/merula_binaural_inspect.rs",
-      "sha256": "5e27803cf8b5161ef40166527322a57ef9edf85737a7d6e1efbc4d44805c7ab6"
+      "sha256": "dca21647a416cecda00b6f1fea69408aa8b4ef295f138667b16a038b790f7908",
+      "bytes": 54254
     },
     {
       "path": "modules/binaural-renderer/src/brir.rs",
@@ -1141,7 +1142,8 @@
     },
     {
       "path": "modules/binaural-renderer/tests/phase3_sofa_library.rs",
-      "sha256": "85458ca9545847961d53627e525ff72044a2ceb76e3b59b1ff370c9e19c32ec0"
+      "sha256": "ec66762242faf3199cbc19cca51eb963db726cf79a2bc6ea639448afdc4a9e4f",
+      "bytes": 6566
     },
     {
       "path": "modules/binaural-renderer/tests/realtime_floor.rs",
@@ -1761,7 +1763,7 @@
     },
     {
       "path": "modules/fsa-integration/native/final_spatial_audio.c",
-      "sha256": "80b7ff9467cbb2a1cfc03710ddb7d0bc7f9329d2e0f255be0930748cce3f6b97"
+      "sha256": "730216f04b8c2d63e849c9aa93df4d151cb48dd06bb04ddb4f87a8f39a1a0eda"
     },
     {
       "path": "modules/fsa-integration/native/final_spatial_audio.manifest",
@@ -1857,7 +1859,7 @@
     },
     {
       "path": "modules/fsa-integration/native/pcm_format_test.c",
-      "sha256": "5ebac6bbe51f13d893cfa91d852856e69749744a1b81642cbbeaeaf0390e220b"
+      "sha256": "b0046356f994ce83ae49b4b200c447007775a9189526d30d33ba6aeb08ba49be"
     },
     {
       "path": "modules/fsa-integration/native/pipeline_init.h",
@@ -3653,7 +3655,7 @@
     },
     {
       "path": "modules/pipeline-init/Spatial-Format.ps1",
-      "sha256": "f2fe77d7d11b1e0213a110e3dfa8a6cde147f9c26d37a25084b6fd3dd8d670d2"
+      "sha256": "9c794183e330023f599593c667f2e3ebd1575a92d718573205104ece2d178948"
     },
     {
       "path": "modules/pipeline-init/Validate-EndpointChange.ps1",
@@ -3673,7 +3675,8 @@
     },
     {
       "path": "modules/pipeline-init/edid_menu.py",
-      "sha256": "3c5bf2bfa2988bf7f2092c65df48fb620a63bc27d9a9db6d13cae6d91b24de62"
+      "sha256": "8a81abaea74f15cf88499f4be7464f7ef3c37f8c34de7eeef65b12fe9b0aa2a4",
+      "bytes": 8103
     },
     {
       "path": "modules/pipeline-init/edid_probe.py",
@@ -3705,7 +3708,8 @@
     },
     {
       "path": "modules/pipeline-init/test_edid_menu.py",
-      "sha256": "6e879d16aaa1e353589d4f80c997607de45c60e98341b2a143c0337a7ddc333d"
+      "sha256": "3fb116944861e7b306b9665dc26138c10d837a71097e6f43e3cf2552ee1df190",
+      "bytes": 28108
     },
     {
       "path": "modules/pipeline-init/test_edid_reload.py",
@@ -4005,7 +4009,7 @@
     },
     {
       "path": "modules/visualization-frontend/configuration.js",
-      "sha256": "86b573672988afea42161944720f0ef9e56d24e61724cda6d5fce90ec172ba08"
+      "sha256": "2f5cf63e28b22b6076d365f76255d6bac092ad0ab72507cfbbd6886495a424f6"
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -4017,11 +4021,13 @@
     },
     {
       "path": "modules/visualization-frontend/ear-selection-wizard.js",
-      "sha256": "3f831dd4208c224c1b60e2136b58a2d47fa693f812c80acc2001a0d59a5ff306"
+      "sha256": "837e6fbbb3d9dd8807aefc02860a189368eb07a9c3d4b8f2123af615b9b070ec",
+      "bytes": 26209
     },
     {
       "path": "modules/visualization-frontend/ear-selection.js",
-      "sha256": "efe9e104cdc7619bae6ba106d853f183e36cae6d5f687c4c862d4fb9a4c33b69"
+      "sha256": "dbdc60f4eb01314af3db2d74905f75745abbaa964da4c0286c0efe992f42ab4c",
+      "bytes": 24030
     },
     {
       "path": "modules/visualization-frontend/eq-probe.js",
@@ -4045,7 +4051,7 @@
     },
     {
       "path": "modules/visualization-frontend/i18n-messages.js",
-      "sha256": "1eccad1c1daa773e7765cf16ddb4b30f8963a77d1a74e620e8703bba028cedb8"
+      "sha256": "47c09a8789fc610aee68cd1ca041a7c646b2059ace1c0ae4f97f6303259bbef0"
     },
     {
       "path": "modules/visualization-frontend/i18n.js",
@@ -4149,15 +4155,15 @@
     },
     {
       "path": "modules/visualization-frontend/sofa-library-panel.js",
-      "sha256": "7838ee2aeaacd2ee0634f593e10ebc23544ce9fa989b9974ffdc3df95339580e"
+      "sha256": "26719b46ae8ae0edd427815ea55123fd805a15eba90136f521faa976eb1b9d43"
     },
     {
       "path": "modules/visualization-frontend/sofa-library.js",
-      "sha256": "a58d77090c5a8680b8370a549262a03253a0af410bb6322501f8fa35e498952b"
+      "sha256": "fe1954166dd288745d4a63b3d7eab340bc527a674cc4871d2068cdfc69bff536"
     },
     {
       "path": "modules/visualization-frontend/sofa-wizard.css",
-      "sha256": "64a87a59ef57cfed91d5928e99fa096de7d93233d9d7690435d52f588c8c1ea9"
+      "sha256": "43bdfc6964ebbfa923b9fbaaea742def4f074819e77f455fb65ec4cf41137fc9"
     },
     {
       "path": "modules/visualization-frontend/spatial-pattern.js",
@@ -4205,7 +4211,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-configuration-page.js",
-      "sha256": "086211353107ce88664bfd746a7e8bb04505998dbe9e7df44ed26f725ff02180"
+      "sha256": "2f746c05bdb8516bc884ff005c53b8b5651a8df9f72b4d07d6afcf0f91abfb9f"
     },
     {
       "path": "modules/visualization-frontend/test-configuration.js",
@@ -4221,7 +4227,8 @@
     },
     {
       "path": "modules/visualization-frontend/test-ear-selection.js",
-      "sha256": "8ce46ff7b9ba3f0ab9ab4958215bca501aa67c1bf314a42320c041aab56d1480"
+      "sha256": "b5b05cff818acbd3f8e62f20972e76ca65582f8f63aa92021c59fcc664c04d1d",
+      "bytes": 45039
     },
     {
       "path": "modules/visualization-frontend/test-eq-probe.js",
@@ -4281,7 +4288,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-sofa-library.js",
-      "sha256": "ade83b0671a8fa7e7c449eddcce8d81ac01d66edbbaf07dab438a96935b4de34"
+      "sha256": "f7e39d9c4cf0ce25258aadc7f9d99ef05d8077a9c842b1e72c22a4c1e0b2793a"
     },
     {
       "path": "modules/visualization-frontend/test-spatial-pattern.js",
@@ -4389,7 +4396,7 @@
     },
     {
       "path": "modules/zig-scheduler/Test-WebHost.py",
-      "sha256": "c582a67de61972af08ff996811c23a8c3b0acbfffaba2e5db04eda4e7a06e45e"
+      "sha256": "b141a8dc55213bcfd3fb4882a4314d7014ded4091442b4eb91d0224ad1c8ee7c"
     },
     {
       "path": "modules/zig-scheduler/_scheduler_test_support.py",
@@ -4645,7 +4652,7 @@
     },
     {
       "path": "modules/zig-scheduler/sofa_library_web.zig",
-      "sha256": "412896dee6e9eabaf907ff8d59fc9e518026466005cc5e6b3855a6b96ec89806"
+      "sha256": "216e5482a994b9c283b26fba0abeb0b0fc96b46f82e7b9763529f6128f3d4a64"
     },
     {
       "path": "modules/zig-scheduler/stop_proof.zig",

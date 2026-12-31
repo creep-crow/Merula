@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {SofaLibraryClient, isLibraryEntryAccepted, libraryEntryStatusLabel, normalizeImportEntry, normalizeLibraryEntryRole, summarizeScanResults} from './sofa-library.js';
-import {SofaLibraryPanel} from './sofa-library-panel.js';
+import {SofaLibraryPanel, isLibraryRoleApplicableForMode} from './sofa-library-panel.js';
 
 assert.deepEqual(normalizeImportEntry('C:/耳机/test.sofa'), {path: 'C:/耳机/test.sofa', kind: 'file'});
 assert.deepEqual(normalizeImportEntry({path: 'C:/rooms', directory: true}), {path: 'C:/rooms', kind: 'directory', size: undefined});
@@ -80,11 +80,23 @@ const panel = new SofaLibraryPanel({
   },
 });
 await panel.scan('D:/HRTFs');
-assert.deepEqual(scanArgs, [[{path: 'D:/HRTFs', kind: 'directory'}], {root: 'D:/HRTFs', name: '', enabled: true}]);
+assert.deepEqual(scanArgs[0], [{path: 'D:/HRTFs', kind: 'directory'}]);
+assert.equal(scanArgs[1].root, 'D:/HRTFs');
+assert.equal(scanArgs[1].name, '');
+assert.equal(scanArgs[1].enabled, true);
+assert.equal(typeof scanArgs[1].signal?.aborted, 'boolean');
 await panel.scan('D:/HRTFs/head.sofa', 'single');
-assert.deepEqual(scanArgs, [[{path: 'D:/HRTFs/head.sofa', kind: 'file'}], {root: undefined, name: 'single', enabled: true}]);
+assert.deepEqual(scanArgs[0], [{path: 'D:/HRTFs/head.sofa', kind: 'file'}]);
+assert.equal(scanArgs[1].root, undefined);
+assert.equal(scanArgs[1].name, 'single');
+assert.equal(scanArgs[1].enabled, true);
+assert.equal(typeof scanArgs[1].signal?.aborted, 'boolean');
 await panel.scan('"D:\\merula\\work\\sofa-personal\\sonicom-chinese-east-asian-48k"', 'SONICOM');
-assert.deepEqual(scanArgs, [[{path: 'D:\\merula\\work\\sofa-personal\\sonicom-chinese-east-asian-48k', kind: 'directory'}], {root: 'D:\\merula\\work\\sofa-personal\\sonicom-chinese-east-asian-48k', name: 'SONICOM', enabled: true}]);
+assert.deepEqual(scanArgs[0], [{path: 'D:\\merula\\work\\sofa-personal\\sonicom-chinese-east-asian-48k', kind: 'directory'}]);
+assert.equal(scanArgs[1].root, 'D:\\merula\\work\\sofa-personal\\sonicom-chinese-east-asian-48k');
+assert.equal(scanArgs[1].name, 'SONICOM');
+assert.equal(scanArgs[1].enabled, true);
+assert.equal(typeof scanArgs[1].signal?.aborted, 'boolean');
 console.log('SOFA panel directory and file scan modes passed');
 
 // Regression: real browsers reject Window.prototype.fetch called with a non-Window `this`
@@ -177,6 +189,414 @@ assert.deepEqual(JSON.parse(startReq.options.body), {
 const cancelRes = await catalogClient.cancelCatalogDownload('9001');
 assert.equal(cancelRes.status, 'cancelling');
 console.log('SOFA catalog download and progress contract tests passed');
+
+// Client AbortSignal and timeout handling in request(), scan(), and rescan()
+{
+  const captured = [];
+  const abortableClient = new SofaLibraryClient({
+    scanTimeoutMs: 5000,
+    fetchImpl: async (url, options) => {
+      captured.push({url, options});
+      return new Promise((_resolve, reject) => {
+        if (options.signal?.aborted) {
+          reject(Object.assign(new Error('aborted'), {name: 'AbortError'}));
+          return;
+        }
+        options.signal?.addEventListener?.('abort', () => {
+          reject(Object.assign(new Error('aborted'), {name: 'AbortError'}));
+        }, {once: true});
+      });
+    },
+  });
+  const scanController = new AbortController();
+  const pendingScan = abortableClient.scan([{path: 'D:/slow-folder', kind: 'directory'}], {root: 'D:/slow-folder', name: 'Slow', signal: scanController.signal});
+  scanController.abort();
+  await assert.rejects(pendingScan, error => error?.name === 'AbortError');
+  assert.equal(captured.length, 1);
+  assert.deepEqual(JSON.parse(captured[0].options.body), {mode: 'directory', inputs: ['D:/slow-folder'], root: 'D:/slow-folder', name: 'Slow'});
+  assert.equal('timeoutMs' in captured[0].options, false);
+
+  const rescanController = new AbortController();
+  const pendingRescan = abortableClient.rescan('lib-1', {signal: rescanController.signal, timeoutMs: 250});
+  rescanController.abort();
+  await assert.rejects(pendingRescan, error => error?.name === 'AbortError');
+  assert.deepEqual(JSON.parse(captured[1].options.body), {});
+
+  const timeoutClient = new SofaLibraryClient({
+    scanTimeoutMs: 30,
+    fetchImpl: async () => new Promise(() => {}),
+  });
+  await assert.rejects(
+    timeoutClient.scan(['D:/hang'], {root: 'D:/hang'}),
+    error => error?.name === 'TimeoutError' && error?.code === 'RequestTimeout' && error?.timedOut === true,
+  );
+  await assert.rejects(
+    timeoutClient.rescan('lib-1', {timeoutMs: 25}),
+    error => error?.name === 'TimeoutError' && error?.code === 'RequestTimeout',
+  );
+  console.log('SOFA client AbortSignal and timeout tests passed');
+}
+
+// Lightweight DOM harness for SofaLibraryPanel interaction tests
+function createFakeDom() {
+  class FakeNode {
+    constructor(tag) {
+      this.tagName = String(tag).toUpperCase();
+      this.children = [];
+      this.attrs = {};
+      this.dataset = {};
+      this.listeners = new Map();
+      this.className = '';
+      this.textContent = '';
+      this.disabled = false;
+      this.value = '';
+      this.checked = false;
+      this.hidden = false;
+      this.open = false;
+    }
+    setAttribute(key, value) { this.attrs[key] = String(value); }
+    getAttribute(key) { return this.attrs[key] ?? null; }
+    append(...nodes) {
+      for (const node of nodes) if (node) this.children.push(node);
+    }
+    replaceChildren(...nodes) {
+      this.children = [];
+      this.append(...nodes);
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    dispatch(type, event = {}) {
+      if (type === 'click' && this.disabled) return;
+      const handlers = this.listeners.get(type) ?? [];
+      for (const fn of handlers) fn({preventDefault() {}, target: this, ...event});
+    }
+    matches(selector) {
+      const attrMatch = selector.match(/^\[([^=\]]+)(?:="([^"]*)")?\]$/);
+      if (!attrMatch) return false;
+      const [, attr, expected] = attrMatch;
+      if (attr.startsWith('data-')) {
+        const camel = attr.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+        const actual = this.dataset[camel];
+        if (actual === undefined) return false;
+        return expected === undefined ? true : String(actual) === expected;
+      }
+      const actual = this.attrs[attr];
+      if (actual === undefined) return false;
+      return expected === undefined ? true : String(actual) === expected;
+    }
+    querySelectorAll(selector) {
+      const out = [];
+      const walk = node => {
+        for (const child of node.children) {
+          if (child.matches(selector)) out.push(child);
+          walk(child);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; }
+  }
+  const previousDocument = globalThis.document;
+  globalThis.document = {createElement: tag => new FakeNode(tag)};
+  const container = new FakeNode('div');
+  return {
+    container,
+    restore() { globalThis.document = previousDocument; },
+  };
+}
+
+// Multi-library manifest revision sync, inline delete guard, 409 conflict recovery, busy locks, and Cancel scan
+{
+  const dom = createFakeDom();
+  try {
+    let serverRevision = 4;
+    let serverLibraries = [
+      {id: 'hutubs', name: 'HUTUBS', revision: 1, enabled: true, results: [{path: 'h1.sofa', role: 'human_hrtf', duplicate: false}]},
+      {id: 'sonicom', name: 'SONICOM', revision: 4, enabled: true, results: [{path: 's1.sofa', role: 'human_hrtf', duplicate: false}]},
+    ];
+    const patchCalls = [];
+    const deleteCalls = [];
+    let forceNextPatchConflict = false;
+    let releaseDeferredToggle = null;
+    let deferNextToggle = false;
+    let activeScanAborted = false;
+    let activeRescanAborted = false;
+
+    const mockClient = {
+      scanTimeoutMs: 120000,
+      libraries: async () => ({
+        revision: serverRevision,
+        libraries: serverLibraries.map(item => ({...item})),
+      }),
+      update: async (id, patch) => {
+        patchCalls.push({id, patch});
+        if (deferNextToggle) {
+          deferNextToggle = false;
+          await new Promise(resolve => { releaseDeferredToggle = resolve; });
+        }
+        if (forceNextPatchConflict) {
+          forceNextPatchConflict = false;
+          serverRevision += 1;
+          serverLibraries = serverLibraries.map(item => ({...item, revision: serverRevision}));
+          throw Object.assign(new Error('RevisionConflict'), {status: 409, code: 'RevisionConflict'});
+        }
+        if (patch.revision !== serverRevision) {
+          throw Object.assign(new Error('RevisionConflict'), {status: 409, code: 'RevisionConflict'});
+        }
+        serverRevision += 1;
+        serverLibraries = serverLibraries.map(item => ({
+          ...item,
+          enabled: item.id === id ? patch.enabled : item.enabled,
+          revision: serverRevision,
+        }));
+        return {revision: serverRevision, library: {id, revision: serverRevision}};
+      },
+      remove: async (id, {revision}) => {
+        deleteCalls.push({id, revision});
+        if (revision !== serverRevision) {
+          throw Object.assign(new Error('RevisionConflict'), {status: 409, code: 'RevisionConflict'});
+        }
+        serverRevision += 1;
+        serverLibraries = serverLibraries.filter(item => item.id !== id).map(item => ({...item, revision: serverRevision}));
+        return {revision: serverRevision, removedId: id};
+      },
+      scan: async (_inputs, options = {}) => new Promise((_resolve, reject) => {
+        options.signal?.addEventListener?.('abort', () => {
+          activeScanAborted = true;
+          reject(Object.assign(new Error('Request cancelled'), {name: 'AbortError', code: 'ScanCancelled'}));
+        }, {once: true});
+      }),
+      rescan: async (_id, options = {}) => new Promise((_resolve, reject) => {
+        options.signal?.addEventListener?.('abort', () => {
+          activeRescanAborted = true;
+          reject(Object.assign(new Error('Request cancelled'), {name: 'AbortError', code: 'ScanCancelled'}));
+        }, {once: true});
+      }),
+    };
+
+    const uiPanel = new SofaLibraryPanel({container: dom.container, client: mockClient});
+    await uiPanel.refresh(true);
+
+    // 1. Displays manifest revision and toggles older library off & on using manifest revision (not stale entry rev 1)
+    assert.equal(uiPanel.manifestRevision, 4);
+    assert.equal(dom.container.querySelector('[data-sofa-manifest-revision]')?.textContent, 'Manifest rev 4');
+
+    const firstRow = () => dom.container.querySelector('[data-library-id="hutubs"]');
+    firstRow().querySelector('[data-sofa-library-action="toggle"]').dispatch('click');
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(patchCalls.length, 1);
+    assert.deepEqual(patchCalls[0], {id: 'hutubs', patch: {enabled: false, revision: 4}});
+    assert.equal(uiPanel.manifestRevision, 5);
+    assert.equal(dom.container.querySelector('[data-sofa-manifest-revision]')?.textContent, 'Manifest rev 5');
+
+    // Re-enable library immediately — succeeds with updated manifest revision 5
+    firstRow().querySelector('[data-sofa-library-action="toggle"]').dispatch('click');
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(patchCalls.length, 2);
+    assert.deepEqual(patchCalls[1], {id: 'hutubs', patch: {enabled: true, revision: 5}});
+    assert.equal(uiPanel.manifestRevision, 6);
+
+    // 2. Busy-button lock prevents duplicate clicks while toggle is in flight
+    deferNextToggle = true;
+    firstRow().querySelector('[data-sofa-library-action="toggle"]').dispatch('click');
+    assert.equal(uiPanel.busyAction?.kind, 'toggle');
+    assert.equal(dom.container.querySelector('[data-sofa-library-action="scan"]').disabled, true);
+    assert.equal(dom.container.querySelector('[data-sofa-library-action="refresh"]').disabled, true);
+    assert.equal(firstRow().querySelector('[data-sofa-library-action="toggle"]').disabled, true);
+    assert.equal(firstRow().querySelector('[data-sofa-library-action="remove"]').disabled, true);
+    // Attempt duplicate click — must be ignored
+    firstRow().querySelector('[data-sofa-library-action="toggle"]').dispatch('click');
+    assert.equal(patchCalls.length, 3);
+    releaseDeferredToggle();
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(uiPanel.busyAction, null);
+    assert.equal(uiPanel.manifestRevision, 7);
+
+    // 3. HTTP 409 RevisionConflict refreshes automatically and shows retry message
+    forceNextPatchConflict = true;
+    firstRow().querySelector('[data-sofa-library-action="toggle"]').dispatch('click');
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(uiPanel.manifestRevision, 8);
+    assert.equal(dom.container.querySelector('[data-sofa-library-status]')?.dataset.tone, 'warn');
+    assert.match(dom.container.querySelector('[data-sofa-library-status-text]')?.textContent ?? '', /Refreshed to the latest revision/);
+
+    // 4. Inline delete confirmation: Remove does NOT delete until Confirm remove; Cancel restores row
+    firstRow().querySelector('[data-sofa-library-action="remove"]').dispatch('click');
+    assert.equal(deleteCalls.length, 0);
+    assert.ok(firstRow().querySelector('[data-sofa-remove-confirm="hutubs"]'));
+    firstRow().querySelector('[data-sofa-library-action="cancel-remove"]').dispatch('click');
+    assert.equal(deleteCalls.length, 0);
+    assert.equal(firstRow().querySelector('[data-sofa-remove-confirm="hutubs"]'), null);
+
+    // Confirm remove issues DELETE with manifest revision 8 and removes HUTUBS
+    firstRow().querySelector('[data-sofa-library-action="remove"]').dispatch('click');
+    firstRow().querySelector('[data-sofa-library-action="confirm-remove"]').dispatch('click');
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(deleteCalls.length, 1);
+    assert.deepEqual(deleteCalls[0], {id: 'hutubs', revision: 8});
+    assert.equal(uiPanel.manifestRevision, 9);
+    assert.equal(dom.container.querySelector('[data-library-id="hutubs"]'), null);
+    assert.equal(dom.container.querySelector('[data-sofa-manifest-revision]')?.textContent, 'Manifest rev 9');
+
+    // 5. Active scan disables controls, displays Cancel scan, and aborts cleanly without unhandled rejection
+    const pathInput = dom.container.querySelector('[data-sofa-library-input="path"]');
+    pathInput.value = 'D:/large-sofa-pack';
+    const form = dom.container.querySelector('[data-sofa-library-form]');
+    form.dispatch('submit');
+    assert.equal(uiPanel.busyAction?.kind, 'scan');
+    assert.equal(dom.container.querySelector('[data-sofa-library-input="path"]').disabled, true);
+    assert.equal(dom.container.querySelector('[data-sofa-library-action="scan"]').disabled, true);
+    const sonicomRow = () => dom.container.querySelector('[data-library-id="sonicom"]');
+    assert.equal(sonicomRow().querySelector('[data-sofa-library-action="rescan"]').disabled, true);
+    const cancelScanBtn = dom.container.querySelector('[data-sofa-library-action="cancel-scan"]');
+    assert.ok(cancelScanBtn && !cancelScanBtn.disabled);
+    assert.match(dom.container.querySelector('[data-sofa-library-status-text]')?.textContent ?? '', /Scanning folder/);
+    cancelScanBtn.dispatch('click');
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(activeScanAborted, true);
+    assert.equal(uiPanel.busyAction, null);
+    assert.equal(uiPanel.error, null);
+    assert.equal(dom.container.querySelector('[data-sofa-library-action="scan"]').disabled, false);
+    assert.match(dom.container.querySelector('[data-sofa-library-status-text]')?.textContent ?? '', /Scan cancelled/);
+
+    // 6. Active rescan also exposes Cancel scan and aborts cleanly
+    sonicomRow().querySelector('[data-sofa-library-action="rescan"]').dispatch('click');
+    assert.equal(uiPanel.busyAction?.kind, 'rescan');
+    assert.match(dom.container.querySelector('[data-sofa-library-status-text]')?.textContent ?? '', /Rescanning SONICOM/);
+    const cancelRescanBtn = dom.container.querySelector('[data-sofa-library-action="cancel-scan"]');
+    assert.ok(cancelRescanBtn && !cancelRescanBtn.disabled);
+    cancelRescanBtn.dispatch('click');
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(activeRescanAborted, true);
+    assert.equal(uiPanel.busyAction, null);
+    assert.equal(uiPanel.error, null);
+    assert.match(dom.container.querySelector('[data-sofa-library-status-text]')?.textContent ?? '', /Scan cancelled/);
+
+    console.log('SOFA panel revision sync, 409 recovery, inline delete guard, busy locks, and scan cancel tests passed');
+  } finally {
+    dom.restore();
+  }
+}
+
+// Cross-mode applicability, setProfile guards, disabled button feedback, and hybrid-only wizard button.
+assert.equal(isLibraryRoleApplicableForMode('head', 'hybrid'), true);
+assert.equal(isLibraryRoleApplicableForMode('room', 'hybrid'), false);
+assert.equal(isLibraryRoleApplicableForMode('room', 'brir'), true);
+assert.equal(isLibraryRoleApplicableForMode('head', 'brir'), false);
+assert.equal(isLibraryRoleApplicableForMode('head', 'crossfeed'), false);
+assert.equal(isLibraryRoleApplicableForMode('room', 'crossfeed'), false);
+assert.equal(isLibraryRoleApplicableForMode({role: 'human_hrtf'}, 'hybrid'), true);
+assert.equal(isLibraryRoleApplicableForMode({role: 'room_brir'}, 'brir'), true);
+
+{
+  class MockNode {
+    constructor(tag = 'div') {
+      this.tag = tag;
+      this.tagName = tag.toUpperCase();
+      this.children = [];
+      this.dataset = {};
+      this.attrs = {};
+      this.listeners = {};
+      this.textContent = '';
+      this.disabled = false;
+    }
+    append(...nodes) {
+      for (const n of nodes) {
+        if (!n) continue;
+        this.children.push(n);
+      }
+    }
+    replaceChildren(...nodes) {
+      this.children = [];
+      this.append(...nodes);
+    }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    addEventListener(type, fn) { this.listeners[type] = fn; }
+    findAll(pred) {
+      const out = [];
+      for (const c of this.children) {
+        if (pred(c)) out.push(c);
+        out.push(...c.findAll(pred));
+      }
+      return out;
+    }
+  }
+  const prevDoc = globalThis.document;
+  globalThis.document = {createElement: tag => new MockNode(tag)};
+  try {
+    const headEntry = {path: 'D:/sofas/head.sofa', role: 'human_hrtf', duplicate: false};
+    const roomEntry = {path: 'D:/sofas/room.sofa', role: 'room_brir', duplicate: false};
+    const mockLibs = [{id: 'lib-1', name: 'Mixed', revision: 'r1', enabled: true, results: [headEntry, roomEntry]}];
+
+    // Hybrid mode: room blocked, head allowed, wizard button rendered.
+    const hybridConfig = {binaural: {mode: 'hybrid', sofaFile: null, brirFile: 'D:/sofas/keep-room.sofa'}};
+    let hybridChanges = 0;
+    const hybridHost = new MockNode('div');
+    const hybridPanel = new SofaLibraryPanel({
+      container: hybridHost,
+      client: {libraries: async () => ({libraries: mockLibs})},
+      getConfig: () => hybridConfig,
+      onChange: () => { hybridChanges += 1; },
+      onStartWizard: () => {},
+    });
+    await hybridPanel.refresh(true);
+    const hybridUseButtons = hybridHost.findAll(n => n.dataset.sofaLibraryAction === 'use');
+    const hybridHeadBtn = hybridUseButtons.find(n => n.dataset.sofaEntryRole === 'head');
+    const hybridRoomBtn = hybridUseButtons.find(n => n.dataset.sofaEntryRole === 'room');
+    assert.equal(hybridHeadBtn.disabled, false);
+    assert.equal(hybridRoomBtn.disabled, true);
+    assert.equal(hybridRoomBtn.dataset.modeMismatch, 'true');
+    assert.ok(hybridRoomBtn.attrs.title.includes('BRIR'));
+    assert.equal(hybridHost.findAll(n => n.dataset.sofaLibraryAction === 'wizard').length, 1);
+
+    assert.equal(hybridPanel.setProfile(roomEntry), false);
+    assert.equal(hybridConfig.binaural.brirFile, 'D:/sofas/keep-room.sofa');
+    assert.equal(hybridChanges, 0);
+    assert.equal(hybridHost.findAll(n => n.dataset.sofaLibraryNotice === 'true').length, 1);
+
+    assert.equal(hybridPanel.setProfile(headEntry), true);
+    assert.equal(hybridConfig.binaural.sofaFile, 'D:/sofas/head.sofa');
+    assert.equal(hybridChanges, 1);
+    assert.equal(hybridHost.findAll(n => n.dataset.sofaLibraryNotice === 'true').length, 0);
+
+    // BRIR mode: head blocked, room allowed, wizard button omitted.
+    const brirConfig = {binaural: {mode: 'brir', sofaFile: 'D:/sofas/keep-head.sofa', brirFile: null}};
+    let brirChanges = 0;
+    const brirHost = new MockNode('div');
+    const brirPanel = new SofaLibraryPanel({
+      container: brirHost,
+      client: {libraries: async () => ({libraries: mockLibs})},
+      getConfig: () => brirConfig,
+      onChange: () => { brirChanges += 1; },
+      onStartWizard: () => {},
+    });
+    await brirPanel.refresh(true);
+    const brirUseButtons = brirHost.findAll(n => n.dataset.sofaLibraryAction === 'use');
+    const brirHeadBtn = brirUseButtons.find(n => n.dataset.sofaEntryRole === 'head');
+    const brirRoomBtn = brirUseButtons.find(n => n.dataset.sofaEntryRole === 'room');
+    assert.equal(brirRoomBtn.disabled, false);
+    assert.equal(brirHeadBtn.disabled, true);
+    assert.equal(brirHeadBtn.dataset.modeMismatch, 'true');
+    assert.ok(brirHeadBtn.attrs.title.includes('Hybrid'));
+    assert.equal(brirHost.findAll(n => n.dataset.sofaLibraryAction === 'wizard').length, 0);
+
+    assert.equal(brirPanel.setProfile(headEntry), false);
+    assert.equal(brirConfig.binaural.sofaFile, 'D:/sofas/keep-head.sofa');
+    assert.equal(brirChanges, 0);
+    assert.equal(brirHost.findAll(n => n.dataset.sofaLibraryNotice === 'true').length, 1);
+
+    assert.equal(brirPanel.setProfile(roomEntry), true);
+    assert.equal(brirConfig.binaural.brirFile, 'D:/sofas/room.sofa');
+    assert.equal(brirChanges, 1);
+  } finally {
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+  }
+}
+console.log('SOFA panel cross-mode write guard and wizard scoping tests passed');
 
 // Regression: SofaLibraryPanel.render() must wrap entry path text in <span class="sofa-library-entry-path">
 class MockDomNode {

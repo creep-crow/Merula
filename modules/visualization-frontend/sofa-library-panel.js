@@ -15,6 +15,16 @@ const el = (tag, text = '', attrs = {}) => {
 };
 const accepted = isLibraryEntryAccepted;
 const role = normalizeLibraryEntryRole;
+export function isLibraryRoleApplicableForMode(entryOrRole, mode) {
+  const entryRole = typeof entryOrRole === 'string' ? entryOrRole : role(entryOrRole);
+  const activeMode = mode ?? 'hybrid';
+  if (activeMode === 'brir') return entryRole === 'room';
+  if (activeMode === 'hybrid') return entryRole === 'head';
+  return false;
+}
+function modeMismatchNotice(entryRole) {
+  return t(entryRole === 'room' ? 'config.sofaLibrary.roomRequiresBrir' : 'config.sofaLibrary.headRequiresHybrid');
+}
 const CATALOG_PHASE_KEYS = {
   downloading: 'config.sofaLibrary.catalogPhase.downloading',
   extracting: 'config.sofaLibrary.catalogPhase.extracting',
@@ -25,16 +35,26 @@ const CATALOG_PHASE_KEYS = {
 };
 
 export class SofaLibraryPanel {
-  constructor({container, client = new SofaLibraryClient(), getConfig = () => ({}), onChange = () => {}, onStartWizard = () => {}, onLibrariesChanged = () => {}, loadLibraries = null} = {}) {
+  constructor({container, client = new SofaLibraryClient(), getConfig = () => ({}), onChange = () => {}, onStartWizard = () => {}, onLibrariesChanged = () => {}, loadLibraries = null, scanTimeoutMs = null} = {}) {
     this.container = container;
     this.client = client;
     this.getConfig = getConfig;
     this.onChange = onChange;
-    this.onStartWizard = onStartWizard;
+    this.onStartWizard = typeof onStartWizard === 'function' ? onStartWizard : null;
     this.onLibrariesChanged = onLibrariesChanged;
     this.loadLibraries = typeof loadLibraries === 'function' ? loadLibraries : null;
+    this.scanTimeoutMs = Number.isFinite(Number(scanTimeoutMs)) && Number(scanTimeoutMs) > 0 ? Number(scanTimeoutMs) : null;
     this.libraries = [];
+    this.manifestRevision = null;
     this.error = null;
+    this.profileNotice = '';
+    this.statusText = '';
+    this.statusTone = 'live';
+    this.busyAction = null;
+    this.pendingRemoveId = null;
+    this.activeScanController = null;
+    this.scanElapsedSeconds = 0;
+    this.scanTimer = null;
     this.draftPath = '';
     this.draftName = '';
     this.catalogPacks = [];
@@ -53,6 +73,49 @@ export class SofaLibraryPanel {
     this.downloadProgressMax = 0;
     this.downloadCancelRequested = false;
   }
+  syncManifestRevision(payload) {
+    const candidate = payload?.revision ?? payload?.library?.revision;
+    if (candidate !== undefined && candidate !== null && Number.isFinite(Number(candidate))) {
+      this.manifestRevision = Number(candidate);
+    }
+  }
+  currentRevisionFor(library) {
+    return this.manifestRevision ?? library?.revision;
+  }
+  currentBusyStatusText() {
+    if (!this.busyAction) return this.statusText;
+    const {kind, label} = this.busyAction;
+    if (kind === 'scan') return t('config.sofaLibrary.scanningStatus', {seconds: this.scanElapsedSeconds});
+    if (kind === 'rescan') return t('config.sofaLibrary.rescanningStatus', {name: label, seconds: this.scanElapsedSeconds});
+    if (kind === 'refresh') return t('config.sofaLibrary.refreshingStatus');
+    if (kind === 'toggle') return t('config.sofaLibrary.updatingStatus', {name: label});
+    if (kind === 'remove') return t('config.sofaLibrary.removingStatus', {name: label});
+    return this.statusText;
+  }
+  updateStatusDom() {
+    const textEl = this.container?.querySelector?.('[data-sofa-library-status-text]');
+    if (textEl) textEl.textContent = this.currentBusyStatusText();
+  }
+  startScanTimer() {
+    this.stopScanTimer();
+    this.scanElapsedSeconds = 0;
+    this.scanTimer = setInterval(() => {
+      this.scanElapsedSeconds += 1;
+      this.updateStatusDom();
+    }, 1000);
+    this.scanTimer?.unref?.();
+  }
+  stopScanTimer() {
+    if (this.scanTimer !== null) {
+      clearInterval(this.scanTimer);
+      this.scanTimer = null;
+    }
+  }
+  cancelActiveScan() {
+    if (!this.activeScanController) return false;
+    this.activeScanController.abort();
+    return true;
+  }
   async refreshCatalog() {
     if (typeof this.client?.catalog !== 'function') return this.catalogPacks;
     try {
@@ -68,13 +131,31 @@ export class SofaLibraryPanel {
   async refresh(force = false) {
     try {
       const result = await (this.loadLibraries ? this.loadLibraries(force) : this.client.libraries());
+      this.syncManifestRevision(result);
       this.libraries = Array.isArray(result?.libraries) ? result.libraries : [];
+      if (this.pendingRemoveId && !this.libraries.some(item => item.id === this.pendingRemoveId)) {
+        this.pendingRemoveId = null;
+      }
       this.error = null;
     } catch (error) { this.error = error; }
     this.onLibrariesChanged(this.libraries);
     await this.refreshCatalog();
     this.render();
     return this.libraries;
+  }
+  async runRefresh() {
+    if (this.busyAction) return this.libraries;
+    this.busyAction = {kind: 'refresh', libraryId: null, label: ''};
+    this.error = null;
+    this.statusText = '';
+    this.statusTone = 'live';
+    this.render();
+    try {
+      return await this.refresh(true);
+    } finally {
+      this.busyAction = null;
+      this.render();
+    }
   }
   updateCatalogStatusDom() {
     const statusEl = this.container?.querySelector?.('[data-sofa-catalog-status]');
@@ -177,64 +258,209 @@ export class SofaLibraryPanel {
     }
   }
   async scan(input, name = '', enabled = true) {
+    if (this.busyAction) return null;
     const raw = String(input ?? '').trim();
     const trimmed = raw.replace(/^"(.*)"$/, '$1').trim();
     const cleanName = String(name ?? '').trim();
     this.draftPath = trimmed;
     this.draftName = cleanName;
     const isFile = /\.sofa$/i.test(trimmed);
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    this.busyAction = {kind: 'scan', libraryId: null, label: cleanName || trimmed};
+    this.activeScanController = controller;
+    this.pendingRemoveId = null;
+    this.error = null;
+    this.statusText = '';
+    this.statusTone = 'live';
+    this.startScanTimer();
+    this.render();
     try {
-      const result = await this.client.scan([{path: trimmed, kind: isFile ? 'file' : 'directory'}], {root: isFile ? undefined : trimmed, name: cleanName, enabled});
+      const scanOptions = {
+        root: isFile ? undefined : trimmed,
+        name: cleanName,
+        enabled,
+        ...(controller ? {signal: controller.signal} : {}),
+        ...(this.scanTimeoutMs !== null ? {timeoutMs: this.scanTimeoutMs} : {}),
+      };
+      const result = await this.client.scan([{path: trimmed, kind: isFile ? 'file' : 'directory'}], scanOptions);
+      this.syncManifestRevision(result);
       if (result?.library) this.libraries = [...this.libraries.filter(item => item.id !== result.library.id), result.library];
       this.draftPath = '';
       this.draftName = '';
       await this.refresh(true);
       return result;
     } catch (error) {
+      if (error?.name === 'AbortError' || controller?.signal?.aborted) {
+        this.error = null;
+        this.statusText = t('config.sofaLibrary.scanCancelled');
+        this.statusTone = 'live';
+        return {cancelled: true};
+      }
+      if (error?.code === 'RequestTimeout' || error?.name === 'TimeoutError') {
+        const seconds = Math.max(1, Math.round((error?.timeoutMs ?? this.scanTimeoutMs ?? this.client?.scanTimeoutMs ?? 120000) / 1000));
+        this.error = null;
+        this.statusText = t('config.sofaLibrary.scanTimedOut', {seconds});
+        this.statusTone = 'error';
+        throw error;
+      }
       this.error = error;
-      this.render();
       throw error;
+    } finally {
+      this.stopScanTimer();
+      this.activeScanController = null;
+      this.busyAction = null;
+      this.render();
+    }
+  }
+  async rescanLibrary(library) {
+    if (this.busyAction || !library) return null;
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    this.busyAction = {kind: 'rescan', libraryId: library.id, label: library.name ?? library.id};
+    this.activeScanController = controller;
+    this.pendingRemoveId = null;
+    this.error = null;
+    this.statusText = '';
+    this.statusTone = 'live';
+    this.startScanTimer();
+    this.render();
+    try {
+      const rescanOptions = {
+        ...(controller ? {signal: controller.signal} : {}),
+        ...(this.scanTimeoutMs !== null ? {timeoutMs: this.scanTimeoutMs} : {}),
+      };
+      const result = await this.client.rescan(library.id, rescanOptions);
+      this.syncManifestRevision(result);
+      await this.refresh(true);
+      return result;
+    } catch (error) {
+      if (error?.name === 'AbortError' || controller?.signal?.aborted) {
+        this.error = null;
+        this.statusText = t('config.sofaLibrary.scanCancelled');
+        this.statusTone = 'live';
+        return {cancelled: true};
+      }
+      if (error?.code === 'RequestTimeout' || error?.name === 'TimeoutError') {
+        const seconds = Math.max(1, Math.round((error?.timeoutMs ?? this.scanTimeoutMs ?? this.client?.scanTimeoutMs ?? 120000) / 1000));
+        this.error = null;
+        this.statusText = t('config.sofaLibrary.scanTimedOut', {seconds});
+        this.statusTone = 'error';
+        return null;
+      }
+      this.error = error;
+      return null;
+    } finally {
+      this.stopScanTimer();
+      this.activeScanController = null;
+      this.busyAction = null;
+      this.render();
+    }
+  }
+  async runAction(kind, library, action) {
+    if (this.busyAction) return null;
+    this.busyAction = {kind, libraryId: library?.id ?? null, label: library?.name ?? library?.id ?? ''};
+    this.error = null;
+    this.statusText = '';
+    this.statusTone = 'live';
+    this.render();
+    try {
+      const result = await action();
+      this.syncManifestRevision(result);
+      if (kind === 'remove') this.pendingRemoveId = null;
+      await this.refresh(true);
+      return result;
+    } catch (error) {
+      if (error?.status === 409 || error?.code === 'RevisionConflict') {
+        this.pendingRemoveId = null;
+        await this.refresh(true);
+        this.error = null;
+        this.statusText = t('config.sofaLibrary.revisionConflict');
+        this.statusTone = 'warn';
+        return null;
+      }
+      this.error = error;
+      return null;
+    } finally {
+      this.busyAction = null;
+      this.render();
     }
   }
   setProfile(entry) {
     const config = this.getConfig() ?? {};
-    const mode = config.binaural?.mode;
+    const mode = config.binaural?.mode ?? 'hybrid';
+    const entryRole = role(entry);
     const path = entry?.path ?? entry?.sofaPath;
-    if (!path) return;
-    if (config.binaural) config.binaural[mode === 'brir' || role(entry) === 'room' ? 'brirFile' : 'sofaFile'] = path;
+    if (!path) return false;
+    if (!isLibraryRoleApplicableForMode(entryRole, mode)) {
+      this.profileNotice = modeMismatchNotice(entryRole);
+      this.render();
+      return false;
+    }
+    this.profileNotice = '';
+    if (config.binaural) config.binaural[entryRole === 'room' ? 'brirFile' : 'sofaFile'] = path;
     this.onChange(config, entry);
     this.render();
+    return true;
   }
   render() {
     if (!this.container || !globalThis.document?.createElement) return this.container;
     this.container.replaceChildren?.();
+    const isBusy = this.busyAction !== null;
+    const isScanning = this.busyAction?.kind === 'scan' || this.busyAction?.kind === 'rescan';
+    const header = el('div', '', {className: 'sofa-library-header'});
     const heading = el('h3', t('config.sofaLibrary.title'));
+    append(header, heading);
+    if (this.manifestRevision !== null) {
+      const revBadge = el('span', t('config.sofaLibrary.manifestRevision', {revision: this.manifestRevision}), {
+        className: 'sofa-library-revision',
+        dataset: {'sofaManifestRevision': String(this.manifestRevision)},
+      });
+      append(header, revBadge);
+    }
     const form = el('form', '', {className: 'sofa-library-import', dataset: {'sofaLibraryForm': 'true'}});
     const path = el('input', '', {type: 'text', placeholder: t('config.sofaLibrary.path'), dataset: {'sofaLibraryInput': 'path'}, 'aria-label': t('config.sofaLibrary.path')});
     const name = el('input', '', {type: 'text', placeholder: t('config.sofaLibrary.name'), dataset: {'sofaLibraryInput': 'name'}, 'aria-label': t('config.sofaLibrary.name')});
     if (path) {
       path.value = this.draftPath;
+      path.disabled = isScanning;
       path.addEventListener?.('input', () => { this.draftPath = String(path.value ?? ''); });
     }
     if (name) {
       name.value = this.draftName;
+      name.disabled = isScanning;
       name.addEventListener?.('input', () => { this.draftName = String(name.value ?? ''); });
     }
     const submit = el('button', t('config.sofaLibrary.scan'), {type: 'submit', dataset: {'sofaLibraryAction': 'scan'}});
     const refresh = el('button', t('config.sofaLibrary.refresh'), {type: 'button', dataset: {'sofaLibraryAction': 'refresh'}});
+    if (submit) submit.disabled = isBusy;
+    if (refresh) refresh.disabled = isBusy;
     append(form, path, name, submit, refresh);
     form?.addEventListener?.('submit', async event => {
       event.preventDefault?.();
+      if (this.busyAction) return;
       if (!String(path?.value ?? '').trim()) return;
-      submit.disabled = true;
-      try { await this.scan(String(path.value).trim(), String(name?.value ?? '').trim()); } catch { /* render() already exposes the localized error */ } finally { submit.disabled = false; }
+      try { await this.scan(String(path.value).trim(), String(name?.value ?? '').trim()); } catch { /* render() already exposes the localized error */ }
     });
-    refresh?.addEventListener?.('click', async () => {
-      refresh.disabled = true;
-      try { await this.refresh(true); } finally { refresh.disabled = false; }
-    });
-    append(this.container, heading, form);
+    refresh?.addEventListener?.('click', () => { void this.runRefresh(); });
+    append(this.container, header, form);
+    const liveStatusText = this.currentBusyStatusText();
+    if (isBusy || liveStatusText) {
+      const statusBar = el('div', '', {
+        className: 'sofa-library-status-bar',
+        role: 'status',
+        'aria-live': 'polite',
+        dataset: {'sofaLibraryStatus': 'true', tone: isBusy ? 'live' : this.statusTone},
+      });
+      const statusTextNode = el('p', liveStatusText, {className: 'sofa-library-status-text', dataset: {'sofaLibraryStatusText': 'true'}});
+      append(statusBar, statusTextNode);
+      if (isScanning) {
+        const cancelScanBtn = el('button', t('config.sofaLibrary.cancelScan'), {type: 'button', dataset: {'sofaLibraryAction': 'cancel-scan'}});
+        cancelScanBtn?.addEventListener?.('click', () => { this.cancelActiveScan(); });
+        append(statusBar, cancelScanBtn);
+      }
+      append(this.container, statusBar);
+    }
     if (this.error) append(this.container, el('p', t('config.sofaLibrary.loadFailed', {error: this.error.message ?? ''}), {className: 'sofa-library-error'}));
+    if (this.profileNotice) append(this.container, el('p', this.profileNotice, {className: 'sofa-library-notice', role: 'status', dataset: {'sofaLibraryNotice': 'true'}}));
     if (typeof this.client?.catalog === 'function' || this.catalogPacks.length > 0) {
       const disclosure = el('details', '', {className: 'sofa-catalog-disclosure', dataset: {'sofaCatalog': 'true'}});
       if (disclosure && this.catalogOpen) disclosure.open = true;
@@ -325,6 +551,8 @@ export class SofaLibraryPanel {
       }
       append(this.container, disclosure);
     }
+    const activeMode = this.getConfig()?.binaural?.mode ?? 'hybrid';
+    const showWizard = activeMode === 'hybrid' && typeof this.onStartWizard === 'function';
     const list = el('div', '', {className: 'sofa-library-list', dataset: {'sofaLibraryList': 'true'}});
     for (const library of this.libraries) {
       const entries = Array.isArray(library.results) ? library.results : [];
@@ -337,29 +565,72 @@ export class SofaLibraryPanel {
       const toggle = el('button', library.enabled === false ? t('config.sofaLibrary.enable') : t('config.sofaLibrary.disable'), {type: 'button', dataset: {'sofaLibraryAction': 'toggle'}});
       const rescan = el('button', t('config.sofaLibrary.rescan'), {type: 'button', dataset: {'sofaLibraryAction': 'rescan'}});
       const remove = el('button', t('config.sofaLibrary.remove'), {type: 'button', dataset: {'sofaLibraryAction': 'remove'}});
+      if (toggle) toggle.disabled = isBusy;
+      if (rescan) rescan.disabled = isBusy;
+      if (remove) remove.disabled = isBusy || this.pendingRemoveId === library.id;
       append(controls, toggle, rescan, remove);
-      const runAction = async action => {
-        try { await action(); this.error = null; await this.refresh(true); }
-        catch (error) { this.error = error; this.render(); }
-      };
-      toggle?.addEventListener?.('click', () => runAction(() => this.client.update(library.id, {enabled: library.enabled === false, revision: library.revision})));
-      rescan?.addEventListener?.('click', () => runAction(() => this.client.rescan(library.id, {})));
-      remove?.addEventListener?.('click', () => runAction(() => this.client.remove(library.id, {revision: library.revision})));
+      toggle?.addEventListener?.('click', () => {
+        void this.runAction('toggle', library, () => this.client.update(library.id, {enabled: library.enabled === false, revision: this.currentRevisionFor(library)}));
+      });
+      rescan?.addEventListener?.('click', () => { void this.rescanLibrary(library); });
+      remove?.addEventListener?.('click', () => {
+        if (this.busyAction) return;
+        this.pendingRemoveId = library.id;
+        this.render();
+      });
       append(row, title, summary, controls);
+      if (this.pendingRemoveId === library.id) {
+        const confirmBar = el('div', '', {className: 'sofa-library-confirm', role: 'region', dataset: {'sofaRemoveConfirm': library.id}});
+        const promptText = el('p', t('config.sofaLibrary.confirmRemovePrompt', {name: library.name ?? library.id}), {className: 'sofa-library-confirm-prompt'});
+        const confirmActions = el('div', '', {className: 'sofa-library-confirm-actions'});
+        const confirmRemove = el('button', t('config.sofaLibrary.confirmRemove'), {type: 'button', className: 'sofa-library-danger', dataset: {'sofaLibraryAction': 'confirm-remove'}});
+        const cancelRemove = el('button', t('config.sofaLibrary.cancel'), {type: 'button', dataset: {'sofaLibraryAction': 'cancel-remove'}});
+        if (confirmRemove) confirmRemove.disabled = isBusy;
+        if (cancelRemove) cancelRemove.disabled = isBusy;
+        confirmRemove?.addEventListener?.('click', () => {
+          void this.runAction('remove', library, () => this.client.remove(library.id, {revision: this.currentRevisionFor(library)}));
+        });
+        cancelRemove?.addEventListener?.('click', () => {
+          if (this.busyAction) return;
+          this.pendingRemoveId = null;
+          this.render();
+        });
+        append(confirmActions, confirmRemove, cancelRemove);
+        append(confirmBar, promptText, confirmActions);
+        append(row, confirmBar);
+      }
       const entryList = el('ul', '', {className: 'sofa-library-entries'});
       for (const entry of entries) {
+        const entryRole = role(entry);
         const item = el('li');
-        const pathLabel = el('span', `${entry.path ?? ''} · ${role(entry)} · ${libraryEntryStatusLabel(entry)}`, {className: 'sofa-library-entry-path'});
-        append(item, pathLabel);
+        const pathLabel = el('span', `${entry.path ?? ''} · ${entryRole} · ${libraryEntryStatusLabel(entry)}`, {className: 'sofa-library-entry-path'});
         if (accepted(entry)) {
-          const use = el('button', t('config.sofaLibrary.useProfile'), {type: 'button', dataset: {'sofaLibraryAction': 'use'}});
-          use?.addEventListener?.('click', () => this.setProfile(entry));
-          append(item, use);
+          const applicable = isLibraryRoleApplicableForMode(entryRole, activeMode);
+          const mismatch = applicable ? '' : modeMismatchNotice(entryRole);
+          const use = el('button', t('config.sofaLibrary.useProfile'), {
+            type: 'button',
+            title: mismatch || undefined,
+            'aria-disabled': applicable ? undefined : 'true',
+            dataset: {'sofaLibraryAction': 'use', 'sofaEntryRole': entryRole, ...(applicable ? {} : {'modeMismatch': 'true'})},
+          });
+          if (use) {
+            use.disabled = !applicable;
+            use.addEventListener?.('click', () => this.setProfile(entry));
+          }
+          if (mismatch) {
+            const meta = el('div', '', {className: 'sofa-library-entry-meta'});
+            append(meta, pathLabel, el('small', mismatch, {className: 'sofa-library-mode-hint'}));
+            append(item, meta, use);
+          } else {
+            append(item, pathLabel, use);
+          }
+        } else {
+          append(item, pathLabel);
         }
         append(entryList, item);
       }
       append(row, entryList);
-      if (heads.some(accepted)) {
+      if (showWizard && heads.some(accepted)) {
         const start = el('button', t('config.sofaLibrary.startWizard'), {type: 'button', dataset: {'sofaLibraryAction': 'wizard'}});
         start?.addEventListener?.('click', () => this.onStartWizard(heads.filter(accepted)));
         append(row, start);

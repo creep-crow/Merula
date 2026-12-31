@@ -912,6 +912,15 @@ fn posixSetPgid(pid: std.posix.pid_t, pgid: std.posix.pid_t) void {
     }
 }
 
+fn setPosixFdNonBlocking(fd: std.posix.fd_t) void {
+    if (builtin.os.tag == .windows) return;
+    const flags = std.posix.fcntl(fd, std.posix.F.GETFL, 0) catch return;
+    var o_flags: std.posix.O = @bitCast(@as(u32, @truncate(flags)));
+    o_flags.NONBLOCK = true;
+    const updated: u32 = @bitCast(o_flags);
+    _ = std.posix.fcntl(fd, std.posix.F.SETFL, @as(usize, updated)) catch {};
+}
+
 fn spawnPosixInNewProcessGroup(
     allocator: std.mem.Allocator,
     argv: []const []const u8,
@@ -1004,6 +1013,8 @@ fn spawnPosixInNewProcessGroup(
 
     child.id = pid;
     child.stdin = null;
+    setPosixFdNonBlocking(stdout_pipe[0]);
+    setPosixFdNonBlocking(stderr_pipe[0]);
     child.stdout = .{ .handle = stdout_pipe[0] };
     child.stderr = .{ .handle = stderr_pipe[0] };
     child.err_pipe = null;
@@ -1089,6 +1100,9 @@ fn serializeScanState(state: *const ScanState) ![]u8 {
         state.results,
         state.summary,
     });
+    if (state.library_revision) |rev| {
+        try out.writer().print(",\"revision\":{d}", .{rev});
+    }
     if (state.library_revision != null or state.library_id != null) {
         try out.appendSlice(",\"library\":{");
         var wrote_field = false;
@@ -1149,6 +1163,8 @@ fn libraryExists(path: []const u8, id: []const u8) bool {
     return false;
 }
 
+/// The top-level manifest `revision` is the sole optimistic-lock token for
+/// library mutations; all library entries keep their `revision` aligned with it.
 fn removeLibrary(path: []const u8, id: []const u8, expected_revision: ?u64) !u64 {
     var guard = try FileWriteGuard.acquire(path);
     defer guard.release();
@@ -1166,6 +1182,9 @@ fn removeLibrary(path: []const u8, id: []const u8, expected_revision: ?u64) !u64
         if (!std.mem.eql(u8, u.string(u.field(entry, "id")) catch "", id)) try kept.append(entry);
     }
     const revision = old_revision + 1;
+    for (kept.items) |*entry| {
+        if (entry.* == .object) try entry.*.object.put("revision", .{ .integer = @intCast(revision) });
+    }
     const output = try u.json(.{ .revision = revision, .libraries = kept.items });
     defer u.a.free(output);
     try writeUnlockedAtomic(path, output);
@@ -1204,6 +1223,9 @@ fn patchLibrary(path: []const u8, id: []const u8, body: []const u8) !u64 {
     }
     if (!found) return error.LibraryNotFound;
     const revision = old_revision + 1;
+    for (libraries.array.items) |*entry| {
+        if (entry.* == .object) try entry.*.object.put("revision", .{ .integer = @intCast(revision) });
+    }
     try document.value.object.put("revision", .{ .integer = @intCast(revision) });
     const output = try u.json(document.value);
     defer u.a.free(output);
@@ -1213,6 +1235,7 @@ fn patchLibrary(path: []const u8, id: []const u8, body: []const u8) !u64 {
 
 var test_inspect_executable_override: ?[]const u8 = null;
 var test_wait_result_override: ?u32 = null;
+var test_fail_stderr_thread_spawn: bool = false;
 
 fn inspectExecutable(ctx: RequestContext) ![]u8 {
     if (test_inspect_executable_override) |override| {
@@ -1275,7 +1298,11 @@ const PipeCollector = struct {
                 };
                 if (ready == 0) continue;
             }
-            const n = self.file.read(&scratch) catch {
+            const n = self.file.read(&scratch) catch |err| {
+                if (builtin.os.tag != .windows and err == error.WouldBlock) {
+                    if (self.stop.load(.acquire)) break;
+                    continue;
+                }
                 if (self.stop.load(.acquire)) break;
                 self.failed = true;
                 return;
@@ -1378,7 +1405,7 @@ fn finishWindowsChildSignaled(child: *std.process.Child) std.process.Child.Term 
     return term;
 }
 
-fn reapPosixChildBounded(child: *std.process.Child, active: ActiveChild, already_reaped: bool, reap_timeout_ms: u32) void {
+fn reapPosixProcessBounded(child: *std.process.Child, active: ActiveChild, already_reaped: bool, reap_timeout_ms: u32) void {
     if (builtin.os.tag == .windows) return;
     if (!already_reaped) {
         terminateChildProcess(active);
@@ -1393,8 +1420,13 @@ fn reapPosixChildBounded(child: *std.process.Child, active: ActiveChild, already
             if (sleep_ns > 0) std.time.sleep(sleep_ns);
         }
     }
-    closePosixChildHandles(child);
     child.id = undefined;
+}
+
+fn reapPosixChildBounded(child: *std.process.Child, active: ActiveChild, already_reaped: bool, reap_timeout_ms: u32) void {
+    if (builtin.os.tag == .windows) return;
+    reapPosixProcessBounded(child, active, already_reaped, reap_timeout_ms);
+    closePosixChildHandles(child);
 }
 
 fn reapChildBounded(child: *std.process.Child, active: ActiveChild, posix_already_reaped: bool) void {
@@ -1462,13 +1494,24 @@ fn runChildBoundedWithCancel(
         reapChildBounded(&child, active_child, false);
         return err;
     };
-    const stderr_thread = std.Thread.spawn(.{}, PipeCollector.run, .{&stderr_collector}) catch |err| {
+    const stderr_thread = (if (builtin.is_test and test_fail_stderr_thread_spawn)
+        @as(std.Thread.SpawnError!std.Thread, error.SystemResources)
+    else
+        std.Thread.spawn(.{}, PipeCollector.run, .{&stderr_collector})) catch |err| {
         if (cancel_scan_id) |scan_id_val| _ = clearScanChildAndCheckCancelled(scan_id_val);
-        terminateChildProcess(active_child);
         stdout_collector.stop.store(true, .release);
-        if (builtin.os.tag == .windows) _ = u.c.CancelIoEx(@ptrCast(child.stdout.?.handle), null);
-        stdout_thread.join();
-        reapChildBounded(&child, active_child, false);
+        if (builtin.os.tag == .windows) {
+            terminateChildProcess(active_child);
+            _ = u.c.CancelIoEx(@ptrCast(child.stdout.?.handle), null);
+            stdout_thread.join();
+            reapChildBounded(&child, active_child, false);
+        } else {
+            // Terminate the full POSIX process group and reap the child before
+            // joining pipe readers so grandchildren cannot hold pipe write ends open.
+            reapPosixProcessBounded(&child, active_child, false, terminate_reap_timeout_ms);
+            stdout_thread.join();
+            closePosixChildHandles(&child);
+        }
         if (stdout_collector.output.len != 0) allocator.free(stdout_collector.output);
         return err;
     };
@@ -1601,20 +1644,26 @@ fn runChildBoundedWithCancel(
         if (builtin.os.tag == .windows) {
             _ = u.c.CancelIoEx(@ptrCast(child.stdout.?.handle), null);
             _ = u.c.CancelIoEx(@ptrCast(child.stderr.?.handle), null);
+            stdout_thread.join();
+            stderr_thread.join();
+            reapChildBounded(&child, active_child, posix_reaped_term != null);
+        } else {
+            // Terminate the full POSIX process group and reap the child before
+            // joining pipe readers, then close POSIX pipe handles after join.
+            reapPosixProcessBounded(&child, active_child, posix_reaped_term != null, terminate_reap_timeout_ms);
+            stdout_thread.join();
+            stderr_thread.join();
+            closePosixChildHandles(&child);
         }
-    }
-
-    stdout_thread.join();
-    stderr_thread.join();
-
-    if (timed_out or cancelled or wait_failed) {
-        reapChildBounded(&child, active_child, posix_reaped_term != null);
         if (stdout_collector.output.len != 0) allocator.free(stdout_collector.output);
         if (stderr_collector.output.len != 0) allocator.free(stderr_collector.output);
         if (cancelled) return error.ChildCancelled;
         if (timed_out) return error.ChildTimedOut;
         return error.ChildWaitFailed;
     }
+
+    stdout_thread.join();
+    stderr_thread.join();
 
     const term: std.process.Child.Term = if (builtin.os.tag == .windows)
         finishWindowsChildSignaled(&child)
@@ -2046,6 +2095,9 @@ fn upsertLibrary(path: []const u8, library_value: *u.Value) !u64 {
         }
     }
     if (!replaced) try libraries.append(library_value.*);
+    for (libraries.items) |*entry| {
+        if (entry.* == .object) try entry.*.object.put("revision", .{ .integer = @intCast(revision) });
+    }
     const output = try u.json(.{ .revision = revision, .libraries = libraries.items });
     defer u.a.free(output);
     try writeUnlockedAtomic(path, output);
@@ -2731,7 +2783,7 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
                     },
                     else => return err,
                 };
-                try send(stream, 200, .{ .revision = revision, .library = .{ .id = id } });
+                try send(stream, 200, .{ .revision = revision, .library = .{ .id = id, .revision = revision } });
                 return true;
             }
             if (std.mem.eql(u8, method, "GET")) {
@@ -3492,5 +3544,220 @@ test "8 concurrent compile-fr requests leave at least 6 HTTP workers free" {
     for (0..8) |i| {
         try std.testing.expectEqual(@as(u16, 200), poll_statuses[i]);
         try std.testing.expect(poll_latencies[i] < 100);
+    }
+}
+
+test "runChildBounded reaps POSIX grandchild holding pipes on cancel, WAIT_FAILED, and stderr-reader spawn failure" {
+    if (builtin.os.tag == .windows) return;
+
+    const assertPidDead = struct {
+        fn check(pid: std.posix.pid_t) !void {
+            var dead = false;
+            var iter: usize = 0;
+            while (iter < 50) : (iter += 1) {
+                if (std.posix.kill(pid, 0)) |_| {
+                    std.time.sleep(10 * std.time.ns_per_ms);
+                } else |err| switch (err) {
+                    error.ProcessNotFound => {
+                        dead = true;
+                        break;
+                    },
+                    else => return err,
+                }
+            }
+            try std.testing.expect(dead);
+        }
+    }.check;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realpathAlloc(u.a, ".");
+    defer u.a.free(home);
+
+    // 1) Cancel path with shell grandchild actively holding stdout/stderr pipes.
+    {
+        const pid_file = try u.join(&.{ home, "cancel-gc.pid" });
+        defer u.a.free(pid_file);
+        const cmd = try u.fmt("(/bin/sleep 30) & echo $! > \"{s}\"; echo ready; echo err-ready >&2; wait", .{pid_file});
+        defer u.a.free(cmd);
+        const argv = [_][]const u8{ "/bin/sh", "-c", cmd };
+
+        const cancel_id = scanId();
+        try registerRunningScan(cancel_id, null);
+
+        const CancelThread = struct {
+            id: u64,
+            pid_file: []const u8,
+            fn run(self: *@This()) void {
+                var iter: usize = 0;
+                while (iter < 100) : (iter += 1) {
+                    if (std.fs.openFileAbsolute(self.pid_file, .{})) |f| {
+                        f.close();
+                        break;
+                    } else |_| {
+                        std.time.sleep(10 * std.time.ns_per_ms);
+                    }
+                }
+                const id_text = std.fmt.allocPrint(u.a, "{d}", .{self.id}) catch return;
+                defer u.a.free(id_text);
+                if (cancelScan(id_text) catch null) |status| u.a.free(status);
+            }
+        };
+        var cancel_ctx = CancelThread{ .id = cancel_id, .pid_file = pid_file };
+        const cancel_thread = try std.Thread.spawn(.{}, CancelThread.run, .{&cancel_ctx});
+        defer cancel_thread.join();
+
+        const start_ms = std.time.milliTimestamp();
+        const result = runChildBoundedWithCancel(u.a, &argv, 64 * 1024, 10_000, cancel_id);
+        const elapsed_ms = std.time.milliTimestamp() - start_ms;
+        try std.testing.expectError(error.ChildCancelled, result);
+        try std.testing.expect(elapsed_ms < 5000);
+
+        const pid_text = try u.read(pid_file);
+        defer u.a.free(pid_text);
+        const gc_pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, pid_text, " \r\n\t"), 10);
+        try assertPidDead(gc_pid);
+    }
+
+    // 2) WAIT_FAILED path with shell grandchild holding stdout/stderr pipes.
+    {
+        defer test_wait_result_override = null;
+        const pid_file = try u.join(&.{ home, "waitfail-gc.pid" });
+        defer u.a.free(pid_file);
+        const cmd = try u.fmt("/bin/sleep 30 & echo $! > \"{s}\"; wait", .{pid_file});
+        defer u.a.free(cmd);
+        const argv = [_][]const u8{ "/bin/sh", "-c", cmd };
+
+        test_wait_result_override = win_wait_failed;
+        const start_ms = std.time.milliTimestamp();
+        const result = runChildBounded(u.a, &argv, 64 * 1024, 10_000);
+        const elapsed_ms = std.time.milliTimestamp() - start_ms;
+        try std.testing.expectError(error.ChildWaitFailed, result);
+        try std.testing.expect(elapsed_ms < 5000);
+
+        if (u.read(pid_file)) |pid_text| {
+            defer u.a.free(pid_text);
+            const trimmed = std.mem.trim(u8, pid_text, " \r\n\t");
+            if (trimmed.len > 0) {
+                const gc_pid = try std.fmt.parseInt(std.posix.pid_t, trimmed, 10);
+                try assertPidDead(gc_pid);
+            }
+        } else |_| {}
+    }
+
+    // 3) stderr-reader thread spawn failure path with shell grandchild holding pipes.
+    {
+        defer test_fail_stderr_thread_spawn = false;
+        const pid_file = try u.join(&.{ home, "stderrfail-gc.pid" });
+        defer u.a.free(pid_file);
+        const cmd = try u.fmt("/bin/sleep 30 & echo $! > \"{s}\"; wait", .{pid_file});
+        defer u.a.free(cmd);
+        const argv = [_][]const u8{ "/bin/sh", "-c", cmd };
+
+        test_fail_stderr_thread_spawn = true;
+        const start_ms = std.time.milliTimestamp();
+        const result = runChildBounded(u.a, &argv, 64 * 1024, 10_000);
+        const elapsed_ms = std.time.milliTimestamp() - start_ms;
+        try std.testing.expectError(error.SystemResources, result);
+        try std.testing.expect(elapsed_ms < 5000);
+
+        if (u.read(pid_file)) |pid_text| {
+            defer u.a.free(pid_text);
+            const trimmed = std.mem.trim(u8, pid_text, " \r\n\t");
+            if (trimmed.len > 0) {
+                const gc_pid = try std.fmt.parseInt(std.posix.pid_t, trimmed, 10);
+                try assertPidDead(gc_pid);
+            }
+        } else |_| {}
+    }
+}
+
+test "runChildBounded does not hang if detached POSIX grandchild keeps pipe open" {
+    if (builtin.os.tag == .windows) return;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realpathAlloc(u.a, ".");
+    defer u.a.free(home);
+    const pid_file = try u.join(&.{ home, "detached-gc.pid" });
+    defer u.a.free(pid_file);
+
+    // Spawn a grandchild in a new session so it survives -pgid SIGKILL while
+    // inheriting stdout/stderr pipe write descriptors.
+    const cmd = try u.fmt("setsid /bin/sleep 15 & echo $! > \"{s}\"; /bin/sleep 15", .{pid_file});
+    defer u.a.free(cmd);
+    const argv = [_][]const u8{ "/bin/sh", "-c", cmd };
+
+    const start_ms = std.time.milliTimestamp();
+    const result = runChildBounded(u.a, &argv, 64 * 1024, 250);
+    const elapsed_ms = std.time.milliTimestamp() - start_ms;
+
+    // Clean up the detached sleep process after measuring bounded return.
+    if (u.read(pid_file)) |pid_text| {
+        defer u.a.free(pid_text);
+        const trimmed = std.mem.trim(u8, pid_text, " \r\n\t");
+        if (std.fmt.parseInt(std.posix.pid_t, trimmed, 10)) |gc_pid| {
+            if (gc_pid > 1) std.posix.kill(gc_pid, std.posix.SIG.KILL) catch {};
+        } else |_| {}
+    } else |_| {}
+
+    try std.testing.expectError(error.ChildTimedOut, result);
+    try std.testing.expect(elapsed_ms >= 200 and elapsed_ms < 5000);
+}
+
+test "SOFA library manifest and entry revisions stay synchronized across multi-library mutations" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const home = try temp.dir.realpathAlloc(u.a, ".");
+    defer u.a.free(home);
+    const path = try u.join(&.{ home, "sofa-libraries.json" });
+    defer u.a.free(path);
+
+    var lib_a = try u.parse("{\"id\":\"lib-a\",\"name\":\"Alpha\",\"enabled\":true,\"results\":[]}");
+    defer lib_a.deinit();
+    const rev1 = try upsertLibrary(path, &lib_a.value);
+    try std.testing.expectEqual(@as(u64, 1), rev1);
+
+    var lib_b = try u.parse("{\"id\":\"lib-b\",\"name\":\"Beta\",\"enabled\":true,\"results\":[]}");
+    defer lib_b.deinit();
+    const rev2 = try upsertLibrary(path, &lib_b.value);
+    try std.testing.expectEqual(@as(u64, 2), rev2);
+
+    try std.testing.expectError(error.RevisionConflict, patchLibrary(path, "lib-a", "{\"revision\":1,\"enabled\":false}"));
+    const rev3 = try patchLibrary(path, "lib-a", "{\"revision\":2,\"enabled\":false}");
+    try std.testing.expectEqual(@as(u64, 3), rev3);
+
+    const rev4 = try patchLibrary(path, "lib-a", "{\"revision\":3,\"enabled\":true}");
+    try std.testing.expectEqual(@as(u64, 4), rev4);
+
+    {
+        const saved = try u.read(path);
+        defer u.a.free(saved);
+        var doc = try u.parse(saved);
+        defer doc.deinit();
+        try std.testing.expectEqual(@as(u64, 4), try u.number(u.field(doc.value, "revision")));
+        const libraries = u.field(doc.value, "libraries");
+        try std.testing.expect(libraries == .array);
+        try std.testing.expectEqual(@as(usize, 2), libraries.array.items.len);
+        for (libraries.array.items) |entry| {
+            try std.testing.expectEqual(@as(u64, 4), try u.number(u.field(entry, "revision")));
+        }
+    }
+
+    try std.testing.expectError(error.RevisionConflict, removeLibrary(path, "lib-a", 3));
+    const rev5 = try removeLibrary(path, "lib-a", 4);
+    try std.testing.expectEqual(@as(u64, 5), rev5);
+
+    {
+        const saved = try u.read(path);
+        defer u.a.free(saved);
+        var doc = try u.parse(saved);
+        defer doc.deinit();
+        try std.testing.expectEqual(@as(u64, 5), try u.number(u.field(doc.value, "revision")));
+        const libraries = u.field(doc.value, "libraries");
+        try std.testing.expect(libraries == .array);
+        try std.testing.expectEqual(@as(usize, 1), libraries.array.items.len);
+        try std.testing.expectEqualStrings("lib-b", try u.string(u.field(libraries.array.items[0], "id")));
+        try std.testing.expectEqual(@as(u64, 5), try u.number(u.field(libraries.array.items[0], "revision")));
     }
 }

@@ -17,6 +17,77 @@
 .sofa-library-panel {
   margin-top: 0.25rem;
 }
+.sofa-library-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.sofa-library-header h3 {
+  margin: 0;
+}
+.sofa-library-revision {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.2rem 0.55rem;
+  border: 1px solid var(--border-control);
+  background: var(--bg-well);
+  color: var(--ink-secondary);
+  font-size: 0.85rem;
+  font-variant-numeric: tabular-nums;
+}
+.sofa-library-status-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 0.75rem;
+  padding: 0.55rem 0.75rem;
+  border: 1px solid var(--border-control);
+  background: var(--bg-well);
+  color: var(--ink-primary);
+  font-variant-numeric: tabular-nums;
+}
+.sofa-library-status-bar[data-tone='error'] {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+.sofa-library-status-bar[data-tone='warn'] {
+  border-color: var(--accent);
+}
+.sofa-library-status-text {
+  margin: 0;
+}
+.sofa-library-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 0.75rem;
+  padding: 0.55rem 0.75rem;
+  border: 1px solid var(--danger);
+  background: var(--bg-well);
+}
+.sofa-library-confirm-prompt {
+  margin: 0;
+  color: var(--ink-primary);
+}
+.sofa-library-confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+.sofa-library-panel button.sofa-library-danger {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+.sofa-library-panel button:disabled,
+.sofa-library-panel input:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  transform: none;
+}
 
 /* A popup wizard owns its viewport, while the inline fallback remains usable
    when a browser blocks window.open. */
@@ -128,6 +199,18 @@
   overflow-wrap: anywhere;
   word-break: break-word;
 }
+.sofa-library-entry-meta {
+  display: grid;
+  gap: 0.2rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.sofa-library-mode-hint,
+.sofa-library-notice {
+  margin: 0;
+  color: var(--ink-secondary);
+}
 .sofa-library-panel button,
 .ear-selection-wizard button {
   min-height: 44px;
@@ -140,6 +223,11 @@
 }
 .sofa-library-panel button:hover,
 .ear-selection-wizard button:hover { transform: translateY(-1px); }
+.sofa-library-panel button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  transform: none;
+}
 .ear-selection-wizard button:disabled {
   opacity: 0.48;
   cursor: not-allowed;
