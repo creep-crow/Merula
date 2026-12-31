@@ -1,8 +1,8 @@
 //! Direct frequency-response to calibration FIR compilation.
-//
-//! This module is independent from the historical HPTF import parsers in
-//! hptf.rs. Those parsers keep their strict legacy contract. This compiler
-//! owns the forgiving AutoEq, Squiglink, Oratory1990, and REW import boundary.
+//!
+//! This module owns the single forgiving FR parser for `hptf` (AutoEq,
+//! Squiglink, Oratory1990, and REW imports), backing `parse_fr_text`,
+//! `parse_fr_curve`, `parse_autoeq_csv`, and `parse_rew_txt`.
 
 use super::{
     CalibrationCurve, CalibrationError, CalibrationOptions, CompensationState, FrequencyResponse,
@@ -94,14 +94,7 @@ pub struct ShelfParameters {
 }
 
 /// A serializable summary of the output T7 gate.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct T7Summary {
-    pub pre_onset_db: f32,
-    pub max_gain_db: f32,
-    pub gain_1khz_db: f32,
-    pub min_phase: bool,
-    pub passed: bool,
-}
+pub type T7Summary = T7Report;
 
 /// The result returned after an FIR has been written atomically.
 #[derive(Clone, Debug, PartialEq)]

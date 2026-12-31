@@ -439,12 +439,8 @@ fn curve_from_file(path: &Path) -> Result<FrequencyResponse, String> {
     } else {
         let bytes = read_bounded_no_reparse(path, 2 * 1024 * 1024)?;
         let text = std::str::from_utf8(&bytes).map_err(|_| "curve is not UTF-8")?;
-        let parsed = if lower == "txt" {
-            nsp_binaural::hptf::parse_rew_txt(text)
-        } else {
-            nsp_binaural::hptf::parse_autoeq_csv(text)
-        };
-        parsed
+        let filename = path.file_name().and_then(|name| name.to_str());
+        nsp_binaural::hptf::parse_fr_text(text, "auto", filename)
             .map(|x| x.response)
             .or_else(|_| curve_from_text(path))
     }
@@ -1138,5 +1134,34 @@ mod tests {
                 .all(|value| value.abs() <= 0.89125)
         );
         assert!((left[0] / right[0] - 1.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn curve_from_file_matches_fr_compile_for_bom_quoted_csv_and_rew() {
+        let dir = std::env::temp_dir().join(format!("merula-inspect-fr-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let csv_path = dir.join("HD600-5128.csv");
+        let csv_text = "\u{feff}# Rig: B&K\n# Target: diffuse\n\"frequency\",\"raw\",\"target\"\n\"20\",\"1.5\",\"0\"\n\"1000\",\"0.0\",\"0\"\n\"20000\",\"-1.5\",\"0\"\n";
+        fs::write(&csv_path, csv_text).unwrap();
+        let via_inspect = curve_from_file(&csv_path).unwrap();
+        let via_compile =
+            nsp_binaural::hptf::parse_fr_text(csv_text, "auto", Some("HD600-5128.csv"))
+                .unwrap()
+                .response;
+        assert_eq!(via_inspect, via_compile);
+
+        let rew_path = dir.join("HD650-45ca.txt");
+        let rew_text = "\u{feff}* Target: diffuse\n* Freq(Hz) SPL(dB) Phase(degrees)\n20 2.0 -45\n1000 0.0 0\n20000 -2.0 45\n";
+        fs::write(&rew_path, rew_text).unwrap();
+        let via_inspect_rew = curve_from_file(&rew_path).unwrap();
+        let via_compile_rew =
+            nsp_binaural::hptf::parse_fr_text(rew_text, "auto", Some("HD650-45ca.txt"))
+                .unwrap()
+                .response;
+        assert_eq!(via_inspect_rew, via_compile_rew);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
