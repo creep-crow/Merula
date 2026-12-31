@@ -61,10 +61,15 @@ static int prepare_default_pcm_profiles(const AL_Snapshot *actual){
     return changed;
 }
 static unsigned pcm_profile_capabilities(void){
-    unsigned flags=0;
-    /* S_FALSE (exclusive access disabled) is inconclusive, not unsupported. */
-    for(int i=0;i<3;i++)if(SUCCEEDED(pcm_support(&profiles[i])))flags|=1u<<i;
-    return flags;
+#ifdef FSA_PROFILE_TEST
+    if(pcm_support!=al_supported){
+        unsigned flags=0;
+        /* S_FALSE (exclusive access disabled) is inconclusive, not unsupported. */
+        for(int i=0;i<3;i++)if(SUCCEEDED(pcm_support(&profiles[i])))flags|=1u<<i;
+        return flags;
+    }
+#endif
+    return al_supported_batch(profiles,3);
 }
 /* FSA owns the active render endpoint binding, independently of spatial queries. */
 static int default_pcm_endpoint_changed(void){
