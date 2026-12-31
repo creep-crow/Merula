@@ -1108,18 +1108,80 @@ fn runChildBounded(
             return err;
         };
     } else {
-        const stdout_thread = std.Thread.spawn(.{}, PipeCollector.run, .{&stdout_collector}) catch |err| {
-            _ = child.kill() catch {};
-            return err;
+        const PosixSpawnContext = struct {
+            child: *std.process.Child,
+            stdout_collector: *PipeCollector,
+            stderr_collector: *PipeCollector,
+            stdout_thread: ?std.Thread = null,
+            stderr_thread: ?std.Thread = null,
+
+            fn spawnStdout(self: *@This()) anyerror!void {
+                self.stdout_thread = try std.Thread.spawn(.{}, PipeCollector.run, .{self.stdout_collector});
+            }
+
+            fn spawnStderr(self: *@This()) anyerror!void {
+                self.stderr_thread = try std.Thread.spawn(.{}, PipeCollector.run, .{self.stderr_collector});
+            }
+
+            fn terminate(self: *@This()) bool {
+                std.posix.kill(self.child.id, std.posix.SIG.KILL) catch {};
+                return true;
+            }
+
+            fn closePipes(self: *@This()) void {
+                self.stdout_collector.stop.store(true, .release);
+                self.stderr_collector.stop.store(true, .release);
+                if (self.child.stdout) |*stdout_file| {
+                    stdout_file.close();
+                    self.child.stdout = null;
+                }
+                if (self.child.stderr) |*stderr_file| {
+                    stderr_file.close();
+                    self.child.stderr = null;
+                }
+                if (self.child.stdin) |*stdin_file| {
+                    stdin_file.close();
+                    self.child.stdin = null;
+                }
+            }
+
+            fn joinPipes(self: *@This()) void {
+                if (self.stdout_thread) |thread| {
+                    thread.join();
+                    self.stdout_thread = null;
+                }
+                if (self.stderr_thread) |thread| {
+                    thread.join();
+                    self.stderr_thread = null;
+                }
+            }
+
+            fn boundedWaitReap(self: *@This(), _: c.DWORD) c.DWORD {
+                _ = self.child.wait() catch {};
+                return c.WAIT_OBJECT_0;
+            }
+
+            fn closeProcessHandles(_: *@This()) void {}
         };
-        const stderr_thread = std.Thread.spawn(.{}, PipeCollector.run, .{&stderr_collector}) catch |err| {
-            _ = child.kill() catch {};
-            stdout_thread.join();
+        var posix_ctx = PosixSpawnContext{
+            .child = &child,
+            .stdout_collector = &stdout_collector,
+            .stderr_collector = &stderr_collector,
+        };
+        spawnBoundedPipeReaders(
+            &posix_ctx,
+            PosixSpawnContext.spawnStdout,
+            PosixSpawnContext.spawnStderr,
+            PosixSpawnContext.terminate,
+            PosixSpawnContext.closePipes,
+            PosixSpawnContext.joinPipes,
+            PosixSpawnContext.boundedWaitReap,
+            PosixSpawnContext.closeProcessHandles,
+        ) catch |err| {
             if (stdout_collector.output.len != 0) allocator.free(stdout_collector.output);
             return err;
         };
-        stdout_thread.join();
-        stderr_thread.join();
+        posix_ctx.joinPipes();
     }
 
     const term = child.wait() catch |err| {
