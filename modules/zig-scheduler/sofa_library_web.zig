@@ -648,10 +648,12 @@ fn runInspectWithTimeout(argv: []const []const u8, timeout_ms: c.DWORD) !std.pro
         file: std.fs.File,
         max_bytes: usize,
         stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        finished: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
         bytes: ?[]u8 = null,
         failed: bool = false,
 
         fn run(self: *@This()) void {
+            defer self.finished.store(true, .release);
             var list = std.ArrayList(u8).init(u.a);
             defer list.deinit();
             var scratch: [4096]u8 = undefined;
@@ -681,21 +683,32 @@ fn runInspectWithTimeout(argv: []const []const u8, timeout_ms: c.DWORD) !std.pro
         }
     };
 
+    const job_handle = attachWindowsChildToJobObject(@ptrCast(child.id));
     var stdout_reader = PipeReader{ .file = child.stdout orelse {
-        var cleanup_ctx = WindowsChildCleanupContext{ .child = &child };
+        var cleanup_ctx = WindowsChildCleanupContext{
+            .child = &child,
+            .job_handle = job_handle,
+        };
         cleanup_ctx.terminateAndReapBounded();
         return error.BinauralInspectFailed;
     }, .max_bytes = 4 * 1024 * 1024 };
     var stderr_reader = PipeReader{ .file = child.stderr orelse {
-        var cleanup_ctx = WindowsChildCleanupContext{ .child = &child };
+        var cleanup_ctx = WindowsChildCleanupContext{
+            .child = &child,
+            .job_handle = job_handle,
+        };
         cleanup_ctx.terminateAndReapBounded();
         return error.BinauralInspectFailed;
     }, .max_bytes = 1024 * 1024 };
     var wait_ctx = WindowsChildCleanupContext{
         .child = &child,
+        .job_handle = job_handle,
         .stdout_stop = &stdout_reader.stop,
         .stderr_stop = &stderr_reader.stop,
+        .stdout_done = &stdout_reader.finished,
+        .stderr_done = &stderr_reader.finished,
     };
+    defer wait_ctx.closeJob();
     const InspectSpawnContext = struct {
         wait_ctx: *WindowsChildCleanupContext,
         stdout_reader: *PipeReader,
@@ -747,10 +760,16 @@ fn runInspectWithTimeout(argv: []const []const u8, timeout_ms: c.DWORD) !std.pro
         if (stdout_reader.bytes) |bytes| u.a.free(bytes);
         return error.BinauralInspectFailed;
     };
+    const wait_start_ms = monotonicNowMs();
     const wait_result = c.WaitForSingleObject(@ptrCast(child.id), timeout_ms);
+    const remaining_pipe_timeout_ms = remainingTimeoutMs(wait_start_ms, timeout_ms);
     awaitWindowsChildOutcome(
         wait_result,
+        remaining_pipe_timeout_ms,
         &wait_ctx,
+        WindowsChildCleanupContext.pipesFinished,
+        WindowsChildCleanupContext.nowMs,
+        WindowsChildCleanupContext.sleepMs,
         WindowsChildCleanupContext.terminate,
         WindowsChildCleanupContext.closePipes,
         WindowsChildCleanupContext.joinPipes,
@@ -933,9 +952,42 @@ fn spawnBoundedPipeReaders(
     };
 }
 
+fn remainingTimeoutMs(start_ms: i64, timeout_ms: u32) u32 {
+    const elapsed_ms = monotonicNowMs() - start_ms;
+    const timeout_i64: i64 = @intCast(timeout_ms);
+    if (elapsed_ms <= 0) return timeout_ms;
+    if (elapsed_ms >= timeout_i64) return 0;
+    return @intCast(timeout_i64 - elapsed_ms);
+}
+
+fn attachWindowsChildToJobObject(process_handle: c.HANDLE) ?c.HANDLE {
+    if (builtin.os.tag != .windows) return null;
+    const job = u.c.CreateJobObjectW(null, null) orelse return null;
+    var info = std.mem.zeroes(u.c.JOBOBJECT_EXTENDED_LIMIT_INFORMATION);
+    info.BasicLimitInformation.LimitFlags = u.c.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (u.c.SetInformationJobObject(
+        job,
+        u.c.JobObjectExtendedLimitInformation,
+        &info,
+        @sizeOf(u.c.JOBOBJECT_EXTENDED_LIMIT_INFORMATION),
+    ) == 0) {
+        _ = u.c.CloseHandle(job);
+        return null;
+    }
+    if (u.c.AssignProcessToJobObject(job, process_handle) == 0) {
+        _ = u.c.CloseHandle(job);
+        return null;
+    }
+    return job;
+}
+
 fn awaitWindowsChildOutcome(
     wait_res: c.DWORD,
+    remaining_pipe_timeout_ms: u32,
     ctx: anytype,
+    comptime pipes_finished_fn: fn (@TypeOf(ctx)) bool,
+    comptime now_ms_fn: fn (@TypeOf(ctx)) i64,
+    comptime sleep_ms_fn: fn (@TypeOf(ctx), u32) void,
     comptime terminate_fn: fn (@TypeOf(ctx)) bool,
     comptime close_pipes_fn: fn (@TypeOf(ctx)) void,
     comptime join_pipes_fn: fn (@TypeOf(ctx)) void,
@@ -944,8 +996,32 @@ fn awaitWindowsChildOutcome(
 ) error{ ChildTimedOut, ChildWaitFailed }!void {
     switch (classifyWindowsChildWait(wait_res)) {
         .exited => {
-            join_pipes_fn(ctx);
-            return;
+            if (pipes_finished_fn(ctx)) {
+                join_pipes_fn(ctx);
+                return;
+            }
+            const start_ms = now_ms_fn(ctx);
+            const timeout_i64: i64 = @intCast(remaining_pipe_timeout_ms);
+            while (true) {
+                const elapsed_ms = now_ms_fn(ctx) - start_ms;
+                if (elapsed_ms >= timeout_i64) {
+                    runBoundedTerminateAndReap(
+                        ctx,
+                        terminate_fn,
+                        close_pipes_fn,
+                        join_pipes_fn,
+                        bounded_wait_reap_fn,
+                        close_process_handles_fn,
+                    );
+                    return error.ChildTimedOut;
+                }
+                const remaining_ms: u32 = @intCast(timeout_i64 - elapsed_ms);
+                sleep_ms_fn(ctx, @min(posix_child_poll_interval_ms, remaining_ms));
+                if (pipes_finished_fn(ctx)) {
+                    join_pipes_fn(ctx);
+                    return;
+                }
+            }
         },
         .timed_out => {
             runBoundedTerminateAndReap(
@@ -974,13 +1050,48 @@ fn awaitWindowsChildOutcome(
 
 const WindowsChildCleanupContext = struct {
     child: *std.process.Child,
+    job_handle: ?c.HANDLE = null,
     stdout_stop: ?*std.atomic.Value(bool) = null,
     stderr_stop: ?*std.atomic.Value(bool) = null,
+    stdout_done: ?*const std.atomic.Value(bool) = null,
+    stderr_done: ?*const std.atomic.Value(bool) = null,
     stdout_thread: ?std.Thread = null,
     stderr_thread: ?std.Thread = null,
 
+    fn pipesFinished(self: *@This()) bool {
+        const stdout_ok = if (self.stdout_thread != null)
+            if (self.stdout_done) |done| done.load(.acquire) else true
+        else
+            true;
+        const stderr_ok = if (self.stderr_thread != null)
+            if (self.stderr_done) |done| done.load(.acquire) else true
+        else
+            true;
+        return stdout_ok and stderr_ok;
+    }
+
+    fn nowMs(_: *@This()) i64 {
+        return monotonicNowMs();
+    }
+
+    fn sleepMs(_: *@This(), ms: u32) void {
+        std.time.sleep(@as(u64, ms) * std.time.ns_per_ms);
+    }
+
     fn terminate(self: *@This()) bool {
-        return u.c.TerminateProcess(@ptrCast(self.child.id), 1) != 0;
+        var job_terminated = false;
+        if (self.job_handle) |job| {
+            job_terminated = u.c.TerminateJobObject(job, 1) != 0;
+        }
+        const proc_terminated = u.c.TerminateProcess(@ptrCast(self.child.id), 1) != 0;
+        return job_terminated or proc_terminated;
+    }
+
+    fn closeJob(self: *@This()) void {
+        if (self.job_handle) |job| {
+            _ = u.c.CloseHandle(job);
+            self.job_handle = null;
+        }
     }
 
     fn closePipes(self: *@This()) void {
@@ -1018,6 +1129,7 @@ const WindowsChildCleanupContext = struct {
     }
 
     fn closeProcessHandles(self: *@This()) void {
+        self.closeJob();
         _ = u.c.CloseHandle(@ptrCast(self.child.id));
         _ = u.c.CloseHandle(@ptrCast(self.child.thread_handle));
         self.child.id = undefined;
@@ -1045,12 +1157,13 @@ const PosixChildPollResult = union(enum) {
 };
 
 fn monotonicNowMs() i64 {
-    if (builtin.os.tag != .windows) {
-        if (std.time.Instant.now()) |instant| {
-            return @as(i64, @intCast(instant.timestamp.tv_sec)) * 1000 +
-                @divTrunc(@as(i64, @intCast(instant.timestamp.tv_nsec)), std.time.ns_per_ms);
-        } else |_| {}
+    if (builtin.os.tag == .windows) {
+        return @intCast(u.c.GetTickCount64());
     }
+    if (std.time.Instant.now()) |instant| {
+        return @as(i64, @intCast(instant.timestamp.tv_sec)) * 1000 +
+            @divTrunc(@as(i64, @intCast(instant.timestamp.tv_nsec)), std.time.ns_per_ms);
+    } else |_| {}
     return std.time.milliTimestamp();
 }
 
@@ -1383,9 +1496,13 @@ fn runChildBounded(
     if (builtin.os.tag == .windows) {
         var wait_ctx = WindowsChildCleanupContext{
             .child = &child,
+            .job_handle = attachWindowsChildToJobObject(@ptrCast(child.id)),
             .stdout_stop = &stdout_collector.stop,
             .stderr_stop = &stderr_collector.stop,
+            .stdout_done = &stdout_collector.finished,
+            .stderr_done = &stderr_collector.finished,
         };
+        defer wait_ctx.closeJob();
         const BoundedSpawnContext = struct {
             wait_ctx: *WindowsChildCleanupContext,
             stdout_collector: *PipeCollector,
@@ -1437,10 +1554,16 @@ fn runChildBounded(
             if (stdout_collector.output.len != 0) allocator.free(stdout_collector.output);
             return err;
         };
+        const wait_start_ms = monotonicNowMs();
         const wait_res = u.c.WaitForSingleObject(@ptrCast(child.id), timeout_ms);
+        const remaining_pipe_timeout_ms = remainingTimeoutMs(wait_start_ms, timeout_ms);
         awaitWindowsChildOutcome(
             wait_res,
+            remaining_pipe_timeout_ms,
             &wait_ctx,
+            WindowsChildCleanupContext.pipesFinished,
+            WindowsChildCleanupContext.nowMs,
+            WindowsChildCleanupContext.sleepMs,
             WindowsChildCleanupContext.terminate,
             WindowsChildCleanupContext.closePipes,
             WindowsChildCleanupContext.joinPipes,
@@ -2822,17 +2945,42 @@ test "Windows bounded child wait closes pipes before join and reaps boundedly on
     try std.testing.expectEqual(WindowsChildWaitAction.wait_failed, classifyWindowsChildWait(c.WAIT_ABANDONED));
     try std.testing.expectEqual(WindowsChildWaitAction.wait_failed, classifyWindowsChildWait(0x1234));
 
-    const Step = enum { terminate, close_pipes, join_pipes, bounded_wait_reap, close_process_handles };
+    const Step = enum { sleep, terminate, close_pipes, join_pipes, bounded_wait_reap, close_process_handles };
     const MockWaitContext = struct {
         terminate_ok: bool = true,
         reap_wait_result: c.DWORD = c.WAIT_OBJECT_0,
         last_reap_timeout_ms: ?c.DWORD = null,
-        steps: [5]Step = undefined,
+        pipes_done: bool = true,
+        sleeps_before_pipes_done: ?usize = null,
+        sleep_count: usize = 0,
+        now_ms: i64 = 1000,
+        steps: [16]Step = undefined,
         len: usize = 0,
 
         fn record(self: *@This(), step: Step) void {
-            self.steps[self.len] = step;
-            self.len += 1;
+            if (self.len < self.steps.len) {
+                self.steps[self.len] = step;
+                self.len += 1;
+            }
+        }
+
+        fn pipesFinished(self: *@This()) bool {
+            return self.pipes_done;
+        }
+
+        fn nowMs(self: *@This()) i64 {
+            return self.now_ms;
+        }
+
+        fn sleepMs(self: *@This(), ms: u32) void {
+            self.record(.sleep);
+            self.now_ms += @intCast(ms);
+            self.sleep_count += 1;
+            if (self.sleeps_before_pipes_done) |target| {
+                if (self.sleep_count >= target) {
+                    self.pipes_done = true;
+                }
+            }
         }
 
         fn terminate(self: *@This()) bool {
@@ -2866,7 +3014,11 @@ test "Windows bounded child wait closes pipes before join and reaps boundedly on
     var ok_ctx = MockWaitContext{};
     try awaitWindowsChildOutcome(
         c.WAIT_OBJECT_0,
+        50,
         &ok_ctx,
+        MockWaitContext.pipesFinished,
+        MockWaitContext.nowMs,
+        MockWaitContext.sleepMs,
         MockWaitContext.terminate,
         MockWaitContext.closePipes,
         MockWaitContext.joinPipes,
@@ -2875,12 +3027,64 @@ test "Windows bounded child wait closes pipes before join and reaps boundedly on
     );
     try std.testing.expectEqualSlices(Step, &.{.join_pipes}, ok_ctx.slice());
 
+    // Child-exits-first: readers finish draining before remaining deadline -> joins pipes without terminating.
+    var drain_ok_ctx = MockWaitContext{
+        .pipes_done = false,
+        .sleeps_before_pipes_done = 1,
+    };
+    try awaitWindowsChildOutcome(
+        c.WAIT_OBJECT_0,
+        50,
+        &drain_ok_ctx,
+        MockWaitContext.pipesFinished,
+        MockWaitContext.nowMs,
+        MockWaitContext.sleepMs,
+        MockWaitContext.terminate,
+        MockWaitContext.closePipes,
+        MockWaitContext.joinPipes,
+        MockWaitContext.boundedWaitReap,
+        MockWaitContext.closeProcessHandles,
+    );
+    try std.testing.expectEqualSlices(Step, &.{ .sleep, .join_pipes }, drain_ok_ctx.slice());
+
+    // Child-exits-first: descendant keeps pipe open past remaining deadline -> terminates job/process, closes pipes, joins, reaps, returns ChildTimedOut.
+    var child_exited_pipe_hang_ctx = MockWaitContext{
+        .pipes_done = false,
+    };
+    try std.testing.expectError(
+        error.ChildTimedOut,
+        awaitWindowsChildOutcome(
+            c.WAIT_OBJECT_0,
+            25,
+            &child_exited_pipe_hang_ctx,
+            MockWaitContext.pipesFinished,
+            MockWaitContext.nowMs,
+            MockWaitContext.sleepMs,
+            MockWaitContext.terminate,
+            MockWaitContext.closePipes,
+            MockWaitContext.joinPipes,
+            MockWaitContext.boundedWaitReap,
+            MockWaitContext.closeProcessHandles,
+        ),
+    );
+    try std.testing.expectEqual(@as(i64, 1025), child_exited_pipe_hang_ctx.now_ms);
+    try std.testing.expectEqual(@as(?c.DWORD, child_reap_timeout_ms), child_exited_pipe_hang_ctx.last_reap_timeout_ms);
+    try std.testing.expectEqualSlices(
+        Step,
+        &.{ .sleep, .sleep, .sleep, .terminate, .close_pipes, .join_pipes, .bounded_wait_reap, .close_process_handles },
+        child_exited_pipe_hang_ctx.slice(),
+    );
+
     var timeout_ctx = MockWaitContext{};
     try std.testing.expectError(
         error.ChildTimedOut,
         awaitWindowsChildOutcome(
             c.WAIT_TIMEOUT,
+            0,
             &timeout_ctx,
+            MockWaitContext.pipesFinished,
+            MockWaitContext.nowMs,
+            MockWaitContext.sleepMs,
             MockWaitContext.terminate,
             MockWaitContext.closePipes,
             MockWaitContext.joinPipes,
@@ -2900,7 +3104,11 @@ test "Windows bounded child wait closes pipes before join and reaps boundedly on
         error.ChildWaitFailed,
         awaitWindowsChildOutcome(
             c.WAIT_FAILED,
+            0,
             &failed_reap_timeout_ctx,
+            MockWaitContext.pipesFinished,
+            MockWaitContext.nowMs,
+            MockWaitContext.sleepMs,
             MockWaitContext.terminate,
             MockWaitContext.closePipes,
             MockWaitContext.joinPipes,
@@ -2920,7 +3128,11 @@ test "Windows bounded child wait closes pipes before join and reaps boundedly on
         error.ChildWaitFailed,
         awaitWindowsChildOutcome(
             c.WAIT_FAILED,
+            0,
             &failed_terminate_ctx,
+            MockWaitContext.pipesFinished,
+            MockWaitContext.nowMs,
+            MockWaitContext.sleepMs,
             MockWaitContext.terminate,
             MockWaitContext.closePipes,
             MockWaitContext.joinPipes,
@@ -2940,7 +3152,11 @@ test "Windows bounded child wait closes pipes before join and reaps boundedly on
         error.ChildWaitFailed,
         awaitWindowsChildOutcome(
             c.WAIT_ABANDONED,
+            0,
             &unexpected_terminate_fail_ctx,
+            MockWaitContext.pipesFinished,
+            MockWaitContext.nowMs,
+            MockWaitContext.sleepMs,
             MockWaitContext.terminate,
             MockWaitContext.closePipes,
             MockWaitContext.joinPipes,
@@ -2981,13 +3197,18 @@ test "Windows bounded child wait closes pipes before join and reaps boundedly on
         var wait_ctx = WindowsChildCleanupContext{
             .child = &child,
             .stdout_stop = &collector.stop,
+            .stdout_done = &collector.finished,
             .stdout_thread = stdout_thread,
         };
         try std.testing.expectError(
             error.ChildWaitFailed,
             awaitWindowsChildOutcome(
                 c.WAIT_FAILED,
+                0,
                 &wait_ctx,
+                WindowsChildCleanupContext.pipesFinished,
+                WindowsChildCleanupContext.nowMs,
+                WindowsChildCleanupContext.sleepMs,
                 WindowsChildCleanupContext.terminate,
                 WindowsChildCleanupContext.closePipes,
                 WindowsChildCleanupContext.joinPipes,
@@ -2998,6 +3219,80 @@ test "Windows bounded child wait closes pipes before join and reaps boundedly on
         try std.testing.expect(child.stdout == null);
         try std.testing.expect(wait_ctx.stdout_thread == null);
         if (collector.output.len != 0) std.testing.allocator.free(collector.output);
+
+        // Real Windows child-exits-first with pipe write end kept open (simulating descendant holding pipe):
+        // awaitWindowsChildOutcome(WAIT_OBJECT_0, 100, ...) must enforce deadline-bound reader shutdown.
+        {
+            var r_handle: c.HANDLE = null;
+            var w_handle: c.HANDLE = null;
+            try std.testing.expect(u.c.CreatePipe(&r_handle, &w_handle, null, 0) != 0);
+            defer _ = u.c.CloseHandle(w_handle);
+
+            const signaled_proc = u.c.CreateEventW(null, 1, 1, null);
+            try std.testing.expect(signaled_proc != null);
+            const signaled_thread = u.c.CreateEventW(null, 1, 1, null);
+            try std.testing.expect(signaled_thread != null);
+
+            var exited_child = std.process.Child.init(&.{"dummy"}, std.testing.allocator);
+            exited_child.id = @ptrCast(signaled_proc.?);
+            exited_child.thread_handle = @ptrCast(signaled_thread.?);
+            exited_child.stdout = .{ .handle = @ptrCast(r_handle.?) };
+
+            var exited_collector = PipeCollector{
+                .file = exited_child.stdout.?,
+                .allocator = std.testing.allocator,
+                .max_bytes = 1024,
+            };
+            const exited_stdout_thread = try std.Thread.spawn(.{}, PipeCollector.run, .{&exited_collector});
+            std.time.sleep(20 * std.time.ns_per_ms);
+
+            var exited_wait_ctx = WindowsChildCleanupContext{
+                .child = &exited_child,
+                .stdout_stop = &exited_collector.stop,
+                .stdout_done = &exited_collector.finished,
+                .stdout_thread = exited_stdout_thread,
+            };
+            const start_ms = monotonicNowMs();
+            try std.testing.expectError(
+                error.ChildTimedOut,
+                awaitWindowsChildOutcome(
+                    c.WAIT_OBJECT_0,
+                    100,
+                    &exited_wait_ctx,
+                    WindowsChildCleanupContext.pipesFinished,
+                    WindowsChildCleanupContext.nowMs,
+                    WindowsChildCleanupContext.sleepMs,
+                    WindowsChildCleanupContext.terminate,
+                    WindowsChildCleanupContext.closePipes,
+                    WindowsChildCleanupContext.joinPipes,
+                    WindowsChildCleanupContext.boundedWaitReap,
+                    WindowsChildCleanupContext.closeProcessHandles,
+                ),
+            );
+            const elapsed_ms = monotonicNowMs() - start_ms;
+            try std.testing.expect(elapsed_ms < 5_000);
+            try std.testing.expect(exited_child.stdout == null);
+            try std.testing.expect(exited_wait_ctx.stdout_thread == null);
+            if (exited_collector.output.len != 0) std.testing.allocator.free(exited_collector.output);
+        }
+
+        // Real Windows child-exits-first process-tree test via runChildBounded:
+        // wrapper cmd.exe exits immediately while background ping keeps stdout/stderr open;
+        // Job Object + deadline-bound reader cleanup must terminate descendant and return ChildTimedOut promptly.
+        {
+            const start_ms = monotonicNowMs();
+            try std.testing.expectError(
+                error.ChildTimedOut,
+                runChildBounded(
+                    std.testing.allocator,
+                    &.{ "cmd.exe", "/c", "start /b ping -n 30 127.0.0.1 & exit 0" },
+                    4096,
+                    200,
+                ),
+            );
+            const elapsed_ms = monotonicNowMs() - start_ms;
+            try std.testing.expect(elapsed_ms < 5_000);
+        }
     }
 }
 
