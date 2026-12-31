@@ -70,6 +70,7 @@ export class EarSelectionWizard {
     this.lockHptf = false;
     this.previewId = null;
     this.livePreview = false;
+    this.previewPending = false;
     this.audioContext = null;
     this.audioSource = null;
     this.auditionCache = new Map();
@@ -162,6 +163,8 @@ export class EarSelectionWizard {
     this.#clearAuditionState({clearCache: true});
     this.audioSource?.stop?.();
     this.audioSource = null;
+    try { void this.audioContext?.close?.()?.catch?.(() => {}); } catch { /* ignore audio context close errors */ }
+    this.audioContext = null;
     this.container?.setAttribute?.('hidden', '');
     if (this.container) this.container.hidden = true;
     return this;
@@ -178,6 +181,18 @@ export class EarSelectionWizard {
     else this.render();
     return this;
   }
+  async #restorePreview(previewId, {keepalive = false} = {}) {
+    if (!previewId) return;
+    try {
+      if (typeof this.client?.restorePreview === 'function') {
+        if (keepalive) await this.client.restorePreview(previewId, {keepalive: true});
+        else await this.client.restorePreview(previewId);
+      } else if (typeof this.client?.previewProfile === 'function') {
+        if (keepalive) await this.client.previewProfile({action: 'restore', previewId}, {keepalive: true});
+        else await this.client.previewProfile({action: 'restore', previewId});
+      }
+    } catch { /* rollback remains best effort */ }
+  }
   async start(rounds = 7, auditionMode = 'wav', lockHptf = false, seed = null) {
     const generation = ++this.previewGeneration;
     this.#clearAuditionState({clearCache: true});
@@ -192,6 +207,7 @@ export class EarSelectionWizard {
     this.playError = '';
     this.playBusy = null;
     this.livePreview = false;
+    this.previewPending = false;
     this.previewId = null;
     if (!this.serverCandidatesAttempted && typeof this.client?.candidates === 'function') {
       this.serverCandidatesAttempted = true;
@@ -222,6 +238,7 @@ export class EarSelectionWizard {
     this.round = this.selection.start();
     if (!this.round) {
       this.livePreview = false;
+      this.previewPending = false;
       this.previewId = null;
       this.view = 'empty';
       this.render();
@@ -230,14 +247,29 @@ export class EarSelectionWizard {
     if (auditionMode === 'live-preview') {
       const previewId = `preview-${Date.now()}-${Math.random().toString(16).slice(2)}`;
       this.previewId = previewId;
+      this.previewPending = true;
+      this.livePreview = false;
       try {
         await this.client.previewProfile({action: 'preview', previewId, sofaPath: null});
-        if (isStale() || this.previewId !== previewId) return null;
+        if (this.previewId === previewId) {
+          this.previewPending = false;
+        }
+        if (isStale() || this.previewId !== previewId) {
+          this.livePreview = false;
+          if (this.previewId === previewId) {
+            this.previewId = null;
+            await this.#restorePreview(previewId, {keepalive: true});
+          }
+          return null;
+        }
         this.livePreview = true;
       } catch (error) {
+        if (this.previewId === previewId) {
+          this.previewPending = false;
+          this.livePreview = false;
+          this.previewId = null;
+        }
         if (isStale()) return null;
-        this.livePreview = false;
-        if (this.previewId === previewId) this.previewId = null;
         if (error?.code === 'BinauralPreviewUnavailable') {
           this.auditionMode = 'wav';
           this.previewNotice = t('config.earWizard.previewUnavailable');
@@ -260,12 +292,14 @@ export class EarSelectionWizard {
   async play(slot, generation = ++this.previewGeneration) {
     if (!this.round) return false;
     this.lastSlot = slot;
+    const wasMounted = this.mounted;
     const option = this.round.options[slot];
     const candidate = this.candidateById.get(option?.clusterId);
     const sofaPath = candidate?.sofaPath ?? candidate?.path ?? null;
     if (this.auditionMode === 'live-preview' && this.livePreview) {
-      const response = await this.client.previewProfile({action: 'preview', previewId: this.previewId, sofaPath});
-      if (generation !== this.previewGeneration || !this.mounted) return false;
+      const previewId = this.previewId;
+      const response = await this.client.previewProfile({action: 'preview', previewId, sofaPath});
+      if (generation !== this.previewGeneration || (wasMounted && !this.mounted) || !this.livePreview) return false;
       if (response?.previewId && response.previewId !== this.previewId) return false;
       return true;
     }
@@ -386,25 +420,22 @@ export class EarSelectionWizard {
     this.playBusy = null;
     this.audioSource?.stop?.();
     this.audioSource = null;
-    const previewId = this.previewId;
+    const previewId = (this.livePreview || this.previewPending) ? this.previewId : null;
     this.livePreview = false;
+    this.previewPending = false;
     this.previewId = null;
-    if (keepalive) {
-      const restore = previewId
-        ? Promise.resolve(this.client.restorePreview(previewId, {keepalive: true})).catch(() => { /* rollback remains best effort */ })
-        : null;
-      const baseline = this.selection?.cancel() ?? this.baseline;
-      this.view = 'setup';
-      this.unmount();
-      this.onCancel(baseline);
-      if (restore) await restore;
-      return baseline;
-    }
-    if (previewId) { try { await this.client.restorePreview(previewId, {keepalive: true}); } catch { /* rollback remains best effort */ } }
     const baseline = this.selection?.cancel() ?? this.baseline;
     this.view = 'setup';
-    this.onCancel(baseline);
-    this.unmount();
+    const restorePromise = previewId ? this.#restorePreview(previewId, {keepalive: true}) : Promise.resolve();
+    if (keepalive) {
+      this.unmount();
+      this.onCancel(baseline);
+      await restorePromise;
+    } else {
+      await restorePromise;
+      this.onCancel(baseline);
+      this.unmount();
+    }
     return baseline;
   }
   apply() {

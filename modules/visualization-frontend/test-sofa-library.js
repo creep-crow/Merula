@@ -40,6 +40,7 @@ assert.equal((await extendedClient.get('lib/1')).library.id, 'lib-1');
 assert.deepEqual(new Uint8Array(await extendedClient.auditionAudio({sofaPath: 'head.sofa', mode: 'timbre'})), new Uint8Array(audioBytes));
 await extendedClient.previewProfile({action: 'preview', previewId: 'preview-1', sofaPath: 'head.sofa'});
 await extendedClient.restorePreview('preview-1');
+await extendedClient.restorePreview('preview-1', {keepalive: true});
 const compiled = await extendedClient.compilePersonalL1({sensitivity: 'nominal', leftFiles: ['left.wav'], rightFiles: ['right.wav']});
 assert.equal(compiled.digest.length, 64);
 assert.deepEqual(JSON.parse(calls[1].options.body), {sofaPath: 'head.sofa', mode: 'timbre'});
@@ -47,7 +48,9 @@ assert.deepEqual(JSON.parse(calls[2].options.body), {action: 'preview', previewI
 assert.equal(calls[2].options.keepalive, undefined);
 assert.deepEqual(JSON.parse(calls[3].options.body), {action: 'restore', previewId: 'preview-1'});
 assert.equal(calls[3].options.keepalive, true);
-assert.deepEqual(JSON.parse(calls[4].options.body), {sensitivity: 'nominal', leftFiles: ['left.wav'], rightFiles: ['right.wav']});
+assert.deepEqual(JSON.parse(calls[4].options.body), {action: 'restore', previewId: 'preview-1'});
+assert.equal(calls[4].options.keepalive, true);
+assert.deepEqual(JSON.parse(calls[5].options.body), {sensitivity: 'nominal', leftFiles: ['left.wav'], rightFiles: ['right.wav']});
 let typedError;
 const failingClient = new SofaLibraryClient({fetchImpl: async () => ({ok: false, status: 409, json: async () => ({error: 'StalePreviewSession'})})});
 try { await failingClient.auditionAudio({sofaPath: null, mode: 'localization'}); } catch (error) { typedError = error; }
@@ -634,7 +637,7 @@ assert.equal(isLibraryRoleApplicableForMode({role: 'room_brir'}, 'brir'), true);
     const roomEntry = {path: 'D:/sofas/room.sofa', role: 'room_brir', duplicate: false};
     const mockLibs = [{id: 'lib-1', name: 'Mixed', revision: 'r1', enabled: true, results: [headEntry, roomEntry]}];
 
-    // Hybrid mode: room blocked, head allowed, wizard button rendered.
+    // Hybrid mode: room blocked, head allowed, wizard button rendered (and omitted when onStartWizard is null).
     const hybridConfig = {binaural: {mode: 'hybrid', sofaFile: null, brirFile: 'D:/sofas/keep-room.sofa'}};
     let hybridChanges = 0;
     const hybridHost = new MockNode('div');
@@ -654,6 +657,16 @@ assert.equal(isLibraryRoleApplicableForMode({role: 'room_brir'}, 'brir'), true);
     assert.equal(hybridRoomBtn.dataset.modeMismatch, 'true');
     assert.ok(hybridRoomBtn.attrs.title.includes('BRIR'));
     assert.equal(hybridHost.findAll(n => n.dataset.sofaLibraryAction === 'wizard').length, 1);
+
+    const noWizardHost = new MockNode('div');
+    const noWizardPanel = new SofaLibraryPanel({
+      container: noWizardHost,
+      client: {libraries: async () => ({libraries: mockLibs})},
+      getConfig: () => hybridConfig,
+      onStartWizard: null,
+    });
+    await noWizardPanel.refresh(true);
+    assert.equal(noWizardHost.findAll(n => n.dataset.sofaLibraryAction === 'wizard').length, 0, 'Wizard button omitted when onStartWizard is null');
 
     assert.equal(hybridPanel.setProfile(roomEntry), false);
     assert.equal(hybridConfig.binaural.brirFile, 'D:/sofas/keep-room.sofa');

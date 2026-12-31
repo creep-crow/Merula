@@ -465,90 +465,28 @@ fn curves_from_files(
         .collect()
 }
 
-fn decode_wav_bytes(bytes: &[u8]) -> Result<(u32, u16, Vec<Vec<f32>>), String> {
-    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        return Err("invalid WAV header".into());
-    }
-    let riff_size = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
-    if riff_size + 8 != bytes.len() {
-        return Err("invalid RIFF size".into());
-    }
-    let mut pos = 12usize;
-    let mut fmt: Option<&[u8]> = None;
-    let mut data: Option<&[u8]> = None;
-    while pos + 8 <= bytes.len() {
-        let id = &bytes[pos..pos + 4];
-        let len = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
-        let begin = pos + 8;
-        let end = begin.checked_add(len).ok_or("WAV chunk overflow")?;
-        if end > bytes.len() {
-            return Err("invalid WAV chunk".into());
-        }
-        if id == b"fmt " {
-            if fmt.is_some() || len < 16 {
-                return Err("invalid WAV fmt".into());
-            }
-            fmt = Some(&bytes[begin..end]);
-        }
-        if id == b"data" {
-            if data.is_some() {
-                return Err("duplicate WAV data".into());
-            }
-            data = Some(&bytes[begin..end]);
-        }
-        pos = end + (len & 1);
-    }
-    let f = fmt.ok_or("missing WAV fmt")?;
-    let d = data.ok_or("missing WAV data")?;
-    let format = u16::from_le_bytes(f[0..2].try_into().unwrap());
-    let channels = u16::from_le_bytes(f[2..4].try_into().unwrap());
-    let rate = u32::from_le_bytes(f[4..8].try_into().unwrap());
-    let bits = u16::from_le_bytes(f[14..16].try_into().unwrap());
-    if !(1..=2).contains(&channels)
-        || !((format == 1 && matches!(bits, 16 | 24 | 32)) || (format == 3 && bits == 32))
-    {
-        return Err("unsupported WAV format".into());
-    }
-    let bps = usize::from(bits / 8);
-    let frame = usize::from(channels) * bps;
-    if frame == 0 || d.len() % frame != 0 {
-        return Err("invalid WAV data".into());
-    }
-    let mut out = vec![Vec::with_capacity(d.len() / frame); usize::from(channels)];
-    for chunk in d.chunks_exact(frame) {
-        for ch in 0..usize::from(channels) {
-            let x = &chunk[ch * bps..(ch + 1) * bps];
-            let v = match (format, bits) {
-                (1, 16) => i16::from_le_bytes(x.try_into().unwrap()) as f32 / 32768.,
-                (1, 24) => {
-                    let raw = i32::from_le_bytes([
-                        x[0],
-                        x[1],
-                        x[2],
-                        if x[2] & 0x80 != 0 { 0xff } else { 0 },
-                    ]);
-                    raw as f32 / 8388608.
-                }
-                (1, 32) => i32::from_le_bytes(x.try_into().unwrap()) as f32 / 2147483648.,
-                (3, 32) => f32::from_le_bytes(x.try_into().unwrap()),
-                _ => return Err("unsupported WAV format".into()),
-            };
-            if !v.is_finite() {
-                return Err("non-finite WAV sample".into());
-            }
-            out[ch].push(v);
-        }
-    }
-    Ok((rate, channels, out))
+fn decode_wav_bytes(bytes: &[u8], limit: usize) -> Result<(u32, u16, Vec<Vec<f32>>), String> {
+    let policy = nsp_binaural::wav::WavePolicy {
+        max_bytes: limit,
+        allowed_channels: &[1, 2],
+        sample_rate_range: 48_000..=48_000,
+        frame_count_range: 1..=usize::MAX,
+        float_validation: nsp_binaural::wav::FloatValidation::FiniteOnly,
+    };
+    let parsed = nsp_binaural::wav::parse_riff_wave(bytes, &policy).map_err(|e| e.to_string())?;
+    let out = parsed
+        .decode_planar(policy.float_validation)
+        .map_err(|e| e.to_string())?;
+    Ok((parsed.sample_rate(), parsed.channels(), out))
 }
 
 fn decode_wav(path: &Path, limit: usize) -> Result<(u32, u16, Vec<Vec<f32>>), String> {
     let bytes = read_bounded_no_reparse(path, limit)?;
-    decode_wav_bytes(&bytes)
+    decode_wav_bytes(&bytes, limit)
 }
 
 fn fir_from_wav_bytes(bytes: &[u8]) -> Result<(Vec<f32>, Vec<f32>), String> {
-    let (rate, channels, samples) = decode_wav_bytes(bytes)?;
+    let (rate, channels, samples) = decode_wav_bytes(bytes, 16 * 1024 * 1024)?;
     if rate != 48_000 {
         return Err("HpTF FIR must be 48 kHz".into());
     }
@@ -1239,6 +1177,86 @@ mod tests {
                 .all(|value| value.abs() <= 0.89125)
         );
         assert!((left[0] / right[0] - 1.5).abs() < 1e-6);
+    }
+
+    fn cli_test_wav(
+        tag: u16,
+        bits: u16,
+        channels: u16,
+        samples: &[u8],
+        extensible: bool,
+    ) -> Vec<u8> {
+        let fmt_len = if extensible { 40_u32 } else { 16_u32 };
+        let block_align = channels * (bits / 8);
+        let byte_rate = 48_000_u32 * u32::from(block_align);
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&[0; 4]);
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&fmt_len.to_le_bytes());
+        bytes.extend_from_slice(&(if extensible { 0xfffe_u16 } else { tag }).to_le_bytes());
+        bytes.extend_from_slice(&channels.to_le_bytes());
+        bytes.extend_from_slice(&48_000_u32.to_le_bytes());
+        bytes.extend_from_slice(&byte_rate.to_le_bytes());
+        bytes.extend_from_slice(&block_align.to_le_bytes());
+        bytes.extend_from_slice(&bits.to_le_bytes());
+        if extensible {
+            bytes.extend_from_slice(&22_u16.to_le_bytes());
+            bytes.extend_from_slice(&bits.to_le_bytes());
+            bytes.extend_from_slice(&0_u32.to_le_bytes());
+            let guid = if tag == 1 {
+                [1, 0, 0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113]
+            } else {
+                [3, 0, 0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113]
+            };
+            bytes.extend_from_slice(&guid);
+        }
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&(samples.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(samples);
+        if samples.len() & 1 != 0 {
+            bytes.push(0);
+        }
+        let riff_len = (bytes.len() - 8) as u32;
+        bytes[4..8].copy_from_slice(&riff_len.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn decode_wav_accepts_extensible_pcm_and_float32_and_checks_header_invariants() {
+        let ext_pcm24 = cli_test_wav(1, 24, 1, &[0, 0, 0, 0, 0, 64], true);
+        let (rate, channels, planar) = decode_wav_bytes(&ext_pcm24, 1024 * 1024).unwrap();
+        assert_eq!((rate, channels), (48_000, 1));
+        assert_eq!(planar[0].len(), 2);
+        assert!((planar[0][1] - 0.5).abs() < 1e-6);
+
+        let mut float_samples = Vec::new();
+        float_samples.extend_from_slice(&0.25_f32.to_le_bytes());
+        float_samples.extend_from_slice(&(-0.5_f32).to_le_bytes());
+        let ext_float = cli_test_wav(3, 32, 2, &float_samples, true);
+        let (rate, channels, planar) = decode_wav_bytes(&ext_float, 1024 * 1024).unwrap();
+        assert_eq!((rate, channels), (48_000, 2));
+        assert_eq!(planar[0], vec![0.25]);
+        assert_eq!(planar[1], vec![-0.5]);
+
+        // Mismatched RIFF size
+        let mut bad_riff = ext_float.clone();
+        bad_riff[4..8].copy_from_slice(&20_u32.to_le_bytes());
+        assert!(decode_wav_bytes(&bad_riff, 1024 * 1024).is_err());
+
+        // Bad block_align
+        let mut bad_align = ext_float.clone();
+        bad_align[32..34].copy_from_slice(&4_u16.to_le_bytes());
+        assert!(decode_wav_bytes(&bad_align, 1024 * 1024).is_err());
+
+        // Bad byte_rate
+        let mut bad_rate = ext_float;
+        bad_rate[28..32].copy_from_slice(&48_000_u32.to_le_bytes());
+        assert!(decode_wav_bytes(&bad_rate, 1024 * 1024).is_err());
+
+        // Non-finite float rejected
+        let nan_wav = cli_test_wav(3, 32, 1, &f32::NAN.to_le_bytes(), true);
+        assert!(decode_wav_bytes(&nan_wav, 1024 * 1024).is_err());
     }
 
     #[test]
