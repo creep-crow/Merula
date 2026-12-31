@@ -243,6 +243,13 @@ fn seal_leak(rows: &[Vec<f32>], grid: &[f32]) -> bool {
 }
 
 fn target(grid: &[f32], rows: &[Vec<f32>], options: PersonalL1Options) -> Vec<f32> {
+    if grid.is_empty() {
+        return Vec::new();
+    }
+    assert!(
+        grid.iter().all(|f| f.is_finite() && *f > 0.0) && grid.windows(2).all(|w| w[0] <= w[1]),
+        "l1_personal::target requires finite, positive, monotonically non-decreasing frequencies"
+    );
     let k = options.sensitivity_k;
     let mut means = vec![0.0f32; grid.len()];
     let mut sigmas = vec![0.0f32; grid.len()];
@@ -260,28 +267,40 @@ fn target(grid: &[f32], rows: &[Vec<f32>], options: PersonalL1Options) -> Vec<f3
         .zip(&sigmas)
         .map(|(mean, sigma)| mean + k * sigma)
         .collect();
-    (0..grid.len())
-        .map(|i| {
-            let envelope = envelopes[i];
-            // A one-half octave moving average is the specified smooth E_1/2.
-            let mut smooth_sum: f32 = 0.;
-            let mut smooth_n: f32 = 0.;
-            for (j, &f) in grid.iter().enumerate() {
-                if (f / grid[i]).log2().abs() <= 0.25 {
-                    smooth_sum += envelopes[j];
-                    smooth_n += 1.;
-                }
-            }
-            let smooth = smooth_sum / smooth_n.max(1.);
-            let eps = (envelope - smooth).abs() + options.sigma_weight * sigmas[i];
-            // Norcross inverse, with a unit desired signal and bounded correction.
-            let signal = 10f32.powf(envelope / 20.0);
-            let regularization = 10f32.powf(eps / 20.0) - 1.0;
-            let correction =
-                signal / (signal * signal + options.beta * regularization * regularization);
-            (20.0 * correction.max(1e-12).log10()).clamp(-60., 6.)
-        })
-        .collect()
+    let log2_grid: Vec<f64> = grid.iter().map(|&f| f64::from(f).log2()).collect();
+    let mut prefix_envelopes = Vec::with_capacity(grid.len() + 1);
+    prefix_envelopes.push(0.0_f64);
+    let mut acc = 0.0_f64;
+    for &envelope in &envelopes {
+        acc += f64::from(envelope);
+        prefix_envelopes.push(acc);
+    }
+
+    const HALF_OCTAVE_RADIUS: f64 = 0.25;
+    let mut left = 0usize;
+    let mut right = 0usize;
+    let mut output = Vec::with_capacity(grid.len());
+    for i in 0..grid.len() {
+        let center = log2_grid[i];
+        while left < grid.len() && center - log2_grid[left] > HALF_OCTAVE_RADIUS {
+            left += 1;
+        }
+        while right < grid.len() && log2_grid[right] - center <= HALF_OCTAVE_RADIUS {
+            right += 1;
+        }
+        // A one-half octave moving average is the specified smooth E_1/2.
+        let count = (right - left).max(1) as f64;
+        let smooth = ((prefix_envelopes[right] - prefix_envelopes[left]) / count) as f32;
+        let envelope = envelopes[i];
+        let eps = (envelope - smooth).abs() + options.sigma_weight * sigmas[i];
+        // Norcross inverse, with a unit desired signal and bounded correction.
+        let signal = 10f32.powf(envelope / 20.0);
+        let regularization = 10f32.powf(eps / 20.0) - 1.0;
+        let correction =
+            signal / (signal * signal + options.beta * regularization * regularization);
+        output.push((20.0 * correction.max(1e-12).log10()).clamp(-60., 6.));
+    }
+    output
 }
 
 fn response(
@@ -449,3 +468,135 @@ impl CalibrationTransaction {
     }
 }
 pub type CalibrationSessionState = CalibrationTransaction;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hptf::canonical_log_grid;
+
+    fn naive_target_reference(
+        grid: &[f32],
+        rows: &[Vec<f32>],
+        options: PersonalL1Options,
+    ) -> Vec<f32> {
+        let k = options.sensitivity_k;
+        let mut means = vec![0.0f32; grid.len()];
+        let mut sigmas = vec![0.0f32; grid.len()];
+        for index in 0..grid.len() {
+            means[index] = rows.iter().map(|row| row[index]).sum::<f32>() / rows.len() as f32;
+            sigmas[index] = (rows
+                .iter()
+                .map(|row| (row[index] - means[index]).powi(2))
+                .sum::<f32>()
+                / (rows.len() - 1) as f32)
+                .sqrt();
+        }
+        let envelopes: Vec<f32> = means
+            .iter()
+            .zip(&sigmas)
+            .map(|(mean, sigma)| mean + k * sigma)
+            .collect();
+        (0..grid.len())
+            .map(|i| {
+                let envelope = envelopes[i];
+                let center = f64::from(grid[i]).log2();
+                let mut smooth_sum = 0.0_f64;
+                let mut smooth_n = 0.0_f64;
+                for (j, &f) in grid.iter().enumerate() {
+                    if (f64::from(f).log2() - center).abs() <= 0.25 {
+                        smooth_sum += f64::from(envelopes[j]);
+                        smooth_n += 1.0;
+                    }
+                }
+                let smooth = (smooth_sum / smooth_n.max(1.0)) as f32;
+                let eps = (envelope - smooth).abs() + options.sigma_weight * sigmas[i];
+                let signal = 10f32.powf(envelope / 20.0);
+                let regularization = 10f32.powf(eps / 20.0) - 1.0;
+                let correction =
+                    signal / (signal * signal + options.beta * regularization * regularization);
+                (20.0 * correction.max(1e-12).log10()).clamp(-60., 6.)
+            })
+            .collect()
+    }
+
+    fn synthetic_reseatings(grid: &[f32]) -> Vec<Vec<f32>> {
+        (0..5)
+            .map(|seat| {
+                grid.iter()
+                    .enumerate()
+                    .map(|(i, hz)| {
+                        3.0 * (hz / 1_000.0).log2().sin()
+                            + (seat as f32 - 2.0) * (0.3 + 0.15 * ((i as f32) * 0.11).cos())
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn target_matches_naive_reference_across_grids() {
+        let canonical = canonical_log_grid();
+        assert_eq!(canonical.len(), 961);
+
+        let uniform = uniform_log_grid();
+        assert_eq!(uniform.len(), 956);
+
+        let irregular = vec![
+            20.0, 27.5, 42.0, 75.0, 120.0, 215.0, 410.0, 690.0, 1_000.0, 1_450.0, 2_700.0, 4_900.0,
+            7_800.0, 12_300.0, 16_500.0, 20_000.0,
+        ];
+        let sparse = vec![
+            20.0, 100.0, 500.0, 1_000.0, 2_000.0, 4_000.0, 8_000.0, 16_000.0, 20_000.0,
+        ];
+        let dense: Vec<f32> = (0..8_192)
+            .map(|i| {
+                let ratio = i as f64 / 8_191.0;
+                (20.0_f64 * (20_000.0_f64 / 20.0_f64).powf(ratio)) as f32
+            })
+            .collect();
+
+        let options = PersonalL1Options::default();
+        for (label, grid) in [
+            ("canonical_961", canonical),
+            ("uniform_956", uniform),
+            ("irregular", irregular),
+            ("sparse_9", sparse),
+            ("dense_8192", dense),
+        ] {
+            let rows = synthetic_reseatings(&grid);
+            let expected = naive_target_reference(&grid, &rows, options);
+            let actual = target(&grid, &rows, options);
+            assert_eq!(actual.len(), expected.len(), "{label}");
+            let max_diff = actual
+                .iter()
+                .zip(&expected)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_diff <= 1e-5,
+                "{label} max_diff={max_diff} exceeded 1e-5 dB"
+            );
+        }
+    }
+
+    #[test]
+    fn target_handles_empty_and_single_point_grids() {
+        let options = PersonalL1Options::default();
+        assert!(target(&[], &[], options).is_empty());
+        let rows = vec![vec![0.0], vec![0.5], vec![-0.5], vec![0.25], vec![-0.25]];
+        let single = target(&[1_000.0], &rows, options);
+        assert_eq!(single.len(), 1);
+        assert!(single[0].is_finite());
+    }
+
+    #[test]
+    #[should_panic(expected = "monotonically non-decreasing")]
+    fn target_guards_against_non_monotonic_grid() {
+        let rows = vec![vec![0.0, 0.0, 0.0]; 5];
+        let _ = target(
+            &[100.0, 1_000.0, 500.0],
+            &rows,
+            PersonalL1Options::default(),
+        );
+    }
+}
