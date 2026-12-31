@@ -1169,10 +1169,14 @@ fn stripLiveDsp(cfg: Playback) Playback {
     return copy;
 }
 
+pub fn normalizedStructuralJson(allocator: std.mem.Allocator, cfg: Playback) ![]u8 {
+    return std.json.stringifyAlloc(allocator, stripLiveDsp(cfg), .{});
+}
+
 pub fn onlyLiveDspChanged(a_cfg: Playback, b_cfg: Playback) !bool {
-    const norm_a = try u.json(stripLiveDsp(a_cfg));
+    const norm_a = try normalizedStructuralJson(a, a_cfg);
     defer a.free(norm_a);
-    const norm_b = try u.json(stripLiveDsp(b_cfg));
+    const norm_b = try normalizedStructuralJson(a, b_cfg);
     defer a.free(norm_b);
     return std.mem.eql(u8, norm_a, norm_b);
 }
@@ -5953,4 +5957,35 @@ test "defaultObserveStatusProof consumes fresh host proof while running, falls b
     try std.testing.expect(in_flight.concurrent_rejected);
     try std.testing.expect(cache.direct_hook == null);
     try std.testing.expect(!cache.direct_probe_in_flight);
+}
+
+test "normalizedStructuralJson ignores live DSP fields and detects structural changes" {
+    const alloc = std.testing.allocator;
+    const base = Playback{
+        .bridgeDll = "C:\\fixture\\bridge.dll",
+        .asioDll = "C:\\fixture\\asio.dll",
+        .driver = "asio:test",
+        .master = 1.0,
+        .sampleRate = 48000,
+        .outputProcessing = .{ .limiter = .{ .enabled = true, .ceiling = 0.95 } },
+    };
+
+    var live_dsp_only = base;
+    live_dsp_only.master = 0.45;
+    live_dsp_only.outputProcessing = .{ .limiter = .{ .enabled = false, .ceiling = 0.75 } };
+
+    var structural_change = base;
+    structural_change.sampleRate = 96000;
+
+    const base_json = try normalizedStructuralJson(alloc, base);
+    defer alloc.free(base_json);
+    const live_json = try normalizedStructuralJson(alloc, live_dsp_only);
+    defer alloc.free(live_json);
+    const structural_json = try normalizedStructuralJson(alloc, structural_change);
+    defer alloc.free(structural_json);
+
+    try std.testing.expectEqualStrings(base_json, live_json);
+    try std.testing.expect(try onlyLiveDspChanged(base, live_dsp_only));
+    try std.testing.expect(!std.mem.eql(u8, base_json, structural_json));
+    try std.testing.expect(!try onlyLiveDspChanged(base, structural_change));
 }

@@ -6,6 +6,7 @@ use super::{Bridge, Readout};
 use crate::room::{
     Room,
     late::{project, scatter::Network, velvet::Velvet},
+    prepare_room,
 };
 use crate::{BinauralConfig, HeadPose};
 use rustfft::{Fft, FftPlanner, num_complex::Complex64 as C};
@@ -171,7 +172,7 @@ fn check_handoff(mix: usize) {
         let (drive, reference, target) = stimulus(ear, mix);
         let mut cfg = BinauralConfig::reference().hybrid;
         cfg.externalization = 1.;
-        let mut room = Room::new(&cfg);
+        let mut room = Room::new_precomputed(&cfg, prepare_room(&cfg));
         if mix != DEFAULT_MIX {
             assert!(room.banks[0].late.set_mixing_frame(mix));
         }
