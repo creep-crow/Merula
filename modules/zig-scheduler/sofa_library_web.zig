@@ -882,6 +882,7 @@ fn isScanCancelled(id: u64) bool {
 
 fn createKillOnCloseJob(child_id: std.process.Child.Id) if (builtin.os.tag == .windows) ?u.c.HANDLE else void {
     if (builtin.os.tag != .windows) return {};
+    if (builtin.is_test and test_disable_windows_job) return null;
     const job = u.c.CreateJobObjectW(null, null) orelse return null;
     var info = std.mem.zeroes(u.c.JOBOBJECT_EXTENDED_LIMIT_INFORMATION);
     info.BasicLimitInformation.LimitFlags = u.c.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -899,6 +900,15 @@ fn createKillOnCloseJob(child_id: std.process.Child.Id) if (builtin.os.tag == .w
         return null;
     }
     return job;
+}
+
+fn closeWindowsJob(job_ptr: *if (builtin.os.tag == .windows) ?u.c.HANDLE else void) void {
+    if (builtin.os.tag != .windows) return;
+    if (job_ptr.*) |job| {
+        _ = u.c.TerminateJobObject(job, 1);
+        _ = u.c.CloseHandle(job);
+        job_ptr.* = null;
+    }
 }
 
 fn posixSetPgid(pid: std.posix.pid_t, pgid: std.posix.pid_t) void {
@@ -1236,6 +1246,7 @@ fn patchLibrary(path: []const u8, id: []const u8, body: []const u8) !u64 {
 var test_inspect_executable_override: ?[]const u8 = null;
 var test_wait_result_override: ?u32 = null;
 var test_fail_stderr_thread_spawn: bool = false;
+var test_disable_windows_job: bool = false;
 
 fn inspectExecutable(ctx: RequestContext) ![]u8 {
     if (test_inspect_executable_override) |override| {
@@ -1336,6 +1347,34 @@ const PipeCollector = struct {
         };
     }
 };
+
+fn cancelWindowsPipeCollector(collector: *PipeCollector, file: std.fs.File) void {
+    if (builtin.os.tag != .windows) return;
+    while (!collector.done.load(.acquire)) {
+        _ = u.c.CancelIoEx(@ptrCast(file.handle), null);
+        if (collector.done.load(.acquire)) break;
+        std.time.sleep(5 * std.time.ns_per_ms);
+    }
+}
+
+fn cancelWindowsPipeCollectors(
+    stdout_collector: *PipeCollector,
+    stderr_collector: *PipeCollector,
+    stdout_file: std.fs.File,
+    stderr_file: std.fs.File,
+) void {
+    if (builtin.os.tag != .windows) return;
+    while (!stdout_collector.done.load(.acquire) or !stderr_collector.done.load(.acquire)) {
+        if (!stdout_collector.done.load(.acquire)) {
+            _ = u.c.CancelIoEx(@ptrCast(stdout_file.handle), null);
+        }
+        if (!stderr_collector.done.load(.acquire)) {
+            _ = u.c.CancelIoEx(@ptrCast(stderr_file.handle), null);
+        }
+        if (stdout_collector.done.load(.acquire) and stderr_collector.done.load(.acquire)) break;
+        std.time.sleep(5 * std.time.ns_per_ms);
+    }
+}
 
 fn attachScanChild(scan_id: u64, active: ActiveChild) bool {
     scan_mutex.lock();
@@ -1480,7 +1519,7 @@ fn runChildBoundedWithCancel(
     } else {
         try spawnPosixInNewProcessGroup(allocator, argv, &child);
     }
-    const child_job = createKillOnCloseJob(child.id);
+    var child_job = createKillOnCloseJob(child.id);
     defer if (builtin.os.tag == .windows) {
         if (child_job) |job| _ = u.c.CloseHandle(job);
     };
@@ -1519,10 +1558,11 @@ fn runChildBoundedWithCancel(
         if (cancel_scan_id) |scan_id_val| _ = clearScanChildAndCheckCancelled(scan_id_val);
         stdout_collector.stop.store(true, .release);
         if (builtin.os.tag == .windows) {
-            terminateChildProcess(active_child);
-            _ = u.c.CancelIoEx(@ptrCast(child.stdout.?.handle), null);
+            closeWindowsJob(&child_job);
+            _ = u.c.TerminateProcess(@ptrCast(child.id), 1);
+            cancelWindowsPipeCollector(&stdout_collector, child.stdout.?);
             stdout_thread.join();
-            reapChildBounded(&child, active_child, false);
+            reapChildBounded(&child, .{ .id = child.id, .job = child_job }, false);
         } else {
             // Terminate the full POSIX process group and reap the child before
             // joining pipe readers so grandchildren cannot hold pipe write ends open.
@@ -1659,11 +1699,12 @@ fn runChildBoundedWithCancel(
         stdout_collector.stop.store(true, .release);
         stderr_collector.stop.store(true, .release);
         if (builtin.os.tag == .windows) {
-            _ = u.c.CancelIoEx(@ptrCast(child.stdout.?.handle), null);
-            _ = u.c.CancelIoEx(@ptrCast(child.stderr.?.handle), null);
+            closeWindowsJob(&child_job);
+            _ = u.c.TerminateProcess(@ptrCast(child.id), 1);
+            cancelWindowsPipeCollectors(&stdout_collector, &stderr_collector, child.stdout.?, child.stderr.?);
             stdout_thread.join();
             stderr_thread.join();
-            reapChildBounded(&child, active_child, posix_reaped_term != null);
+            reapChildBounded(&child, .{ .id = child.id, .job = child_job }, posix_reaped_term != null);
         } else {
             // Terminate the full POSIX process group and reap the child before
             // joining pipe readers, then close POSIX pipe handles after join.
@@ -1679,37 +1720,50 @@ fn runChildBoundedWithCancel(
         return error.ChildWaitFailed;
     }
 
-    if (builtin.os.tag != .windows) {
-        // Direct child has exited and been reaped, but a detached grandchild
-        // (e.g. setsid) may still hold stdout/stderr pipe write ends open.
-        // Bound reader shutdown by deadline_ns and scan cancellation.
-        while (!stdout_collector.done.load(.acquire) or !stderr_collector.done.load(.acquire)) {
-            if (cancel_scan_id) |scan_id_val| {
-                if (isScanCancelled(scan_id_val)) {
-                    cancelled = true;
-                    break;
-                }
-            }
-            const now_ns = std.time.nanoTimestamp();
-            if (now_ns >= deadline_ns) {
-                timed_out = true;
+    if (builtin.os.tag == .windows) {
+        // Direct child has exited; terminate and close its Job Object before
+        // draining/joining pipe readers so in-job grandchildren cannot hold
+        // inherited stdout/stderr pipe write handles open.
+        closeWindowsJob(&child_job);
+    }
+
+    // Direct child has exited, but a detached/out-of-job grandchild (or a
+    // Windows grandchild when Job Object assignment was unavailable) may still
+    // hold stdout/stderr pipe write ends open. Bound reader shutdown by
+    // deadline_ns and scan cancellation on all platforms.
+    while (!stdout_collector.done.load(.acquire) or !stderr_collector.done.load(.acquire)) {
+        if (cancel_scan_id) |scan_id_val| {
+            if (isScanCancelled(scan_id_val)) {
+                cancelled = true;
                 break;
             }
-            const remaining_ns = deadline_ns - now_ns;
-            const sleep_ns: u64 = @intCast(@min(remaining_ns, 5 * std.time.ns_per_ms));
-            if (sleep_ns > 0) std.time.sleep(sleep_ns);
         }
-        if (cancelled or timed_out) {
-            stdout_collector.stop.store(true, .release);
-            stderr_collector.stop.store(true, .release);
+        const now_ns = std.time.nanoTimestamp();
+        if (now_ns >= deadline_ns) {
+            timed_out = true;
+            break;
+        }
+        const remaining_ns = deadline_ns - now_ns;
+        const sleep_ns: u64 = @intCast(@min(remaining_ns, 5 * std.time.ns_per_ms));
+        if (sleep_ns > 0) std.time.sleep(sleep_ns);
+    }
+    if (cancelled or timed_out) {
+        stdout_collector.stop.store(true, .release);
+        stderr_collector.stop.store(true, .release);
+        if (builtin.os.tag == .windows) {
+            cancelWindowsPipeCollectors(&stdout_collector, &stderr_collector, child.stdout.?, child.stderr.?);
         }
     }
 
     stdout_thread.join();
     stderr_thread.join();
 
-    if (builtin.os.tag != .windows and (cancelled or timed_out or stdout_collector.timed_out or stderr_collector.timed_out)) {
-        closePosixChildHandles(&child);
+    if (cancelled or timed_out or stdout_collector.timed_out or stderr_collector.timed_out) {
+        if (builtin.os.tag == .windows) {
+            _ = finishWindowsChildSignaled(&child);
+        } else {
+            closePosixChildHandles(&child);
+        }
         if (stdout_collector.output.len != 0) allocator.free(stdout_collector.output);
         if (stderr_collector.output.len != 0) allocator.free(stderr_collector.output);
         if (cancelled) return error.ChildCancelled;
@@ -3837,6 +3891,70 @@ test "runChildBounded does not hang when POSIX child exits immediately and detac
 
         try std.testing.expectError(error.ChildCancelled, result);
         try std.testing.expect(elapsed_ms < 5000);
+    }
+}
+
+test "runChildBounded does not hang when Windows child exits immediately and grandchild keeps pipe open" {
+    if (builtin.os.tag != .windows) return;
+
+    // 1. Default Job Object path: cmd.exe spawns a background ping.exe that
+    // inherits stdout/stderr pipes and exits 0 immediately. Terminating/closing
+    // the Job Object before joining pipe readers must kill the grandchild and
+    // return promptly without waiting for ping.exe (~14s).
+    {
+        const argv = [_][]const u8{ "cmd.exe", "/c", "start", "/b", "ping.exe", "-n", "15", "127.0.0.1" };
+        const start_ms = std.time.milliTimestamp();
+        const result = try runChildBounded(u.a, &argv, 64 * 1024, 10_000);
+        const elapsed_ms = std.time.milliTimestamp() - start_ms;
+        defer u.a.free(result.stdout);
+        defer u.a.free(result.stderr);
+        try std.testing.expectEqual(std.process.Child.Term{ .Exited = 0 }, result.term);
+        try std.testing.expect(elapsed_ms < 5000);
+    }
+
+    // 2. Fallback timeout path when Job Object is unavailable: cmd.exe exits 0
+    // immediately while ping.exe keeps stdout/stderr pipes open (~7s). The
+    // bounded reader loop + CancelIoEx must fail with error.ChildTimedOut.
+    {
+        test_disable_windows_job = true;
+        defer test_disable_windows_job = false;
+
+        const argv = [_][]const u8{ "cmd.exe", "/c", "start", "/b", "ping.exe", "-n", "8", "127.0.0.1" };
+        const start_ms = std.time.milliTimestamp();
+        const result = runChildBounded(u.a, &argv, 64 * 1024, 250);
+        const elapsed_ms = std.time.milliTimestamp() - start_ms;
+        try std.testing.expectError(error.ChildTimedOut, result);
+        try std.testing.expect(elapsed_ms >= 200 and elapsed_ms < 4000);
+    }
+
+    // 3. Fallback cancel path when Job Object is unavailable: cancelScan must
+    // abort blocked Windows pipe readers via CancelIoEx promptly.
+    {
+        test_disable_windows_job = true;
+        defer test_disable_windows_job = false;
+
+        const argv = [_][]const u8{ "cmd.exe", "/c", "start", "/b", "ping.exe", "-n", "8", "127.0.0.1" };
+        const cancel_id = scanId();
+        try registerRunningScan(cancel_id, null);
+
+        const CancelRunner = struct {
+            id: u64,
+            fn run(self: *@This()) void {
+                std.time.sleep(100 * std.time.ns_per_ms);
+                const id_text = std.fmt.allocPrint(u.a, "{d}", .{self.id}) catch return;
+                defer u.a.free(id_text);
+                if (cancelScan(id_text) catch null) |status| u.a.free(status);
+            }
+        };
+        var cancel_ctx = CancelRunner{ .id = cancel_id };
+        const cancel_thread = try std.Thread.spawn(.{}, CancelRunner.run, .{&cancel_ctx});
+        defer cancel_thread.join();
+
+        const start_ms = std.time.milliTimestamp();
+        const result = runChildBoundedWithCancel(u.a, &argv, 64 * 1024, 10_000, cancel_id);
+        const elapsed_ms = std.time.milliTimestamp() - start_ms;
+        try std.testing.expectError(error.ChildCancelled, result);
+        try std.testing.expect(elapsed_ms < 4000);
     }
 }
 
