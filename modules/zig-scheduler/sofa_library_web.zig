@@ -402,8 +402,17 @@ fn jsonPath(ctx: RequestContext, name: []const u8) ![]u8 {
 }
 
 fn pathIsUnder(path: []const u8, base: []const u8) bool {
-    return path.len >= base.len and std.ascii.eqlIgnoreCase(path[0..base.len], base) and
-        (path.len == base.len or path[base.len] == '\\' or path[base.len] == '/');
+    if (path.len < base.len) return false;
+    const prefix_matches = if (builtin.os.tag == .windows)
+        std.ascii.eqlIgnoreCase(path[0..base.len], base)
+    else
+        std.mem.eql(u8, path[0..base.len], base);
+    if (!prefix_matches) return false;
+    if (path.len == base.len) return true;
+    if (base.len > 0 and (base[base.len - 1] == '/' or (builtin.os.tag == .windows and base[base.len - 1] == '\\'))) {
+        return true;
+    }
+    return path[base.len] == '/' or (builtin.os.tag == .windows and path[base.len] == '\\');
 }
 
 /// Return the registered SOFA library root containing an external profile.
@@ -950,11 +959,23 @@ fn resolveCompileFrPath(ctx: RequestContext, raw: []const u8) ![]u8 {
     defer u.a.free(home);
     if (builtin.os.tag == .windows) {
         return module_guard.resolveConfinedFileNoReparse(u.a, home, under) catch return error.InvalidPath;
+    } else {
+        if (!pathIsUnder(under, home) or under.len == home.len) return error.InvalidPath;
+        var cursor: []const u8 = under;
+        while (cursor.len > 1) {
+            const st = std.posix.fstatat(std.posix.AT.FDCWD, cursor, std.posix.AT.SYMLINK_NOFOLLOW) catch return error.InvalidPath;
+            if (std.posix.S.ISLNK(st.mode)) return error.InvalidPath;
+            cursor = std.fs.path.dirname(cursor) orelse break;
+        }
+        const real_home = std.fs.cwd().realpathAlloc(u.a, home) catch return error.InvalidPath;
+        defer u.a.free(real_home);
+        const real_file = std.fs.cwd().realpathAlloc(u.a, under) catch return error.InvalidPath;
+        errdefer u.a.free(real_file);
+        if (!pathIsUnder(real_file, real_home) or real_file.len == real_home.len) return error.InvalidPath;
+        const final_st = std.posix.fstatat(std.posix.AT.FDCWD, real_file, std.posix.AT.SYMLINK_NOFOLLOW) catch return error.InvalidPath;
+        if (std.posix.S.ISLNK(final_st.mode) or !std.posix.S.ISREG(final_st.mode)) return error.InvalidPath;
+        return real_file;
     }
-    if (!pathIsUnder(under, home) or under.len == home.len) return error.InvalidPath;
-    const stat = std.fs.cwd().statFile(under) catch return error.InvalidPath;
-    if (stat.kind != .file) return error.InvalidPath;
-    return u.a.dupe(u8, under);
 }
 
 fn sanitizeCompileFrRequest(ctx: RequestContext, request_document: *std.json.Parsed(u.Value)) ![]u8 {
@@ -2203,6 +2224,23 @@ test "compileFr request sanitizer confines FR file paths to home and preserves i
         const through_junction = try u.join(&.{ junction_dir, "secret.csv" });
         defer u.a.free(through_junction);
         const raw_json = try u.json(.{ .leftPath = through_junction });
+        defer u.a.free(raw_json);
+        var doc = try u.parse(raw_json);
+        defer doc.deinit();
+        try std.testing.expectError(error.InvalidPath, sanitizeCompileFrRequest(ctx, &doc));
+    } else {
+        try std.testing.expect(!pathIsUnder("/tmp/home/secret.csv", "/tmp/Home"));
+        try std.testing.expect(pathIsUnder("/tmp/Home/secret.csv", "/tmp/Home"));
+
+        const outside_dir = try tmp.dir.realpathAlloc(u.a, "outside");
+        defer u.a.free(outside_dir);
+        const link_dir = try u.join(&.{ home_path, "fr-symlink" });
+        defer u.a.free(link_dir);
+        try std.fs.cwd().symLink(outside_dir, link_dir, .{ .is_directory = true });
+
+        const through_link = try u.join(&.{ link_dir, "secret.csv" });
+        defer u.a.free(through_link);
+        const raw_json = try u.json(.{ .leftPath = through_link });
         defer u.a.free(raw_json);
         var doc = try u.parse(raw_json);
         defer doc.deinit();

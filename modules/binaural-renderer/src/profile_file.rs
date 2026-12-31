@@ -264,9 +264,8 @@ pub fn read_local_file_confined(
 ) -> io::Result<Vec<u8>> {
     validate_local_file(path, extensions)?;
     let canonical_root = canonicalize_allowed_root(allowed_root)?;
-    let file = open_profile(path)?;
-    let canonical_file = std::fs::canonicalize(path)?;
-    if !is_strictly_within_root(&canonical_root, &canonical_file) {
+    let (file, handle_path) = open_profile_with_handle_path(path)?;
+    if !is_strictly_within_root(&canonical_root, &handle_path) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "Local file path is outside allowed root",
@@ -303,10 +302,17 @@ pub fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<
     };
     #[cfg(not(windows))]
     let file = {
-        let file = File::open(path)?;
+        let file = open_readonly_nofollow(path)?;
         let opened = file.metadata()?;
         if !opened.is_file() {
             return Err(unsafe_path());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if opened.dev() != meta.dev() || opened.ino() != meta.ino() {
+                return Err(unsafe_path());
+            }
         }
         file
     };
@@ -387,6 +393,11 @@ fn same_profile_name(expected: &str, normalized: &str, short: &str) -> bool {
 
 #[cfg(windows)]
 fn open_profile(path: &str) -> io::Result<File> {
+    open_profile_with_handle_path(path).map(|(file, _)| file)
+}
+
+#[cfg(windows)]
+fn open_profile_with_handle_path(path: &str) -> io::Result<(File, PathBuf)> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     const FILE_LIST_DIRECTORY: u32 = 0x0001;
     const FILE_READ_ATTRIBUTES: u32 = 0x80;
@@ -447,34 +458,118 @@ fn open_profile(path: &str) -> io::Result<File> {
             return Err(unsafe_path());
         }
     }
-    Ok(file)
+    Ok((file, PathBuf::from(actual)))
+}
+
+#[cfg(not(windows))]
+fn open_readonly_nofollow(path: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+        const O_NOFOLLOW: i32 = 0o100_000;
+        #[cfg(all(
+            target_os = "linux",
+            not(any(target_arch = "aarch64", target_arch = "arm"))
+        ))]
+        const O_NOFOLLOW: i32 = 0o400_000;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        ))]
+        const O_NOFOLLOW: i32 = 0x0100;
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        )))]
+        const O_NOFOLLOW: i32 = 0;
+
+        File::options()
+            .read(true)
+            .custom_flags(O_NOFOLLOW)
+            .open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        File::open(path)
+    }
+}
+
+#[cfg(not(windows))]
+fn verify_no_symlink_ancestors(path: &Path) -> io::Result<()> {
+    let mut cursor = Some(path);
+    while let Some(current) = cursor {
+        if current.as_os_str().is_empty() {
+            break;
+        }
+        let meta = std::fs::symlink_metadata(current)?;
+        if meta.file_type().is_symlink() {
+            return Err(unsafe_path());
+        }
+        cursor = current.parent();
+    }
+    Ok(())
 }
 
 #[cfg(not(windows))]
 fn open_profile(path: &str) -> io::Result<File> {
+    open_profile_with_handle_path(path).map(|(file, _)| file)
+}
+
+#[cfg(not(windows))]
+fn open_profile_with_handle_path(path: &str) -> io::Result<(File, PathBuf)> {
     use std::fs;
     let path = Path::new(path);
+    verify_no_symlink_ancestors(path)?;
     if fs::canonicalize(path)? != path || !fs::symlink_metadata(path)?.is_file() {
         return Err(unsafe_path());
     }
-    let file = File::open(path)?;
+    let file = open_readonly_nofollow(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let info = file.metadata()?;
         let expected = fs::symlink_metadata(path)?;
-        if info.nlink() != 1 || info.dev() != expected.dev() || info.ino() != expected.ino() {
+        if !info.is_file()
+            || !expected.is_file()
+            || info.nlink() != 1
+            || info.dev() != expected.dev()
+            || info.ino() != expected.ino()
+        {
             return Err(unsafe_path());
         }
     }
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
-        if fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))? != path {
+        use std::os::unix::fs::MetadataExt;
+        let fd_path = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+        if fd_path != path {
             return Err(unsafe_path());
         }
+        let info = file.metadata()?;
+        let verified = fs::symlink_metadata(&fd_path)?;
+        if !verified.is_file()
+            || info.nlink() != 1
+            || info.dev() != verified.dev()
+            || info.ino() != verified.ino()
+        {
+            return Err(unsafe_path());
+        }
+        return Ok((file, fd_path));
     }
-    Ok(file)
+    #[cfg(not(target_os = "linux"))]
+    {
+        if fs::canonicalize(path)? != path {
+            return Err(unsafe_path());
+        }
+        Ok((file, path.to_path_buf()))
+    }
 }
 
 #[cfg(test)]
@@ -807,6 +902,39 @@ mod tests {
             )
             .is_err()
         );
+
+        // Hardlink inside allowed root pointing to an outside file must be rejected.
+        let hardlink_file = allowed.join("hardlinked.csv");
+        fs::hard_link(&outside_file, &hardlink_file).unwrap();
+        assert!(
+            read_local_file_confined(
+                hardlink_file.to_str().unwrap(),
+                &allowed,
+                1024,
+                &["csv", "txt"],
+            )
+            .is_err()
+        );
+        let _ = fs::remove_file(&hardlink_file);
+
+        // On POSIX, case-mismatched sibling directories must not match allowed root.
+        #[cfg(unix)]
+        {
+            let upper_root = base_canon.join("Home");
+            let lower_sibling = base_canon.join("home");
+            if fs::create_dir(&upper_root).is_ok() && fs::create_dir(&lower_sibling).is_ok() {
+                let sibling_file = lower_sibling.join("secret.csv");
+                fs::write(&sibling_file, b"20,9\n").unwrap();
+                let err = read_local_file_confined(
+                    sibling_file.to_str().unwrap(),
+                    &upper_root,
+                    1024,
+                    &["csv", "txt"],
+                )
+                .unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            }
+        }
 
         #[cfg(windows)]
         {

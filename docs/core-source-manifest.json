@@ -885,7 +885,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/profile_file.rs",
-      "sha256": "d3d3f5454fb8256e12a320932eecd4dfe2d128da273f1923232b7e1881eccffa"
+      "sha256": "0cd04cd55c62df18bb4bf4ab5d4ec24ecaa6bbb71d74f1f4bee524be6cefb3d0"
     },
     {
       "path": "modules/binaural-renderer/src/room.rs",
@@ -4641,7 +4641,7 @@
     },
     {
       "path": "modules/zig-scheduler/sofa_library_web.zig",
-      "sha256": "2b8317e82df08532198ee22ff06cda2368a70574ecc5437494f9564c40631e0b"
+      "sha256": "9b5c9541dedfc19efbb001c60d85d3e61483d0c6b3b65cc7483ed565a9ab5aeb"
     },
     {
       "path": "modules/zig-scheduler/stop_proof.zig",
