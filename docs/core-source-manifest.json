@@ -4281,7 +4281,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-sofa-library.js",
-      "sha256": "adf8a0366bbf5b93c6107decc55399be83dd652acecf556de7c8bfbfec32d216"
+      "sha256": "75f6460494c952f4f3b519195612ec939bf0d01df2b827d09b329f0036d62ec0"
     },
     {
       "path": "modules/visualization-frontend/test-spatial-pattern.js",
@@ -4389,7 +4389,7 @@
     },
     {
       "path": "modules/zig-scheduler/Test-WebHost.py",
-      "sha256": "0035e44c6074a718f3048ac5cc78de4ae84ef7af207d64e4497c5fec3e96a2a0"
+      "sha256": "4219ba352d2d9160929561c18e3f549a7613695c426d8aa06608c70848283783"
     },
     {
       "path": "modules/zig-scheduler/_scheduler_test_support.py",

@@ -875,17 +875,14 @@ def test_binaural_library_routes(host_executable, root):
                 code, payload, _ = request(
                     "PATCH",
                     f"/api/web/binaural/libraries/{library_id}",
-                    json.dumps(
-                        {"revision": rescan_body["revision"], "enabled": False}
-                    ),
+                    json.dumps({"revision": rescan_body["revision"], "enabled": False}),
                     headers,
                 )
                 assert code == 200, payload
                 disabled_patch = json.loads(payload)
                 assert disabled_patch["revision"] == rescan_body["revision"] + 1
                 assert (
-                    disabled_patch["library"]["revision"]
-                    == disabled_patch["revision"]
+                    disabled_patch["library"]["revision"] == disabled_patch["revision"]
                 )
                 code, payload, _ = request(
                     "PATCH",

@@ -194,7 +194,7 @@ console.log('SOFA catalog download and progress contract tests passed');
     scanTimeoutMs: 5000,
     fetchImpl: async (url, options) => {
       captured.push({url, options});
-      return new Promise((resolve, reject) => {
+      return new Promise((_resolve, reject) => {
         if (options.signal?.aborted) {
           reject(Object.assign(new Error('aborted'), {name: 'AbortError'}));
           return;
