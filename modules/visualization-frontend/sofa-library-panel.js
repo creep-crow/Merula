@@ -1,4 +1,4 @@
-﻿import SofaLibraryClient, {isLibraryEntryAccepted, libraryEntryStatusLabel, normalizeLibraryEntryRole} from './sofa-library.js';
+import SofaLibraryClient, {isLibraryEntryAccepted, libraryEntryStatusLabel, normalizeLibraryEntryRole} from './sofa-library.js';
 import {t} from './i18n.js';
 
 const append = (parent, ...children) => parent?.append?.(...children);
@@ -30,7 +30,7 @@ export class SofaLibraryPanel {
     this.client = client;
     this.getConfig = getConfig;
     this.onChange = onChange;
-    this.onStartWizard = onStartWizard;
+    this.onStartWizard = typeof onStartWizard === 'function' ? onStartWizard : null;
     this.onLibrariesChanged = onLibrariesChanged;
     this.loadLibraries = typeof loadLibraries === 'function' ? loadLibraries : null;
     this.libraries = [];
@@ -198,10 +198,18 @@ export class SofaLibraryPanel {
   }
   setProfile(entry) {
     const config = this.getConfig() ?? {};
-    const mode = config.binaural?.mode;
     const path = entry?.path ?? entry?.sofaPath;
     if (!path) return;
-    if (config.binaural) config.binaural[mode === 'brir' || role(entry) === 'room' ? 'brirFile' : 'sofaFile'] = path;
+    const entryRole = role(entry);
+    if (config.binaural) {
+      if (entryRole === 'room') {
+        config.binaural.brirFile = path;
+        if (config.binaural.mode === 'hybrid') config.binaural.mode = 'brir';
+      } else {
+        config.binaural.sofaFile = path;
+        if (config.binaural.mode === 'brir') config.binaural.mode = 'hybrid';
+      }
+    }
     this.onChange(config, entry);
     this.render();
   }
@@ -357,7 +365,7 @@ export class SofaLibraryPanel {
         append(entryList, item);
       }
       append(row, entryList);
-      if (heads.some(accepted)) {
+      if (this.onStartWizard && heads.some(accepted)) {
         const start = el('button', t('config.sofaLibrary.startWizard'), {type: 'button', dataset: {'sofaLibraryAction': 'wizard'}});
         start?.addEventListener?.('click', () => this.onStartWizard(heads.filter(accepted)));
         append(row, start);

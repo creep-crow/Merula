@@ -4430,6 +4430,112 @@ function render(){
   ],t('config.binaural.note'));
   field(body,'binaural.equalLoudnessMatch',t('config.binaural.match'),'checkbox');
   const headphonePanel=body.parentElement;
+  const mountBinauralSofaLibrary=(targetBody,{enableWizard=false}={})=>{
+   const libraryHost=document.createElement('div');libraryHost.className='sofa-library-panel';libraryHost.dataset.section='sofa-library';targetBody.append(libraryHost);
+   const binauralClient=getBinauralClient();
+   const applyHeadProfilePath=path=>{
+    const profile=targetBody.querySelector?.('[data-binaural-profile]');
+    const sofaInput=findInput('binaural.sofaFile');
+    rendererDrafts.profile=path?'user-sofa':'sadie-h7';
+    if(profile){profile.value=rendererDrafts.profile;profile.dispatchEvent?.(new Event('change',{bubbles:true}));}
+    if(sofaInput){sofaInput.value=path??'';sofaInput.disabled=!path;sofaInput._fieldEdited=true;if(sofaInput.parentElement)sofaInput.parentElement.hidden=!path;sofaInput.dispatchEvent?.(new Event('input',{bubbles:true}));sofaInput.dispatchEvent?.(new Event('change',{bubbles:true}));}
+   };
+   let onStartWizard=null;
+   if(enableWizard){
+    // The blind-listening session needs its own viewport so the scan results
+    // and the configuration editor do not compete for the same scroll area.
+    // Keep a hidden inline host as a fallback for browsers that block popups.
+    const wizardHost=document.createElement('div');wizardHost.className='ear-selection-wizard';wizardHost.dataset.section='ear-selection-wizard';wizardHost.hidden=true;targetBody.append(wizardHost);
+    let wizard=null;
+    let wizardWindow=null;
+    const closeWizardWindow=()=>{
+     if(wizardWindow&&!wizardWindow.closed){try{wizardWindow.close();}catch{/* popup may already be gone */}}
+     wizardWindow=null;
+     wizardHost.hidden=true;
+    };
+    const popupMarkup=()=>{
+     const pageCss=['style.css','shell.css','configuration.css','sofa-wizard.css'].map(file=>new URL(file,document.baseURI).href);
+     const title=t('config.earWizard.title');
+     return `<!doctype html><html lang="${document.documentElement.lang||'en'}" data-theme="${document.documentElement.dataset.theme||'dark'}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title>${pageCss.map(href=>`<link rel="stylesheet" href="${href}">`).join('')}</head><body class="configuration"><main id="earSelectionPopup"></main></body></html>`;
+    };
+    const applyWizardWinner=winner=>{
+     const sofaPath=winner?.sofaPath??null;
+     working.binaural.sofaFile=sofaPath;
+     applyHeadProfilePath(sofaPath);
+     markDirty();
+    };
+    const mountInlineWizard=candidates=>{
+     if(wizard&&wizard.container!==wizardHost){wizard.unmount?.();wizard=null;}
+     wizardHost.hidden=false;
+     if(!wizard)wizard=mountEarSelectionWizard(wizardHost,{client:binauralClient,candidates,config:working,onApply:winner=>{applyWizardWinner(winner);closeWizardWindow();},onCancel:()=>{closeWizardWindow();}});
+     else{wizard.config=working;wizard.open(candidates);}
+    };
+    const openWizardWindow=(candidates)=>{
+     const popup=globalThis.window?.open?.('', 'merula-ear-selection-wizard', 'popup=yes,width=820,height=900,resizable=yes,scrollbars=yes');
+     if(!popup||popup.closed){
+      mountInlineWizard(candidates);
+      return;
+     }
+     wizardWindow=popup;
+     try{
+      popup.document.open();popup.document.write(popupMarkup());popup.document.close();
+      const host=popup.document.querySelector('#earSelectionPopup');
+      if(!host)throw new Error('EarSelectionPopupHostMissing');
+      host.className='ear-selection-wizard';
+      host.dataset.section='ear-selection-wizard';
+      wizardHost.hidden=true;
+      wizard?.unmount?.();
+      wizard=mountEarSelectionWizard(host,{client:binauralClient,candidates,config:working,onApply:winner=>{applyWizardWinner(winner);closeWizardWindow();},onCancel:()=>{closeWizardWindow();}});
+      popup.onbeforeunload=()=>{wizard?.unmount?.();wizardWindow=null;};
+      popup.focus?.();
+     }catch{
+      try{popup.close();}catch{/* ignore popup cleanup failures */}
+      wizardWindow=null;
+      mountInlineWizard(candidates);
+     }
+    };
+    onStartWizard=candidates=>openWizardWindow(candidates);
+   }
+   const switchBinauralMode=(nextMode,noticeKey)=>{
+    const modeInput=findInput('binaural.mode');
+    if(!modeInput)return false;
+    modeInput.value=nextMode;
+    modeInput.dispatchEvent?.(new Event('change',{bubbles:true}));
+    if(noticeKey)message(t(noticeKey),false,{tone:'live'});
+    return true;
+   };
+   mountSofaLibraryPanel(libraryHost,{
+    client:binauralClient,
+    load:true,
+    loadLibraries:loadBinauralLibraries,
+    getConfig:()=>working,
+    onLibrariesChanged:refreshSofaLibraryQuickPicks,
+    onChange:(next,entry)=>{
+     working=next;
+     const entryRole=normalizeLibraryEntryRole(entry);
+     const renderedMode=findInput('binaural.mode')?.value??working.binaural?.mode;
+     if(entryRole==='room'){
+      const brirPath=next.binaural?.brirFile??entry?.path??'';
+      if(renderedMode==='hybrid'&&switchBinauralMode('brir','config.sofaLibrary.switchedToBrir')){
+       const brirInput=findInput('binaural.brirFile');
+       if(brirInput){brirInput.value=brirPath;brirInput._fieldEdited=true;brirInput._roomEdited=true;}
+       return;
+      }
+      const brirInput=findInput('binaural.brirFile');
+      if(brirInput){brirInput.value=brirPath;brirInput._fieldEdited=true;brirInput.dispatchEvent?.(new Event('input',{bubbles:true}));brirInput.dispatchEvent?.(new Event('change',{bubbles:true}));}
+     }else{
+      const sofaPath=next.binaural?.sofaFile??entry?.path??'';
+      if(renderedMode==='brir'){
+       rendererDrafts.profile=sofaPath?'user-sofa':'sadie-h7';
+       if(switchBinauralMode('hybrid','config.sofaLibrary.switchedToHybrid'))return;
+      }
+      if(working.binaural?.mode==='hybrid')applyHeadProfilePath(sofaPath);
+     }
+     markDirty();
+    },
+    onStartWizard,
+   });
+  };
   if(binauralMode==='crossfeed'){
    field(body,'binaural.crossfeed.angleDeg',t('config.binaural.angle'));
    field(body,'binaural.crossfeed.feedDb',t('config.binaural.feed'));
@@ -4443,6 +4549,7 @@ function render(){
    const trim=field(body,'binaural.decayTrimS',t('config.binaural.decayTrim'),'number',null,t('config.binaural.decayTrimNote'));
    trim.inputMode='decimal';
    trim._decayStart=trim.value;
+   mountBinauralSofaLibrary(body,{enableWizard:false});
   }else{
    field(body,'binaural.externalization',t('config.binaural.depth'));
    field(body,'binaural.rt60MidS',t('config.binaural.rt60'));
@@ -4497,68 +4604,7 @@ function render(){
    renderLibraryQuickPick(sofaLibraryInput?.parentElement,'binaural.sofaLibrary','library');
 
    renderHeadProfile(body);
-   const libraryHost=document.createElement('div');libraryHost.className='sofa-library-panel';libraryHost.dataset.section='sofa-library';body.append(libraryHost);
-   // The blind-listening session needs its own viewport so the scan results
-   // and the configuration editor do not compete for the same scroll area.
-   // Keep a hidden inline host as a fallback for browsers that block popups.
-   const wizardHost=document.createElement('div');wizardHost.className='ear-selection-wizard';wizardHost.dataset.section='ear-selection-wizard';wizardHost.hidden=true;body.append(wizardHost);
-   const binauralClient=getBinauralClient();
-   let wizard=null;
-   let wizardWindow=null;
-   const closeWizardWindow=()=>{
-    if(wizardWindow&&!wizardWindow.closed){try{wizardWindow.close();}catch{/* popup may already be gone */}}
-    wizardWindow=null;
-    wizardHost.hidden=true;
-   };
-   const popupMarkup=()=>{
-    const pageCss=['style.css','shell.css','configuration.css','sofa-wizard.css'].map(file=>new URL(file,document.baseURI).href);
-    const title=t('config.earWizard.title');
-    return `<!doctype html><html lang="${document.documentElement.lang||'en'}" data-theme="${document.documentElement.dataset.theme||'dark'}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title>${pageCss.map(href=>`<link rel="stylesheet" href="${href}">`).join('')}</head><body class="configuration"><main id="earSelectionPopup"></main></body></html>`;
-   };
-   const mountInlineWizard=candidates=>{
-    if(wizard&&wizard.container!==wizardHost){wizard.unmount?.();wizard=null;}
-    wizardHost.hidden=false;
-    if(!wizard)wizard=mountEarSelectionWizard(wizardHost,{client:binauralClient,candidates,config:working,onApply:winner=>{applyWizardWinner(winner);closeWizardWindow();},onCancel:()=>{closeWizardWindow();}});
-    else{wizard.config=working;wizard.open(candidates);}
-   };
-   const openWizardWindow=(candidates)=>{
-    const popup=globalThis.window?.open?.('', 'merula-ear-selection-wizard', 'popup=yes,width=820,height=900,resizable=yes,scrollbars=yes');
-    if(!popup||popup.closed){
-     mountInlineWizard(candidates);
-     return;
-    }
-    wizardWindow=popup;
-    try{
-     popup.document.open();popup.document.write(popupMarkup());popup.document.close();
-     const host=popup.document.querySelector('#earSelectionPopup');
-     if(!host)throw new Error('EarSelectionPopupHostMissing');
-     host.className='ear-selection-wizard';
-     host.dataset.section='ear-selection-wizard';
-     wizardHost.hidden=true;
-     wizard?.unmount?.();
-     wizard=mountEarSelectionWizard(host,{client:binauralClient,candidates,config:working,onApply:winner=>{applyWizardWinner(winner);closeWizardWindow();},onCancel:()=>{closeWizardWindow();}});
-     popup.onbeforeunload=()=>{wizard?.unmount?.();wizardWindow=null;};
-     popup.focus?.();
-    }catch{
-     try{popup.close();}catch{/* ignore popup cleanup failures */}
-     wizardWindow=null;
-     mountInlineWizard(candidates);
-    }
-   };
-   const applyHeadProfilePath=path=>{
-    const profile=body.querySelector?.('[data-binaural-profile]');
-    const sofaInput=findInput('binaural.sofaFile');
-    rendererDrafts.profile=path?'user-sofa':'sadie-h7';
-    if(profile){profile.value=rendererDrafts.profile;profile.dispatchEvent?.(new Event('change',{bubbles:true}));}
-    if(sofaInput){sofaInput.value=path??'';sofaInput.disabled=!path;sofaInput._fieldEdited=true;if(sofaInput.parentElement)sofaInput.parentElement.hidden=!path;sofaInput.dispatchEvent?.(new Event('input',{bubbles:true}));sofaInput.dispatchEvent?.(new Event('change',{bubbles:true}));}
-   };
-   const applyWizardWinner=winner=>{
-    const sofaPath=winner?.sofaPath??null;
-    working.binaural.sofaFile=sofaPath;
-    applyHeadProfilePath(sofaPath);
-    markDirty();
-   };
-   mountSofaLibraryPanel(libraryHost,{client:binauralClient,load:true,loadLibraries:loadBinauralLibraries,getConfig:()=>working,onLibrariesChanged:refreshSofaLibraryQuickPicks,onChange:(next,entry)=>{working=next;const entryRole=normalizeLibraryEntryRole(entry);if(entryRole==='room'){const brirInput=findInput('binaural.brirFile');if(brirInput){brirInput.value=next.binaural?.brirFile??entry?.path??'';brirInput._fieldEdited=true;brirInput.dispatchEvent?.(new Event('input',{bubbles:true}));brirInput.dispatchEvent?.(new Event('change',{bubbles:true}));}}else if(working.binaural?.mode==='hybrid'){applyHeadProfilePath(next.binaural?.sofaFile??entry?.path??'');}markDirty();},onStartWizard:candidates=>openWizardWindow(candidates)});
+   mountBinauralSofaLibrary(body,{enableWizard:true});
   }
   renderHeadphoneCalibration();
   renderHeadTracking(headphonePanel);

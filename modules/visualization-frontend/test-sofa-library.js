@@ -174,3 +174,66 @@ assert.deepEqual(JSON.parse(startReq.options.body), {
 const cancelRes = await catalogClient.cancelCatalogDownload('9001');
 assert.equal(cancelRes.status, 'cancelling');
 console.log('SOFA catalog download and progress contract tests passed');
+
+// Regression: setProfile writes sofaFile for head entries and brirFile for room entries with consistent mode switching
+{
+  const changes = [];
+  const config = {binaural: {mode: 'hybrid', sofaFile: null, brirFile: null}};
+  const modePanel = new SofaLibraryPanel({
+    container: null,
+    getConfig: () => config,
+    onChange: (next, entry) => changes.push({mode: next.binaural.mode, sofaFile: next.binaural.sofaFile, brirFile: next.binaural.brirFile, path: entry.path}),
+  });
+  modePanel.setProfile({path: 'D:/rooms/hall.sofa', role: 'room_brir'});
+  assert.equal(config.binaural.brirFile, 'D:/rooms/hall.sofa');
+  assert.equal(config.binaural.sofaFile, null);
+  assert.equal(config.binaural.mode, 'brir');
+  modePanel.setProfile({path: 'D:/heads/p0200.sofa', role: 'human_hrtf'});
+  assert.equal(config.binaural.sofaFile, 'D:/heads/p0200.sofa');
+  assert.equal(config.binaural.brirFile, 'D:/rooms/hall.sofa');
+  assert.equal(config.binaural.mode, 'hybrid');
+  assert.equal(changes.length, 2);
+
+  // onStartWizard: null omits the wizard trigger button even when accepted head entries exist
+  const makeNode = (tag = 'div') => ({
+    tag: String(tag).toLowerCase(),
+    children: [],
+    dataset: {},
+    attrs: {},
+    textContent: '',
+    append(...items) { for (const item of items) if (item) this.children.push(item); },
+    replaceChildren(...items) { this.children = []; this.append(...items); },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    addEventListener() {},
+    querySelectorAll(action) {
+      const out = [];
+      const walk = current => {
+        for (const child of current.children) {
+          if (child.dataset.sofaLibraryAction === action) out.push(child);
+          walk(child);
+        }
+      };
+      walk(this);
+      return out;
+    },
+  });
+  const priorDocument = globalThis.document;
+  globalThis.document = {createElement: tag => makeNode(tag)};
+  try {
+    const brirContainer = makeNode('div');
+    const brirPanel = new SofaLibraryPanel({container: brirContainer, onStartWizard: null});
+    brirPanel.libraries = [{id: 'lib-1', name: 'Local', revision: '1', results: [{path: 'D:/heads/p0200.sofa', role: 'human_hrtf', duplicate: false}]}];
+    brirPanel.render();
+    assert.equal(brirContainer.querySelectorAll('wizard').length, 0, 'Wizard button omitted when onStartWizard is null');
+    assert.equal(brirContainer.querySelectorAll('use').length, 1);
+
+    const hybridContainer = makeNode('div');
+    const hybridPanel = new SofaLibraryPanel({container: hybridContainer, onStartWizard: () => {}});
+    hybridPanel.libraries = brirPanel.libraries;
+    hybridPanel.render();
+    assert.equal(hybridContainer.querySelectorAll('wizard').length, 1, 'Wizard button rendered when onStartWizard is provided');
+  } finally {
+    if (priorDocument === undefined) delete globalThis.document; else globalThis.document = priorDocument;
+  }
+}
+console.log('SOFA panel head/room mode alignment and wizard trigger gating tests passed');

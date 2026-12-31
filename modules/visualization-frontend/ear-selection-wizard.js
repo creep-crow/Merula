@@ -74,6 +74,8 @@ export class EarSelectionWizard {
     this.previewGeneration += 1;
     this.audioSource?.stop?.();
     this.audioSource = null;
+    try { void this.audioContext?.close?.()?.catch?.(() => {}); } catch { /* ignore audio context close errors */ }
+    this.audioContext = null;
     this.container?.setAttribute?.('hidden', '');
     if (this.container) this.container.hidden = true;
     return this;
@@ -91,6 +93,7 @@ export class EarSelectionWizard {
   async start(rounds = 7, auditionMode = 'wav', lockHptf = false) {
     this.auditionMode = auditionMode;
     this.lockHptf = Boolean(lockHptf);
+    this.previewNotice = '';
     if (!this.serverCandidatesAttempted && typeof this.client?.candidates === 'function') {
       this.serverCandidatesAttempted = true;
       try {
@@ -108,6 +111,12 @@ export class EarSelectionWizard {
     }
     this.selection = new EarSelection({candidates: this.candidates, current: this.current, baseline: this.baseline, rounds});
     this.round = this.selection.start();
+    if (!this.round) {
+      this.view = 'setup';
+      if (!this.previewNotice) this.previewNotice = t('config.earWizard.noCandidates');
+      this.render();
+      return null;
+    }
     if (auditionMode === 'live-preview') {
       this.previewId = `preview-${Date.now()}-${Math.random().toString(16).slice(2)}`;
       try {
@@ -152,10 +161,12 @@ export class EarSelectionWizard {
         ...(this.lockHptf && this.config?.outputProcessing?.headphoneCalibration?.firFile ? {hptf: {firFile: this.config.outputProcessing.headphoneCalibration.firFile, digest: this.config.outputProcessing.headphoneCalibration.digest ?? ''}} : {}),
       };
       const buffer = await this.client.auditionAudio(payload);
+      if (generation !== this.previewGeneration || !this.mounted) return false;
       const AudioCtor = globalThis.AudioContext ?? globalThis.webkitAudioContext;
       if (typeof AudioCtor === 'function' && buffer) {
         this.audioContext ??= new AudioCtor();
         const decoded = await this.audioContext.decodeAudioData(buffer.slice ? buffer.slice(0) : buffer);
+        if (generation !== this.previewGeneration || !this.mounted) return false;
         this.audioSource?.stop?.();
         this.audioSource = this.audioContext.createBufferSource();
         this.audioSource.buffer = decoded;
@@ -260,7 +271,16 @@ export class EarSelectionWizard {
       const cancel = make('button', t('common.close'), {type: 'button', dataset: {'earWizardAction': 'cancel'}});
       append(form, rounds, mode, lockLabel, start, cancel);
       if (this.previewNotice) append(this.container, make('p', this.previewNotice, {className: 'ear-wizard-notice', role: 'status'}));
-      form?.addEventListener?.('submit', event => { event.preventDefault?.(); void this.start(Number(rounds.value), mode.value, Boolean(lock.checked)); });
+      form?.addEventListener?.('submit', async event => {
+        event.preventDefault?.();
+        try {
+          await this.start(Number(rounds.value), mode.value, Boolean(lock.checked));
+        } catch (error) {
+          this.previewNotice = errorText(error);
+          this.view = 'setup';
+          this.render();
+        }
+      });
       cancel?.addEventListener?.('click', () => { void this.cancel(); });
       append(this.container, form);
     } else if (this.view === 'round' && this.round) {

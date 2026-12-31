@@ -130,3 +130,269 @@ assert.equal(added, 1);
 assert.equal(removed, 1);
 delete globalThis.window;
 console.log('PASS wizard candidate playback, direction capture, and key-handler cleanup');
+
+// Regression: empty pools, non-preview start errors, WAV race guards, and AudioContext cleanup
+{
+  const makeNode = (tag = 'div') => {
+    const node = {
+      tag: String(tag).toLowerCase(),
+      children: [],
+      dataset: {},
+      attrs: {},
+      listeners: {},
+      textContent: '',
+      value: '',
+      checked: false,
+      hidden: false,
+      disabled: false,
+      append(...items) {
+        for (const item of items) {
+          if (!item) continue;
+          item.parentElement = this;
+          this.children.push(item);
+        }
+      },
+      replaceChildren(...items) {
+        this.children = [];
+        this.append(...items);
+      },
+      setAttribute(key, value) { this.attrs[key] = String(value); },
+      addEventListener(type, fn) { this.listeners[type] = fn; },
+      querySelectorAll(selector) {
+        const out = [];
+        const walk = current => {
+          for (const child of current.children) {
+            const matches =
+              selector === 'button' ? child.tag === 'button'
+              : selector === 'form' ? child.tag === 'form'
+              : selector === '.ear-wizard-notice' ? child.className === 'ear-wizard-notice'
+              : selector.startsWith('[data-ear-wizard-') ? (() => {
+                const match = selector.match(/^\[data-ear-wizard-([^=\]]+)(?:="([^"]*)")?\]$/);
+                if (!match) return false;
+                const prop = 'earWizard' + match[1].replace(/(^|-)([a-z])/g, (_, __, c) => c.toUpperCase());
+                return match[2] === undefined ? child.dataset[prop] !== undefined : String(child.dataset[prop]) === match[2];
+              })()
+              : false;
+            if (matches) out.push(child);
+            walk(child);
+          }
+        };
+        walk(this);
+        return out;
+      },
+      querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; },
+    };
+    return node;
+  };
+  const priorDocument = globalThis.document;
+  const priorAudioContext = globalThis.AudioContext;
+  globalThis.document = {createElement: tag => makeNode(tag)};
+  const unhandled = [];
+  const onUnhandled = reason => { unhandled.push(reason); };
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    // 1. Empty candidate pool stays in setup view with Start and Close buttons and localized notice
+    const emptyHost = makeNode('div');
+    const emptyWizard = new EarSelectionWizard({
+      container: emptyHost,
+      client: {candidates: async () => ({candidates: []})},
+      candidates: [],
+    }).mount();
+    const emptyRound = await emptyWizard.start(7, 'wav');
+    assert.equal(emptyRound, null);
+    assert.equal(emptyWizard.view, 'setup');
+    assert.ok(emptyHost.querySelector('[data-ear-wizard-action="start"]'), 'Start button stays rendered on empty pool');
+    assert.ok(emptyHost.querySelector('[data-ear-wizard-action="cancel"]'), 'Close button stays rendered on empty pool');
+    const emptyNotice = emptyHost.querySelector('.ear-wizard-notice');
+    assert.ok(emptyNotice && emptyNotice.textContent.length > 0, 'Empty pool displays localized notice');
+
+    // 2. candidates() failure with empty fallback pool preserves the fetch error notice
+    const fetchErrHost = makeNode('div');
+    const fetchErrWizard = new EarSelectionWizard({
+      container: fetchErrHost,
+      client: {candidates: async () => { throw new Error('CatalogServiceOffline'); }},
+      candidates: [],
+    }).mount();
+    assert.equal(await fetchErrWizard.start(7, 'wav'), null);
+    assert.equal(fetchErrWizard.view, 'setup');
+    assert.equal(fetchErrHost.querySelector('.ear-wizard-notice')?.textContent, 'CatalogServiceOffline');
+
+    // 3. Setup form submit catches non-BinauralPreviewUnavailable errors without unhandled rejections
+    const submitHost = makeNode('div');
+    const submitWizard = new EarSelectionWizard({
+      container: submitHost,
+      candidates: [{clusterId: 'c0', sofaPath: 'D:/a.sofa'}, {clusterId: 'c1', sofaPath: 'D:/b.sofa'}],
+      candidatesFromServer: true,
+      client: {
+        previewProfile: async () => {
+          const err = new Error('PreviewTransportBroken');
+          err.code = 'PreviewTransportBroken';
+          throw err;
+        },
+      },
+    }).mount();
+    const modeSelect = submitHost.querySelector('[data-ear-wizard-mode]');
+    modeSelect.value = 'live-preview';
+    await submitHost.querySelector('form').listeners.submit({preventDefault() {}});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(unhandled.length, 0, 'Form submit must not leak unhandled rejections');
+    assert.equal(submitWizard.view, 'setup');
+    assert.equal(submitHost.querySelector('.ear-wizard-notice')?.textContent, 'PreviewTransportBroken');
+    assert.ok(submitHost.querySelector('[data-ear-wizard-action="start"]'));
+    assert.ok(submitHost.querySelector('[data-ear-wizard-action="cancel"]'));
+
+    // 4. BinauralPreviewUnavailable still falls back to wav and enters round view
+    const fallbackHost = makeNode('div');
+    const fallbackWizard = new EarSelectionWizard({
+      container: fallbackHost,
+      candidates: [{clusterId: 'c0', sofaPath: 'D:/a.sofa'}, {clusterId: 'c1', sofaPath: 'D:/b.sofa'}],
+      candidatesFromServer: true,
+      client: {
+        previewProfile: async () => {
+          const err = new Error('Unavailable');
+          err.code = 'BinauralPreviewUnavailable';
+          throw err;
+        },
+      },
+    }).mount();
+    const fallbackRound = await fallbackWizard.start(6, 'live-preview');
+    assert.ok(fallbackRound);
+    assert.equal(fallbackWizard.auditionMode, 'wav');
+    assert.equal(fallbackWizard.view, 'round');
+
+    // 5. Rapid WAV slot switch cancels stale auditionAudio() and decodeAudioData() completions
+    const deferred = () => {
+      let resolve;
+      const promise = new Promise(r => { resolve = r; });
+      return {promise, resolve};
+    };
+    const startedBuffers = [];
+    let closeCalls = 0;
+    let rejectClose = false;
+    let decodeGates = [];
+    globalThis.AudioContext = class FakeAudioContext {
+      constructor() { this.destination = {}; }
+      decodeAudioData(buf) {
+        const gate = decodeGates.shift();
+        if (gate) return gate.promise.then(() => buf);
+        return Promise.resolve(buf);
+      }
+      createBufferSource() {
+        return {
+          buffer: null,
+          connect() {},
+          start() { startedBuffers.push(this.buffer); },
+          stop() {},
+        };
+      }
+      close() {
+        closeCalls += 1;
+        return rejectClose ? Promise.reject(new Error('AlreadyClosed')) : Promise.resolve();
+      }
+    };
+    // 5a. Rapid WAV slot switch cancels stale playback right after auditionAudio() (before decodeAudioData)
+    const fetchBeforeDecodeA = deferred();
+    const fetchBeforeDecodeB = deferred();
+    let decodeCallCount = 0;
+    const origDecode = globalThis.AudioContext.prototype.decodeAudioData;
+    globalThis.AudioContext.prototype.decodeAudioData = function (buf) {
+      decodeCallCount += 1;
+      return origDecode.call(this, buf);
+    };
+    let fetchSeq = 0;
+    const fetchRaceWizard = new EarSelectionWizard({
+      container: makeNode('div'),
+      candidates: [{clusterId: 'c0', sofaPath: 'D:/a.sofa'}, {clusterId: 'c1', sofaPath: 'D:/b.sofa'}],
+      candidatesFromServer: true,
+      client: {
+        auditionAudio: payload => {
+          fetchSeq += 1;
+          const gate = fetchSeq === 1 ? fetchBeforeDecodeA : fetchBeforeDecodeB;
+          return gate.promise.then(() => ({slot: fetchSeq, sofaPath: payload.sofaPath}));
+        },
+      },
+    }).mount();
+    await fetchRaceWizard.start(6, 'wav');
+    const firstFetchPlay = fetchRaceWizard.play(0);
+    const secondFetchPlay = fetchRaceWizard.play(1);
+    fetchBeforeDecodeA.resolve();
+    fetchBeforeDecodeB.resolve();
+    assert.deepEqual(await Promise.all([firstFetchPlay, secondFetchPlay]), [false, true]);
+    assert.equal(decodeCallCount, 1, 'Stale slot 0 returns false after auditionAudio() without decoding');
+    assert.equal(startedBuffers.length, 1);
+    assert.equal(startedBuffers[0].slot, 2);
+    fetchRaceWizard.unmount();
+    assert.equal(fetchRaceWizard.audioContext, null);
+
+    // 5b. Rapid WAV slot switch cancels stale playback after decodeAudioData()
+    const fetchA = deferred();
+    const fetchB = deferred();
+    const decodeA = deferred();
+    const decodeB = deferred();
+    decodeGates = [decodeA, decodeB];
+    startedBuffers.length = 0;
+    closeCalls = 0;
+    let fetchCall = 0;
+    const raceWizard = new EarSelectionWizard({
+      container: makeNode('div'),
+      candidates: [{clusterId: 'c0', sofaPath: 'D:/a.sofa'}, {clusterId: 'c1', sofaPath: 'D:/b.sofa'}],
+      candidatesFromServer: true,
+      client: {
+        auditionAudio: payload => {
+          fetchCall += 1;
+          const gate = fetchCall === 1 ? fetchA : fetchB;
+          return gate.promise.then(() => ({slot: fetchCall, sofaPath: payload.sofaPath}));
+        },
+      },
+    }).mount();
+    await raceWizard.start(6, 'wav');
+    const p1 = raceWizard.play(0);
+    fetchA.resolve();
+    await Promise.resolve();
+    const p2 = raceWizard.play(1);
+    fetchB.resolve();
+    decodeA.resolve();
+    decodeB.resolve();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1, false, 'Stale slot 0 playback is cancelled after decodeAudioData');
+    assert.equal(r2, true, 'Latest slot 1 playback succeeds');
+    assert.equal(startedBuffers.length, 1);
+    assert.equal(startedBuffers[0].slot, 2);
+
+    // 6. Post-unmount WAV cancellation + AudioContext.close() (including rejected close)
+    const fetchUnmount = deferred();
+    const decodeUnmount = deferred();
+    decodeGates = [decodeUnmount];
+    startedBuffers.length = 0;
+    rejectClose = true;
+    const unmountWizard = new EarSelectionWizard({
+      container: makeNode('div'),
+      candidates: [{clusterId: 'c0', sofaPath: 'D:/a.sofa'}, {clusterId: 'c1', sofaPath: 'D:/b.sofa'}],
+      candidatesFromServer: true,
+      client: {auditionAudio: () => fetchUnmount.promise.then(() => ({slot: 'unmounted'}))},
+    }).mount();
+    await unmountWizard.start(6, 'wav');
+    // Trigger one play so audioContext is created before unmount
+    const pUnmount = unmountWizard.play(0);
+    fetchUnmount.resolve();
+    await new Promise(resolve => setImmediate(resolve));
+    unmountWizard.unmount();
+    decodeUnmount.resolve();
+    assert.equal(await pUnmount, false, 'Pending WAV decode does not start after unmount');
+    assert.equal(startedBuffers.length, 0);
+    assert.equal(closeCalls, 1, 'unmount() closes AudioContext');
+    assert.equal(unmountWizard.audioContext, null);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(unhandled.length, 0, 'Rejected AudioContext.close() is ignored without unhandled rejection');
+
+    // Missing close() on stub AudioContext does not throw
+    unmountWizard.audioContext = {};
+    unmountWizard.unmount();
+    assert.equal(unmountWizard.audioContext, null);
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+    if (priorDocument === undefined) delete globalThis.document; else globalThis.document = priorDocument;
+    if (priorAudioContext === undefined) delete globalThis.AudioContext; else globalThis.AudioContext = priorAudioContext;
+  }
+}
+console.log('PASS empty pool, submit error recovery, WAV generation/unmount races, and AudioContext.close()');

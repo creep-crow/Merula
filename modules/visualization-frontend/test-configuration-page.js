@@ -68,6 +68,7 @@ class Element {
  scrollIntoView(){}
  remove(){if(this.parentElement)this.parentElement.children=this.parentElement.children.filter(c=>c!==this);}
  addEventListener(key,fn){(this._listenerLists??={})[key]??=[];this._listenerLists[key].push(fn);this.listeners[key]=(...args)=>{let out;for(const handler of [...this._listenerLists[key]])out=handler(...args);return out;};}
+ dispatchEvent(event){return this.listeners[event?.type]?.(event);}
  removeEventListener(key,fn){const list=this._listenerLists?.[key];if(!list)return;this._listenerLists[key]=list.filter(h=>h!==fn);if(this._listenerLists[key].length===0)delete this.listeners[key];}
  querySelectorAll(selector){const result=[];const attrMatches=selector.startsWith('[')?[...selector.matchAll(/\[([^=\]]+)(?:="([^"]*)")?\]/g)]:null;for(const child of this.children){const match=selector==='[data-path]'?Boolean(child.dataset.path):attrMatches?.length?attrMatches.every(([,attr,expected])=>{const actual=attr.startsWith('data-')?(child.dataset[attr.slice(5).replace(/-([a-z])/g,(_,c)=>c.toUpperCase())]??child.attrs[attr]):child.attrs[attr];return expected===undefined?actual!==undefined:String(actual)===expected;}):selector.startsWith('.')?String(child.className||child.attrs.class||'').split(/\s+/).includes(selector.slice(1)):child.tag===selector;if(match)result.push(child);result.push(...child.querySelectorAll(selector));}return result;}
  querySelector(selector){return this.querySelectorAll(selector)[0]??null;}
@@ -141,6 +142,15 @@ globalThis.fetch=async(url,options={})=>{
   midiQueries++;
   if(midiInputsOffline)throw new TypeError('Failed to fetch');
   body={inputsOpened:false,devices:structuredClone(mockMidiDevices)};
+ }
+ else if(url.endsWith('/binaural/libraries')){
+  body={libraries:[{id:'lib-fixture',name:'Fixture Library',revision:'1',enabled:true,results:[
+   {path:'D:/heads/p0200.sofa',role:'human_hrtf',duplicate:false,reason:null},
+   {path:'D:/rooms/hall.sofa',role:'room_brir',duplicate:false,reason:null},
+  ]}]};
+ }
+ else if(url.endsWith('/binaural/catalog')){
+  body={defaultRoot:'D:/sofa-libraries',packs:[]};
  }
  else if(url.endsWith('/binaural/calibration/compile-fr')){
   assert.equal(options.method,'POST');
@@ -2158,6 +2168,34 @@ try{
   assert.equal(input('binaural.sofaFile'),undefined);
   assert.equal(input('binaural.crossfeed.angleDeg'),undefined);
   assert.ok(input('outputProcessing.headphoneCalibration.source'),'HpTF calibration remains available in BRIR mode');
+  // SofaLibraryPanel mounts in brir mode without the ear-wizard trigger and switches modes visibly on profile selection.
+  await new Promise(resolve=>setImmediate(resolve));
+  const brirSofaPanel=element('fields').querySelector('[data-section="sofa-library"]');
+  assert.ok(brirSofaPanel,'SofaLibraryPanel mounts in brir mode');
+  assert.equal(brirSofaPanel.querySelector('[data-sofa-library-action="wizard"]'),null,'Ear wizard trigger is omitted in brir mode');
+  const brirUseButtons=brirSofaPanel.querySelectorAll('[data-sofa-library-action="use"]');
+  assert.equal(brirUseButtons.length,2);
+  // Clicking the head entry in brir mode switches to hybrid mode and exposes binaural.sofaFile with a localized notice.
+  brirUseButtons[0].listeners.click();
+  assert.equal(input('binaural.mode').value,'hybrid');
+  assert.equal(input('binaural.sofaFile').value,'D:/heads/p0200.sofa');
+  assert.match(element('result').textContent,/hybrid HRTF/);
+  await new Promise(resolve=>setImmediate(resolve));
+  const hybridSofaPanel=element('fields').querySelector('[data-section="sofa-library"]');
+  assert.ok(hybridSofaPanel,'SofaLibraryPanel mounts in hybrid mode');
+  assert.ok(hybridSofaPanel.querySelector('[data-sofa-library-action="wizard"]'),'Ear wizard trigger is shown in hybrid mode');
+  // Clicking the room BRIR entry in hybrid mode switches to brir mode and visibly populates binaural.brirFile with a localized notice.
+  const hybridUseButtons=hybridSofaPanel.querySelectorAll('[data-sofa-library-action="use"]');
+  assert.equal(hybridUseButtons.length,2);
+  hybridUseButtons[1].listeners.click();
+  assert.equal(input('binaural.mode').value,'brir');
+  assert.equal(input('binaural.brirFile').value,'D:/rooms/hall.sofa');
+  assert.match(element('result').textContent,/measured room BRIR/);
+  // Clear brirFile and restore sofaFile to keep subsequent baseline assertions unchanged.
+  change('binaural.mode','hybrid');
+  change('binaural.sofaFile','D:/head.SOFA');
+  change('binaural.mode','brir');
+  change('binaural.brirFile','');
   await submit();
   assert.equal(saves,before);
   assert.equal(focusedElement,input('binaural.brirFile'));
