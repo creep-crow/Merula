@@ -1,5 +1,6 @@
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 const std = @import("std");
+const json_value = @import("json_value.zig");
 const module_guard = @import("module_guard.zig");
 pub const c = @cImport({
     @cDefine("_WIN32_WINNT", "0x0A00");
@@ -10,7 +11,7 @@ pub const c = @cImport({
     @cInclude("Native-Hook.h");
 });
 pub const a = std.heap.page_allocator;
-pub const Value = std.json.Value;
+pub const Value = json_value.Value;
 pub fn fmt(comptime f: []const u8, args: anytype) ![]u8 {
     return std.fmt.allocPrint(a, f, args);
 }
@@ -33,18 +34,11 @@ pub fn read(path: []const u8) ![]u8 {
 pub fn parse(bytes: []const u8) !std.json.Parsed(Value) {
     return std.json.parseFromSlice(Value, a, std.mem.trimLeft(u8, bytes, "\xef\xbb\xbf"), .{ .allocate = .alloc_always });
 }
-pub fn field(v: Value, key: []const u8) Value {
-    return if (v == .object) v.object.get(key) orelse .null else .null;
-}
-pub fn string(v: Value) ![]const u8 {
-    return if (v == .string) v.string else error.ExpectedString;
-}
-pub fn number(v: Value) !u64 {
-    return if (v == .integer and v.integer >= 0) @intCast(v.integer) else error.ExpectedInteger;
-}
-pub fn yes(v: Value) bool {
-    return v == .bool and v.bool;
-}
+pub const field = json_value.field;
+pub const string = json_value.string;
+pub const number = json_value.number;
+pub const float = json_value.float;
+pub const yes = json_value.yes;
 pub fn json(value: anytype) ![]u8 {
     return std.json.stringifyAlloc(a, value, .{});
 }
