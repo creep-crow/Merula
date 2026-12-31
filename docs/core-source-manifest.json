@@ -5000,14 +5000,6 @@
       "sha256": "ade3e5f2dff56ee4177716f469e8eea889004bd4ffeac08f6d7f79a96f2d89c2"
     },
     {
-      "path": "tools/endpoint-probe/Set-EndpointSpatialOff.c",
-      "sha256": "d171e73601f4a447c5ef5a35fc9e6de74291b4cbabe682e61af4930de26fedb1"
-    },
-    {
-      "path": "tools/endpoint-probe/Set-RenderEndpointEnabled.c",
-      "sha256": "bcce7a74060fc51cab53eb564d0715ed6deb0e56e4504dbfe093d44b357b96c0"
-    },
-    {
       "path": "tools/endpoint-probe/Test-MultiStream.py",
       "sha256": "0146329d051b313c68bbf3d6437dcf2803b2278d65b843d2bc89b70bd2b4409c"
     },
