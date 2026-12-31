@@ -668,8 +668,69 @@ console.log('PASS empty candidate list renders recoverable empty state with Back
   assert.equal(popupClosed, true, 'controlled cancel closes popup after restorePreview settles');
   assert.equal(fakePopup.onbeforeunload, null, 'closeWizardWindow clears onbeforeunload before close');
   assert.equal(fakePopup.onpagehide, null, 'closeWizardWindow clears onpagehide before close');
+
+  // 6d. Pending-start + popup-close race: closing popup while previewProfile() is still awaiting must
+  // synchronously restore the pending previewId and prevent the resolved start() from re-enabling livePreview.
+  fetchCalls.length = 0;
+  let releasePendingPreview = null;
+  const pendingPreviewClient = new SofaLibraryClient({
+    token: 'tok-popup-pending',
+    fetchImpl: (url, options) => {
+      fetchCalls.push({url, options});
+      const body = JSON.parse(options.body || '{}');
+      if (body.action === 'preview') {
+        return new Promise(resolve => {
+          releasePendingPreview = () => resolve({ok: true, status: 200, json: async () => ({ok: true, previewId: body.previewId})});
+        });
+      }
+      return Promise.resolve({ok: true, status: 200, json: async () => ({ok: true})});
+    },
+  });
+  popupClosed = false;
+  fakePopup.closed = false;
+  activePopupWindow = fakePopup;
+  const pendingWiz = new EarSelectionWizard({
+    container: popupHost,
+    client: pendingPreviewClient,
+    candidates: [{clusterId: 'c0', sofaPath: '/a.sofa'}, {clusterId: 'c1', sofaPath: '/b.sofa'}],
+    candidatesFromServer: true,
+    onCancel: () => closePopup(),
+  }).mount();
+  const handlePendingUnload = () => {
+    clearUnload(fakePopup);
+    if (activePopupWindow === fakePopup) activePopupWindow = null;
+    if (pendingWiz.mounted) void pendingWiz.cancel({keepalive: true});
+  };
+  fakePopup.onbeforeunload = handlePendingUnload;
+  fakePopup.onpagehide = handlePendingUnload;
+  const pendingStartPromise = pendingWiz.start(6, 'live-preview');
+  const pendingPreviewId = pendingWiz.previewId;
+  assert.ok(pendingPreviewId, 'pending start assigns previewId before previewProfile resolves');
+  assert.equal(pendingWiz.livePreview, false, 'livePreview stays false until previewProfile resolves');
+  assert.equal(fetchCalls.filter(call => JSON.parse(call.options.body || '{}').action === 'preview').length, 1);
+
+  // Close popup while previewProfile is still pending.
+  fakePopup.onbeforeunload();
+  const pendingRestores = fetchCalls.filter(call => JSON.parse(call.options.body || '{}').action === 'restore');
+  assert.equal(pendingRestores.length, 1, 'beforeunload during pending start synchronously dispatches restorePreview');
+  assert.equal(pendingRestores[0].options.keepalive, true, 'pending-start restorePreview uses keepalive: true');
+  assert.equal(pendingRestores[0].options.headers['X-NSP-Token'], 'tok-popup-pending');
+  assert.deepEqual(JSON.parse(pendingRestores[0].options.body), {action: 'restore', previewId: pendingPreviewId});
+  assert.equal(pendingWiz.mounted, false);
+  assert.equal(pendingWiz.livePreview, false);
+  assert.equal(pendingWiz.previewId, null);
+
+  // Now resolve the stale previewProfile; the unmounted wizard must NOT set livePreview=true or switch to round.
+  releasePendingPreview?.();
+  const pendingStartResult = await pendingStartPromise;
+  assert.equal(pendingStartResult, null, 'stale start() resolves to null after popup unload');
+  assert.equal(pendingWiz.livePreview, false, 'stale start() must not set livePreview=true after unmount');
+  assert.equal(pendingWiz.previewId, null, 'stale start() must leave previewId cleared');
+  assert.equal(pendingWiz.mounted, false, 'stale start() must leave wizard unmounted');
+  assert.equal(pendingWiz.view, 'setup', 'stale start() must not transition view to round');
+  assert.equal(fetchCalls.filter(call => JSON.parse(call.options.body || '{}').action === 'restore').length, 1);
 }
-console.log('PASS popup beforeunload/pagehide keepalive teardown and controlled await-before-close');
+console.log('PASS popup beforeunload/pagehide keepalive teardown, pending-start race, and controlled await-before-close');
 
 // 7. Reveal layout groups dt/dd pairs and disables Apply when decision is keep-current
 {

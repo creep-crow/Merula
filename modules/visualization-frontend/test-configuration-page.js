@@ -7624,6 +7624,8 @@ console.log('PASS decoupled draft collection preserves Save for Next Restart on 
  const rev='popup-teardown-rev-1';
  const openedPopups=[];
  const previewRequests=[];
+ let deferPreview=false;
+ let releasePreview=null;
  let deferRestore=false;
  let releaseRestore=null;
  const createPopupWindow=()=>{
@@ -7700,6 +7702,9 @@ console.log('PASS decoupled draft collection preserves Save for Next Restart on 
   if(url.endsWith('/binaural/selection/preview')){
    const body=JSON.parse(options.body||'{}');
    previewRequests.push({url,options,body});
+   if(body.action==='preview'&&deferPreview){
+    return new Promise(resolve=>{releasePreview=()=>resolve({ok:true,status:200,headers:jsonHeaders,json:async()=>({ok:true,previewId:body.previewId})});});
+   }
    if(body.action==='restore'&&deferRestore){
     return new Promise(resolve=>{releaseRestore=()=>resolve({ok:true,status:200,headers:jsonHeaders,json:async()=>({ok:true})});});
    }
@@ -7769,6 +7774,38 @@ console.log('PASS decoupled draft collection preserves Save for Next Restart on 
   assert.equal(popup2.onbeforeunload,null,'closeWizardWindow clears onbeforeunload');
   assert.equal(popup2.onpagehide,null,'closeWizardWindow clears onpagehide');
   assert.equal(previewRequests.filter(r=>r.body.action==='restore').length,1,'Controlled close sends restorePreview exactly once');
+
+  // 3. Pending-start + popup-close race: closing popup while previewProfile is still in flight synchronously
+  // restores the pending previewId and prevents the stale start() from rendering a round view after unmount.
+  previewRequests.length=0;
+  deferPreview=true;
+  releasePreview=null;
+  deferRestore=false;
+  releaseRestore=null;
+  startWizardBtn.listeners.click();
+  assert.equal(openedPopups.length,3,'Third Start wizard opens fresh popup');
+  const popup3=openedPopups[2];
+  const modeSel3=popup3._host.querySelectorAll('select').find(s=>s.dataset?.earWizardMode==='true');
+  modeSel3.value='live-preview';
+  popup3._host.querySelector('form').listeners.submit({preventDefault(){}});
+  for(let i=0;i<6;i++)await new Promise(r=>setImmediate(r));
+  const pendingPreview3=previewRequests.find(r=>r.body.action==='preview');
+  assert.ok(pendingPreview3,'Pending live preview request dispatched in popup');
+  assert.equal(previewRequests.filter(r=>r.body.action==='restore').length,0,'No restore sent before popup closes');
+  // Fire beforeunload synchronously while previewProfile is still pending.
+  popup3.onbeforeunload();
+  const pendingRestores3=previewRequests.filter(r=>r.body.action==='restore');
+  assert.equal(pendingRestores3.length,1,'beforeunload during pending start synchronously dispatches restorePreview');
+  assert.equal(pendingRestores3[0].options.keepalive,true,'pending-start restorePreview uses keepalive: true');
+  assert.equal(pendingRestores3[0].options.headers['X-NSP-Token'],'tok-popup','pending-start restorePreview preserves X-NSP-Token');
+  assert.equal(pendingRestores3[0].body.previewId,pendingPreview3.body.previewId,'pending-start restorePreview targets pending previewId');
+  assert.equal(popup3.onbeforeunload,null,'onbeforeunload clears itself on pending-start teardown');
+  assert.equal(popup3.onpagehide,null,'onbeforeunload clears onpagehide on pending-start teardown');
+  // Resolve the in-flight previewProfile after popup unload and verify no round view renders.
+  releasePreview?.();
+  for(let i=0;i<6;i++)await new Promise(r=>setImmediate(r));
+  assert.equal(popup3._host.querySelectorAll('button').some(b=>b.dataset?.earWizardSlot!==undefined),false,'Stale pending start must not render round controls after popup unload');
+  assert.equal(previewRequests.filter(r=>r.body.action==='restore').length,1,'Pending-start teardown sends restorePreview exactly once');
  }finally{
   setLanguage(previousLanguage);
   for(const [key,value]of Object.entries(savedGlobals)){

@@ -120,6 +120,9 @@ export class EarSelectionWizard {
     return this;
   }
   async start(rounds = 7, auditionMode = 'wav', lockHptf = false) {
+    const generation = ++this.previewGeneration;
+    const wasMounted = this.mounted;
+    const isStale = () => generation !== this.previewGeneration || (wasMounted && !this.mounted);
     this.selectedRounds = [6, 7, 8].includes(Number(rounds)) ? Number(rounds) : 7;
     this.selectedAuditionMode = auditionMode;
     this.auditionMode = auditionMode;
@@ -128,10 +131,13 @@ export class EarSelectionWizard {
     this.previewNoticeTone = 'info';
     this.playError = '';
     this.playBusy = null;
+    this.livePreview = false;
+    this.previewId = null;
     if (!this.serverCandidatesAttempted && typeof this.client?.candidates === 'function') {
       this.serverCandidatesAttempted = true;
       try {
         const response = await this.client.candidates({current: this.config?.binaural?.sofaFile ?? null, maxCandidates: 6});
+        if (isStale()) return null;
         const serverCandidates = Array.isArray(response) ? response : response?.candidates;
         if (Array.isArray(serverCandidates) && serverCandidates.length) {
           this.setCandidates(serverCandidates);
@@ -140,11 +146,13 @@ export class EarSelectionWizard {
           if (this.current) this.candidateById.set(candidateKey(this.current), this.current);
         }
       } catch (error) {
+        if (isStale()) return null;
         this.serverCandidatesAttempted = false;
         this.previewNotice = errorText(error);
         this.previewNoticeTone = 'error';
       }
     }
+    if (isStale()) return null;
     this.selection = new EarSelection({candidates: this.candidates, current: this.current, baseline: this.baseline, rounds: this.selectedRounds});
     this.round = this.selection.start();
     if (!this.round) {
@@ -155,13 +163,16 @@ export class EarSelectionWizard {
       return null;
     }
     if (auditionMode === 'live-preview') {
-      this.previewId = `preview-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+      const previewId = `preview-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+      this.previewId = previewId;
       try {
-        await this.client.previewProfile({action: 'preview', previewId: this.previewId, sofaPath: null});
+        await this.client.previewProfile({action: 'preview', previewId, sofaPath: null});
+        if (isStale() || this.previewId !== previewId) return null;
         this.livePreview = true;
       } catch (error) {
+        if (isStale()) return null;
         this.livePreview = false;
-        this.previewId = null;
+        if (this.previewId === previewId) this.previewId = null;
         if (error?.code === 'BinauralPreviewUnavailable') {
           this.auditionMode = 'wav';
           this.previewNotice = t('config.earWizard.previewUnavailable');
@@ -176,6 +187,7 @@ export class EarSelectionWizard {
         }
       }
     }
+    if (isStale()) return null;
     this.view = 'round';
     this.render();
     return this.round;
@@ -275,7 +287,7 @@ export class EarSelectionWizard {
     this.playBusy = null;
     this.audioSource?.stop?.();
     this.audioSource = null;
-    const previewId = this.livePreview ? this.previewId : null;
+    const previewId = this.previewId;
     this.livePreview = false;
     this.previewId = null;
     if (keepalive) {
@@ -299,6 +311,8 @@ export class EarSelectionWizard {
   apply() {
     const winner = this.selection?.winner;
     if (this.selection?.decision === 'select-candidate' && winner) this.onApply(winner);
+    this.livePreview = false;
+    this.previewId = null;
     this.view = 'setup';
     this.unmount();
     return winner;
@@ -373,6 +387,7 @@ export class EarSelectionWizard {
       form?.addEventListener?.('submit', event => {
         event.preventDefault?.();
         void this.start(Number(rounds.value), mode.value, Boolean(lock.checked)).catch(error => {
+          if (!this.mounted) return;
           this.round = null;
           this.view = 'setup';
           this.previewNotice = errorText(error);
