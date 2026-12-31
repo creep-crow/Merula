@@ -4796,15 +4796,15 @@
     },
     {
       "path": "tools/capture-profile/pdb_symbols.py",
-      "sha256": "5b3b9e3db6d56d46767607355462c28528f50491c4a9a3b68b9878ebb3fc49cf"
+      "sha256": "f6458fe932ca6ff519b3234dcca9308c39d20e35cc8a77fe63967f1725bd2b80"
     },
     {
       "path": "tools/capture-profile/resolve.py",
-      "sha256": "4d8c617b44bea47e872610dab587c946c861f25b15ae7c29beaa99226046c35d"
+      "sha256": "3586110bacfe7a99c56ba53f18dadb4440ce620944fb3f266bc4d39d9f6216d3"
     },
     {
       "path": "tools/capture-profile/resolve_pcm.py",
-      "sha256": "8a078448bed50666436b3a7298c83929ef8797a13b53275973cdd3eb52c2574b"
+      "sha256": "a46bd1f439db0aa45650409e08fda12db7152d78d6588e3854c2a08747943b46"
     },
     {
       "path": "tools/capture-profile/test_extract.py",
@@ -4813,6 +4813,12 @@
     {
       "path": "tools/capture-profile/test_fingerprint.py",
       "sha256": "3e18984e1e16de956dd9aa1514ef07cc533f610e1dba22758067c7edfe5fb0e1"
+    },
+    {
+      "path": "tools/capture-profile/test_pe_helpers.py",
+      "sha256": "9e2787acec81af83b4da8bf1085429717a4a5afd0be6f0bef29af746e6d48b4b",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "tools/capture-profile/test_resolve.py",
@@ -5071,5 +5077,5 @@
       "sha256": "9bbc0a87a7c53e20d46a73bdaf2c6c7e62da208569e5fecb134e813c71bdafba"
     }
   ],
-  "file_count": 1265
+  "file_count": 1266
 }
