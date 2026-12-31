@@ -1,5 +1,6 @@
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 const std = @import("std");
+const builtin = @import("builtin");
 const module_guard = @import("module_guard.zig");
 pub const c = @cImport({
     @cDefine("_WIN32_WINNT", "0x0A00");
@@ -48,58 +49,67 @@ pub fn yes(v: Value) bool {
 pub fn json(value: anytype) ![]u8 {
     return std.json.stringifyAlloc(a, value, .{});
 }
-fn writeAtomicUnderRoot(verified_root: ?[]const u8, path: []const u8, bytes: []const u8, comptime durable: bool) !void {
-    const effective_root: ?[]const u8 = verified_root;
-    if (std.fs.path.dirname(path)) |parent| {
-        if (module_guard.isWindowsDriveAbsolute(parent)) {
-            const clean_parent = try module_guard.ensureDirNoReparse(a, parent, effective_root);
-            a.free(clean_parent);
-        } else {
-            if (effective_root != null) return error.UntrustedRuntimePath;
-            try std.fs.cwd().makePath(parent);
-        }
+fn resolveWindowsPathForAtomicWrite(raw_path: []const u8) ![]u8 {
+    if (module_guard.isWindowsDriveAbsolute(raw_path)) {
+        return a.dupe(u8, raw_path);
     }
-    if (module_guard.isWindowsDriveAbsolute(path)) {
-        try module_guard.rejectExistingReparsePoint(a, path, effective_root);
-    } else if (effective_root != null) {
+    if (raw_path.len == 0 or raw_path[0] == '\\' or raw_path[0] == '/') {
         return error.UntrustedRuntimePath;
     }
+    const cwd_path = std.fs.cwd().realpathAlloc(a, ".") catch return error.UntrustedRuntimePath;
+    defer a.free(cwd_path);
+    if (!module_guard.isWindowsDriveAbsolute(cwd_path)) return error.UntrustedRuntimePath;
+    const joined = try join(&.{ cwd_path, raw_path });
+    errdefer a.free(joined);
+    if (!module_guard.isWindowsDriveAbsolute(joined)) return error.UntrustedRuntimePath;
+    return joined;
+}
+
+fn writeAtomicUnderRoot(verified_root: ?[]const u8, path: []const u8, bytes: []const u8, comptime durable: bool) !void {
+    if (builtin.os.tag != .windows) return error.UnsupportedPlatform;
+
+    const abs_path = try resolveWindowsPathForAtomicWrite(path);
+    defer a.free(abs_path);
+
+    const abs_root: ?[]u8 = if (verified_root) |root|
+        try resolveWindowsPathForAtomicWrite(root)
+    else
+        null;
+    defer if (abs_root) |root| a.free(root);
+    const effective_root: ?[]const u8 = abs_root;
+
+    if (std.fs.path.dirname(abs_path)) |parent| {
+        const clean_parent = try module_guard.ensureDirNoReparse(a, parent, effective_root);
+        a.free(clean_parent);
+    }
+    try module_guard.rejectExistingReparsePoint(a, abs_path, effective_root);
+
     var nonce: [8]u8 = undefined;
     std.crypto.random.bytes(&nonce);
-    const tmp = try fmt("{s}.{s}.tmp", .{ path, std.fmt.fmtSliceHexLower(&nonce) });
+    const tmp = try fmt("{s}.{s}.tmp", .{ abs_path, std.fmt.fmtSliceHexLower(&nonce) });
     defer a.free(tmp);
-    if (module_guard.isWindowsDriveAbsolute(tmp)) {
-        const handle = try module_guard.openFileNoReparse(
-            a,
-            tmp,
-            module_guard.win.GENERIC_WRITE,
-            0,
-            null,
-            module_guard.win.CREATE_NEW,
-            module_guard.win.FILE_ATTRIBUTE_NORMAL,
-            effective_root,
-        );
-        {
-            errdefer module_guard.closeHandle(handle);
-            try module_guard.writeAllHandle(handle, bytes, durable);
-        }
-        module_guard.closeHandle(handle);
-    } else {
-        const file = try std.fs.cwd().createFile(tmp, .{});
-        {
-            errdefer file.close();
-            try file.writeAll(bytes);
-            if (durable) try file.sync();
-        }
-        file.close();
+
+    const handle = try module_guard.openFileNoReparse(
+        a,
+        tmp,
+        module_guard.win.GENERIC_WRITE,
+        0,
+        null,
+        module_guard.win.CREATE_NEW,
+        module_guard.win.FILE_ATTRIBUTE_NORMAL,
+        effective_root,
+    );
+    {
+        errdefer module_guard.closeHandle(handle);
+        try module_guard.writeAllHandle(handle, bytes, durable);
     }
+    module_guard.closeHandle(handle);
     errdefer std.fs.cwd().deleteFile(tmp) catch {};
-    if (module_guard.isWindowsDriveAbsolute(path)) {
-        try module_guard.rejectExistingReparsePoint(a, path, effective_root);
-    }
+
+    try module_guard.rejectExistingReparsePoint(a, abs_path, effective_root);
     const from = try wide(tmp);
     defer a.free(from);
-    const to = try wide(path);
+    const to = try wide(abs_path);
     defer a.free(to);
     const flags: c.DWORD = if (durable) c.MOVEFILE_REPLACE_EXISTING | c.MOVEFILE_WRITE_THROUGH else c.MOVEFILE_REPLACE_EXISTING;
     if (c.MoveFileExW(from.ptr, to.ptr, flags) == 0) return error.AtomicReplaceFailed;
@@ -122,6 +132,9 @@ pub fn writeJsonUnderRoot(verified_root: []const u8, path: []const u8, value: an
 }
 pub fn writeAtomicNoSync(path: []const u8, bytes: []const u8) !void {
     try writeAtomic(path, bytes, false);
+}
+pub fn writeAtomicNoSyncUnderRoot(verified_root: []const u8, path: []const u8, bytes: []const u8) !void {
+    try writeAtomicUnderRoot(verified_root, path, bytes, false);
 }
 pub fn writeJsonNoSync(path: []const u8, value: anytype) !void {
     const bytes = try json(value);

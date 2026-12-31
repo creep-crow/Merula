@@ -1062,20 +1062,19 @@ fn compileFr(ctx: RequestContext, stream: std.net.Stream, method: []const u8, bo
     };
     defer u.a.free(sanitized_body);
 
+    const allowed_root = if (module_guard.isWindowsDriveAbsolute(ctx.home))
+        try u.a.dupe(u8, ctx.home)
+    else
+        try std.fs.path.resolve(u.a, &.{ctx.home});
+    defer u.a.free(allowed_root);
+
     const output_dir = try compileOutputDir(ctx);
     defer u.a.free(output_dir);
-    std.fs.cwd().makePath(output_dir) catch |err| switch (err) {
-        error.PathAlreadyExists => {},
-        else => return err,
-    };
 
     const req_path = try compileRequestPath(output_dir);
     defer u.a.free(req_path);
     defer std.fs.cwd().deleteFile(req_path) catch {};
-    try u.writeAtomicNoSync(req_path, sanitized_body);
-
-    const allowed_root = try std.fs.path.resolve(u.a, &.{ctx.home});
-    defer u.a.free(allowed_root);
+    try u.writeAtomicNoSyncUnderRoot(allowed_root, req_path, sanitized_body);
 
     const executable = inspectExecutable(ctx) catch {
         try send(stream, 502, .{ .ok = false, .@"error" = "CalibrationCompilerUnavailable", .detail = "Failed to execute calibration compiler" });

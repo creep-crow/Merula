@@ -48,6 +48,7 @@ namespace Merula {
 
     public static class CatalogConfinedWriter {
         private const uint GENERIC_WRITE = 0x40000000;
+        private const uint FILE_LIST_DIRECTORY = 0x0001;
         private const uint FILE_READ_ATTRIBUTES = 0x0080;
         private const uint FILE_SHARE_READ = 0x00000001;
         private const uint FILE_SHARE_WRITE = 0x00000002;
@@ -271,10 +272,11 @@ namespace Merula {
                 pos = nextSep + 1;
             }
 
-            // Pin directory handle WITHOUT FILE_SHARE_DELETE to block delete/rename swaps.
+            // Pin directory handle with FILE_LIST_DIRECTORY and WITHOUT FILE_SHARE_DELETE
+            // so NTFS enforces share-mode exclusion against delete/rename swaps.
             IntPtr h = CreateFileW(
                 lexDest,
-                FILE_READ_ATTRIBUTES,
+                FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 IntPtr.Zero,
                 OPEN_EXISTING,

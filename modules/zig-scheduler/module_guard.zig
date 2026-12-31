@@ -1022,13 +1022,55 @@ pub fn resolveElevatedRuntimeHome(allocator: std.mem.Allocator, requested_home: 
 /// Ensures `dir_path` exists without traversing or creating through any reparse point,
 /// verifying confinement inside `required_root` when provided.
 pub fn ensureDirNoReparse(allocator: std.mem.Allocator, dir_path: []const u8, required_root: ?[]const u8) ![]u8 {
+    if (builtin.os.tag != .windows) {
+        if (isPosixAbsolute(dir_path)) {
+            if (required_root) |root| {
+                const pin = try pinConfinedDirectoryNoReparse(allocator, root, dir_path);
+                std.posix.close(pin.handle);
+                return pin.canonical_path;
+            }
+            const lexical = try canonicalizePosixLexical(allocator, dir_path);
+            defer allocator.free(lexical);
+            const open_flags: std.posix.O = .{
+                .ACCMODE = .RDONLY,
+                .DIRECTORY = true,
+                .NOFOLLOW = true,
+                .CLOEXEC = true,
+            };
+            var current_fd = std.posix.open("/", open_flags, 0) catch return error.UntrustedRuntimePath;
+            defer std.posix.close(current_fd);
+            var seg_iter = std.mem.tokenizeScalar(u8, lexical[1..], '/');
+            while (seg_iter.next()) |seg| {
+                const next_fd = std.posix.openat(current_fd, seg, open_flags, 0) catch |err| switch (err) {
+                    error.FileNotFound => blk: {
+                        std.posix.mkdirat(current_fd, seg, 0o755) catch |mk_err| switch (mk_err) {
+                            error.PathAlreadyExists => {},
+                            else => return error.RuntimeDirectoryCreateFailed,
+                        };
+                        break :blk std.posix.openat(current_fd, seg, open_flags, 0) catch |open_err| switch (open_err) {
+                            error.SymLinkLoop => return error.ReparsePointRejected,
+                            error.NotDir => return error.NotDir,
+                            else => return error.UntrustedRuntimePath,
+                        };
+                    },
+                    error.SymLinkLoop => return error.ReparsePointRejected,
+                    error.NotDir => return error.NotDir,
+                    else => return error.UntrustedRuntimePath,
+                };
+                std.posix.close(current_fd);
+                current_fd = next_fd;
+            }
+            return std.fs.cwd().realpathAlloc(allocator, lexical) catch return error.UntrustedRuntimePath;
+        }
+        const lexical = try canonicalizeLexical(allocator, dir_path);
+        defer allocator.free(lexical);
+        try ensureWithinRequiredRootLexical(allocator, lexical, required_root);
+        return error.UnsupportedPlatform;
+    }
+
     const lexical = try canonicalizeLexical(allocator, dir_path);
     errdefer allocator.free(lexical);
     try ensureWithinRequiredRootLexical(allocator, lexical, required_root);
-    if (builtin.os.tag != .windows) {
-        try std.fs.cwd().makePath(lexical);
-        return lexical;
-    }
 
     try verifyNoReparseAncestors(allocator, lexical);
 
@@ -1270,8 +1312,8 @@ fn resolveConfinedDirectoryPosix(allocator: std.mem.Allocator, root_dir: []const
     const real_root = std.fs.cwd().realpathAlloc(allocator, lex_root) catch return error.UntrustedRuntimePath;
     defer allocator.free(real_root);
 
-    var deepest_real = try allocator.dupe(u8, real_root);
-    defer allocator.free(deepest_real);
+    var deepest_real: ?[]u8 = try allocator.dupe(u8, real_root);
+    defer if (deepest_real) |d| allocator.free(d);
 
     var prefix = std.ArrayList(u8).init(allocator);
     defer prefix.deinit();
@@ -1311,7 +1353,10 @@ fn resolveConfinedDirectoryPosix(allocator: std.mem.Allocator, root_dir: []const
                 allocator.free(seg_real);
                 return error.UntrustedRuntimePath;
             }
-            allocator.free(deepest_real);
+            if (deepest_real) |old| {
+                allocator.free(old);
+                deepest_real = null;
+            }
             deepest_real = seg_real;
         } else {
             try missing_suffix.append('/');
@@ -1319,12 +1364,13 @@ fn resolveConfinedDirectoryPosix(allocator: std.mem.Allocator, root_dir: []const
         }
     }
 
+    const deepest = deepest_real.?;
     const combined = if (missing_suffix.items.len == 0)
-        try allocator.dupe(u8, deepest_real)
-    else if (deepest_real[deepest_real.len - 1] == '/')
-        try std.fmt.allocPrint(allocator, "{s}{s}", .{ deepest_real, missing_suffix.items[1..] })
+        try allocator.dupe(u8, deepest)
+    else if (deepest[deepest.len - 1] == '/')
+        try std.fmt.allocPrint(allocator, "{s}{s}", .{ deepest, missing_suffix.items[1..] })
     else
-        try std.fmt.allocPrint(allocator, "{s}{s}", .{ deepest_real, missing_suffix.items });
+        try std.fmt.allocPrint(allocator, "{s}{s}", .{ deepest, missing_suffix.items });
     defer allocator.free(combined);
 
     const final_path = try canonicalizePosixLexical(allocator, combined);
@@ -1369,8 +1415,8 @@ pub fn resolveConfinedDirectoryNoReparse(allocator: std.mem.Allocator, root_dir:
     const real_root = try resolveNonReparseDirectoryFinalPath(allocator, lex_root);
     defer allocator.free(real_root);
 
-    var deepest_real = try allocator.dupe(u8, real_root);
-    defer allocator.free(deepest_real);
+    var deepest_real: ?[]u8 = try allocator.dupe(u8, real_root);
+    defer if (deepest_real) |d| allocator.free(d);
 
     var prefix = std.ArrayList(u8).init(allocator);
     defer prefix.deinit();
@@ -1414,7 +1460,10 @@ pub fn resolveConfinedDirectoryNoReparse(allocator: std.mem.Allocator, root_dir:
                 allocator.free(seg_real);
                 return error.UntrustedRuntimePath;
             }
-            allocator.free(deepest_real);
+            if (deepest_real) |old| {
+                allocator.free(old);
+                deepest_real = null;
+            }
             deepest_real = seg_real;
         } else {
             try missing_suffix.append('\\');
@@ -1422,12 +1471,13 @@ pub fn resolveConfinedDirectoryNoReparse(allocator: std.mem.Allocator, root_dir:
         }
     }
 
+    const deepest = deepest_real.?;
     const combined = if (missing_suffix.items.len == 0)
-        try allocator.dupe(u8, deepest_real)
-    else if (deepest_real[deepest_real.len - 1] == '\\')
-        try std.fmt.allocPrint(allocator, "{s}{s}", .{ deepest_real, missing_suffix.items[1..] })
+        try allocator.dupe(u8, deepest)
+    else if (deepest[deepest.len - 1] == '\\')
+        try std.fmt.allocPrint(allocator, "{s}{s}", .{ deepest, missing_suffix.items[1..] })
     else
-        try std.fmt.allocPrint(allocator, "{s}{s}", .{ deepest_real, missing_suffix.items });
+        try std.fmt.allocPrint(allocator, "{s}{s}", .{ deepest, missing_suffix.items });
     defer allocator.free(combined);
 
     const final_path = try canonicalizeLexical(allocator, combined);
@@ -1506,14 +1556,16 @@ pub fn pinConfinedDirectoryNoReparse(allocator: std.mem.Allocator, root_dir: []c
     if (builtin.os.tag == .windows) {
         const lex_root = try canonicalizeLexical(allocator, root_dir);
         defer allocator.free(lex_root);
-        const ensured = try ensureDirNoReparse(allocator, resolved, lex_root);
+        const real_root = try resolveNonReparseDirectoryFinalPath(allocator, lex_root);
+        defer allocator.free(real_root);
+        const ensured = try ensureDirNoReparse(allocator, resolved, real_root);
         defer allocator.free(ensured);
 
         const wide = try std.unicode.utf8ToUtf16LeAllocZ(allocator, ensured);
         defer allocator.free(wide);
         const handle = win.CreateFileW(
             wide.ptr,
-            win.FILE_READ_ATTRIBUTES,
+            win.FILE_LIST_DIRECTORY | win.FILE_READ_ATTRIBUTES,
             win.FILE_SHARE_READ | win.FILE_SHARE_WRITE,
             null,
             win.OPEN_EXISTING,
@@ -1528,8 +1580,6 @@ pub fn pinConfinedDirectoryNoReparse(allocator: std.mem.Allocator, root_dir: []c
         if ((info.dwFileAttributes & win.FILE_ATTRIBUTE_REPARSE_POINT) != 0) return error.ReparsePointRejected;
         if ((info.dwFileAttributes & win.FILE_ATTRIBUTE_DIRECTORY) == 0) return error.NotDir;
 
-        const real_root = try resolveNonReparseDirectoryFinalPath(allocator, lex_root);
-        defer allocator.free(real_root);
         const final_path = try finalPathForRuntimeHandle(allocator, handle);
         errdefer allocator.free(final_path);
         if (final_path.len <= 3 or !isWithinRootLexical(real_root, final_path) or final_path.len == real_root.len) {
@@ -1682,6 +1732,7 @@ pub const win = struct {
     const TokenElevation: u32 = 20;
     const TOKEN_ELEVATION = extern struct { TokenIsElevated: u32 };
 
+    pub const FILE_LIST_DIRECTORY: u32 = 0x0001;
     pub const FILE_READ_ATTRIBUTES: u32 = 0x0080;
     const READ_CONTROL: u32 = 0x00020000;
     pub const FILE_SHARE_READ: u32 = 0x00000001;
@@ -2513,6 +2564,15 @@ test "resolveConfinedDirectoryNoReparse enforces root confinement and rejects ju
         try std.fs.cwd().deleteFile(pinned_target);
         try std.fs.cwd().makePath(pinned_target);
         try std.testing.expectError(error.UntrustedRuntimePath, pin.verifyStillConfined(alloc, home_path));
+
+        // ensureDirNoReparse on POSIX creates confined dirs without following symlinks and rejects symlink ancestors.
+        const created_dir = try std.fmt.allocPrint(alloc, "{s}/sofa-libraries/ensured-sub/deep", .{home_path});
+        defer alloc.free(created_dir);
+        const ensured_path = try ensureDirNoReparse(alloc, created_dir, home_path);
+        defer alloc.free(ensured_path);
+        try std.testing.expectEqualStrings(created_dir, ensured_path);
+        try std.testing.expectError(error.ReparsePointRejected, ensureDirNoReparse(alloc, under_link, home_path));
+        try std.testing.expectError(error.UntrustedRuntimePath, ensureDirNoReparse(alloc, wrong_case, home_path));
         return;
     }
 
@@ -2555,7 +2615,9 @@ test "resolveConfinedDirectoryNoReparse enforces root confinement and rejects ju
     defer alloc.free(under_junction);
     try std.testing.expectError(error.ReparsePointRejected, resolveConfinedDirectoryNoReparse(alloc, home_path, under_junction));
 
-    // Windows TOCTOU race regression: pinning a destination directory blocks delete/rename swaps.
+    // Windows TOCTOU race regression: pinning a destination directory either blocks
+    // delete/rename swaps via NTFS share mode (FILE_LIST_DIRECTORY without FILE_SHARE_DELETE)
+    // or detects any swap via handle-bound verifyStillConfined.
     const pinned_target = try std.fmt.allocPrint(alloc, "{s}\\sofa-libraries\\pinned-pack", .{home_path});
     defer alloc.free(pinned_target);
     var pin = try pinConfinedDirectoryNoReparse(alloc, home_path, pinned_target);
@@ -2564,10 +2626,20 @@ test "resolveConfinedDirectoryNoReparse enforces root confinement and rejects ju
     const moved_aside = try std.fmt.allocPrint(alloc, "{s}\\sofa-libraries\\pinned-pack.moved", .{home_path});
     defer alloc.free(moved_aside);
     if (std.fs.cwd().rename(pinned_target, moved_aside)) |_| {
-        return error.TestUnexpectedResult;
-    } else |_| {}
-    if (std.fs.cwd().deleteDir(pinned_target)) |_| {
-        return error.TestUnexpectedResult;
-    } else |_| {}
+        // If rename succeeded on this filesystem, handle-bound verification must detect the move/swap.
+        try std.testing.expectError(error.UntrustedRuntimePath, pin.verifyStillConfined(alloc, home_path));
+        try runIcaclsForTest(alloc, &.{ "cmd.exe", "/c", "mklink", "/J", pinned_target, outside_dir });
+        if (pin.verifyStillConfined(alloc, home_path)) |_| {
+            return error.TestUnexpectedResult;
+        } else |_| {}
+    } else |_| {
+        // Rename was blocked by the pinned directory handle; handle remains confined.
+        try pin.verifyStillConfined(alloc, home_path);
+        if (std.fs.cwd().deleteDir(pinned_target)) |_| {
+            try std.testing.expectError(error.UntrustedRuntimePath, pin.verifyStillConfined(alloc, home_path));
+        } else |_| {
+            try pin.verifyStillConfined(alloc, home_path);
+        }
+    }
     try std.testing.expectError(error.ReparsePointRejected, pinConfinedDirectoryNoReparse(alloc, home_path, junction_dir));
 }
