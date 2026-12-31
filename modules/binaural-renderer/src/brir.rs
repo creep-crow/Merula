@@ -671,13 +671,15 @@ fn partition_ir(ir: &[[Vec<f32>; 2]], early: bool) -> Vec<[Vec<f32>; 2]> {
     ir.iter()
         .map(|pair| {
             std::array::from_fn(|ear| {
-                let mut response = pair[ear].clone();
-                for (index, sample) in response.iter_mut().enumerate() {
-                    if early == (index >= T_MIX_FRAMES) {
-                        *sample = 0.;
-                    }
+                let src = &pair[ear];
+                let cut = src.len().min(T_MIX_FRAMES);
+                if early {
+                    src[..cut].to_vec()
+                } else {
+                    let mut response = src.clone();
+                    response[..cut].fill(0.);
+                    response
                 }
-                response
             })
         })
         .collect()
@@ -735,5 +737,153 @@ mod route_table_tests {
         assert_eq!(routes.len(), 0);
         assert!(routes.get(0).is_none());
         assert!(routes.get(bed).is_none());
+    }
+
+    fn make_room_profile(taps: usize) -> PreparedBrir {
+        use crate::brir_profile::BrirEmitter;
+        let dirs = [[-1., 0., 0.], [1., 0., 0.]];
+        let emitters = dirs
+            .into_iter()
+            .enumerate()
+            .map(|(i, direction)| {
+                let ir = [0, 1].map(|ear| {
+                    let mut h = vec![0.0_f32; taps];
+                    h[0] = if ear == i { 0.5 } else { 0.1 };
+                    h[120 + i * 10 + ear] = 0.08;
+                    h[1_200 + i * 7 + ear] = -0.05;
+                    h[T_MIX_FRAMES - 1] = 0.04 * (ear as f32 + 1.0);
+                    h[T_MIX_FRAMES] = -0.03 * (ear as f32 + 1.0);
+                    h[T_MIX_FRAMES + 1] = 0.025;
+                    if taps > 8_500 {
+                        h[8_500 + i * 13 + ear] = 0.02;
+                    }
+                    h[taps - 1] = 0.01;
+                    h
+                });
+                BrirEmitter {
+                    direction,
+                    ir,
+                    measurement: 0,
+                    emitter: i,
+                }
+            })
+            .collect();
+        PreparedBrir::from_emitters(emitters, None).unwrap()
+    }
+
+    #[test]
+    fn long_brir_room_allocates_only_active_early_and_late_tiers() {
+        let taps = 96_000;
+        let room_120 = BrirRoom::new(make_room_profile(taps), 120).unwrap();
+        assert_eq!(room_120.early_filters.tier_lengths(), (60, 480, 0));
+        assert_eq!(room_120.late_filters.tier_lengths(), (0, 480, 3840));
+        assert_eq!(room_120.tail_frames(), taps - 1);
+
+        let room_64 = BrirRoom::new(make_room_profile(taps), 64).unwrap();
+        assert_eq!(room_64.early_filters.tier_lengths(), (64, 512, 0));
+        assert_eq!(room_64.late_filters.tier_lengths(), (0, 512, 4096));
+        assert_eq!(room_64.tail_frames(), taps - 1);
+    }
+
+    #[test]
+    fn brir_room_matches_unsplit_reference_across_early_tmix_and_late_tail() {
+        use crate::ObjectSlice;
+        let taps = 10_000;
+        let block = 120;
+        let (_, raw_ir) = Projection::prepare(make_room_profile(taps)).unwrap();
+        let mut unsplit = Nupols::new_for_block(&raw_ir, block).unwrap();
+        let mut room = BrirRoom::new(make_room_profile(taps), block).unwrap();
+        assert_eq!(room.early_filters.tier_lengths(), (60, 480, 0));
+        assert_eq!(room.late_filters.tier_lengths(), (0, 480, 3840));
+
+        let total_frames = taps + 240;
+        let mut signal = vec![0.0_f32; total_frames];
+        signal[0] = 1.0;
+        for (i, sample) in signal.iter_mut().enumerate().take(180).skip(1) {
+            *sample = ((i as f32) * 0.17).sin() * 0.25;
+        }
+        let pose = HeadPose::default();
+        let mut got = Vec::with_capacity(total_frames);
+        let mut expected = Vec::with_capacity(total_frames);
+        let mut offset = 0;
+        while offset < total_frames {
+            let end = (offset + block).min(total_frames);
+            let n = end - offset;
+            let obj = [ObjectSlice {
+                slot_id: 0,
+                generation: 1,
+                gain: 1.0,
+                raw_xyz_m: [-1.0, 0.0, 0.0],
+                pcm: &signal[offset..end],
+            }];
+            let scene = SceneFrame {
+                frames: n,
+                seq: (offset / block) as u64,
+                discontinuity: false,
+                objects: &obj,
+                beds: &[],
+                lfe: None,
+            };
+            let mut out_room = vec![[0.0_f32; 2]; n];
+            assert!(room.process_scene(&scene, &pose, &mut out_room));
+            got.extend_from_slice(&out_room);
+
+            // Feed the same single speaker direction to the unsplit reference convolver.
+            let zeros = vec![0.0_f32; n];
+            let mut out_ref = vec![[0.0_f32; 2]; n];
+            assert!(unsplit.process(&[&signal[offset..end], &zeros], &mut out_ref));
+            expected.extend_from_slice(&out_ref);
+            offset = end;
+        }
+
+        let mut max_err = 0.0_f32;
+        for (frame, (a, b)) in got.iter().zip(&expected).enumerate() {
+            for ear in 0..2 {
+                let err = (a[ear] - b[ear]).abs();
+                max_err = max_err.max(err);
+                assert!(
+                    err <= 1e-6,
+                    "frame={frame} ear={ear} room={} ref={} err={err}",
+                    a[ear],
+                    b[ear]
+                );
+            }
+        }
+        // Verify non-zero energy across early, T_MIX_FRAMES boundary, and late tail.
+        assert!(got[0][0].abs() > 0.1);
+        assert!(got[T_MIX_FRAMES - 1][0].abs() > 1e-3);
+        assert!(got[T_MIX_FRAMES][0].abs() > 1e-3);
+        assert!(got[8_500][0].abs() > 1e-3);
+        assert!(got[taps - 1][0].abs() > 1e-3);
+        assert!(max_err <= 1e-6);
+
+        // Background mode retains separate early/late filters and renders early samples cleanly.
+        room.reset();
+        room.set_late_mode(LateTailMode::Background);
+        let obj = [ObjectSlice {
+            slot_id: 0,
+            generation: 2,
+            gain: 1.0,
+            raw_xyz_m: [-1.0, 0.0, 0.0],
+            pcm: &signal[..block],
+        }];
+        let scene = SceneFrame {
+            frames: block,
+            seq: 0,
+            discontinuity: false,
+            objects: &obj,
+            beds: &[],
+            lfe: None,
+        };
+        let mut bg_out = vec![[0.0_f32; 2]; block];
+        assert!(room.process_scene(&scene, &pose, &mut bg_out));
+        for (frame, (a, b)) in bg_out.iter().zip(&expected[..block]).enumerate() {
+            for ear in 0..2 {
+                assert!(
+                    (a[ear] - b[ear]).abs() <= 1e-6,
+                    "background early mismatch frame={frame} ear={ear}"
+                );
+            }
+        }
     }
 }

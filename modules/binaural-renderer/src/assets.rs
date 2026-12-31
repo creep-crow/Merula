@@ -47,6 +47,24 @@ pub(crate) struct SpatialHead {
 }
 
 impl SpatialHead {
+    /// Return the radius used by the near-field model.
+    ///
+    /// The UI default is the renderer's nominal 87.5 mm radius. When that
+    /// default is still active, a measured SOFA receiver separation is a more
+    /// accurate physical width for DVF. Any other value is an explicit user
+    /// override and remains authoritative, including for SOFAs whose receiver
+    /// positions are missing or implausible.
+    pub(crate) fn dvf_radius_m(&self, configured: f32) -> f32 {
+        if (configured - PREPARED_RADIUS).abs() <= 1e-6 {
+            self.profile
+                .as_deref()
+                .and_then(Profile::measured_radius_m)
+                .unwrap_or(configured)
+        } else {
+            configured
+        }
+    }
+
     pub(super) fn same_source(&self, other: &Self) -> bool {
         match (&self.profile, &other.profile) {
             (None, None) => true,
@@ -263,6 +281,33 @@ mod phase1_h7_columns;
 #[cfg(test)]
 mod native_tests {
     use super::*;
+
+    #[test]
+    fn dvf_uses_measured_sofa_width_at_the_nominal_radius() {
+        let measured = Profile::from_bytes(H7.to_vec()).unwrap();
+        assert!(
+            (measured.measured_radius_m().unwrap() - 0.09).abs() < 1e-6,
+            "unexpected H7 receiver separation"
+        );
+        let head = SpatialHead {
+            profile: Some(Arc::new(measured)),
+            reference_gain: [1.; 2],
+            glider: None,
+            mag_banks: Arc::default(),
+            file_key: None,
+        };
+        assert!((head.dvf_radius_m(PREPARED_RADIUS) - 0.09).abs() < 1e-6);
+        // A non-nominal value is an explicit user override.
+        assert_eq!(head.dvf_radius_m(0.1), 0.1);
+        let analytic = SpatialHead {
+            profile: None,
+            reference_gain: [1.; 2],
+            glider: None,
+            mag_banks: Arc::default(),
+            file_key: None,
+        };
+        assert_eq!(analytic.dvf_radius_m(PREPARED_RADIUS), PREPARED_RADIUS);
+    }
 
     #[test]
     fn native_matrices_are_shared_by_head_but_private_profiles_are_not_global() {
