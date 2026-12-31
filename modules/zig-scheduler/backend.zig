@@ -228,7 +228,7 @@ test "reload-dsp keeps the unified endpoint, acknowledges stereo gain, and isola
     var combined = try u.load(request_file);
     defer combined.deinit();
     try std.testing.expectEqual(@as(f64, 0.25), u.field(u.field(combined.value, "processing"), "master").float);
-    try std.testing.expectEqual(@as(f64, -48), try Controller.jsonFloat(u.field(combined.value, "pcmStereoGainDb")));
+    try std.testing.expectEqual(@as(f64, -48), try u.float(u.field(combined.value, "pcmStereoGainDb")));
     // A legacy host's success for DSP only must not promote a gain it ignored.
     try u.writeJson(status, .{ .revision = mixed, .configRevision = "2" ** 64, .applied = true });
     try controller.tick();
@@ -2418,7 +2418,7 @@ pub const Controller = struct {
         const ack_cfg_rev: ?[]const u8 = u.string(u.field(ack.value, "configRevision")) catch null;
         const applied_req = u.number(u.field(ack.value, "appliedRevision")) catch null;
         const applied_cfg = u.string(u.field(ack.value, "appliedConfigRevision")) catch null;
-        const applied_gain = jsonFloat(u.field(ack.value, "appliedPcmStereoGainDb")) catch null;
+        const applied_gain = u.float(u.field(ack.value, "appliedPcmStereoGainDb")) catch null;
         var transient_ack = false;
         for (self.pending_reloads.items) |item| {
             if (item.request == ack_rev) {
@@ -2701,14 +2701,6 @@ pub const Controller = struct {
             .leaseSeconds = op.test_signal_default_lease_seconds,
             .@"error" = self.test_signal_error,
         });
-    }
-    fn jsonFloat(v: u.Value) !f64 {
-        return switch (v) {
-            .float => v.float,
-            .integer => @floatFromInt(v.integer),
-            .number_string => |s| std.fmt.parseFloat(f64, s) catch error.ExpectedNumber,
-            else => error.ExpectedNumber,
-        };
     }
     pub const HookObservation = struct {
         verified: bool = false,
@@ -3660,41 +3652,32 @@ pub const Controller = struct {
             const active_playback = session.playback orelse return error.TestSignalUnavailable;
             const active_processing = active_playback.processingConfig();
             if (active_processing.bypass) return error.TestSignalBlockedByBypass;
-            const max_channels = active_processing.channels;
-            const wf_val = u.field(value, "waveform");
-            const wf_str = if (wf_val == .null) "pink" else try u.string(wf_val);
-            const wf = op.TestSignalWaveform.fromName(wf_str) orelse return error.InvalidTestSignalWaveform;
-            const channel = std.math.cast(u32, try u.number(u.field(value, "channel"))) orelse return error.InvalidTestSignalChannel;
-            const freq_val = u.field(value, "frequencyHz");
-            const freq = if (freq_val == .null) 1000.0 else try jsonFloat(freq_val);
-            const level_val = u.field(value, "levelDbfs");
-            const level = if (level_val == .null) op.test_signal_default_level_dbfs else try jsonFloat(level_val);
-            const cfg = op.TestSignalConfig{
-                .active = 1,
-                .waveform = @intFromEnum(wf),
-                .channel = channel,
-                .frequency_hz = freq,
-                .level_dbfs = level,
-            };
-            try cfg.validate(max_channels);
+            const parsed_req = try op.parseTestSignalRequest(value, .{
+                .max_channels = active_processing.channels,
+                .require_waveform = false,
+                .require_active_flag = false,
+                .parse_lease = false,
+            });
+            const cfg = parsed_req.config;
+            const wf = parsed_req.waveform;
             var target = try self.prepareTestSignalRequest(session.outputDirectory);
             defer target.deinit();
             try u.writeJson(target.path, .{
                 .revision = target.revision,
                 .active = true,
                 .waveform = wf.toName(),
-                .channel = channel,
-                .frequencyHz = freq,
-                .levelDbfs = level,
+                .channel = cfg.channel,
+                .frequencyHz = cfg.frequency_hz,
+                .levelDbfs = cfg.level_dbfs,
                 .leaseSeconds = op.test_signal_default_lease_seconds,
             });
             self.test_signal_revision = target.revision;
             self.test_signal_pending_stop_revision = null;
             self.test_signal_active = true;
             self.test_signal_waveform = wf.toName();
-            self.test_signal_channel = channel;
-            self.test_signal_frequency_hz = freq;
-            self.test_signal_level_dbfs = level;
+            self.test_signal_channel = cfg.channel;
+            self.test_signal_frequency_hz = cfg.frequency_hz;
+            self.test_signal_level_dbfs = cfg.level_dbfs;
             self.test_signal_expires_at_ms = c.GetTickCount64() + op.test_signal_default_lease_seconds * 1000;
             self.test_signal_error = null;
             return .{ .immediate = try self.testSignalStatusJson() };

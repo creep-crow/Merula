@@ -6,7 +6,7 @@ import {createViewProjector} from './view-camera.js';
 import {ProjectedField} from './field-surface.js';
 import {emitGrid,gridHeightAt} from './ground-grid.js';
 import {rotation} from './navigation.js';
-import {spectrumColor,stagePalette} from './stage-overlay.js';
+import {StageOverlay,spectrumColor,stagePalette} from './stage-overlay.js';
 import {MeterBank} from './meters.js';
 import {WeakGeometryPool,WeakTopologyCache} from './weak-field.js';
 import {MockElement,runAppHarness} from './test-app-harness.js';
@@ -72,6 +72,7 @@ function createAnnotationCanvas(){
   const frame={labels:[],boxes:[],triangles:0,callouts:[],paints:0,arcs:0};
   const ctx={
     setTransform(){},setLineDash(){},beginPath(){},moveTo(){},lineTo(){},
+    save(){},restore(){},translate(){},scale(){},
     arc(x,y,r){
       assert([x,y,r].every(Number.isFinite)&&r>=0,'finite projected point');
       frame.arcs++;
@@ -777,6 +778,304 @@ for(const hz of [60,75,120,144]){
     WeakGeometryPool.prototype.growPoints=origGrowPoints;
     WeakGeometryPool.prototype.growPaths=origGrowPaths;
     h.cleanup();
+  }
+}
+
+// Test 8: StageOverlay spatial hashing equivalence, gradient cache invalidation, and 300-frame 160-marker benchmark.
+{
+  const prevDocument=globalThis.document;
+  const createOverlayMock=()=>{
+    const frame={labels:[],callouts:[],linearGradients:[],radialGradients:[],fillRects:[]};
+    const canvas=new MockElement('canvas');
+    const ctx={
+      setTransform(){},setLineDash(){},beginPath(){},moveTo(){},lineTo(){},
+      save(){},restore(){},translate(){},scale(){},
+      arc(){},fill(){},stroke(){},strokeText(){},closePath(){},rect(){},
+      fillRect(x,y,w,h){frame.fillRects.push([x,y,w,h]);},
+      clearRect(){frame.labels.length=0;frame.callouts.length=0;frame.fillRects.length=0;},
+      createLinearGradient(...args){
+        const stops=[];
+        const g={args,stops,addColorStop(o,c){stops.push([o,c]);}};
+        frame.linearGradients.push(g);
+        return g;
+      },
+      createRadialGradient(...args){
+        const stops=[];
+        const g={args,stops,addColorStop(o,c){stops.push([o,c]);}};
+        frame.radialGradients.push(g);
+        return g;
+      },
+      roundRect(x,y,w,h){frame.callouts.push([x,y,w,h]);},
+      measureText(label){return {width:label.length*8};},
+      fillText(label,x,y){frame.labels.push([label,x,y]);},
+    };
+    canvas.getContext=type=>type==='2d'?ctx:null;
+    const scene=new MockElement('canvas');
+    scene.clientWidth=1024;
+    scene.clientHeight=720;
+    scene.after=()=>{};
+    return {canvas,ctx,scene,frame};
+  };
+
+  // Reference baseline subclass using the original linear box scans to verify exact label & callout equivalence.
+  class BaselineStageOverlay extends StageOverlay {
+    available(x,y,w,h){
+      if(x<4||x+w>this.w-4||y<this.top||y+h>this.bottom)return false;
+      for(let i=0;i<this.boxCount;i++){
+        this.linearAvailableScans++;
+        const box=this.boxes[i];
+        if(x<box.right&&box.left<x+w&&y<box.bottom&&box.top<y+h)return false;
+      }
+      return true;
+    }
+    callout(){
+      const origBoxCounts=this.boxCounts;
+      const origReserve=this.reserve.bind(this);
+      // Temporarily force linear scan in callout by using a single-cell grid covering the entire canvas.
+      const prevCols=this.boxCols,prevRows=this.boxRows,prevBuckets=this.boxBuckets,prevTouched=this.boxTouched,prevTouchedCount=this.boxTouchedCount;
+      this.boxCols=1;this.boxRows=1;
+      const allBoxes=[];
+      for(let i=0;i<this.boxCount;i++)allBoxes.push(this.boxes[i]);
+      this.boxBuckets=[allBoxes];
+      this.boxCounts=new Int32Array([this.boxCount]);
+      this.boxTouched=[0];
+      this.boxTouchedCount=this.boxCount?1:0;
+      const beforeStamp=this.boxStamp;
+      try{
+        super.callout();
+      }finally{
+        this.linearCalloutScans+=(this.boxStamp-beforeStamp)*this.boxCount;
+        this.boxCols=prevCols;this.boxRows=prevRows;this.boxBuckets=prevBuckets;this.boxCounts=origBoxCounts;
+        this.boxTouched=prevTouched;this.boxTouchedCount=prevTouchedCount;
+        this.reserve=origReserve;
+      }
+    }
+  }
+
+  const makeSceneMarkers=(totalCount)=>{
+    const markers=[];
+    for(const ch of layout714Json.channels){
+      if(ch.channelId==='LFE'||!ch.direction)continue;
+      markers.push({
+        key:ch.channelId,p:ch.direction,meter:{rmsDbfs:-18,silent:false},alpha:1,slot:null,dynamic:false,voice:false,
+      });
+    }
+    let idx=1;
+    while(markers.length<totalCount){
+      const t=idx*0.61803398875;
+      const angle=t*Math.PI*2;
+      const cluster=idx%7===0?0.025:0;
+      const r=0.25+(idx%13)*0.09;
+      const elev=((idx%5)-2)*0.22;
+      const p=[Math.sin(angle+cluster)*r,elev,-Math.cos(angle+cluster)*r];
+      markers.push({
+        key:`obj:${idx}`,p,meter:{rmsDbfs:-12-(idx%30),silent:false},alpha:1,slot:idx,dynamic:true,voice:idx%9===0,
+      });
+      idx++;
+    }
+    return markers;
+  };
+
+  const makePalette=(overrides={})=>({
+    ground:'#0e0e0e',ink:'#eae6df',muted:'#aca79e',accent:'#e39e38',activeInk:'#e39e38',
+    font:'500 13px monospace',
+    base:[0.055,0.055,0.055],main:[0.918,0.902,0.875],secondary:[0.675,0.655,0.62],focus:[0.89,0.62,0.22],
+    ...overrides,
+  });
+
+  const gridRotation=rotation(0,0);
+  const runOverlayFrame=(overlay,project,w,h,dpr,colors,markers,selected,hud=[])=>{
+    overlay.hud=hud;
+    overlay.top=hud.length?36:0;
+    overlay.lowerInset=28;
+    overlay.begin(project,w,h,dpr,colors,-0.17,gridRotation,true,selected);
+    for(const m of markers){
+      overlay.marker(m.key,m.p,m.meter,m.alpha,m.slot,m.dynamic,m.voice);
+    }
+    overlay.paint();
+  };
+
+  const countSpatialAvailableScans=(overlay,x,y,w,h)=>{
+    if(x<4||x+w>overlay.w-4||y<overlay.top||y+h>overlay.bottom)return 0;
+    const cols=overlay.boxCols,rows=overlay.boxRows;
+    const x0=Math.max(0,Math.min(cols-1,Math.floor(x/64)||0));
+    const x1=Math.max(0,Math.min(cols-1,Math.floor((x+w)/64)||0));
+    const y0=Math.max(0,Math.min(rows-1,Math.floor(y/64)||0));
+    const y1=Math.max(0,Math.min(rows-1,Math.floor((y+h)/64)||0));
+    const seen=new Set();
+    let checks=0;
+    for(let cy=y0;cy<=y1;cy++){
+      for(let cx=x0;cx<=x1;cx++){
+        const idx=cy*cols+cx;
+        const count=overlay.boxCounts[idx];
+        const bucket=overlay.boxBuckets[idx];
+        for(let k=0;k<count;k++){
+          const box=bucket[k];
+          if(seen.has(box))continue;
+          seen.add(box);
+          checks++;
+          if(x<box.right&&box.left<x+w&&y<box.bottom&&box.top<y+h)return checks;
+        }
+      }
+    }
+    return checks;
+  };
+
+  const expectedCrowded=(items,compact)=>{
+    const threshold=compact?165:295;
+    const flags=new Array(items.length).fill(false);
+    for(let i=0;i<items.length;i++){
+      for(let j=0;j<i;j++){
+        const dx=items[j].x-items[i].x,dy=items[j].y-items[i].y;
+        if(dx*dx+dy*dy<threshold)flags[i]=flags[j]=true;
+      }
+    }
+    return flags;
+  };
+
+  const countSpatialMarkerChecks=(overlay)=>{
+    const cell=overlay.markerCell,cols=overlay.markerCols,rows=overlay.markerRows;
+    const counts=new Int32Array(cols*rows);
+    let checks=0;
+    for(const item of overlay.items){
+      const gx=Math.max(0,Math.min(cols-1,Math.floor(item.x/cell)||0));
+      const gy=Math.max(0,Math.min(rows-1,Math.floor(item.y/cell)||0));
+      const x0=Math.max(0,gx-1),x1=Math.min(cols-1,gx+1);
+      const y0=Math.max(0,gy-1),y1=Math.min(rows-1,gy+1);
+      for(let cy=y0;cy<=y1;cy++){
+        for(let cx=x0;cx<=x1;cx++)checks+=counts[cy*cols+cx];
+      }
+      counts[gy*cols+gx]++;
+    }
+    return checks;
+  };
+
+  try{
+    const palette=makePalette();
+    const scenarios=[
+      {name:'28-marker standard',count:28,w:1024,h:720,camera:{yaw:.42,tilt:.48,zoom:1},selected:'obj:5',hud:[{x:8,y:8,w:140,h:24}]},
+      {name:'160-marker standard',count:160,w:1024,h:720,camera:{yaw:.42,tilt:.48,zoom:1},selected:'obj:14',hud:[{x:8,y:8,w:140,h:24}]},
+      {name:'160-marker compact',count:160,w:480,h:360,camera:{yaw:-.35,tilt:.62,zoom:1.15},selected:'obj:7',hud:[{x:4,y:4,w:120,h:20}]},
+      {name:'out-of-bounds markers and HUD',count:40,w:800,h:600,camera:{yaw:.2,tilt:.35,zoom:2.8},selected:'obj:3',hud:[{x:-40,y:-20,w:90,h:40},{x:770,y:570,w:90,h:60}]},
+    ];
+
+    for(const sc of scenarios){
+      const mockOpt=createOverlayMock();
+      const mockBase=createOverlayMock();
+      globalThis.document={createElement:()=>mockOpt.canvas};
+      const opt=new StageOverlay(mockOpt.scene);
+      globalThis.document={createElement:()=>mockBase.canvas};
+      const base=new BaselineStageOverlay(mockBase.scene);
+      base.linearAvailableScans=0;
+      base.linearCalloutScans=0;
+
+      const project=createViewProjector(sc.camera,sc.w/sc.h,.04);
+      const markers=makeSceneMarkers(sc.count);
+      runOverlayFrame(opt,project,sc.w,sc.h,2,palette,markers,sc.selected,sc.hud);
+      runOverlayFrame(base,project,sc.w,sc.h,2,palette,markers,sc.selected,sc.hud);
+
+      const expected=expectedCrowded(opt.items,opt.compact);
+      const actual=opt.items.map(item=>item.crowded);
+      assert.deepEqual(actual,expected,`${sc.name}: spatial hash crowded flags match O(N^2) baseline`);
+      assert.deepEqual(mockOpt.frame.labels,mockBase.frame.labels,`${sc.name}: label placements match baseline`);
+      assert.deepEqual(mockOpt.frame.callouts,mockBase.frame.callouts,`${sc.name}: callout coordinates match baseline`);
+
+      // Verify reselect() resets the box grid and matches baseline without calling begin().
+      opt.reselect('FL');
+      base.reselect('FL');
+      assert.deepEqual(mockOpt.frame.labels,mockBase.frame.labels,`${sc.name}: reselect() label placements match baseline`);
+      assert.deepEqual(mockOpt.frame.callouts,mockBase.frame.callouts,`${sc.name}: reselect() callout coordinates match baseline`);
+    }
+
+    // Verify gradient caching and immediate invalidation on palette, forced-colors, and dimension changes.
+    {
+      const mock=createOverlayMock();
+      globalThis.document={createElement:()=>mock.canvas};
+      const overlay=new StageOverlay(mock.scene);
+      const project=createViewProjector({yaw:.42,tilt:.48,zoom:1},1024/720,.04);
+      const markers=makeSceneMarkers(28);
+
+      runOverlayFrame(overlay,project,1024,720,1,palette,markers,'obj:5');
+      assert.equal(mock.frame.linearGradients.length,2,'frame 1 allocates bed and elevated linear gradients');
+      assert.equal(mock.frame.radialGradients.length,1,'frame 1 allocates unit radial aperture gradient');
+      assert.deepEqual(mock.frame.radialGradients[0].args,[0,0,0,0,0,1],'radial aperture gradient uses unit radius');
+
+      // Static subsequent frames allocate zero gradients.
+      for(let f=0;f<5;f++)runOverlayFrame(overlay,project,1024,720,1,palette,markers,'obj:5');
+      assert.equal(mock.frame.linearGradients.length,2,'static camera frames reuse cached linear gradients');
+      assert.equal(mock.frame.radialGradients.length,1,'static camera frames reuse cached radial aperture gradient');
+
+      // Theme / palette switch immediately invalidates RGB string and gradients.
+      const lightPalette=makePalette({
+        ink:'#181715',muted:'#5c5850',accent:'#b86d10',
+        secondary:[0.36,0.345,0.314],
+      });
+      runOverlayFrame(overlay,project,1024,720,1,lightPalette,markers,'obj:5');
+      assert.equal(mock.frame.linearGradients.length,4,'theme switch recreates linear gradients immediately');
+      assert.equal(mock.frame.radialGradients.length,2,'theme switch recreates radial aperture gradient immediately');
+      assert(mock.frame.linearGradients[2].stops[0][1].startsWith('rgba(92,88,80,'),'precomputed secondary RGB updates on theme switch');
+      assert.equal(mock.frame.radialGradients[1].stops[0][1],'#b86d10','aperture gradient updates accent stop on theme switch');
+
+      // Forced-colors switch immediately invalidates gradients.
+      const forcedPalette=makePalette({
+        ink:'rgb(255, 255, 255)',muted:'rgb(255, 255, 255)',accent:'rgb(255, 255, 0)',
+        secondary:[1,1,1],forced:true,
+      });
+      runOverlayFrame(overlay,project,1024,720,1,forcedPalette,markers,'obj:5');
+      assert.equal(mock.frame.linearGradients.length,6,'forced-colors switch recreates linear gradients immediately');
+      assert.equal(mock.frame.radialGradients.length,3,'forced-colors switch recreates radial aperture gradient immediately');
+
+      // Canvas dimension change immediately invalidates cached gradients.
+      runOverlayFrame(overlay,project,1280,720,1,forcedPalette,markers,'obj:5');
+      assert.equal(mock.frame.linearGradients.length,8,'canvas resize invalidates and recreates linear gradients');
+      assert.equal(mock.frame.radialGradients.length,4,'canvas resize invalidates and recreates radial aperture gradient');
+    }
+
+    // 300-frame benchmark at 160 markers on static camera.
+    {
+      const mock=createOverlayMock();
+      const mockBase=createOverlayMock();
+      globalThis.document={createElement:()=>mock.canvas};
+      const overlay=new StageOverlay(mock.scene);
+      globalThis.document={createElement:()=>mockBase.canvas};
+      const baseline=new BaselineStageOverlay(mockBase.scene);
+      baseline.linearAvailableScans=0;
+      baseline.linearCalloutScans=0;
+      const project=createViewProjector({yaw:.42,tilt:.48,zoom:1},1024/720,.04);
+      const markers=makeSceneMarkers(160);
+      const hud=[{x:8,y:8,w:140,h:24}];
+
+      // Count spatial available() box comparisons vs linear baseline on one 160-marker frame.
+      let spatialAvailableScans=0;
+      const origAvailable=overlay.available.bind(overlay);
+      overlay.available=(x,y,w,h)=>{
+        spatialAvailableScans+=countSpatialAvailableScans(overlay,x,y,w,h);
+        return origAvailable(x,y,w,h);
+      };
+      runOverlayFrame(overlay,project,1024,720,1,palette,markers,'obj:14',hud);
+      overlay.available=origAvailable;
+      runOverlayFrame(baseline,project,1024,720,1,palette,markers,'obj:14',hud);
+
+      const linearAfterWarmup=mock.frame.linearGradients.length;
+      const radialAfterWarmup=mock.frame.radialGradients.length;
+      const spatialMarkerChecks=countSpatialMarkerChecks(overlay);
+      const baselineMarkerChecks=(markers.length*(markers.length-1))/2;
+      assert(spatialMarkerChecks<baselineMarkerChecks/5,`spatial hash reduces 160-marker crowding checks (${spatialMarkerChecks} vs ${baselineMarkerChecks})`);
+      assert(spatialAvailableScans<baseline.linearAvailableScans/3,`coarse box grid reduces 160-marker label box scans (${spatialAvailableScans} vs ${baseline.linearAvailableScans})`);
+
+      const t0=performance.now();
+      for(let f=0;f<300;f++){
+        runOverlayFrame(overlay,project,1024,720,1,palette,markers,'obj:14',hud);
+      }
+      const elapsedMs=performance.now()-t0;
+      const steadyLinearAllocs=mock.frame.linearGradients.length-linearAfterWarmup;
+      const steadyRadialAllocs=mock.frame.radialGradients.length-radialAfterWarmup;
+      assert.equal(steadyLinearAllocs,0,'300 static frames perform zero steady-state linear gradient allocations');
+      assert.equal(steadyRadialAllocs,0,'300 static frames perform zero steady-state radial gradient allocations');
+      console.log(`StageOverlay 300-frame 160-marker benchmark: ${(elapsedMs/300).toFixed(3)} ms/frame, markerChecks=${spatialMarkerChecks}/${baselineMarkerChecks}, labelBoxScans=${spatialAvailableScans}/${baseline.linearAvailableScans}, steadyGradients=${steadyLinearAllocs+steadyRadialAllocs}`);
+    }
+  }finally{
+    globalThis.document=prevDocument;
   }
 }
 

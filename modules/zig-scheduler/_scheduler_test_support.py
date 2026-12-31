@@ -1,9 +1,11 @@
 # Modified by the Merula project, 2026-12-28. See MODIFICATIONS.md.
-"""Shared Windows ACL staging and serve-host lifecycle helpers for Zig scheduler tests."""
+"""Shared Windows ACL staging and host lifecycle helpers for Zig scheduler tests."""
 
 from contextlib import contextmanager
+import http.client
 import json
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import time
@@ -23,8 +25,11 @@ FLAGS = ICACLS_SUBPROCESS_FLAGS
 
 __all__ = (
     "FLAGS",
+    "WebHostClient",
     "is_windows_elevated",
     "managed_serve_host",
+    "managed_web_host",
+    "reserve_loopback_port",
     "run_icacls",
     "stage_trusted_install_subtree",
     "wait_for",
@@ -167,3 +172,141 @@ def managed_serve_host(
                     exit_timeout,
                     force_kill=(teardown == "terminate" or timeout_fallback == "kill"),
                 )
+
+
+def reserve_loopback_port():
+    """Allocate an ephemeral TCP port on 127.0.0.1."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+class WebHostClient:
+    """Lightweight HTTP client handle for a managed ``web-host`` process."""
+
+    def __init__(self, process, port, ready_payload, *, timeout=5):
+        self.process = process
+        self.port = port
+        self.ready_payload = ready_payload
+        self.timeout = timeout
+
+    def request(self, method, path, body=None, headers=None, *, timeout=None):
+        connection = http.client.HTTPConnection(
+            "127.0.0.1",
+            self.port,
+            timeout=self.timeout if timeout is None else timeout,
+        )
+        try:
+            connection.request(method, path, body=body, headers=headers or {})
+            response = connection.getresponse()
+            payload = response.read()
+            return response.status, payload, dict(response.getheaders())
+        finally:
+            connection.close()
+
+    def get_json(self, path, headers=None, *, timeout=None):
+        code, body, _ = self.request("GET", path, headers=headers, timeout=timeout)
+        assert code == 200, (code, body)
+        return json.loads(body)
+
+
+def _read_stderr_text(process):
+    if process.stderr is None or process.stderr.closed:
+        return ""
+    return process.stderr.read().decode(errors="replace").strip()
+
+
+@contextmanager
+def managed_web_host(
+    exe,
+    root,
+    fsa_config,
+    *,
+    home=None,
+    port=None,
+    extra_args=None,
+    env=None,
+    ready_path="/api/web/bootstrap",
+    ready_timeout=10,
+    request_timeout=5,
+    poll_interval=0.05,
+    exit_timeout=5,
+):
+    """Launch an isolated ``web-host``, wait for readiness JSON, and tear it down."""
+    bound_port = reserve_loopback_port() if port is None else int(port)
+    command = [
+        str(exe),
+        "web-host",
+        "--root",
+        str(root),
+    ]
+    if home is not None:
+        command.extend(["--home", str(home)])
+    command.extend(
+        [
+            "--fsa-config",
+            str(fsa_config),
+            "--port",
+            str(bound_port),
+        ]
+    )
+    if extra_args:
+        command.extend(str(arg) for arg in extra_args)
+
+    popen_kwargs = dict(FLAGS)
+    popen_kwargs["stdout"] = subprocess.DEVNULL
+    popen_kwargs["stderr"] = subprocess.PIPE
+    if env is not None:
+        popen_kwargs["env"] = env
+
+    process = subprocess.Popen(command, **popen_kwargs)
+    client = WebHostClient(process, bound_port, None, timeout=request_timeout)
+    try:
+        deadline = time.monotonic() + ready_timeout
+        ready_payload = None
+        last_status = None
+        while True:
+            if process.poll() is not None:
+                stderr_text = _read_stderr_text(process)
+                detail = f": {stderr_text}" if stderr_text else ""
+                raise RuntimeError(
+                    f"web-host exited early with code {process.returncode}{detail}"
+                )
+            remaining = deadline - time.monotonic()
+            poll_request_timeout = min(request_timeout, max(remaining, 0.05))
+            try:
+                code, payload, _ = client.request(
+                    "GET", ready_path, timeout=poll_request_timeout
+                )
+                if code == 200:
+                    ready_payload = json.loads(payload)
+                    break
+                last_status = code
+            except (OSError, http.client.HTTPException):
+                pass
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if process.poll() is not None:
+                    stderr_text = _read_stderr_text(process)
+                    detail = f": {stderr_text}" if stderr_text else ""
+                    raise RuntimeError(
+                        f"web-host exited early with code {process.returncode}{detail}"
+                    )
+                status_note = (
+                    f" (last HTTP status {last_status})"
+                    if last_status is not None
+                    else ""
+                )
+                raise RuntimeError(
+                    f"web-host did not become ready on {ready_path} "
+                    f"within {ready_timeout}s{status_note}"
+                )
+            time.sleep(min(poll_interval, remaining))
+        client.ready_payload = ready_payload
+        yield client
+    finally:
+        try:
+            _reap_host(process, exit_timeout)
+        finally:
+            if process.stderr is not None and not process.stderr.closed:
+                process.stderr.close()

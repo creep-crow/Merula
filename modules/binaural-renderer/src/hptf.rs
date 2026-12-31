@@ -298,178 +298,35 @@ pub struct CalibrationPreview {
     pub has_1khz_anchor: bool,
 }
 
-fn parse_curve(text: &str, delimiter: char) -> Result<FrequencyResponse, CalibrationError> {
-    let mut f = Vec::new();
-    let mut db = Vec::new();
-    let mut saw_data = false;
-    let mut value_column = 1usize;
-    for raw_line in text.lines() {
-        let raw_line = raw_line.trim();
-        if raw_line.starts_with(['#', '*', ';']) {
-            continue;
-        }
-        let line = raw_line;
-        if line.is_empty() || line.starts_with(';') {
-            continue;
-        }
-        let fields: Vec<_> = if delimiter == ' ' {
-            line.split_whitespace().collect()
-        } else {
-            line.split(delimiter).map(str::trim).collect()
-        };
-        if fields.len() < 2 {
-            if saw_data {
-                return Err(CalibrationError::MismatchedGrid);
-            }
-            continue;
-        }
-        let lower = line.to_ascii_lowercase();
-        if !saw_data && fields[0].parse::<f32>().is_err() {
-            let units_unknown = ["magnitude", "amplitude", "pa", "volts"]
-                .iter()
-                .any(|unit| lower.contains(unit));
-            if units_unknown
-                || (lower.contains("gain") || lower.contains("level")) && !lower.contains("db")
-            {
-                return Err(CalibrationError::UnknownUnits);
-            }
-            if let Some(index) = fields.iter().position(|field| {
-                let name = field.to_ascii_lowercase();
-                name == "raw"
-                    || name.contains("gain")
-                    || name.contains("level")
-                    || name.contains("db")
-            }) {
-                value_column = index;
-            } else if let Some(index) = fields
-                .iter()
-                .position(|field| field.eq_ignore_ascii_case("error"))
-            {
-                value_column = index;
-            }
-            continue;
-        }
-        if saw_data && fields[0].parse::<f32>().is_err() && line.contains([':', '=']) {
-            continue;
-        }
-        if value_column >= fields.len() {
-            return Err(CalibrationError::MismatchedGrid);
-        }
-        let hz = match fields[0].parse::<f32>() {
-            Ok(v) => v,
-            Err(_) if !saw_data => continue,
-            Err(_) => return Err(CalibrationError::MismatchedGrid),
-        };
-        let value = fields[value_column]
-            .parse::<f32>()
-            .map_err(|_| CalibrationError::MismatchedGrid)?;
-        if !hz.is_finite() || !value.is_finite() {
-            return Err(CalibrationError::NonFinite);
-        }
-        f.push(hz);
-        db.push(value);
-        saw_data = true;
+fn map_fr_compile_error(error: FrCompileError) -> CalibrationError {
+    match error.code.as_str() {
+        "NonFinite" => CalibrationError::NonFinite,
+        "NonMonotonicGrid" => CalibrationError::NonMonotonicGrid,
+        "UnknownUnits" => CalibrationError::UnknownUnits,
+        _ => CalibrationError::MismatchedGrid,
     }
-    FrequencyResponse::new(f, db)
 }
 
+/// Parses an AutoEq-style CSV frequency-response export via [`parse_fr_text`].
+///
+/// Compatibility note: `target: diffuse` / `target: df` declares a target curve
+/// for an uncompensated measurement and maps to [`CompensationState::None`],
+/// whereas `compensation: diffuse` / `eq: diffuse` / `equalization: diffuse`
+/// declares an already diffuse-field-compensated measurement and maps to
+/// [`CompensationState::DiffuseField`].
 pub fn parse_autoeq_csv(text: &str) -> Result<Hptf5128Import, CalibrationError> {
-    let delimiter = text
-        .lines()
-        .filter(|line| !line.trim_start().starts_with(['#', '*', ';']))
-        .find_map(|line| {
-            [',', ';', '\t']
-                .into_iter()
-                .max_by_key(|candidate| line.matches(*candidate).count())
-        })
-        .unwrap_or(',');
-    let response = parse_curve(text, delimiter)?;
-    let (model, pad, anc_mode, side, rig, compensation) = parse_metadata(text);
-    Ok(Hptf5128Import {
-        response,
-        source: "AutoEq CSV".into(),
-        side,
-        model,
-        pad,
-        anc_mode,
-        units: "dB".into(),
-        rig,
-        compensation,
-    })
+    parse_fr_text(text, "csv", None).map_err(map_fr_compile_error)
 }
 
+/// Parses a REW text frequency-response export via [`parse_fr_text`].
+///
+/// Compatibility note: `target: diffuse` / `target: df` declares a target curve
+/// for an uncompensated measurement and maps to [`CompensationState::None`],
+/// whereas `compensation: diffuse` / `eq: diffuse` / `equalization: diffuse`
+/// declares an already diffuse-field-compensated measurement and maps to
+/// [`CompensationState::DiffuseField`].
 pub fn parse_rew_txt(text: &str) -> Result<Hptf5128Import, CalibrationError> {
-    let response = parse_curve(text, ' ')?;
-    let (model, pad, anc_mode, side, rig, compensation) = parse_metadata(text);
-    Ok(Hptf5128Import {
-        response,
-        source: "REW TXT".into(),
-        side,
-        model,
-        pad,
-        anc_mode,
-        units: "dB".into(),
-        rig,
-        compensation,
-    })
-}
-
-fn parse_metadata(
-    text: &str,
-) -> (
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    String,
-    Rig,
-    CompensationState,
-) {
-    let mut model = None;
-    let mut pad = None;
-    let mut anc_mode = None;
-    let mut side = "mono".to_owned();
-    let mut rig = Rig::Unknown;
-    let mut compensation = CompensationState::None;
-    for raw_line in text.lines() {
-        let line = raw_line.trim().trim_start_matches(['#', '*', ';']).trim();
-        let Some((key, value)) = line.split_once([':', '=']) else {
-            continue;
-        };
-        let key = key.trim().to_ascii_lowercase();
-        let value = value.trim();
-        match key.as_str() {
-            "model" | "headphone" => model = Some(value.to_owned()),
-            "pad" | "tip" => pad = Some(value.to_owned()),
-            "anc" | "anc_mode" | "anc mode" => anc_mode = Some(value.to_owned()),
-            "side" | "channel" => side = value.to_owned(),
-            "rig" | "coupler" => {
-                let lower = value.to_ascii_lowercase();
-                rig = if lower.contains("711") {
-                    Rig::Gras711
-                } else if lower.contains("5128") {
-                    Rig::Bk5128
-                } else {
-                    Rig::Unknown
-                };
-            }
-            "compensation" | "target" => {
-                let lower = value.to_ascii_lowercase();
-                compensation = if lower.contains("already") || lower.contains("eq") {
-                    CompensationState::AlreadyEqualized
-                } else if lower.contains("diffuse") {
-                    CompensationState::DiffuseField
-                } else if lower.contains("free") {
-                    CompensationState::FreeField
-                } else if lower.contains("none") || lower.contains("raw") {
-                    CompensationState::None
-                } else {
-                    CompensationState::Unknown
-                };
-            }
-            _ => {}
-        }
-    }
-    (model, pad, anc_mode, side, rig, compensation)
+    parse_fr_text(text, "txt", None).map_err(map_fr_compile_error)
 }
 
 pub fn preview_5128_calibration(
@@ -525,7 +382,7 @@ pub fn preview_5128_calibration_with_conversion(
     })
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct T7Report {
     pub pre_onset_db: f32,
     pub max_gain_db: f32,
@@ -1173,5 +1030,111 @@ mod tests {
             let max_delta = 18. * (freq[1] / freq[0]).log2() + 1e-3;
             assert!((pair[1] - pair[0]).abs() <= max_delta);
         }
+    }
+
+    #[test]
+    fn legacy_parsers_match_fr_compile_on_bom_target_diffuse_and_rig_tokens() {
+        let csv = "\u{feff}# Model: HD600\n# Rig: B&K\n# Target: diffuse\n\"Frequency\",\"Raw\",\"Error\"\n\"20\",\"1.5\",\"0\"\n\"1000\",\"0.0\",\"0\"\n\"20000\",\"-1.5\",\"0\"\n";
+        let from_csv = parse_autoeq_csv(csv).unwrap();
+        let from_fr_csv = parse_fr_text(csv, "csv", None).unwrap();
+        assert_eq!(from_csv, from_fr_csv);
+        assert_eq!(from_csv.rig, Rig::Bk5128);
+        assert_eq!(from_csv.compensation, CompensationState::None);
+
+        let rew = "\u{feff}* Model: HD650\n* Rig: GRAS 45CA\n* Target: diffuse\n* Freq(Hz) SPL(dB) Phase(degrees)\n20 1.0 -45\n1000 0.0 0\n20000 -2.0 45\n";
+        let from_rew = parse_rew_txt(rew).unwrap();
+        let from_fr_rew = parse_fr_text(rew, "txt", None).unwrap();
+        assert_eq!(from_rew, from_fr_rew);
+        assert_eq!(from_rew.rig, Rig::Gras711);
+        assert_eq!(from_rew.compensation, CompensationState::None);
+
+        for (token, expected_rig) in [
+            ("45CA", Rig::Gras711),
+            ("KEMAR", Rig::Gras711),
+            ("IEC60318-4", Rig::Gras711),
+            ("B&K", Rig::Bk5128),
+        ] {
+            let text = format!("# Rig: {token}\nfrequency,raw\n20,0\n1000,0\n20000,0\n");
+            let parsed_csv = parse_autoeq_csv(&text).unwrap();
+            let parsed_fr = parse_fr_text(&text, "csv", None).unwrap();
+            assert_eq!(parsed_csv.rig, expected_rig, "{token}");
+            assert_eq!(parsed_csv, parsed_fr, "{token}");
+        }
+    }
+
+    #[test]
+    fn legacy_parsers_map_fr_compile_errors_to_calibration_error() {
+        assert_eq!(
+            parse_autoeq_csv("frequency,magnitude\n20,1\n1000,0\n"),
+            Err(CalibrationError::UnknownUnits)
+        );
+        assert_eq!(
+            parse_autoeq_csv("frequency,raw\n20,1\n20,0\n20000,0\n"),
+            Err(CalibrationError::NonMonotonicGrid)
+        );
+        assert_eq!(
+            parse_autoeq_csv("frequency,raw\n20,NaN\n1000,0\n"),
+            Err(CalibrationError::NonFinite)
+        );
+        assert_eq!(
+            parse_rew_txt("20 1\n1000 bad\n"),
+            Err(CalibrationError::MismatchedGrid)
+        );
+    }
+
+    #[test]
+    fn legacy_parsers_distinguish_target_diffuse_from_compensation_diffuse() {
+        let csv_target = "# Target: diffuse\nfrequency,raw\n20,0\n1000,0\n20000,0\n";
+        let csv_target_df = "# Target: DF\nfrequency,raw\n20,0\n1000,0\n20000,0\n";
+        let csv_comp = "# Compensation: diffuse\nfrequency,raw\n20,0\n1000,0\n20000,0\n";
+        let csv_eq = "# EQ: diffuse\nfrequency,raw\n20,0\n1000,0\n20000,0\n";
+
+        assert_eq!(
+            parse_autoeq_csv(csv_target).unwrap().compensation,
+            CompensationState::None
+        );
+        assert_eq!(
+            parse_autoeq_csv(csv_target_df).unwrap().compensation,
+            CompensationState::None
+        );
+        assert_eq!(
+            parse_autoeq_csv(csv_comp).unwrap().compensation,
+            CompensationState::DiffuseField
+        );
+        assert_eq!(
+            parse_autoeq_csv(csv_eq).unwrap().compensation,
+            CompensationState::DiffuseField
+        );
+
+        let rew_target = "* Target: diffuse\n20 0\n1000 0\n20000 0\n";
+        let rew_comp = "* Compensation: diffuse\n20 0\n1000 0\n20000 0\n";
+        let rew_comp_df = "* Compensation: DF\n20 0\n1000 0\n20000 0\n";
+
+        assert_eq!(
+            parse_rew_txt(rew_target).unwrap().compensation,
+            CompensationState::None
+        );
+        assert_eq!(
+            parse_rew_txt(rew_comp).unwrap().compensation,
+            CompensationState::DiffuseField
+        );
+        assert_eq!(
+            parse_rew_txt(rew_comp_df).unwrap().compensation,
+            CompensationState::DiffuseField
+        );
+    }
+
+    #[test]
+    fn t7_summary_aliases_copyable_t7_report() {
+        let report = T7Report {
+            pre_onset_db: -240.0,
+            max_gain_db: 0.0,
+            gain_1khz_db: 0.0,
+            min_phase: true,
+            passed: true,
+        };
+        let summary: T7Summary = report;
+        let copied = summary;
+        assert_eq!(report, copied);
     }
 }

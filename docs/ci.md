@@ -140,85 +140,102 @@ external FFT frames, ingress polling and the separate writer.
 ### Windows build and test coverage
 
 The Windows candidate workflow (`.github/workflows/windows-build.yml`) splits
-validation into three stages while preserving a single `source-and-contracts`
-status check for branch protection:
+validation into six standalone jobs while preserving a single
+`source-and-contracts` status check for branch protection (`push` and
+`pull_request` run all shards and reject skipped shards, while
+`workflow_dispatch` selects affected shards incrementally):
 
-- `build-and-lint` (`windows-2022`): runs pre-build source/boundary
-  (`tools/ci/Verify-Candidate.py`) and Markdown checks, restores pinned
-  toolchains, Cargo registry, and build-scoped incremental Rust/Zig caches,
-  prepares `tools/ci/Prepare-Windows.ps1 -Stage All`, runs
+- `changes` (`ubuntu-latest`): detects affected validation shards and outputs
+  `run_build`, `run_core`, `run_rust_offline`, and `run_native_cpp`. On `push`
+  and `pull_request`, all four flags are enabled so every shard runs. On
+  `workflow_dispatch`, it compares `HEAD` against the latest full green run on
+  the branch to select affected shards incrementally, and runs
+  `tools/ci/Verify-Candidate.py` and `tools/Check-MarkdownEncoding.py .`
+  directly when `run_build` is `false`.
+- `build-and-lint` (`windows-2022`, `needs: changes`): runs pre-build
+  source/boundary (`tools/ci/Verify-Candidate.py`) and Markdown checks,
+  restores pinned toolchains, Cargo registry, and build-scoped incremental
+  Rust/Zig caches, prepares `tools/ci/Prepare-Windows.ps1 -Stage All`, runs
   `tools/ci/Lint-Windows.ps1`, builds the core product, MFT, PCM, browser
   backend, WASAPI (`tools/Build-Product.ps1 -SkipCroksorTests`), and
   FreeSurround 480/240, re-verifies the source manifest, uploads the built
   runtime outputs (`build/nsp-product/` and companion test binaries) as a
-  short-lived run-scoped artifact (`retention-days: 1`) for the `core` shard,
-  and preserves build logs as
+  short-lived run-scoped artifact (`retention-days: 1`) for `test-core`, and
+  preserves build logs as
   `public-windows-logs-build-and-lint-<run_id>-<run_attempt>`.
-- `test-shards` (`windows-2022`, `needs: build-and-lint`, `fail-fast: false`):
-  runs `tools/ci/Test-Candidate.ps1 -SkipCrossPlatform` in parallel across three
-  balanced matrix shards with shard-scoped incremental caches and distinct
-  run/attempt-scoped log artifacts
-  (`public-windows-logs-<shard>-<run_id>-<run_attempt>`):
-  - `core` (`-Suite Core -ReuseBuiltScheduler -SkipCrossPlatform`): downloads
-    the built product outputs, caches pip wheels keyed on
-    `tools/ci/requirements-windows-schema.txt` (`~/AppData/Local/pip/Cache`),
-    installs `jsonschema==4.26.0` via
-    `python -m pip install --require-hashes --only-binary=:all: --no-deps -r tools/ci/requirements-windows-schema.txt`
-    for the playback fixtures tested by the scheduler, runs the `Core` helper
-    regression tests (`tools/Test-ResolveLlvmBin.ps1`,
-    `tools/ci/Test-PrepareWindows.ps1`, and
-    `tools/ci/Test-InstallLayoutStage.ps1`), runs the full
-    Croksor unit and integration test suite once with `--features aoip-output`
-    under `[profile.test]` (`opt-level = 3`, `debug-assertions = true`,
-    `overflow-checks = true`, skipping the `#[ignore]` external-model test)
-    plus a focused default-feature library build check
-    (`cargo test --lib --no-run` in the isolated `build/ci-test/croksor-default`
-    target directory so `build/ci-test/croksor` is not invalidated), reads the
-    unstripped x64 Croksor DLL with
-    LLVM to check the combined first-party render stack against 16 KiB (this
-    static estimate includes the thread wrapper and render worker; it excludes
-    OS, runtime and external FFT frames, ingress polling and the separate
-    writer; see the [phase evidence](binaural/VALIDATION.md) for measured
-    scope), runs Zig unit tests and `native_library_probe.exe` compilation via
-    `-TestOnly` (reusing the prebuilt `-O ReleaseSafe` `merula-scheduler.exe`
-    and executing the unified `modules/zig-scheduler/tests_root.zig` suite,
-    including `signal_levels.zig` and `lsac_filter.zig`, in
-    `-O Debug` by default, with `-TestOptimize ReleaseSafe` available for opt-in
-    optimized unit test runs and `build/zig-local-cache` cached alongside
-    `build/zig-cache`), scheduler lifecycle (`Test-Scheduler.py`), native ASIO
-    loader (`Test-NativeLibrary.py` inside the elevated install-layout stage,
-    writing `build/ci-logs/native-library.json`), non-elevated web-host and
-    playback migration contracts (`Test-WebHostUser.ps1`, running
-    `Test-WebHost.py` and `Test-PlaybackMigration.py` and writing
-    `build/ci-logs/playback-migration.json`), Python `unittest` suites across
-    `modules/pipeline-init` and `modules/telemetry`, primary native ring and
-    raw-tap DLL integration suites (`python tools/endpoint-probe/Test-NativeSend.py`,
-    `python tools/endpoint-probe/Test-NativeReceiver.py --receiver-dll build/nsp-product/receiver/release/nsp_native_receiver.dll`,
-    and `python tools/endpoint-probe/Test-Telemetry.py --dll build/nsp-product/runtime/release/nsp_croksor.dll`),
-    live recording isolation
-    (`modules/croksor/Test-RecordingIsolation.py`, writing
-    `build/ci-logs/recording-isolation.json`), standalone spatial renderer DLL
-    loading (`tools/spatial-renderer/Test-Load.py`), synthetic profile
-    extraction (`tools/capture-profile/test_extract.py`), and offline profile
-    import validation (`tools/capture-profile/test_resolve.py`).
-  - `rust-offline` (`-Suite LsacAdapter,Binaural,MediaFoundationDecoder -SkipCrossPlatform`):
-    runs the isolated `LsacAdapter`, `Binaural` (renderer, dispatch and Windows
-    profile tests), and `MediaFoundationDecoder` (`nsp-mf-decoder` and
-    `bridge-family-dolby` unit tests, without `--features upstream-fixtures`)
-    offline Rust suites.
-  - `native-cpp` (`-Suite Wasapi,SincResampler,NativeCapture,Asio,SpatialRenderer,FreeSurround,PackageRelease -SkipCrossPlatform`):
-    prepares only the pinned LLVM and Zig toolchains and runs the isolated
-    C/C++ and Zig host-ABI suites (including the `Wasapi` mock-pool and
-    spatial-endpoint binaries `wasapi_pool_tests.exe`,
-    `spatial_endpoint_guard_tests.exe`, and
-    `spatial_endpoint_windows_tests.exe`, plus
-    `tools/asio-output/Test-ControlWorker.py` for the fake-DLL ASIO
-    owner-worker lifecycle test in `output_control_tests.zig`) and
-    `PackageRelease` (`tools/ci`).
-- `source-and-contracts` (`ubuntu-latest`, `needs: [build-and-lint, test-shards]`,
-  `if: always()`): verifies that both `build-and-lint` and all `test-shards`
-  succeeded so branch-protection rules targeting `source-and-contracts` remain
-  intact.
+- `test-core` (`windows-2022`, `needs: [changes, build-and-lint]`): runs
+  `tools/ci/Test-Candidate.ps1 -Python $env:MERULA_CI_PYTHON -Suite Core -ReuseBuiltScheduler -SkipCrossPlatform`
+  with shard-scoped incremental caches and run/attempt-scoped logs
+  (`public-windows-logs-core-<run_id>-<run_attempt>`). It downloads the built
+  product outputs, caches pip wheels keyed on
+  `tools/ci/requirements-windows-schema.txt` (`~/AppData/Local/pip/Cache`),
+  installs `jsonschema==4.26.0` via
+  `python -m pip install --require-hashes --only-binary=:all: --no-deps -r tools/ci/requirements-windows-schema.txt`
+  for the playback fixtures tested by the scheduler, runs the `Core` helper
+  regression tests (`tools/Test-ResolveLlvmBin.ps1`,
+  `tools/ci/Test-PrepareWindows.ps1`, and
+  `tools/ci/Test-InstallLayoutStage.ps1`), runs the full
+  Croksor unit and integration test suite once with `--features aoip-output`
+  under `[profile.test]` (`opt-level = 3`, `debug-assertions = true`,
+  `overflow-checks = true`, skipping the `#[ignore]` external-model test)
+  plus a focused default-feature library build check
+  (`cargo test --lib --no-run` in the isolated `build/ci-test/croksor-default`
+  target directory so `build/ci-test/croksor` is not invalidated), reads the
+  unstripped x64 Croksor DLL with
+  LLVM to check the combined first-party render stack against 16 KiB (this
+  static estimate includes the thread wrapper and render worker; it excludes
+  OS, runtime and external FFT frames, ingress polling and the separate
+  writer; see the [phase evidence](binaural/VALIDATION.md) for measured
+  scope), runs Zig unit tests and `native_library_probe.exe` compilation via
+  `-TestOnly` (reusing the prebuilt `-O ReleaseSafe` `merula-scheduler.exe`
+  and executing the unified `modules/zig-scheduler/tests_root.zig` suite,
+  including `signal_levels.zig` and `lsac_filter.zig`, in
+  `-O Debug` by default, with `-TestOptimize ReleaseSafe` available for opt-in
+  optimized unit test runs and `build/zig-local-cache` cached alongside
+  `build/zig-cache`), scheduler lifecycle (`Test-Scheduler.py`), native ASIO
+  loader (`Test-NativeLibrary.py` inside the elevated install-layout stage,
+  writing `build/ci-logs/native-library.json`), non-elevated web-host and
+  playback migration contracts (`Test-WebHostUser.ps1`, running
+  `Test-WebHost.py` and `Test-PlaybackMigration.py` and writing
+  `build/ci-logs/playback-migration.json`), Python `unittest` suites across
+  `modules/pipeline-init` and `modules/telemetry`, primary native ring and
+  raw-tap DLL integration suites (`python tools/endpoint-probe/Test-NativeSend.py`,
+  `python tools/endpoint-probe/Test-NativeReceiver.py --receiver-dll build/nsp-product/receiver/release/nsp_native_receiver.dll`,
+  and `python tools/endpoint-probe/Test-Telemetry.py --dll build/nsp-product/runtime/release/nsp_croksor.dll`),
+  live recording isolation
+  (`modules/croksor/Test-RecordingIsolation.py`, writing
+  `build/ci-logs/recording-isolation.json`), standalone spatial renderer DLL
+  loading (`tools/spatial-renderer/Test-Load.py`), synthetic profile
+  extraction (`tools/capture-profile/test_extract.py`), and offline profile
+  import validation (`tools/capture-profile/test_resolve.py`).
+- `test-rust-offline` (`windows-2022`, `needs: changes`): depends only on
+  `changes` and runs in parallel with `build-and-lint` using
+  `tools/ci/Test-Candidate.ps1 -Suite LsacAdapter,Binaural,MediaFoundationDecoder -SkipCrossPlatform`
+  (preserving logs as
+  `public-windows-logs-rust-offline-<run_id>-<run_attempt>`), running the
+  isolated `LsacAdapter`, `Binaural` (renderer, dispatch and Windows profile
+  tests), and `MediaFoundationDecoder` (`nsp-mf-decoder` and
+  `bridge-family-dolby` unit tests, without `--features upstream-fixtures`)
+  offline Rust suites.
+- `test-native-cpp` (`windows-2022`, `needs: changes`): depends only on
+  `changes` and runs in parallel with `build-and-lint`, preparing only the
+  pinned LLVM and Zig toolchains and running
+  `tools/ci/Test-Candidate.ps1 -Suite Wasapi,SincResampler,NativeCapture,Asio,SpatialRenderer,FreeSurround,PackageRelease -SkipCrossPlatform`
+  (preserving logs as
+  `public-windows-logs-native-cpp-<run_id>-<run_attempt>`), covering the
+  isolated C/C++ and Zig host-ABI suites (including the `Wasapi` mock-pool and
+  spatial-endpoint binaries `wasapi_pool_tests.exe`,
+  `spatial_endpoint_guard_tests.exe`, and
+  `spatial_endpoint_windows_tests.exe`, plus
+  `tools/asio-output/Test-ControlWorker.py` for the fake-DLL ASIO
+  owner-worker lifecycle test in `output_control_tests.zig`) and
+  `PackageRelease` (`tools/ci`).
+- `source-and-contracts` (`ubuntu-latest`,
+  `needs: [changes, build-and-lint, test-core, test-rust-offline, test-native-cpp]`,
+  `if: always()`): verifies that all five upstream jobs succeeded (or were
+  intentionally skipped on `workflow_dispatch`) and rejects any skipped shard
+  on `push` or `pull_request` so branch-protection rules targeting
+  `source-and-contracts` remain intact.
 
 Because `.github/workflows/lint.yml` (`cross-platform-tests`) already gates the
 five cross-platform Python and Node suites (`modules/croksor`,
