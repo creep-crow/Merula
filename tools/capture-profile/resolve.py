@@ -61,18 +61,18 @@ def fetch_pdb(guid, age, name, cache_dir):
     return data
 
 
+def _prologue_of(pe, entry_rva, size=PROLOGUE_BYTES, sections=None):
+    try:
+        start = pdb_symbols.rva_to_offset(pe, entry_rva, sections=sections)
+    except pdb_symbols.ProfileError as exc:
+        raise layout.LayoutError(str(exc)) from exc
+    if start is None:
+        raise layout.LayoutError("entry RVA outside every section")
+    return pe[start : start + size].hex()
+
+
 def prologue_of(pe, entry_rva, size=PROLOGUE_BYTES):
-    e = struct.unpack_from("<I", pe, 0x3C)[0]
-    nsec = struct.unpack_from("<H", pe, e + 6)[0]
-    opt_size = struct.unpack_from("<H", pe, e + 20)[0]
-    base = e + 24 + opt_size
-    for i in range(nsec):
-        o = base + i * 40
-        vsize, vaddr, rawsize, rawptr = struct.unpack_from("<IIII", pe, o + 8)
-        if vaddr <= entry_rva < vaddr + max(vsize, rawsize):
-            start = rawptr + (entry_rva - vaddr)
-            return pe[start : start + size].hex()
-    raise layout.LayoutError("entry RVA outside every section")
+    return _prologue_of(pe, entry_rva, size)
 
 
 def resolve_addresses(guid, age, name, cache_dir, pdb_bytes=None):
@@ -128,6 +128,10 @@ def fingerprint_candidates(table, pe):
     through the hook's prologue check and first-packet canary.
     """
     matches = []
+    try:
+        sections = pdb_symbols.pe_sections(pe)
+    except pdb_symbols.ProfileError:
+        return matches
     for lid, slot in table.get("layouts", {}).items():
         capture = slot.get("capture") or {}
         prologue = capture.get("prologue") or ""
@@ -140,7 +144,7 @@ def fingerprint_candidates(table, pe):
         ):
             continue
         try:
-            got = prologue_of(pe, entry, len(prologue) // 2)
+            got = _prologue_of(pe, entry, len(prologue) // 2, sections=sections)
         except layout.LayoutError:
             continue
         if got.lower() == prologue.lower():

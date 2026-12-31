@@ -51,62 +51,11 @@ pub(crate) fn normalize_windows_verbatim_drive(path: &str) -> &str {
     path
 }
 
-impl ProfileKind {
-    /// Lexical preflight for both configuration fields, without filesystem I/O.
-    pub fn validate(self, path: &str) -> io::Result<()> {
-        if path.len() > 1024 || !Path::new(path).is_absolute() || path.starts_with("//") {
-            return Err(unsafe_path());
-        }
-        #[cfg(windows)]
-        let path = normalize_windows_verbatim_drive(path);
-        #[cfg(windows)]
-        let relative = match path.as_bytes() {
-            [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => &path[3..],
-            _ => return Err(unsafe_path()),
-        };
-        #[cfg(not(windows))]
-        let relative = path;
-        let mut components = relative.split(['/', '\\']);
-        let name = components.next_back().ok_or_else(unsafe_path)?;
-        if !name.rsplit_once('.').is_some_and(|(stem, ext)| {
-            if stem.trim_matches([' ', '.']).is_empty() {
-                return false;
-            }
-            match self {
-                Self::Sofa => ext.eq_ignore_ascii_case("sofa"),
-                Self::Brir => ext.eq_ignore_ascii_case("sofa") || ext.eq_ignore_ascii_case("wav"),
-                Self::HptfFir => ext.eq_ignore_ascii_case("wav"),
-            }
-        }) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                match self {
-                    Self::Sofa => "Expected a .sofa file",
-                    Self::Brir => "Expected a .wav or .sofa room file",
-                    Self::HptfFir => "Expected a .wav file",
-                },
-            ));
-        }
-        for part in components.chain([name]).filter(|part| !part.is_empty()) {
-            if part.ends_with(['.', ' '])
-                || part.contains([':', '*', '?', '"', '<', '>', '|'])
-                || part.bytes().any(|byte| byte < 32)
-                || reserved_device(part)
-            {
-                return Err(unsafe_path());
-            }
-        }
-        Ok(())
-    }
-
-    pub fn read(self, path: &str) -> io::Result<Vec<u8>> {
-        self.validate(path)?;
-        read_bounded(open_profile(path)?)
-    }
-}
-
-/// Validate a local absolute path with an allowlisted set of extensions.
-pub fn validate_local_file(path: &str, extensions: &[&str]) -> io::Result<()> {
+fn validate_local_path(
+    path: &str,
+    extensions: &[&str],
+    extension_error: &'static str,
+) -> io::Result<()> {
     if path.len() > 1024 || !Path::new(path).is_absolute() || path.starts_with("//") {
         return Err(unsafe_path());
     }
@@ -127,10 +76,7 @@ pub fn validate_local_file(path: &str, extensions: &[&str]) -> io::Result<()> {
                 .iter()
                 .any(|allowed| ext.eq_ignore_ascii_case(allowed))
     }) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Unexpected local file extension",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, extension_error));
     }
     for part in components.chain([name]).filter(|part| !part.is_empty()) {
         if part.ends_with(['.', ' '])
@@ -142,6 +88,28 @@ pub fn validate_local_file(path: &str, extensions: &[&str]) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+impl ProfileKind {
+    /// Lexical preflight for both configuration fields, without filesystem I/O.
+    pub fn validate(self, path: &str) -> io::Result<()> {
+        let (extensions, extension_error): (&[&str], &'static str) = match self {
+            Self::Sofa => (&["sofa"], "Expected a .sofa file"),
+            Self::Brir => (&["sofa", "wav"], "Expected a .wav or .sofa room file"),
+            Self::HptfFir => (&["wav"], "Expected a .wav file"),
+        };
+        validate_local_path(path, extensions, extension_error)
+    }
+
+    pub fn read(self, path: &str) -> io::Result<Vec<u8>> {
+        self.validate(path)?;
+        read_bounded(open_profile(path)?)
+    }
+}
+
+/// Validate a local absolute path with an allowlisted set of extensions.
+pub fn validate_local_file(path: &str, extensions: &[&str]) -> io::Result<()> {
+    validate_local_path(path, extensions, "Unexpected local file extension")
 }
 
 /// Securely read an absolute local file without following links or exceeding `max_bytes`.
@@ -724,6 +692,180 @@ mod tests {
                 .validate(&format!("{root}/{}.sofa", "x".repeat(1024)))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn validate_local_file_and_hptf_fir_enforce_allowlists_and_exact_error_messages() {
+        let root = env!("CARGO_MANIFEST_DIR");
+
+        let assert_invalid_input = |result: io::Result<()>, expected_message: &str, label: &str| {
+            let error = result.expect_err(label);
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{label}");
+            assert_eq!(error.to_string(), expected_message, "{label}");
+        };
+
+        // Case-insensitive allowlist matching for ProfileKind::HptfFir and validate_local_file.
+        let wav = format!("{root}/测试 12.WaV");
+        let sofa = format!("{root}/测试 12.SOFA");
+        let csv = format!("{root}/calibration.CSV");
+        let txt = format!("{root}/calibration.TxT");
+        assert!(ProfileKind::HptfFir.validate(&wav).is_ok());
+        assert!(validate_local_file(&csv, &["csv", "txt"]).is_ok());
+        assert!(validate_local_file(&txt, &["csv", "txt"]).is_ok());
+
+        // Exact InvalidInput extension error messages for all four entry points.
+        let other = format!("{root}/profile.bin");
+        assert_invalid_input(
+            ProfileKind::Sofa.validate(&wav),
+            "Expected a .sofa file",
+            "Sofa rejects .wav",
+        );
+        assert_invalid_input(
+            ProfileKind::Brir.validate(&other),
+            "Expected a .wav or .sofa room file",
+            "Brir rejects .bin",
+        );
+        assert_invalid_input(
+            ProfileKind::HptfFir.validate(&sofa),
+            "Expected a .wav file",
+            "HptfFir rejects .sofa",
+        );
+        assert_invalid_input(
+            validate_local_file(&wav, &["csv", "txt"]),
+            "Unexpected local file extension",
+            "validate_local_file rejects non-allowlisted extension",
+        );
+        assert_invalid_input(
+            validate_local_file(&csv, &[]),
+            "Unexpected local file extension",
+            "validate_local_file rejects empty allowlist",
+        );
+
+        // Blank/dot-only stems fail the extension check with each entry point's extension message.
+        for bad_stem in ["", "..", " "] {
+            assert_invalid_input(
+                ProfileKind::HptfFir.validate(&format!("{root}/{bad_stem}.wav")),
+                "Expected a .wav file",
+                "HptfFir rejects empty/dot/space stem",
+            );
+            assert_invalid_input(
+                validate_local_file(&format!("{root}/{bad_stem}.csv"), &["csv"]),
+                "Unexpected local file extension",
+                "validate_local_file rejects empty/dot/space stem",
+            );
+        }
+
+        // Preserve check ordering: invalid extension is reported before component inspection.
+        let bad_ext_and_component = format!("{root}/NUL/bad.bin");
+        assert_invalid_input(
+            ProfileKind::Sofa.validate(&bad_ext_and_component),
+            "Expected a .sofa file",
+            "Sofa checks extension before components",
+        );
+        assert_invalid_input(
+            ProfileKind::Brir.validate(&bad_ext_and_component),
+            "Expected a .wav or .sofa room file",
+            "Brir checks extension before components",
+        );
+        assert_invalid_input(
+            ProfileKind::HptfFir.validate(&bad_ext_and_component),
+            "Expected a .wav file",
+            "HptfFir checks extension before components",
+        );
+        assert_invalid_input(
+            validate_local_file(&bad_ext_and_component, &["csv", "txt"]),
+            "Unexpected local file extension",
+            "validate_local_file checks extension before components",
+        );
+
+        // Unsafe top-level paths return "Unsafe local profile path" across all four entry points.
+        let too_long_sofa = format!("{root}/{}.sofa", "x".repeat(1024));
+        let too_long_wav = format!("{root}/{}.wav", "x".repeat(1024));
+        let too_long_csv = format!("{root}/{}.csv", "x".repeat(1024));
+        for (bad_sofa, bad_wav, bad_csv) in [
+            ("relative.sofa", "relative.wav", "relative.csv"),
+            (r"C:relative.sofa", r"C:relative.wav", r"C:relative.csv"),
+            (
+                r"\\server\share\test.sofa",
+                r"\\server\share\test.wav",
+                r"\\server\share\test.csv",
+            ),
+            (
+                "//server/share/test.sofa",
+                "//server/share/test.wav",
+                "//server/share/test.csv",
+            ),
+            (
+                r"\\?\UNC\server\share\test.sofa",
+                r"\\?\UNC\server\share\test.wav",
+                r"\\?\UNC\server\share\test.csv",
+            ),
+            (
+                r"\\?\Volume{00000000-0000-0000-0000-000000000000}\test.sofa",
+                r"\\?\Volume{00000000-0000-0000-0000-000000000000}\test.wav",
+                r"\\?\Volume{00000000-0000-0000-0000-000000000000}\test.csv",
+            ),
+            (r"\\.\C:\test.sofa", r"\\.\C:\test.wav", r"\\.\C:\test.csv"),
+            (
+                too_long_sofa.as_str(),
+                too_long_wav.as_str(),
+                too_long_csv.as_str(),
+            ),
+        ] {
+            assert_invalid_input(
+                ProfileKind::Sofa.validate(bad_sofa),
+                "Unsafe local profile path",
+                bad_sofa,
+            );
+            assert_invalid_input(
+                ProfileKind::Brir.validate(bad_wav),
+                "Unsafe local profile path",
+                bad_wav,
+            );
+            assert_invalid_input(
+                ProfileKind::HptfFir.validate(bad_wav),
+                "Unsafe local profile path",
+                bad_wav,
+            );
+            assert_invalid_input(
+                validate_local_file(bad_csv, &["csv", "txt"]),
+                "Unsafe local profile path",
+                bad_csv,
+            );
+        }
+
+        // Unsafe path components return "Unsafe local profile path" for HptfFir and validate_local_file.
+        for component in [
+            "sub/../file",
+            "sub/./file",
+            "test.bin:stream",
+            "file\0",
+            "NUL",
+            "cOn .profile",
+            "LPT³",
+            "COM1.txt",
+            "AUX/sub",
+            "ends./sub",
+            "ends /sub",
+            "x?/file",
+            "foo*/file",
+            "file\n",
+            "file|",
+            "bad<name",
+        ] {
+            let hptf_path = format!("{root}/{component}.wav");
+            assert_invalid_input(
+                ProfileKind::HptfFir.validate(&hptf_path),
+                "Unsafe local profile path",
+                &hptf_path,
+            );
+            let local_path = format!("{root}/{component}.csv");
+            assert_invalid_input(
+                validate_local_file(&local_path, &["csv", "txt"]),
+                "Unsafe local profile path",
+                &local_path,
+            );
+        }
     }
 
     #[test]

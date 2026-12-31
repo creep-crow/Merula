@@ -801,7 +801,12 @@ const canvas=$('scene'),gl=canvas.getContext('webgl2',{alpha:false,antialias:tru
 const stage=new StageOverlay(canvas),picks=stage.items;
 const software=gl?null:canvas.getContext('2d',{alpha:false});
 let program,buffer,pointMode,drawSurface,vertexCount=0,lastSpectrumSignature=null;
-let palette=stagePalette(canvas),idleStage=false,renderedFrames=0;
+let palette=stagePalette(canvas),idleStage=false,renderedFrames=0,canvasResizeObserved=false;
+function canvasCssSize(){
+  return canvasResizeObserved
+    ? {width:stage.sceneWidth,height:stage.sceneHeight}
+    : {width:canvas.clientWidth,height:canvas.clientHeight};
+}
 function refreshStage(){
   palette=stagePalette(canvas);
   stage.measure(canvas);
@@ -818,6 +823,7 @@ if(gl||software){
   if(globalThis.ResizeObserver){
     const resize=new ResizeObserver(refreshStage);
     for(const target of [canvas,stage.header,stage.footer,stage.offline,...stage.notices])if(target)resize.observe(target);
+    canvasResizeObserved=true;
   }
   matchMedia('(prefers-contrast: more)').addEventListener?.('change',refreshStage);
   matchMedia('(forced-colors: active)').addEventListener?.('change',refreshStage);
@@ -1241,7 +1247,7 @@ function draw(now){
   const state=presented();
   if(pausedFrame)now=pausedFrame.time;
   if(!gl&&!software)return;
-  const width=canvas.clientWidth,height=canvas.clientHeight;
+  const {width,height}=canvasCssSize();
   if(!width||!height)return;
   const dpr=Math.min(devicePixelRatio,1.5),w=Math.round(width*dpr),h=Math.round(height*dpr);
   const m=sceneFrame(state);
@@ -1439,7 +1445,8 @@ function viewFitPoints(now){
   return points;
 }
 function setNamedView(name){
-  const aspect=canvas.clientWidth/Math.max(1,canvas.clientHeight);
+  const {width,height}=canvasCssSize();
+  const aspect=width/Math.max(1,height);
   Object.assign(state,namedView(name,defaultView,viewFitPoints(performance.now()),aspect));
   markView(name);manualUntil=performance.now()+2500;lastListenerOcclusion=-Infinity;
   if(state.paused)draw(performance.now());
