@@ -345,11 +345,11 @@
     },
     {
       "path": "docs/user-guide.md",
-      "sha256": "db8439a4662955d1ab3e978a9af759e6521069e5d3df2f523418904d36d5515e"
+      "sha256": "65accbf3f18bd0fa4ef84d67da92aa401fd2c7fff31b358d85299e62cd1bad9d"
     },
     {
       "path": "docs/user-guide.zh-CN.md",
-      "sha256": "beaaeaf1bca775fea19d8cf3c3ef87ec5dcb31eab87794f88585a174a718afa1"
+      "sha256": "b709f57b3918545b7ae8d69e4754c14aa3fbb97508a8d244ed9825dfb943dfcc"
     },
     {
       "path": "docs/wasapi-diagnostics.md",
@@ -665,7 +665,7 @@
     },
     {
       "path": "modules/binaural-renderer/README.md",
-      "sha256": "4fadb9ff85d369dca32637c390fba1353db4fc209c5bdfd092a62071333a4e03"
+      "sha256": "dee1f1acf254abbd908297201592c233f5d2db7a153bb432aba6c5e7f2009ae3"
     },
     {
       "path": "modules/binaural-renderer/data/LICENSE-SAF-DVF.txt",
@@ -4045,7 +4045,7 @@
     },
     {
       "path": "modules/visualization-frontend/i18n-messages.js",
-      "sha256": "2f3560c490ddcfc290498e5ebc8b38a448726f07e5b6a6634c37b5068795f8f1"
+      "sha256": "9c1f5592769c3e56e4bdac7217beba97dd87f8968f7147bdd6e99de8cd49e55e"
     },
     {
       "path": "modules/visualization-frontend/i18n.js",
