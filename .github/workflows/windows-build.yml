@@ -98,86 +98,15 @@ jobs:
             all_true
             exit 0
           fi
-          mapfile -t changed < <(git diff --name-only "${base_sha}..HEAD")
-          if ((${#changed[@]} == 0)); then
-            all_true
-            exit 0
-          fi
-          run_build=false
-          run_core=false
-          run_rust=false
-          run_native=false
-          unknown=false
-          for path in "${changed[@]}"; do
-            if [[ "$path" == ".github/workflows/windows-build.yml" || "$path" == "tools/ci/Prepare-Windows.ps1" || "$path" == "tools/ci/Test-Candidate.ps1" || "$path" == "tools/ci/Lint-Windows.ps1" || "$path" == "tools/Build-Product.ps1" || "$path" == "tools/Resolve-LlvmBin.ps1" || "$path" == "tools/Get-NativeWarningFlags.ps1" ]]; then
-              all_true
-              exit 0
-            fi
-            if [[ "$path" == tools/ci/* && "$path" != tools/ci/test_* ]]; then
-              run_build=true
-              run_core=true
-              run_rust=true
-              run_native=true
-              continue
-            fi
-            if [[ "$path" == docs/** || "$path" == *.md || "$path" == ".editorconfig" || "$path" == ".gitignore" ]]; then
-              if [[ "$path" == "LICENSING.md" || "$path" == "MODIFICATIONS.md" || "$path" == "THIRD_PARTY_NOTICES.md" ]]; then
-                run_native=true
-              fi
-              continue
-            fi
-            if [[ "$path" == "NOTICE" || "$path" == "PATENTS" || "$path" == "LICENSE" || "$path" == "COPYING" || "$path" == licenses/** || "$path" == tools/ci/test_* ]]; then
-              run_native=true
-              continue
-            fi
-            if [[ "$path" == *.rs || "$path" == */Cargo.toml || "$path" == */Cargo.lock || "$path" == Cargo.toml || "$path" == Cargo.lock || "$path" == *.zig || "$path" == *.ps1 ]]; then
-              run_build=true
-            fi
-            case "$path" in
-              modules/inferno-windows/*|modules/croksor/*|modules/native-receiver/*|modules/pcm-capture/*|modules/fsa-integration/*|modules/telemetry/*|modules/pipeline-init/*|modules/browser-identity/*|modules/visualization-frontend/*|contracts/*|modules/binaural-renderer/src/*|modules/binaural-renderer/Cargo.*|modules/binaural-renderer/data/*|modules/binaural-renderer/profile-windows/*|modules/binaural-renderer/vector/*)
-                run_build=true; run_core=true ;;
-              modules/audio-backends/src/*|modules/native-capture/*|modules/freesurround/*)
-                run_build=true; run_core=true; run_native=true ;;
-              modules/audio-backends/*)
-                run_native=true ;;
-              modules/zig-scheduler/*)
-                run_build=true; run_core=true; run_native=true ;;
-              modules/binaural-renderer/tests/*|modules/lsac-adapter/*)
-                run_build=true; run_rust=true ;;
-              modules/media-foundation/*)
-                run_build=true; run_core=true; run_rust=true ;;
-              tools/asio-output/*)
-                run_native=true ;;
-              tools/ci/test_*)
-                run_native=true ;;
-              tools/ci/*)
-                run_build=true; run_core=true; run_rust=true; run_native=true ;;
-              *)
-                unknown=true ;;
-            esac
-            case "$path" in
-              modules/binaural-renderer/*|modules/lsac-adapter/*|modules/media-foundation/*|tools/ci/*)
-                run_rust=true ;;
-            esac
-          done
-          if [[ "${unknown}" == true ]]; then
-            all_true
-            exit 0
-          fi
-          if [[ "${run_core}" == true ]]; then
-            run_build=true
-          fi
-          {
-            echo "run_build=$run_build"
-            echo "run_core=$run_core"
-            echo "run_rust_offline=$run_rust"
-            echo "run_native_cpp=$run_native"
-          } >> "$GITHUB_OUTPUT"
+          git diff --name-only -z "${base_sha}..HEAD" | python3 tools/ci/classify_windows_dispatch.py --null >> "$GITHUB_OUTPUT"
       - name: Verify manifest for docs-only dispatch
         if: ${{ steps.detect.outputs.run_build == 'false' }}
         run: |
           python3 tools/ci/Verify-Candidate.py
           python3 tools/Check-MarkdownEncoding.py .
+      - name: Run CI Python unit tests when native-cpp shard is skipped
+        if: ${{ steps.detect.outputs.run_native_cpp == 'false' }}
+        run: python3 -m unittest discover -s tools/ci -p 'test_*.py' -v
 
   build-and-lint:
     needs: changes

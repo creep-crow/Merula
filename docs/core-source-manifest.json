@@ -13,7 +13,7 @@
     },
     {
       "path": ".github/workflows/windows-build.yml",
-      "sha256": "57dd71b4fbc5e0350b942165b7dabbadfbf1f570e64fc80a53624e22c5add6bc"
+      "sha256": "6f640b704292722a090fec1f47eeaa554e548f86d0c494b0d463b1d6b533018a"
     },
     {
       "path": ".github/workflows/windows-release.yml",
@@ -4868,6 +4868,10 @@
       "sha256": "63a6eea71ce144115c23bbacfb14c711e289878448eda3425fc56972e68b151f"
     },
     {
+      "path": "tools/ci/classify_windows_dispatch.py",
+      "sha256": "98fb07ab46bdc2e9dba283a1067e2ab0674d7b373d6355268afe8dd257aa794a"
+    },
+    {
       "path": "tools/ci/phase2_evidence.py",
       "sha256": "14b989593a21237fac42f6829724af219739d227e1f9288d2c1f97c17b22dd57"
     },
@@ -4950,6 +4954,10 @@
     {
       "path": "tools/ci/test_toolchain_paths.py",
       "sha256": "96b3d8e71392e44b6e3209b75766ea0877e71101e3f0155823ee8d213884d6ee"
+    },
+    {
+      "path": "tools/ci/test_windows_dispatch.py",
+      "sha256": "b82cd04e1f3a5568b25aa7ff9933570ab5106aa9cd1e731b1f92f00dbc81e7b2"
     },
     {
       "path": "tools/ci/test_workflow_action_pins.py",
