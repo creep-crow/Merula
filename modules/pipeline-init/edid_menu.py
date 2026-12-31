@@ -9,7 +9,6 @@ import ctypes
 import json
 import os
 import re
-import time
 import uuid
 import winreg as w
 from pathlib import Path
@@ -114,6 +113,36 @@ def support(endpoint):
     return {name: bool(supported[name]) for name in HT}
 
 
+def wait_supported(endpoint, timeout_seconds=45, poll_interval_ms=1000):
+    payload = json.loads(
+        ps(
+            Path(__file__).with_name("Spatial-Format.ps1"),
+            "-Action",
+            "wait-supported",
+            "-Endpoint",
+            endpoint,
+            "-Formats",
+            ",".join(HT),
+            "-TimeoutSeconds",
+            str(timeout_seconds),
+            "-PollIntervalMs",
+            str(poll_interval_ms),
+            timeout=timeout_seconds + 15,
+        )
+    )
+    raw_supported = payload.get("supported")
+    supported = (
+        {name: bool(raw_supported[name]) for name in HT}
+        if isinstance(raw_supported, dict)
+        else None
+    )
+    last_error = payload.get("lastQueryError")
+    matched = bool(payload.get("matched")) or (
+        supported is not None and any(supported.values())
+    )
+    return matched, supported, last_error
+
+
 def check_default(endpoint):
     if os.name == "nt":
         current = default_endpoint_com(0)
@@ -178,23 +207,23 @@ def enable(endpoint, output):
         )
         result["reloaded"] = True
         atomic(output / "result.json", result)
-        deadline = time.monotonic() + 45
-        while True:
-            try:
-                after = support(endpoint)
-                result["afterSupport"] = after
-                if any(after.values()):
-                    result["verified"] = True
-                    break
-            except Exception as exc:
-                result["lastQueryError"] = str(exc)
-            if time.monotonic() >= deadline:
-                raise RuntimeError(
-                    "EDID override was already present and display was reloaded, but HT capability did not become available; see retained transaction"
-                    if existing_override
-                    else "EDID was written but HT capability did not become available; see retained transaction"
-                )
-            time.sleep(1)
+        verify_failure = (
+            "EDID override was already present and display was reloaded, but HT capability did not become available; see retained transaction"
+            if existing_override
+            else "EDID was written but HT capability did not become available; see retained transaction"
+        )
+        try:
+            matched, after, last_error = wait_supported(endpoint)
+        except Exception as exc:
+            result["lastQueryError"] = str(exc)
+            raise RuntimeError(verify_failure) from exc
+        if after is not None:
+            result["afterSupport"] = after
+        if last_error:
+            result["lastQueryError"] = str(last_error)
+        if not matched:
+            raise RuntimeError(verify_failure)
+        result["verified"] = True
         return result
     except Exception as exc:
         result["error"] = str(exc)

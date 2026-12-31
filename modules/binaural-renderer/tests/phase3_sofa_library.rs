@@ -80,3 +80,109 @@ fn shared_directional_cells_detect_elevation_response_difference() {
     );
     assert!(auditory_distance(&a, &b).unwrap() > 0.1);
 }
+
+#[test]
+fn render_audition_cli_applies_hybrid_config_and_rejects_invalid_values() {
+    use std::fs;
+    use std::process::Command;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let bin = env!("CARGO_BIN_EXE_merula-binaural-inspect");
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "merula-audition-cli-test-{}-{nonce}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+
+    let run_audition = |name: &str, json: &str| {
+        let req = dir.join(format!("{name}.json"));
+        let out = dir.join(format!("{name}.wav"));
+        fs::write(&req, json).unwrap();
+        let status = Command::new(bin)
+            .args([
+                "render-audition",
+                "--request",
+                req.to_str().unwrap(),
+                "--output",
+                out.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        (status, out)
+    };
+
+    // Valid requests with distinct headRadiusMm, nearFieldDvf, and decoder settings
+    let (res_small_dvf, wav_small_dvf) = run_audition(
+        "small-dvf-bimagls",
+        r#"{"mode":"localization","durationMs":300,"sampleRate":48000,"azimuthDeg":60,"elevationDeg":0,"distanceM":0.6,"decoder":"bimagls","nearFieldDvf":true,"headRadiusMm":72.0}"#,
+    );
+    assert_eq!(
+        res_small_dvf.status.code(),
+        Some(0),
+        "stdout: {}",
+        String::from_utf8_lossy(&res_small_dvf.stdout)
+    );
+
+    let (res_large_dvf, wav_large_dvf) = run_audition(
+        "large-dvf-magls",
+        r#"{"mode":"localization","durationMs":300,"sampleRate":48000,"azimuthDeg":60,"elevationDeg":0,"distanceM":0.6,"decoder":"magls-pc","nearFieldDvf":true,"headRadiusMm":108.0}"#,
+    );
+    assert_eq!(
+        res_large_dvf.status.code(),
+        Some(0),
+        "stdout: {}",
+        String::from_utf8_lossy(&res_large_dvf.stdout)
+    );
+
+    let (res_small_nodvf, wav_small_nodvf) = run_audition(
+        "small-nodvf-bimagls",
+        r#"{"mode":"localization","durationMs":300,"sampleRate":48000,"azimuthDeg":60,"elevationDeg":0,"distanceM":0.6,"decoder":"bimagls","nearFieldDvf":false,"headRadiusMm":72.0}"#,
+    );
+    assert_eq!(
+        res_small_nodvf.status.code(),
+        Some(0),
+        "stdout: {}",
+        String::from_utf8_lossy(&res_small_nodvf.stdout)
+    );
+
+    let bytes_small_dvf = fs::read(&wav_small_dvf).unwrap();
+    let bytes_large_dvf = fs::read(&wav_large_dvf).unwrap();
+    let bytes_small_nodvf = fs::read(&wav_small_nodvf).unwrap();
+    assert!(bytes_small_dvf.len() > 44 && &bytes_small_dvf[0..4] == b"RIFF");
+    assert_ne!(
+        bytes_small_dvf, bytes_large_dvf,
+        "distinct headRadiusMm/decoder must produce measurably different WAV outputs"
+    );
+    assert_ne!(
+        bytes_small_dvf, bytes_small_nodvf,
+        "toggling nearFieldDvf at 0.6m must produce measurably different WAV outputs"
+    );
+
+    // Invalid decoder, nearFieldDvf, and headRadiusMm values must exit with code 2 and JSON error
+    for (name, bad_json) in [
+        ("bad-decoder", r#"{"decoder":"unknown-mode"}"#),
+        ("bad-dvf", r#"{"nearFieldDvf":"yes"}"#),
+        ("low-radius", r#"{"headRadiusMm":65.0}"#),
+        ("high-radius", r#"{"headRadiusMm":120.0}"#),
+    ] {
+        let (res, _) = run_audition(name, bad_json);
+        assert_eq!(
+            res.status.code(),
+            Some(2),
+            "expected exit code 2 for {name}, got {:?}, stdout: {}",
+            res.status.code(),
+            String::from_utf8_lossy(&res.stdout)
+        );
+        let stdout = String::from_utf8_lossy(&res.stdout);
+        assert!(
+            stdout.contains("\"type\":\"error\""),
+            "expected structured JSON error for {name}, got {stdout}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
