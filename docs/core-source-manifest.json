@@ -353,7 +353,7 @@
     },
     {
       "path": "docs/wasapi-diagnostics.md",
-      "sha256": "def3f59177743dc14509ce4d671ebea1e626b151318c15dbc85e242c65fb8724"
+      "sha256": "9d36d5ab4fa019ccf434f5a1758664a512765bdc62daf08958b5b05daff4fcb1"
     },
     {
       "path": "licenses/MinHook-LICENSE.txt",
@@ -4929,7 +4929,7 @@
     },
     {
       "path": "tools/ci/test_docs_consistency.py",
-      "sha256": "d5c0b3139af1280059f983206090d6c7e22e5de19b302b3269250d5b29f2ff99"
+      "sha256": "ca6032a94aa45fec5cd2cca2cf580a89159972f3e72794dbab1500d480d5eadc"
     },
     {
       "path": "tools/ci/test_merula_identity.py",

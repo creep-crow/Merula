@@ -370,7 +370,9 @@ class DocsConsistencyTests(unittest.TestCase):
                 match, f"Could not locate binaural sample-rate guard in {rel_path}"
             )
             assert match is not None
-            return sorted(set(int(v) for v in re.findall(r"\b\d{5,6}\b", match.group(0))))
+            return sorted(
+                set(int(v) for v in re.findall(r"\b\d{5,6}\b", match.group(0)))
+            )
 
         runtime_guards = {
             "modules/zig-scheduler/desktop_playback.zig": extract_ints(
@@ -430,15 +432,40 @@ class DocsConsistencyTests(unittest.TestCase):
                 )
 
         doc_checks = [
-            ("docs/user-guide.md", r"### Device sample rate\n+(.*?)(?:\n### |\Z)", khz_tokens),
-            ("docs/user-guide.zh-CN.md", r"### 设备采样率\n+(.*?)(?:\n### |\Z)", khz_tokens),
-            ("modules/binaural-renderer/README.md", r"\|\s*设备采样率\s*\|([^\n]+)\|", khz_tokens),
-            ("modules/audio-backends/README.md", r"\|\s*Binaural WASAPI\s*\|([^\n]+)\|", khz_tokens),
-            ("modules/audio-backends/README.md", r"\|\s*Binaural ASIO\s*\|([^\n]+)\|", khz_tokens),
+            (
+                "docs/user-guide.md",
+                r"### Device sample rate\n+(.*?)(?:\n### |\Z)",
+                khz_tokens,
+            ),
+            (
+                "docs/user-guide.zh-CN.md",
+                r"### 设备采样率\n+(.*?)(?:\n### |\Z)",
+                khz_tokens,
+            ),
+            (
+                "modules/binaural-renderer/README.md",
+                r"\|\s*设备采样率\s*\|([^\n]+)\|",
+                khz_tokens,
+            ),
+            (
+                "modules/audio-backends/README.md",
+                r"\|\s*Binaural WASAPI\s*\|([^\n]+)\|",
+                khz_tokens,
+            ),
+            (
+                "modules/audio-backends/README.md",
+                r"\|\s*Binaural ASIO\s*\|([^\n]+)\|",
+                khz_tokens,
+            ),
             (
                 "modules/zig-scheduler/README.md",
                 r"## Rendering and device clocks\n+(.*?)(?:\n## |\Z)",
                 [str(r) for r in schema_rates],
+            ),
+            (
+                "docs/wasapi-diagnostics.md",
+                r"## Source and device clocks\n+(.*?)(?:\n## |\Z)",
+                [f"{r:,}" for r in schema_rates],
             ),
         ]
         for rel_path, pattern, tokens in doc_checks:
