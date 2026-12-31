@@ -473,6 +473,140 @@ fn send(stream: std.net.Stream, code: u16, value: anytype) !void {
     try backend.sendResponse(stream, code, "application/json; charset=utf-8", bytes);
 }
 
+fn parseJsonObject(body: []const u8) !std.json.Parsed(u.Value) {
+    if (body.len == 0) return error.InvalidRequest;
+    var parsed = u.parse(body) catch return error.InvalidRequest;
+    if (parsed.value != .object) {
+        parsed.deinit();
+        return error.InvalidRequest;
+    }
+    return parsed;
+}
+
+fn parseRequestObject(stream: std.net.Stream, body: []const u8) !?std.json.Parsed(u.Value) {
+    return parseJsonObject(body) catch {
+        try send(stream, 400, .{ .@"error" = "InvalidRequest" });
+        return null;
+    };
+}
+
+const InspectDispatchOptions = struct {
+    failure_error_code: []const u8 = "BinauralInspectFailed",
+    scan_id: ?u64 = null,
+};
+
+const InspectFailure = struct {
+    status_code: u16,
+    error_code: []const u8,
+    remember_failed_scan: bool,
+};
+
+fn classifyInspectFailure(err: ?anyerror, options: InspectDispatchOptions) InspectFailure {
+    if (err) |e| {
+        if (e == error.BinauralInspectTimeout) {
+            return .{
+                .status_code = 504,
+                .error_code = "BinauralInspectTimeout",
+                .remember_failed_scan = false,
+            };
+        }
+    }
+    return .{
+        .status_code = 502,
+        .error_code = options.failure_error_code,
+        .remember_failed_scan = options.scan_id != null,
+    };
+}
+
+fn sendInspectFailure(stream: std.net.Stream, err: ?anyerror, options: InspectDispatchOptions) !void {
+    const failure = classifyInspectFailure(err, options);
+    if (options.scan_id) |scan_id| {
+        if (failure.remember_failed_scan) {
+            try rememberScan(scan_id, "failed", "[]", "{}");
+        }
+        try send(stream, failure.status_code, .{
+            .@"error" = failure.error_code,
+            .scanId = scan_id,
+            .status = "failed",
+        });
+    } else {
+        try send(stream, failure.status_code, .{ .@"error" = failure.error_code });
+    }
+}
+
+fn dispatchInspect(
+    ctx: RequestContext,
+    stream: std.net.Stream,
+    command: []const u8,
+    body: []const u8,
+    options: InspectDispatchOptions,
+) !?[]u8 {
+    const result = inspect(ctx, command, body) catch |err| {
+        try sendInspectFailure(stream, err, options);
+        return null;
+    };
+    if (result) |payload| return payload;
+    try sendInspectFailure(stream, null, options);
+    return null;
+}
+
+const FinalizedScan = struct {
+    revision: u64,
+    parsed: std.json.Parsed(u.Value),
+
+    fn deinit(self: *FinalizedScan) void {
+        self.parsed.deinit();
+        self.* = undefined;
+    }
+};
+
+fn persistAndRememberScan(libraries_path: []const u8, scan_id: u64, metadata: []const u8) !FinalizedScan {
+    const revision = try upsertLibrary(libraries_path, metadata);
+    var parsed = try u.parse(metadata);
+    errdefer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidLibraryPatch;
+    const results = try u.json(u.field(parsed.value, "results"));
+    defer u.a.free(results);
+    const summary = try u.json(u.field(parsed.value, "summary"));
+    defer u.a.free(summary);
+    try rememberScan(scan_id, "complete", results, summary);
+    try parsed.value.object.put("revision", .{ .integer = @intCast(revision) });
+    return .{ .revision = revision, .parsed = parsed };
+}
+
+fn finalizeScanResponse(
+    stream: std.net.Stream,
+    libraries_path: []const u8,
+    scan_id: u64,
+    metadata: []const u8,
+    include_changed: bool,
+) !void {
+    var finalized = try persistAndRememberScan(libraries_path, scan_id, metadata);
+    defer finalized.deinit();
+    const results = u.field(finalized.parsed.value, "results");
+    const summary = u.field(finalized.parsed.value, "summary");
+    if (include_changed) {
+        try send(stream, 200, .{
+            .scanId = scan_id,
+            .status = "complete",
+            .revision = finalized.revision,
+            .library = finalized.parsed.value,
+            .changed = true,
+            .results = results,
+            .summary = summary,
+        });
+    } else {
+        try send(stream, 200, .{
+            .scanId = scan_id,
+            .status = "complete",
+            .revision = finalized.revision,
+            .results = results,
+            .summary = summary,
+            .library = finalized.parsed.value,
+        });
+    }
+}
+
 fn readOrEmpty(path: []const u8, field_name: []const u8) ![]u8 {
     const bytes = u.read(path) catch |err| switch (err) {
         error.FileNotFound => return u.fmt("{{\"revision\":0,\"{s}\":[]}}", .{field_name}),
@@ -903,19 +1037,11 @@ fn compileFr(ctx: RequestContext, stream: std.net.Stream, method: []const u8, bo
         try send(stream, 405, .{ .@"error" = "MethodNotAllowed" });
         return;
     }
-    if (body.len == 0) {
-        try send(stream, 400, .{ .ok = false, .@"error" = "InvalidRequest", .detail = "Expected a JSON object" });
-        return;
-    }
-    var request_document = u.parse(body) catch {
+    var request_document = parseJsonObject(body) catch {
         try send(stream, 400, .{ .ok = false, .@"error" = "InvalidRequest", .detail = "Expected a JSON object" });
         return;
     };
     defer request_document.deinit();
-    if (request_document.value != .object) {
-        try send(stream, 400, .{ .ok = false, .@"error" = "InvalidRequest", .detail = "Expected a JSON object" });
-        return;
-    }
 
     const output_dir = try compileOutputDir(ctx);
     defer u.a.free(output_dir);
@@ -1300,15 +1426,8 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
     }
 
     if (std.mem.eql(u8, tail, "catalog/download") and std.mem.eql(u8, method, "POST")) {
-        var req = u.parse(body) catch {
-            try send(stream, 400, .{ .@"error" = "InvalidRequest" });
-            return true;
-        };
+        var req = (try parseRequestObject(stream, body)) orelse return true;
         defer req.deinit();
-        if (req.value != .object) {
-            try send(stream, 400, .{ .@"error" = "InvalidRequest" });
-            return true;
-        }
         const pack_id = u.string(u.field(req.value, "packId")) catch {
             try send(stream, 400, .{ .@"error" = "InvalidPack" });
             return true;
@@ -1451,42 +1570,15 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
     if (std.mem.eql(u8, tail, "libraries/scan")) {
         if (std.mem.eql(u8, method, "POST")) {
             const id = scanId();
-            const inspected = inspect(ctx, "inspect-sofa", body) catch |err| switch (err) {
-                error.BinauralInspectTimeout => {
-                    try send(stream, 504, .{ .@"error" = "BinauralInspectTimeout", .scanId = id, .status = "failed" });
-                    return true;
-                },
-                else => null,
-            };
-            if (inspected) |metadata| {
-                defer u.a.free(metadata);
-                const revision = try upsertLibrary(libraries_path, metadata);
-                var parsed = try u.parse(metadata);
-                defer parsed.deinit();
-                const results = try u.json(u.field(parsed.value, "results"));
-                defer u.a.free(results);
-                const summary = try u.json(u.field(parsed.value, "summary"));
-                defer u.a.free(summary);
-                try rememberScan(id, "complete", results, summary);
-                try parsed.value.object.put("revision", .{ .integer = @intCast(revision) });
-                try send(stream, 200, .{ .scanId = id, .status = "complete", .revision = revision, .results = u.field(parsed.value, "results"), .summary = u.field(parsed.value, "summary"), .library = parsed.value });
-            } else {
-                try rememberScan(id, "failed", "[]", "{}");
-                try send(stream, 502, .{ .@"error" = "BinauralInspectFailed", .scanId = id, .status = "failed" });
-            }
+            const metadata = (try dispatchInspect(ctx, stream, "inspect-sofa", body, .{ .scan_id = id })) orelse return true;
+            defer u.a.free(metadata);
+            try finalizeScanResponse(stream, libraries_path, id, metadata, false);
             return true;
         }
     }
     if ((std.mem.eql(u8, tail, "libraries/candidates") or std.mem.eql(u8, tail, "selection/candidates")) and std.mem.eql(u8, method, "POST")) {
-        var request = u.parse(body) catch {
-            try send(stream, 400, .{ .@"error" = "InvalidRequest" });
-            return true;
-        };
+        var request = (try parseRequestObject(stream, body)) orelse return true;
         defer request.deinit();
-        if (request.value != .object) {
-            try send(stream, 400, .{ .@"error" = "InvalidRequest" });
-            return true;
-        }
         const manifest_value = u.field(request.value, "manifest");
         const manifest = if (manifest_value == .string) pathUnderHome(ctx, manifest_value.string, false) catch {
             try send(stream, 400, .{ .@"error" = "InvalidPath" });
@@ -1512,31 +1604,14 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
         try request.value.object.put("approvedRoots", .{ .array = approved });
         const normalized = try u.json(request.value);
         defer u.a.free(normalized);
-        const result = inspect(ctx, "build-candidates", normalized) catch |err| switch (err) {
-            error.BinauralInspectTimeout => {
-                try send(stream, 504, .{ .@"error" = "BinauralInspectTimeout" });
-                return true;
-            },
-            else => null,
-        };
-        if (result) |metadata| {
-            defer u.a.free(metadata);
-            try backend.sendResponse(stream, 200, "application/json; charset=utf-8", metadata);
-        } else {
-            try send(stream, 502, .{ .@"error" = "BinauralInspectFailed" });
-        }
+        const metadata = (try dispatchInspect(ctx, stream, "build-candidates", normalized, .{})) orelse return true;
+        defer u.a.free(metadata);
+        try backend.sendResponse(stream, 200, "application/json; charset=utf-8", metadata);
         return true;
     }
     if (std.mem.eql(u8, tail, "selection/preview") and std.mem.eql(u8, method, "POST")) {
-        var request = u.parse(body) catch {
-            try send(stream, 400, .{ .@"error" = "InvalidRequest" });
-            return true;
-        };
+        var request = (try parseRequestObject(stream, body)) orelse return true;
         defer request.deinit();
-        if (request.value != .object) {
-            try send(stream, 400, .{ .@"error" = "InvalidRequest" });
-            return true;
-        }
         if (std.mem.eql(u8, u.string(u.field(request.value, "action")) catch "", "preview")) {
             if (u.field(request.value, "sofaPath") != .null) {
                 const safe = pathUnderHome(ctx, u.string(u.field(request.value, "sofaPath")) catch "", true) catch {
@@ -1564,15 +1639,8 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
             return true;
         }
         defer _ = audition_inflight.fetchSub(1, .acq_rel);
-        var request = u.parse(body) catch {
-            try send(stream, 400, .{ .@"error" = "InvalidRequest" });
-            return true;
-        };
+        var request = (try parseRequestObject(stream, body)) orelse return true;
         defer request.deinit();
-        if (request.value != .object) {
-            try send(stream, 400, .{ .@"error" = "InvalidRequest" });
-            return true;
-        }
         for ([_][]const u8{ "sofaPath", "brirPath" }) |key| if (u.field(request.value, key) != .null) {
             const safe = pathUnderHome(ctx, u.string(u.field(request.value, key)) catch "", true) catch {
                 try send(stream, 400, .{ .@"error" = "InvalidPath" });
@@ -1607,17 +1675,8 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
         try request.value.object.put("output", .{ .string = try request.arena.allocator().dupe(u8, output_path) });
         const request_json = try u.json(request.value);
         defer u.a.free(request_json);
-        const inspected = inspect(ctx, "render-audition", request_json) catch |err| switch (err) {
-            error.BinauralInspectTimeout => {
-                try send(stream, 504, .{ .@"error" = "BinauralInspectTimeout" });
-                return true;
-            },
-            else => null,
-        };
-        if (inspected) |result| u.a.free(result) else {
-            try send(stream, 502, .{ .@"error" = "BinauralInspectFailed" });
-            return true;
-        }
+        const inspected = (try dispatchInspect(ctx, stream, "render-audition", request_json, .{})) orelse return true;
+        u.a.free(inspected);
         defer u.remove(output_path);
         const audio = u.read(output_path) catch {
             try send(stream, 502, .{ .@"error" = "BinauralInspectFailed" });
@@ -1633,15 +1692,8 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
         return true;
     }
     if (std.mem.eql(u8, tail, "calibration/compile-personal-l1") and std.mem.eql(u8, method, "POST")) {
-        var request = u.parse(body) catch {
-            try send(stream, 400, .{ .@"error" = "InvalidRequest" });
-            return true;
-        };
+        var request = (try parseRequestObject(stream, body)) orelse return true;
         defer request.deinit();
-        if (request.value != .object) {
-            try send(stream, 400, .{ .@"error" = "InvalidRequest" });
-            return true;
-        }
         for ([_][]const u8{ "leftFiles", "rightFiles" }) |key| if (request.value.object.getPtr(key)) |files_ptr| if (files_ptr.* == .array) {
             for (files_ptr.array.items, 0..) |item, index| {
                 const safe = pathUnderHome(ctx, u.string(item) catch "", false) catch {
@@ -1671,16 +1723,9 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
         try request.value.object.put("output", .{ .string = try request.arena.allocator().dupe(u8, output_path) });
         const request_json = try u.json(request.value);
         defer u.a.free(request_json);
-        const reply = inspect(ctx, "compile-personal-l1", request_json) catch |err| switch (err) {
-            error.BinauralInspectTimeout => {
-                try send(stream, 504, .{ .@"error" = "BinauralInspectTimeout" });
-                return true;
-            },
-            else => null,
-        } orelse {
-            try send(stream, 502, .{ .@"error" = "CalibrationCompilerUnavailable" });
-            return true;
-        };
+        const reply = (try dispatchInspect(ctx, stream, "compile-personal-l1", request_json, .{
+            .failure_error_code = "CalibrationCompilerUnavailable",
+        })) orelse return true;
         keep_output = true;
         defer u.a.free(reply);
         try backend.sendResponse(stream, 200, "application/json; charset=utf-8", reply);
@@ -1744,29 +1789,11 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
                         break;
                     };
                 }
-                const inspected = inspect(ctx, "inspect-sofa", scan_body) catch |err| switch (err) {
-                    error.BinauralInspectTimeout => {
-                        try send(stream, 504, .{ .@"error" = "BinauralInspectTimeout", .scanId = scan_id, .status = "failed" });
-                        return true;
-                    },
-                    else => null,
-                } orelse {
-                    try send(stream, 502, .{ .@"error" = "BinauralInspectFailed", .scanId = scan_id, .status = "failed" });
-                    return true;
-                };
+                const inspected = (try dispatchInspect(ctx, stream, "inspect-sofa", scan_body, .{ .scan_id = scan_id })) orelse return true;
                 defer u.a.free(inspected);
                 const normalized = try normalizeScannedLibrary(inspected, id, libraries_path);
                 defer u.a.free(normalized);
-                var parsed = try u.parse(normalized);
-                defer parsed.deinit();
-                const results = try u.json(u.field(parsed.value, "results"));
-                defer u.a.free(results);
-                const summary = try u.json(u.field(parsed.value, "summary"));
-                defer u.a.free(summary);
-                try rememberScan(scan_id, "complete", results, summary);
-                const revision = try upsertLibrary(libraries_path, normalized);
-                try parsed.value.object.put("revision", .{ .integer = @intCast(revision) });
-                try send(stream, 200, .{ .scanId = scan_id, .status = "complete", .revision = revision, .library = parsed.value, .changed = true, .results = u.field(parsed.value, "results"), .summary = u.field(parsed.value, "summary") });
+                try finalizeScanResponse(stream, libraries_path, scan_id, normalized, true);
                 return true;
             }
         } else if (std.mem.indexOfScalar(u8, rest, '/') == null) {
@@ -1785,15 +1812,8 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
             if (std.mem.eql(u8, method, "DELETE")) {
                 var expected_revision: ?u64 = null;
                 if (body.len != 0) {
-                    var delete_document = u.parse(body) catch {
-                        try send(stream, 400, .{ .@"error" = "InvalidRequest" });
-                        return true;
-                    };
+                    var delete_document = (try parseRequestObject(stream, body)) orelse return true;
                     defer delete_document.deinit();
-                    if (delete_document.value != .object) {
-                        try send(stream, 400, .{ .@"error" = "InvalidRequest" });
-                        return true;
-                    }
                     const supplied = u.field(delete_document.value, "revision");
                     const supplied_expected = u.field(delete_document.value, "expectedRevision");
                     if (supplied != .null) expected_revision = u.number(supplied) catch {
@@ -1854,12 +1874,9 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
         }
     }
     if (std.mem.eql(u8, tail, "selection/summary") and std.mem.eql(u8, method, "POST")) {
-        var incoming = u.parse(body) catch {
-            try send(stream, 400, .{ .@"error" = "InvalidRequest" });
-            return true;
-        };
+        var incoming = (try parseRequestObject(stream, body)) orelse return true;
         defer incoming.deinit();
-        if (incoming.value != .object or containsPii(incoming.value)) {
+        if (containsPii(incoming.value)) {
             try send(stream, 400, .{ .@"error" = "PiiNotAllowed" });
             return true;
         }
@@ -2024,4 +2041,89 @@ test "SOFA library manifest and entry revisions stay synchronized across multi-l
         try std.testing.expectEqualStrings("lib-b", try u.string(u.field(libraries.array.items[0], "id")));
         try std.testing.expectEqual(@as(u64, 5), try u.number(u.field(libraries.array.items[0], "revision")));
     }
+}
+
+test "parseJsonObject accepts JSON objects and rejects empty, malformed, or non-object payloads" {
+    var valid = try parseJsonObject("{\"choice\":\"room\",\"rounds\":4}");
+    defer valid.deinit();
+    try std.testing.expect(valid.value == .object);
+    try std.testing.expectEqualStrings("room", try u.string(u.field(valid.value, "choice")));
+
+    try std.testing.expectError(error.InvalidRequest, parseJsonObject(""));
+    try std.testing.expectError(error.InvalidRequest, parseJsonObject("{bad"));
+    try std.testing.expectError(error.InvalidRequest, parseJsonObject("[]"));
+    try std.testing.expectError(error.InvalidRequest, parseJsonObject("\"text\""));
+    try std.testing.expectError(error.InvalidRequest, parseJsonObject("42"));
+    try std.testing.expectError(error.InvalidRequest, parseJsonObject("null"));
+}
+
+test "classifyInspectFailure maps timeout, default 502, custom error code, and scan tracking" {
+    const default_timeout = classifyInspectFailure(error.BinauralInspectTimeout, .{});
+    try std.testing.expectEqual(@as(u16, 504), default_timeout.status_code);
+    try std.testing.expectEqualStrings("BinauralInspectTimeout", default_timeout.error_code);
+    try std.testing.expect(!default_timeout.remember_failed_scan);
+
+    const scan_timeout = classifyInspectFailure(error.BinauralInspectTimeout, .{ .scan_id = 77 });
+    try std.testing.expectEqual(@as(u16, 504), scan_timeout.status_code);
+    try std.testing.expectEqualStrings("BinauralInspectTimeout", scan_timeout.error_code);
+    try std.testing.expect(!scan_timeout.remember_failed_scan);
+
+    const default_fail = classifyInspectFailure(null, .{});
+    try std.testing.expectEqual(@as(u16, 502), default_fail.status_code);
+    try std.testing.expectEqualStrings("BinauralInspectFailed", default_fail.error_code);
+    try std.testing.expect(!default_fail.remember_failed_scan);
+
+    const personal_l1_fail = classifyInspectFailure(error.InvalidRequest, .{
+        .failure_error_code = "CalibrationCompilerUnavailable",
+    });
+    try std.testing.expectEqual(@as(u16, 502), personal_l1_fail.status_code);
+    try std.testing.expectEqualStrings("CalibrationCompilerUnavailable", personal_l1_fail.error_code);
+    try std.testing.expect(!personal_l1_fail.remember_failed_scan);
+
+    const scan_fail = classifyInspectFailure(null, .{ .scan_id = 88 });
+    try std.testing.expectEqual(@as(u16, 502), scan_fail.status_code);
+    try std.testing.expectEqualStrings("BinauralInspectFailed", scan_fail.error_code);
+    try std.testing.expect(scan_fail.remember_failed_scan);
+}
+
+test "persistAndRememberScan persists library before marking scan complete" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const home = try temp.dir.realpathAlloc(u.a, ".");
+    defer u.a.free(home);
+    const path = try u.join(&.{ home, "sofa-libraries.json" });
+    defer u.a.free(path);
+
+    const failed_scan_id = scanId();
+    try std.testing.expectError(
+        error.InvalidLibraryPatch,
+        persistAndRememberScan(path, failed_scan_id, "{\"results\":[],\"summary\":{}}"),
+    );
+    var failed_id_buf: [32]u8 = undefined;
+    const failed_id_text = try std.fmt.bufPrint(&failed_id_buf, "{d}", .{failed_scan_id});
+    try std.testing.expect((try knownScan(failed_id_text)) == null);
+
+    const ok_scan_id = scanId();
+    var finalized = try persistAndRememberScan(
+        path,
+        ok_scan_id,
+        "{\"id\":\"lib-scan\",\"name\":\"Scan Lib\",\"enabled\":true,\"results\":[{\"file\":\"a.sofa\"}],\"summary\":{\"count\":1}}",
+    );
+    defer finalized.deinit();
+    try std.testing.expectEqual(@as(u64, 1), finalized.revision);
+    try std.testing.expectEqual(@as(u64, 1), try u.number(u.field(finalized.parsed.value, "revision")));
+
+    var ok_id_buf: [32]u8 = undefined;
+    const ok_id_text = try std.fmt.bufPrint(&ok_id_buf, "{d}", .{ok_scan_id});
+    var state = (try knownScan(ok_id_text)) orelse unreachable;
+    defer state.deinit();
+    try std.testing.expectEqualStrings("complete", state.status);
+    try std.testing.expectEqualStrings("[{\"file\":\"a.sofa\"}]", state.results);
+    try std.testing.expectEqualStrings("{\"count\":1}", state.summary);
+
+    const saved = try u.read(path);
+    defer u.a.free(saved);
+    var doc = try u.parse(saved);
+    defer doc.deinit();
+    try std.testing.expectEqual(@as(u64, 1), try u.number(u.field(doc.value, "revision")));
 }
