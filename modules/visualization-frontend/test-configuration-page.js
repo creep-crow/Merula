@@ -8031,6 +8031,8 @@ console.log('PASS decoupled draft collection preserves Save for Next Restart on 
   // Removing lib-scanned updates room quick-pick immediately while keeping active room-a.sofa selected.
   const scannedRow=panelEl().querySelectorAll('[data-library-id="lib-scanned"]')[0];
   await scannedRow.querySelector('[data-sofa-library-action="remove"]').listeners.click();
+  const confirmRow=panelEl().querySelectorAll('[data-library-id="lib-scanned"]')[0];
+  await confirmRow.querySelector('[data-sofa-library-action="confirm-remove"]').listeners.click();
   await flush();
   assert.equal(optionValues(quickPick('room')).includes('D:/sofa/room-b.sofa'),false,'Removed library entries disappear from room quick-pick');
   assert.equal(quickPick('room').value,'D:/sofa/room-a.sofa','Active room quick-pick selection is preserved after removing another library');
