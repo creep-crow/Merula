@@ -846,8 +846,8 @@
     },
     {
       "path": "modules/binaural-renderer/src/hptf/fr_compile.rs",
-      "sha256": "9cf1d353edb8c1a88e78eccd5560a135895a8ff0cfc0c28b6fd143aab8155914",
-      "bytes": 92100
+      "sha256": "22f96867dcc1c2eae3c7c4fac7d14a6794a1b1c26baaada5498e6ac3058293a1",
+      "bytes": 93029
     },
     {
       "path": "modules/binaural-renderer/src/hptf/l1_personal.rs",

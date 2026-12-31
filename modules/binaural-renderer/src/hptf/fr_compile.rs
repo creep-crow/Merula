@@ -2537,6 +2537,24 @@ mod tests {
             strip_verbatim_prefix(Path::new("/tmp/merula/calibrations")).unwrap(),
             "/tmp/merula/calibrations"
         );
+        // Non-ASCII UTF-8 POSIX paths where byte offset 8 falls mid-character
+        // (`/tmp/` = 5 bytes, `é` = 2 bytes -> byte 8 is inside the second `é`).
+        assert_eq!(
+            strip_verbatim_prefix(Path::new("/tmp/éé")).unwrap(),
+            "/tmp/éé"
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new("/tmp/校准/output")).unwrap(),
+            "/tmp/校准/output"
+        );
+
+        let non_ascii_dir =
+            std::env::temp_dir().join(format!("merula-fr-utf8-éé-校准-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&non_ascii_dir);
+        fs::create_dir_all(&non_ascii_dir).expect("create non-ASCII output dir");
+        let resolved = output_dir_path(&non_ascii_dir).expect("resolve non-ASCII output_dir");
+        assert!(resolved.ends_with(non_ascii_dir.file_name().unwrap()));
+        let _ = fs::remove_dir_all(&non_ascii_dir);
 
         for rejected in [
             r"\\?\UNC\server\share\calibrations",
