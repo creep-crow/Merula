@@ -19,6 +19,7 @@ mod hoa_fir;
 mod hoa_input;
 pub mod hptf;
 pub mod hrtf;
+pub mod json;
 mod mesh;
 pub mod metrics;
 mod mixer;

@@ -741,7 +741,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/bin/merula_binaural_inspect.rs",
-      "sha256": "51e84225a096e1a07fa1efe6d7fc9cc851e6f60c431059be6722a26b170bdd75"
+      "sha256": "7c304a6cfc46c11c8d4d7fc7a4448298d8166e93f772f738fee04a8a796e68db"
     },
     {
       "path": "modules/binaural-renderer/src/brir.rs",
@@ -845,7 +845,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/hptf/fr_compile.rs",
-      "sha256": "5502573adaaf950c6c88f19006acac3024cefb3b75161d4d5cb422a42fd7e9ac"
+      "sha256": "8d41a9733e4eef599fa480644922283872077a30e0ec135c25b068814008da8b"
     },
     {
       "path": "modules/binaural-renderer/src/hptf/l1_personal.rs",
@@ -856,8 +856,12 @@
       "sha256": "e9fb4ecce0b95ae3cdc94931bbd319a95e36caa2b7b06dc44fe69ccdda3564aa"
     },
     {
+      "path": "modules/binaural-renderer/src/json.rs",
+      "sha256": "90cbcaebc7a2c9b5f7117c2c6abe957811c8f013f896a361f1d723b84717cfc9"
+    },
+    {
       "path": "modules/binaural-renderer/src/lib.rs",
-      "sha256": "90e0ed9baffc6aa732f680a41ef50a1266e687fca98d6d95d570a3cb9a9d958b"
+      "sha256": "e5c6dbaf3e7f22031f41039820fabc75dbb3ffaa48a9feedb5cf9b8d21d946e1"
     },
     {
       "path": "modules/binaural-renderer/src/mesh.rs",
@@ -957,7 +961,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/sofa_library.rs",
-      "sha256": "7306f6053c8f85065d5870c9ed460dab0c264d4867fecfeb542d5775bbeb9dca"
+      "sha256": "7046dd7fc83510517e169edd818410e35451c0c1f3346d7e603f09eff021663c"
     },
     {
       "path": "modules/binaural-renderer/src/solver.rs",
@@ -1061,7 +1065,7 @@
     },
     {
       "path": "modules/binaural-renderer/tests/fr_compile_tests.rs",
-      "sha256": "95d8af79f980887fa36bbacbddc9444c8d0dce62a2d3c4c2fceaffbc2bc296ee"
+      "sha256": "ae9ca4c273b3d5cd270ae9f5c6f124f6ba2cedf3952a4b6b100cb69e17ab97c0"
     },
     {
       "path": "modules/binaural-renderer/tests/mode_alignment.rs",

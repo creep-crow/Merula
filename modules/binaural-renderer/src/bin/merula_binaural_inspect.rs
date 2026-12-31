@@ -21,26 +21,6 @@ use nsp_binaural::{
     AtomicHeadPoseSlot, BinauralConfig, BinauralEngine, ObjectSlice, SceneFrame, cartesian,
 };
 
-fn json_escape(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() + 8);
-    for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-fn quote(value: impl AsRef<str>) -> String {
-    format!("\"{}\"", json_escape(value.as_ref()))
-}
-
 fn arg_value(args: &[String], name: &str) -> Option<String> {
     args.windows(2)
         .find_map(|pair| (pair[0] == name).then(|| pair[1].clone()))
@@ -59,7 +39,10 @@ fn arg_usize(args: &[String], name: &str, default: usize) -> usize {
 }
 
 fn emit_error(message: impl AsRef<str>) {
-    println!("{{\"type\":\"error\",\"reason\":{}}}", quote(message));
+    println!(
+        "{{\"type\":\"error\",\"reason\":{}}}",
+        nsp_binaural::json::json_quote(message.as_ref())
+    );
 }
 
 fn inspect_sofa(args: &[String]) -> i32 {
@@ -127,8 +110,8 @@ fn inspect_sofa(args: &[String]) -> i32 {
                 rejected += 1;
                 println!(
                     "{{\"type\":\"entry\",\"path\":{},\"sha256\":null,\"role\":\"rejected\",\"subjectKind\":\"Unknown\",\"subjectId\":\"\",\"provenance\":null,\"coverage\":null,\"brirCompensation\":null,\"duplicate\":false,\"reason\":{}}}",
-                    quote(path.display().to_string()),
-                    quote(error)
+                    nsp_binaural::json::json_quote(&path.display().to_string()),
+                    nsp_binaural::json::json_quote(&error)
                 );
             }
         }
@@ -761,7 +744,7 @@ fn compile_personal_l1(args: &[String]) -> i32 {
         .fold(f32::NEG_INFINITY, |m, &v| m.max(v));
     println!(
         "{{\"firFile\":{},\"digest\":\"{}\",\"sampleRate\":48000,\"taps\":{},\"sealLeakLeft\":{},\"sealLeakRight\":{},\"loo\":{{\"leftRmsDb\":[{:.6},{:.6},{:.6},{:.6},{:.6}],\"rightRmsDb\":[{:.6},{:.6},{:.6},{:.6},{:.6}],\"meanLeftRmsDb\":{:.6},\"meanRightRmsDb\":{:.6}}},\"gainRangeDb\":{{\"minDb\":{:.6},\"maxDb\":{:.6}}}}}",
-        quote(output.display().to_string()),
+        nsp_binaural::json::json_quote(&output.display().to_string()),
         sofa_library::sha256_hex(&bytes),
         calibration.left.len(),
         calibration.seal_leak_left,
