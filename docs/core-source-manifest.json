@@ -4005,7 +4005,7 @@
     },
     {
       "path": "modules/visualization-frontend/configuration.js",
-      "sha256": "d3c3436e7bfd4eb81270c1f60facc45e1bf74ab57378aa48f1de2eb44847057e"
+      "sha256": "7280bcc876a85997ecae2023af8a54c6a0856b1b936b2ab5be4cdc5548c539e0"
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -4049,7 +4049,7 @@
     },
     {
       "path": "modules/visualization-frontend/i18n-messages.js",
-      "sha256": "879b7b6808c424046e7c5d83b6414ad241ee060f20571e9949ae7f9714c522c1"
+      "sha256": "eeba4a4b3e25ef876e7e93c5dc5bae70334e0aa042f4a76e4d187a7a347219ae"
     },
     {
       "path": "modules/visualization-frontend/i18n.js",
@@ -4153,7 +4153,7 @@
     },
     {
       "path": "modules/visualization-frontend/sofa-library-panel.js",
-      "sha256": "b4c4a1415f9ada1c8c204762b80b2ea9a7af0d4282d7af3a327865117a8fe39f"
+      "sha256": "703e183d9583e6f5cc1159cafd1cdccddac57e30fd8c6acdd16437089ae25f36"
     },
     {
       "path": "modules/visualization-frontend/sofa-library.js",
@@ -4161,7 +4161,7 @@
     },
     {
       "path": "modules/visualization-frontend/sofa-wizard.css",
-      "sha256": "64a87a59ef57cfed91d5928e99fa096de7d93233d9d7690435d52f588c8c1ea9"
+      "sha256": "4badde2a42962ba28d0d1d6554ebd7f7d89e2f17eb0c1f714cbcdc419f78c3d4"
     },
     {
       "path": "modules/visualization-frontend/spatial-pattern.js",
@@ -4209,7 +4209,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-configuration-page.js",
-      "sha256": "2d0e7d0aa3d0676fb07995f0cce361e01218e052faad5a5eb79bd7fb071d1ba9"
+      "sha256": "a8a350013188ca13ec6b5a587802580e7070f3896fab4bf88755676d44e388c7"
     },
     {
       "path": "modules/visualization-frontend/test-configuration.js",
@@ -4285,7 +4285,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-sofa-library.js",
-      "sha256": "b59c0f0acb23c6aa99b751d371ccc323ecfdda391ad42cada88393178b5b0317"
+      "sha256": "19f138f709c1fda4410ab1dc7fa0b276e06a72430d7f8a8ca6743ed20e7809a1"
     },
     {
       "path": "modules/visualization-frontend/test-spatial-pattern.js",
