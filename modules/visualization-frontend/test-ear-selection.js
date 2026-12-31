@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
-import {EarSelection,mulberry32} from './ear-selection.js';
+import {EAR_DIRECTION_OPTIONS,EarSelection,mulberry32} from './ear-selection.js';
 import {EarSelectionWizard} from './ear-selection-wizard.js';
+assert.deepEqual(EAR_DIRECTION_OPTIONS.map(option => option.value), [
+  'front-left', 'front', 'front-right', 'left', 'right',
+  'back-left', 'back', 'back-right', 'elevated-front', 'elevated-back', 'below',
+]);
+assert.equal(new Set(EAR_DIRECTION_OPTIONS.map(option => option.key)).size, EAR_DIRECTION_OPTIONS.length);
 const a = mulberry32(42), b = mulberry32(42);
 assert.deepEqual(Array.from({length:5}, () => a()), Array.from({length:5}, () => b()));
 const candidates = [{id:'a',label:'A',path:'C:/secret/a.sofa'},{id:'b',label:'B',subjectId:'private'}];

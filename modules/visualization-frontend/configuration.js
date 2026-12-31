@@ -3845,13 +3845,51 @@ function renderHeadProfile(container){
  });
  showProfile();
 }
+function libraryConfigRole(row){
+ const raw=String(row?.role??'').toLowerCase();
+ if(raw==='room'||raw==='room_brir')return 'room';
+ if(raw==='artificial_head_5128'||raw==='reference-5128')return 'reference-5128';
+ if(raw==='reference-711')return 'reference-711';
+ if(raw==='simulation')return 'simulation';
+ if(raw==='unknown')return 'unknown';
+ return 'listener';
+}
+function libraryConfigEntry(row){
+ const path=String(row?.path??row?.sofaPath??'');
+ return {path,role:libraryConfigRole(row)};
+}
+function refreshSofaLibraryQuickPicks(result){
+ const libraries=Array.isArray(result)?result:(result?.libraries??[]);
+ const rows=libraries.flatMap(library=>Array.isArray(library?.results)?library.results:[]).filter(row=>isLibraryEntryAccepted(row));
+ for(const select of document.querySelectorAll?.('[data-sofa-quick-pick="library"]')??[]){
+  const current=new Set();
+  try{for(const item of JSON.parse(String(findInput('binaural.sofaLibrary')?.value??'[]')))current.add(String(item?.path??item?.sofaPath??item??''));}catch{/* keep an empty selection for malformed drafts */}
+  const empty=select.querySelector?.('option[value=""]');
+  select.replaceChildren?.(empty??document.createElement('option'));
+  if(!empty){const option=document.createElement('option');option.value='';option.textContent=t('config.sofaLibrary.quickPick');select.prepend(option);}
+  for(const row of rows){
+   const entry=libraryConfigEntry(row);if(!entry.path)continue;
+   const option=document.createElement('option');option.value=JSON.stringify(entry);
+   option.textContent=`${entry.path.split(/[\\/]/).pop()||entry.path} · ${entry.role}`;
+   option.title=entry.path;option.selected=current.has(entry.path);select.append(option);
+  }
+ }
+}
 function renderLibraryQuickPick(container,targetPath,roleFilter){
  if(!container||!globalThis.document?.createElement)return null;
- const select=document.createElement('select');select.dataset.sofaQuickPick=roleFilter;select.setAttribute('aria-label',t('config.sofaLibrary.quickPick'));
+ const select=document.createElement('select');select.dataset.sofaQuickPick=roleFilter;select.dataset.sofaTargetPath=targetPath;select.setAttribute('aria-label',t('config.sofaLibrary.quickPick'));
+ if(roleFilter==='library'){select.multiple=true;select.size=5;}
  const empty=document.createElement('option');empty.value='';empty.textContent=t('config.sofaLibrary.quickPick');select.append(empty);container.append(select);
  select.addEventListener('change',()=>{
-  if(!select.value)return;
   const input=findInput(targetPath);
+  if(roleFilter==='library'){
+   if(!input)return;
+   const entries=[...select.selectedOptions].map(option=>option.value).filter(Boolean).map(value=>{try{return JSON.parse(value);}catch{return null;}}).filter(Boolean);
+   input.value=JSON.stringify(entries);input._fieldEdited=true;
+   if(typeof globalThis.Event==='function'){input.dispatchEvent?.(new Event('input',{bubbles:true}));input.dispatchEvent?.(new Event('change',{bubbles:true}));}
+   markDirty();return;
+  }
+  if(!select.value)return;
   if(input&&roleFilter==='head'){
    const profile=document.querySelector?.('[data-binaural-profile]');
    if(profile&&profile.value!=='user-sofa'){
@@ -3869,6 +3907,7 @@ function renderLibraryQuickPick(container,targetPath,roleFilter){
   markDirty();
  });
  loadBinauralLibraries().then(result=>{
+  if(roleFilter==='library'){refreshSofaLibraryQuickPicks(result);return;}
   const rows=(result?.libraries??[]).flatMap(library=>Array.isArray(library?.results)?library.results:[]).filter(row=>isLibraryEntryAccepted(row)&&normalizeLibraryEntryRole(row)===roleFilter);
   for(const row of rows){const option=document.createElement('option');option.value=String(row.path??'');option.textContent=String(row.path??'');if(option.value)select.append(option);}
  }).catch(()=>{});
@@ -4454,7 +4493,8 @@ function render(){
    }
    const decoder=field(body,'binaural.decoder',t('config.binaural.decoder'),'text',decoders,t('config.binaural.decoderNote'));
    decoder._titleEl.append(scopeLabel(false));
-   field(body,'binaural.sofaLibrary',t('config.binaural.sofaLibrary'),'text',null,t('config.binaural.sofaLibraryNote'));
+   const sofaLibraryInput=field(body,'binaural.sofaLibrary',t('config.binaural.sofaLibrary'),'text',null,t('config.binaural.sofaLibraryNote'));
+   renderLibraryQuickPick(sofaLibraryInput?.parentElement,'binaural.sofaLibrary','library');
 
    renderHeadProfile(body);
    const libraryHost=document.createElement('div');libraryHost.className='sofa-library-panel';libraryHost.dataset.section='sofa-library';body.append(libraryHost);
@@ -4518,7 +4558,7 @@ function render(){
     applyHeadProfilePath(sofaPath);
     markDirty();
    };
-   mountSofaLibraryPanel(libraryHost,{client:binauralClient,load:true,loadLibraries:loadBinauralLibraries,getConfig:()=>working,onChange:(next,entry)=>{working=next;const entryRole=normalizeLibraryEntryRole(entry);if(entryRole==='room'){const brirInput=findInput('binaural.brirFile');if(brirInput){brirInput.value=next.binaural?.brirFile??entry?.path??'';brirInput._fieldEdited=true;brirInput.dispatchEvent?.(new Event('input',{bubbles:true}));brirInput.dispatchEvent?.(new Event('change',{bubbles:true}));}}else if(working.binaural?.mode==='hybrid'){applyHeadProfilePath(next.binaural?.sofaFile??entry?.path??'');}markDirty();},onStartWizard:candidates=>openWizardWindow(candidates)});
+   mountSofaLibraryPanel(libraryHost,{client:binauralClient,load:true,loadLibraries:loadBinauralLibraries,getConfig:()=>working,onLibrariesChanged:refreshSofaLibraryQuickPicks,onChange:(next,entry)=>{working=next;const entryRole=normalizeLibraryEntryRole(entry);if(entryRole==='room'){const brirInput=findInput('binaural.brirFile');if(brirInput){brirInput.value=next.binaural?.brirFile??entry?.path??'';brirInput._fieldEdited=true;brirInput.dispatchEvent?.(new Event('input',{bubbles:true}));brirInput.dispatchEvent?.(new Event('change',{bubbles:true}));}}else if(working.binaural?.mode==='hybrid'){applyHeadProfilePath(next.binaural?.sofaFile??entry?.path??'');}markDirty();},onStartWizard:candidates=>openWizardWindow(candidates)});
   }
   renderHeadphoneCalibration();
   renderHeadTracking(headphonePanel);

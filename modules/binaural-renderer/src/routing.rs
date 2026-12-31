@@ -765,8 +765,13 @@ impl Routes {
                     );
                     fg.voice.cache_if_unretimed(key);
                 }
-                fg.field
-                    .process(y, side, distance, cfg.head_radius_m, cfg.near_field_dvf);
+                fg.field.process(
+                    y,
+                    side,
+                    distance,
+                    input.head.dvf_radius_m(cfg.head_radius_m),
+                    cfg.near_field_dvf,
+                );
                 // The correction follows the input weight, independent of the
                 // PCM value. Past contributions still drain after either end.
                 if let (Some(g), Some(work), Some(model)) =
