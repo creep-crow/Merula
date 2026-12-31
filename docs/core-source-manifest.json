@@ -345,15 +345,15 @@
     },
     {
       "path": "docs/user-guide.md",
-      "sha256": "db8439a4662955d1ab3e978a9af759e6521069e5d3df2f523418904d36d5515e"
+      "sha256": "65accbf3f18bd0fa4ef84d67da92aa401fd2c7fff31b358d85299e62cd1bad9d"
     },
     {
       "path": "docs/user-guide.zh-CN.md",
-      "sha256": "beaaeaf1bca775fea19d8cf3c3ef87ec5dcb31eab87794f88585a174a718afa1"
+      "sha256": "b709f57b3918545b7ae8d69e4754c14aa3fbb97508a8d244ed9825dfb943dfcc"
     },
     {
       "path": "docs/wasapi-diagnostics.md",
-      "sha256": "def3f59177743dc14509ce4d671ebea1e626b151318c15dbc85e242c65fb8724"
+      "sha256": "9d36d5ab4fa019ccf434f5a1758664a512765bdc62daf08958b5b05daff4fcb1"
     },
     {
       "path": "licenses/MinHook-LICENSE.txt",
@@ -385,7 +385,7 @@
     },
     {
       "path": "modules/audio-backends/README.md",
-      "sha256": "2b2f22ef7984d073a980e59fa1e34efcf2244cc8983ce86c911daef7908aba20"
+      "sha256": "6d94a4a19437484be08e2c79f5155df549ab6262c6accac2d75a29f4b938a680"
     },
     {
       "path": "modules/audio-backends/UPSTREAM-LICENSE",
@@ -665,7 +665,7 @@
     },
     {
       "path": "modules/binaural-renderer/README.md",
-      "sha256": "4fadb9ff85d369dca32637c390fba1353db4fc209c5bdfd092a62071333a4e03"
+      "sha256": "dee1f1acf254abbd908297201592c233f5d2db7a153bb432aba6c5e7f2009ae3"
     },
     {
       "path": "modules/binaural-renderer/data/LICENSE-SAF-DVF.txt",
@@ -4049,7 +4049,7 @@
     },
     {
       "path": "modules/visualization-frontend/i18n-messages.js",
-      "sha256": "47c09a8789fc610aee68cd1ca041a7c646b2059ace1c0ae4f97f6303259bbef0"
+      "sha256": "e0e9050d26852129260f666335de45f0cd444d68cafbf76016827fcc08a36302"
     },
     {
       "path": "modules/visualization-frontend/i18n.js",
@@ -4373,7 +4373,7 @@
     },
     {
       "path": "modules/zig-scheduler/README.md",
-      "sha256": "6a56ed6c66897fbe41f60ab0dd48baba902b39201e76c14407ac2f3203c31b4f"
+      "sha256": "b5b9a24886d99c26cfb12bdfcc3a29dc0dab4bed69750598c2240547af2ec9ab"
     },
     {
       "path": "modules/zig-scheduler/Run-GameTelemetry.ps1",
@@ -4585,7 +4585,7 @@
     },
     {
       "path": "modules/zig-scheduler/playback.schema.json",
-      "sha256": "af714618c38baa7c93b57131fd57a2c1cd601384db06047ce0e5f0c0a3a530d4"
+      "sha256": "29030cf4ea9d82149fba276b10e1d5cfed5637a434987c91723edd096792f33a"
     },
     {
       "path": "modules/zig-scheduler/playback.wasapi.example.json",
@@ -4681,7 +4681,7 @@
     },
     {
       "path": "modules/zig-scheduler/wasapi_control.zig",
-      "sha256": "ba66c28b0e242dc4bdd24608aa64c51b314c4f6719f6a9e24a2691e54df193de"
+      "sha256": "3cdebd3d5f9c81407d9b58f8d0d233ed9f64c981fd2d44296fb392c9018167da"
     },
     {
       "path": "modules/zig-scheduler/web_host.zig",
@@ -4941,7 +4941,7 @@
     },
     {
       "path": "tools/ci/test_docs_consistency.py",
-      "sha256": "4b2eaa4c5be4000b3d4f094ea51e811479aa2f4d127928c4fac893188bc2a5fc"
+      "sha256": "8031fc47923e48f74b0b50e10208be93fe6ffd4b483aa908bba89d3a6054d7a6"
     },
     {
       "path": "tools/ci/test_merula_identity.py",

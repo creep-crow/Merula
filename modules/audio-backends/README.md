@@ -8,8 +8,8 @@ and [WASAPI diagnostics](../../docs/wasapi-diagnostics.md).
 
 | Path | Device negotiation |
 | --- | --- |
-| Binaural WASAPI | `nsp_wasapi_open_v3` accepts 44.1, 48 or 96 kHz in exclusive mode. Shared mode follows the supported stereo float mix for a zero request. Nonzero requests must match that mix. |
-| Binaural ASIO | `NSP_ASIO_BINAURAL_RATE` requires two channels and exact initial readback at 44.1, 48 or 96 kHz. A driver reset can change the active rate within those three values when reopening is enabled. |
+| Binaural WASAPI | `nsp_wasapi_open_v3` accepts 44.1, 48, 88.2, 96, 176.4 or 192 kHz in exclusive mode. Shared mode follows the supported stereo float mix across those six rates for a zero request. Nonzero requests must match that mix. |
+| Binaural ASIO | `NSP_ASIO_BINAURAL_RATE` requires two channels and exact initial readback at 44.1, 48, 88.2, 96, 176.4 or 192 kHz. A driver reset can change the active rate within those six values when reopening is enabled. |
 | LSAC WASAPI | Retains the 48 kHz playback setting and legacy open calls. The renderer produces a 7.1.4 bed for the measured stereo downmix. |
 
 For stereo ASIO above 48 kHz, the software queue targets at least 8 ms

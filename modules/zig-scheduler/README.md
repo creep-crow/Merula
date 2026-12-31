@@ -26,9 +26,9 @@ headphone configuration. A coordinated DSP and headphone reload also
 requires bit 1.
 
 Rendering and DSP stay at 48 kHz. For binaural ASIO or WASAPI exclusive,
-`sampleRate` selects 44100, 48000 or 96000 Hz. Shared WASAPI maps the
-legacy 48000 setting to the system mix. Explicit 44100 and 96000 settings
-require a matching mix. The three-rate WASAPI path uses
+`sampleRate` selects 44100, 48000, 88200, 96000, 176400 or 192000 Hz. Shared
+WASAPI maps the legacy 48000 setting to the system mix. Explicit non-48000
+settings require a matching mix. The six-rate WASAPI path uses
 `nsp_wasapi_open_v3`. Only 48000 settings can use older DLLs. A failed
 v3 open returns an error without a second attempt under another format.
 
