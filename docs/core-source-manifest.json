@@ -741,8 +741,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/bin/merula_binaural_inspect.rs",
-      "sha256": "20c9e0da27fc9b00971cf78876559e30a28cb320d3f4f5d6d7ae858890c6ddaf",
-      "bytes": 54539
+      "sha256": "b58846d11546587d4956c3e64ee88a97bb02379f18cfcfc8f79f2bcd1eb639bc"
     },
     {
       "path": "modules/binaural-renderer/src/brir.rs",
@@ -766,7 +765,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/brir_profile/wav.rs",
-      "sha256": "b2d1c2256e234a59c792120811a257ba0472b146c137c5ad80a7b47e0a00c5c6"
+      "sha256": "c1c5d1d43fc4461969a967c340d3a9900127ed5eb8d1b73dd2c1ef4c8dc543b9"
     },
     {
       "path": "modules/binaural-renderer/src/calibration.rs",
@@ -846,8 +845,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/hptf/fr_compile.rs",
-      "sha256": "22f96867dcc1c2eae3c7c4fac7d14a6794a1b1c26baaada5498e6ac3058293a1",
-      "bytes": 93029
+      "sha256": "22f96867dcc1c2eae3c7c4fac7d14a6794a1b1c26baaada5498e6ac3058293a1"
     },
     {
       "path": "modules/binaural-renderer/src/hptf/l1_personal.rs",
@@ -859,7 +857,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/lib.rs",
-      "sha256": "90e0ed9baffc6aa732f680a41ef50a1266e687fca98d6d95d570a3cb9a9d958b"
+      "sha256": "68a7550b58bbc81da2feae6c138c1463562e24878f98d7fd05b1a269973ab442"
     },
     {
       "path": "modules/binaural-renderer/src/mesh.rs",
@@ -887,8 +885,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/profile_file.rs",
-      "sha256": "0caa14357bc38d82dfeeaf08588fcb1d96d53746f7f85b4f746478753277676d",
-      "bytes": 35980
+      "sha256": "0caa14357bc38d82dfeeaf08588fcb1d96d53746f7f85b4f746478753277676d"
     },
     {
       "path": "modules/binaural-renderer/src/room.rs",
@@ -960,7 +957,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/sofa_library.rs",
-      "sha256": "b830f808b004d7fcdade44209494e09329741e9ae26abac8aabeb08aabc9886e"
+      "sha256": "630243fc21ab0478758e72db9f3c46534bb4d4c8d3950ce87166a672de41f211"
     },
     {
       "path": "modules/binaural-renderer/src/solver.rs",
@@ -977,6 +974,10 @@
     {
       "path": "modules/binaural-renderer/src/upsample.rs",
       "sha256": "408fa3c1b252cac3a90b9b304dc0cac025548d13413a18f116a73e779b355aab"
+    },
+    {
+      "path": "modules/binaural-renderer/src/wav.rs",
+      "sha256": "6dcf4e150183c8a8ca20aef6dc48042f37a8cbd28d230d273f11bc86014a5a4f"
     },
     {
       "path": "modules/binaural-renderer/tests/data/MREN-IRE.sofa",
@@ -1064,8 +1065,7 @@
     },
     {
       "path": "modules/binaural-renderer/tests/fr_compile_tests.rs",
-      "sha256": "0458405aa0c70fc8d27187a5ef71992a8523bdb9ec2d8f8d0f185603c84a1ab3",
-      "bytes": 25803
+      "sha256": "0458405aa0c70fc8d27187a5ef71992a8523bdb9ec2d8f8d0f185603c84a1ab3"
     },
     {
       "path": "modules/binaural-renderer/tests/mode_alignment.rs",
@@ -4379,8 +4379,7 @@
     },
     {
       "path": "modules/zig-scheduler/Download-SofaCatalog.ps1",
-      "sha256": "ba19bd0e04933d3db2e00e72f00b76c1e9a7bd9899d8e42d0e96f740807562db",
-      "bytes": 41097
+      "sha256": "ba19bd0e04933d3db2e00e72f00b76c1e9a7bd9899d8e42d0e96f740807562db"
     },
     {
       "path": "modules/zig-scheduler/README.md",
@@ -4436,8 +4435,7 @@
     },
     {
       "path": "modules/zig-scheduler/common.zig",
-      "sha256": "c52badb32636f694223ac3cfd9799f91d8ba7706d57735c98dd666a6ff50d287",
-      "bytes": 36434
+      "sha256": "c52badb32636f694223ac3cfd9799f91d8ba7706d57735c98dd666a6ff50d287"
     },
     {
       "path": "modules/zig-scheduler/config_document.zig",
@@ -4513,8 +4511,7 @@
     },
     {
       "path": "modules/zig-scheduler/module_guard.zig",
-      "sha256": "039a30867d252ddda369c9774839f323c2b2615449e36550a836da1d73845906",
-      "bytes": 145515
+      "sha256": "039a30867d252ddda369c9774839f323c2b2615449e36550a836da1d73845906"
     },
     {
       "path": "modules/zig-scheduler/native.zig",

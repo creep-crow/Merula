@@ -35,6 +35,7 @@ pub mod sofa_library;
 mod solver;
 mod transfer;
 pub mod upsample;
+pub mod wav;
 pub use brir_profile::{BrirCompensation, ReferencePlane};
 pub use drr_comp::{
     DRR_COMP_PLAN_WORDS, DrrCompPlan, DrrCompPreview, prepare_drr_comp, preview_drr_fr_comp,
