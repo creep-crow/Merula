@@ -1,5 +1,9 @@
 //! K-weighting at 48 kHz. The LFE bypass is added after measurement.
+use rustfft::{Fft, FftPlanner, num_complex::Complex64};
+use std::sync::Arc;
+
 const FLOOR: f64 = 1e-24;
+const SCALAR_MAX_LAG: usize = 8;
 
 fn clean(x: f64) -> f64 {
     if x.is_finite() && x.abs() >= FLOOR {
@@ -120,8 +124,8 @@ pub fn correlation(frames: &[[f32; 2]]) -> (f32, f32) {
 /// `value` keeps the sign of the winning correlation. `lag_frames` is the
 /// offset to apply to the right channel when it is compared with the left
 /// channel. A positive value therefore means that the right channel is late.
-/// The search is deliberately scalar and allocation-free so callers can use it
-/// from a low-rate analysis worker without changing the audio render path.
+/// Callers in a low-rate analysis worker can reuse [`IaccWorkspace`] to avoid
+/// per-hop heap allocations without changing the audio render path.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Iacc {
     pub value: f32,
@@ -140,32 +144,51 @@ impl Iacc {
 /// Maximum lag used by the default IACC diagnostic window (80 ms at 48 kHz).
 pub const DEFAULT_IACC_MAX_LAG_FRAMES: usize = 3_840;
 
-/// Compute signed interaural cross-correlation at the best lag.
-///
-/// This is intentionally separate from [`correlation`], whose result is the
-/// zero-lag coefficient used by the existing output metrics. The overlap is
-/// bounded to the supplied input and lags with less than one quarter of the
-/// input are ignored. That guard prevents a single-sample edge overlap from
-/// producing a spurious unit correlation when a caller requests a very large
-/// search range.
-pub fn true_lag_iacc(frames: &[[f32; 2]], max_lag_frames: usize) -> Iacc {
-    let length = frames.len();
+fn effective_lag_bounds(length: usize, max_lag_frames: usize) -> Option<(usize, usize)> {
     if length < 2 {
-        return Iacc::default();
+        return None;
     }
-    let max_lag = max_lag_frames.min(length.saturating_sub(1));
     let min_overlap = (length / 4).max(2);
+    let effective_max_lag = max_lag_frames.min(length.saturating_sub(min_overlap));
+    Some((min_overlap, effective_max_lag))
+}
+
+fn update_best_iacc(
+    best: &mut Iacc,
+    best_abs: &mut f64,
+    lag: isize,
+    cross: f64,
+    power_left: f64,
+    power_right: f64,
+) {
+    let denominator = (power_left * power_right).sqrt();
+    if !denominator.is_finite() || denominator < FLOOR {
+        return;
+    }
+    let value = (cross / denominator).clamp(-1.0, 1.0);
+    let magnitude = value.abs();
+    // On equal magnitudes prefer the smallest absolute lag. This makes a
+    // stationary stereo pair report zero instead of an arbitrary edge lag.
+    let replace = magnitude > *best_abs + 1e-12
+        || ((magnitude - *best_abs).abs() <= 1e-12
+            && (lag.unsigned_abs() < best.lag_frames.unsigned_abs() as usize));
+    if replace {
+        *best_abs = magnitude;
+        best.value = value as f32;
+        best.lag_frames = lag as i32;
+    }
+}
+
+fn true_lag_iacc_scalar(frames: &[[f32; 2]], effective_max_lag: usize) -> Iacc {
+    let length = frames.len();
     let mut best = Iacc::default();
     let mut best_abs = -1.0_f64;
-    for lag in -(max_lag as isize)..=(max_lag as isize) {
+    for lag in -(effective_max_lag as isize)..=(effective_max_lag as isize) {
         let (start, end) = if lag >= 0 {
             (0usize, length - lag as usize)
         } else {
             ((-lag) as usize, length)
         };
-        if end.saturating_sub(start) < min_overlap {
-            continue;
-        }
         let mut cross = 0.0_f64;
         let mut power_left = 0.0_f64;
         let mut power_right = 0.0_f64;
@@ -176,43 +199,28 @@ pub fn true_lag_iacc(frames: &[[f32; 2]], max_lag_frames: usize) -> Iacc {
             power_right += r * r;
             cross += l * r;
         }
-        let denominator = (power_left * power_right).sqrt();
-        if !denominator.is_finite() || denominator < FLOOR {
-            continue;
-        }
-        let value = (cross / denominator).clamp(-1.0, 1.0);
-        let magnitude = value.abs();
-        let replace = magnitude > best_abs + 1e-12
-            || ((magnitude - best_abs).abs() <= 1e-12
-                && (lag.unsigned_abs() < best.lag_frames.unsigned_abs() as usize));
-        if replace {
-            best_abs = magnitude;
-            best.value = value as f32;
-            best.lag_frames = lag as i32;
-        }
+        update_best_iacc(
+            &mut best,
+            &mut best_abs,
+            lag,
+            cross,
+            power_left,
+            power_right,
+        );
     }
     best
 }
 
-/// Allocation-free channel-slice form of [`true_lag_iacc`].
-pub fn true_lag_iacc_channels(left: &[f32], right: &[f32], max_lag_frames: usize) -> Iacc {
+fn true_lag_iacc_channels_scalar(left: &[f32], right: &[f32], effective_max_lag: usize) -> Iacc {
     let length = left.len().min(right.len());
-    if length < 2 {
-        return Iacc::default();
-    }
-    let max_lag = max_lag_frames.min(length.saturating_sub(1));
-    let min_overlap = (length / 4).max(2);
     let mut best = Iacc::default();
     let mut best_abs = -1.0_f64;
-    for lag in -(max_lag as isize)..=(max_lag as isize) {
+    for lag in -(effective_max_lag as isize)..=(effective_max_lag as isize) {
         let (start, end) = if lag >= 0 {
             (0usize, length - lag as usize)
         } else {
             ((-lag) as usize, length)
         };
-        if end.saturating_sub(start) < min_overlap {
-            continue;
-        }
         let mut cross = 0.0_f64;
         let mut power_left = 0.0_f64;
         let mut power_right = 0.0_f64;
@@ -223,24 +231,248 @@ pub fn true_lag_iacc_channels(left: &[f32], right: &[f32], max_lag_frames: usize
             power_right += r * r;
             cross += l * r;
         }
-        let denominator = (power_left * power_right).sqrt();
-        if !denominator.is_finite() || denominator < FLOOR {
-            continue;
-        }
-        let value = (cross / denominator).clamp(-1.0, 1.0);
-        let magnitude = value.abs();
-        // On equal magnitudes prefer the smallest absolute lag. This makes a
-        // stationary stereo pair report zero instead of an arbitrary edge lag.
-        let replace = magnitude > best_abs + 1e-12
-            || ((magnitude - best_abs).abs() <= 1e-12
-                && (lag.unsigned_abs() < best.lag_frames.unsigned_abs() as usize));
-        if replace {
-            best_abs = magnitude;
-            best.value = value as f32;
-            best.lag_frames = lag as i32;
-        }
+        update_best_iacc(
+            &mut best,
+            &mut best_abs,
+            lag,
+            cross,
+            power_left,
+            power_right,
+        );
     }
     best
+}
+
+/// Reusable workspace for O(N log N) FFT-based true-lag IACC computation.
+///
+/// Caches `rustfft` `f64` forward/inverse plans and scratch buffers so repeated
+/// calls with the same or smaller window sizes perform zero heap allocations.
+pub struct IaccWorkspace {
+    planner: FftPlanner<f64>,
+    fft_len: usize,
+    forward: Option<Arc<dyn Fft<f64>>>,
+    inverse: Option<Arc<dyn Fft<f64>>>,
+    buf_left: Vec<Complex64>,
+    buf_right: Vec<Complex64>,
+    scratch: Vec<Complex64>,
+    prefix_left: Vec<f64>,
+    prefix_right: Vec<f64>,
+}
+
+impl Default for IaccWorkspace {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl IaccWorkspace {
+    pub fn new() -> Self {
+        Self {
+            planner: FftPlanner::new(),
+            fft_len: 0,
+            forward: None,
+            inverse: None,
+            buf_left: Vec::new(),
+            buf_right: Vec::new(),
+            scratch: Vec::new(),
+            prefix_left: Vec::new(),
+            prefix_right: Vec::new(),
+        }
+    }
+
+    /// Pre-plan FFTs and pre-allocate scratch buffers for the given window and
+    /// lag search range so subsequent calls perform zero heap allocations.
+    pub fn with_capacity(length: usize, max_lag_frames: usize) -> Self {
+        let mut workspace = Self::new();
+        if let Some((_, effective_max_lag)) = effective_lag_bounds(length, max_lag_frames)
+            && effective_max_lag > SCALAR_MAX_LAG
+        {
+            workspace.prepare(length, effective_max_lag);
+        }
+        workspace
+    }
+
+    fn prepare(&mut self, length: usize, effective_max_lag: usize) {
+        let fft_len = (length + effective_max_lag).next_power_of_two().max(2);
+        if self.fft_len != fft_len || self.forward.is_none() || self.inverse.is_none() {
+            let forward = self.planner.plan_fft_forward(fft_len);
+            let inverse = self.planner.plan_fft_inverse(fft_len);
+            let scratch_len = forward
+                .get_inplace_scratch_len()
+                .max(inverse.get_inplace_scratch_len());
+            if self.scratch.len() < scratch_len {
+                self.scratch.resize(scratch_len, Complex64::new(0.0, 0.0));
+            }
+            self.forward = Some(forward);
+            self.inverse = Some(inverse);
+            self.fft_len = fft_len;
+        }
+        if self.buf_left.len() < fft_len {
+            self.buf_left.resize(fft_len, Complex64::new(0.0, 0.0));
+        }
+        if self.buf_right.len() < fft_len {
+            self.buf_right.resize(fft_len, Complex64::new(0.0, 0.0));
+        }
+        let prefix_len = length + 1;
+        if self.prefix_left.len() < prefix_len {
+            self.prefix_left.resize(prefix_len, 0.0);
+        }
+        if self.prefix_right.len() < prefix_len {
+            self.prefix_right.resize(prefix_len, 0.0);
+        }
+    }
+
+    fn finish_fft(&mut self, length: usize, effective_max_lag: usize) -> Iacc {
+        let fft_len = self.fft_len;
+        self.buf_left[length..fft_len].fill(Complex64::new(0.0, 0.0));
+        self.buf_right[length..fft_len].fill(Complex64::new(0.0, 0.0));
+
+        let forward = self
+            .forward
+            .as_ref()
+            .expect("forward FFT plan must be prepared");
+        let inverse = self
+            .inverse
+            .as_ref()
+            .expect("inverse FFT plan must be prepared");
+        let scratch_len = forward
+            .get_inplace_scratch_len()
+            .max(inverse.get_inplace_scratch_len());
+        let scratch = &mut self.scratch[..scratch_len];
+
+        forward.process_with_scratch(&mut self.buf_left[..fft_len], scratch);
+        forward.process_with_scratch(&mut self.buf_right[..fft_len], scratch);
+        for (l, r) in self.buf_left[..fft_len]
+            .iter_mut()
+            .zip(&self.buf_right[..fft_len])
+        {
+            *l = l.conj() * *r;
+        }
+        inverse.process_with_scratch(&mut self.buf_left[..fft_len], scratch);
+
+        let inv_fft_len = 1.0 / fft_len as f64;
+        let total_left = self.prefix_left[length];
+        let total_right = self.prefix_right[length];
+        let mut best = Iacc::default();
+        let mut best_abs = -1.0_f64;
+        for lag in -(effective_max_lag as isize)..=(effective_max_lag as isize) {
+            let (cross, power_left, power_right) = if lag >= 0 {
+                let u = lag as usize;
+                (
+                    self.buf_left[u].re * inv_fft_len,
+                    self.prefix_left[length - u].max(0.0),
+                    (total_right - self.prefix_right[u]).max(0.0),
+                )
+            } else {
+                let u = (-lag) as usize;
+                (
+                    self.buf_left[fft_len - u].re * inv_fft_len,
+                    (total_left - self.prefix_left[u]).max(0.0),
+                    self.prefix_right[length - u].max(0.0),
+                )
+            };
+            update_best_iacc(
+                &mut best,
+                &mut best_abs,
+                lag,
+                cross,
+                power_left,
+                power_right,
+            );
+        }
+        best
+    }
+
+    /// Compute signed true-lag IACC from separate left and right channel slices.
+    pub fn compute_channels(&mut self, left: &[f32], right: &[f32], max_lag_frames: usize) -> Iacc {
+        let length = left.len().min(right.len());
+        let Some((_, effective_max_lag)) = effective_lag_bounds(length, max_lag_frames) else {
+            return Iacc::default();
+        };
+        if effective_max_lag <= SCALAR_MAX_LAG {
+            return true_lag_iacc_channels_scalar(
+                &left[..length],
+                &right[..length],
+                effective_max_lag,
+            );
+        }
+        self.prepare(length, effective_max_lag);
+        self.prefix_left[0] = 0.0;
+        self.prefix_right[0] = 0.0;
+        let mut acc_l = 0.0_f64;
+        let mut acc_r = 0.0_f64;
+        for i in 0..length {
+            let l = clean(f64::from(left[i]));
+            let r = clean(f64::from(right[i]));
+            acc_l += l * l;
+            acc_r += r * r;
+            self.prefix_left[i + 1] = acc_l;
+            self.prefix_right[i + 1] = acc_r;
+            self.buf_left[i] = Complex64::new(l, 0.0);
+            self.buf_right[i] = Complex64::new(r, 0.0);
+        }
+        self.finish_fft(length, effective_max_lag)
+    }
+
+    /// Compute signed true-lag IACC from interleaved stereo frames.
+    pub fn compute(&mut self, frames: &[[f32; 2]], max_lag_frames: usize) -> Iacc {
+        let length = frames.len();
+        let Some((_, effective_max_lag)) = effective_lag_bounds(length, max_lag_frames) else {
+            return Iacc::default();
+        };
+        if effective_max_lag <= SCALAR_MAX_LAG {
+            return true_lag_iacc_scalar(frames, effective_max_lag);
+        }
+        self.prepare(length, effective_max_lag);
+        self.prefix_left[0] = 0.0;
+        self.prefix_right[0] = 0.0;
+        let mut acc_l = 0.0_f64;
+        let mut acc_r = 0.0_f64;
+        for (i, &[lf, rf]) in frames.iter().enumerate() {
+            let l = clean(f64::from(lf));
+            let r = clean(f64::from(rf));
+            acc_l += l * l;
+            acc_r += r * r;
+            self.prefix_left[i + 1] = acc_l;
+            self.prefix_right[i + 1] = acc_r;
+            self.buf_left[i] = Complex64::new(l, 0.0);
+            self.buf_right[i] = Complex64::new(r, 0.0);
+        }
+        self.finish_fft(length, effective_max_lag)
+    }
+}
+
+/// Compute signed interaural cross-correlation at the best lag.
+///
+/// This is intentionally separate from [`correlation`], whose result is the
+/// zero-lag coefficient used by the existing output metrics. The overlap is
+/// bounded to the supplied input and lags with less than one quarter of the
+/// input are ignored. That guard prevents a single-sample edge overlap from
+/// producing a spurious unit correlation when a caller requests a very large
+/// search range.
+pub fn true_lag_iacc(frames: &[[f32; 2]], max_lag_frames: usize) -> Iacc {
+    let Some((_, effective_max_lag)) = effective_lag_bounds(frames.len(), max_lag_frames) else {
+        return Iacc::default();
+    };
+    if effective_max_lag <= SCALAR_MAX_LAG {
+        return true_lag_iacc_scalar(frames, effective_max_lag);
+    }
+    IaccWorkspace::new().compute(frames, max_lag_frames)
+}
+
+/// Channel-slice form of [`true_lag_iacc`].
+///
+/// Callers invoking this repeatedly on a hot analysis loop should prefer
+/// [`IaccWorkspace::compute_channels`] to reuse FFT plans and scratch buffers.
+pub fn true_lag_iacc_channels(left: &[f32], right: &[f32], max_lag_frames: usize) -> Iacc {
+    let length = left.len().min(right.len());
+    let Some((_, effective_max_lag)) = effective_lag_bounds(length, max_lag_frames) else {
+        return Iacc::default();
+    };
+    if effective_max_lag <= SCALAR_MAX_LAG {
+        return true_lag_iacc_channels_scalar(&left[..length], &right[..length], effective_max_lag);
+    }
+    IaccWorkspace::new().compute_channels(left, right, max_lag_frames)
 }
 
 #[cfg(test)]
@@ -317,4 +549,170 @@ fn true_lag_iacc_rejects_silent_or_too_short_input() {
     assert_eq!(true_lag_iacc(&[], 80), Iacc::default());
     assert_eq!(true_lag_iacc(&[[0.; 2]], 80), Iacc::default());
     assert_eq!(true_lag_iacc(&[[0.; 2]; 16], 80), Iacc::default());
+    let mut ws = IaccWorkspace::new();
+    assert_eq!(ws.compute(&[], 80), Iacc::default());
+    assert_eq!(ws.compute(&[[0.; 2]], 80), Iacc::default());
+    assert_eq!(
+        ws.compute_channels(&[0.; 16], &[0.; 16], 80),
+        Iacc::default()
+    );
+}
+
+#[cfg(test)]
+fn scalar_reference_channels(left: &[f32], right: &[f32], max_lag_frames: usize) -> Iacc {
+    let length = left.len().min(right.len());
+    let Some((_, effective_max_lag)) = effective_lag_bounds(length, max_lag_frames) else {
+        return Iacc::default();
+    };
+    true_lag_iacc_channels_scalar(&left[..length], &right[..length], effective_max_lag)
+}
+
+#[cfg(test)]
+fn assert_iacc_close(actual: Iacc, expected: Iacc, context: &str) {
+    assert_eq!(
+        actual.lag_frames, expected.lag_frames,
+        "lag mismatch for {context}: actual={actual:?} expected={expected:?}"
+    );
+    assert!(
+        (actual.value - expected.value).abs() <= 1e-6,
+        "value mismatch for {context}: actual={actual:?} expected={expected:?}"
+    );
+}
+
+#[test]
+fn fft_iacc_matches_scalar_reference_across_lags_ties_and_sanitization() {
+    let mut ws = IaccWorkspace::new();
+
+    // Positive lag, negative lag, inverted polarity, and tiny scalar-path lag.
+    for &(length, max_lag, delay, sign) in &[
+        (256usize, 64usize, 23isize, 1.0_f32),
+        (256, 64, -37, 1.0),
+        (256, 64, -19, -1.0),
+        (64, 8, 5, 1.0),
+        (64, 8, -4, -1.0),
+        (512, 384, 100, 1.0),
+    ] {
+        let mut left = vec![0.0_f32; length];
+        let mut right = vec![0.0_f32; length];
+        for (i, sample) in left.iter_mut().enumerate() {
+            let s = ((i as f64 * 0.29).sin()
+                + 0.5 * (i as f64 * 0.71).cos()
+                + 0.25 * (i as f64 * 1.13).sin()) as f32;
+            *sample = s;
+        }
+        for (i, sample) in right.iter_mut().enumerate() {
+            let src = i as isize - delay;
+            if src >= 0 && (src as usize) < length {
+                *sample = sign * left[src as usize];
+            }
+        }
+        let frames: Vec<[f32; 2]> = left.iter().zip(&right).map(|(&l, &r)| [l, r]).collect();
+        let expected = scalar_reference_channels(&left, &right, max_lag);
+        let label = format!("len={length}, max_lag={max_lag}, delay={delay}, sign={sign}");
+        assert_iacc_close(true_lag_iacc(&frames, max_lag), expected, &label);
+        assert_iacc_close(
+            true_lag_iacc_channels(&left, &right, max_lag),
+            expected,
+            &label,
+        );
+        assert_iacc_close(ws.compute(&frames, max_lag), expected, &label);
+        assert_iacc_close(
+            ws.compute_channels(&left, &right, max_lag),
+            expected,
+            &label,
+        );
+    }
+
+    // Stationary signal tie-breaking must prefer lag 0.
+    let stationary_l = vec![0.5_f32; 256];
+    let stationary_r = vec![0.5_f32; 256];
+    let stationary_frames: Vec<[f32; 2]> = stationary_l
+        .iter()
+        .zip(&stationary_r)
+        .map(|(&l, &r)| [l, r])
+        .collect();
+    let expected_tie = scalar_reference_channels(&stationary_l, &stationary_r, 64);
+    assert_eq!(expected_tie.lag_frames, 0);
+    assert_iacc_close(
+        ws.compute_channels(&stationary_l, &stationary_r, 64),
+        expected_tie,
+        "stationary tie",
+    );
+    assert_iacc_close(
+        ws.compute(&stationary_frames, 64),
+        expected_tie,
+        "stationary tie frames",
+    );
+
+    // Equal-magnitude opposite lags (+k and -k) must resolve identically to scalar.
+    let mut sym_l = vec![0.0_f32; 256];
+    let mut sym_r = vec![0.0_f32; 256];
+    sym_l[128] = 1.0;
+    sym_r[128 - 20] = 1.0;
+    sym_r[128 + 20] = 1.0;
+    let expected_sym = scalar_reference_channels(&sym_l, &sym_r, 64);
+    assert_eq!(expected_sym.lag_frames, -20);
+    assert_iacc_close(
+        ws.compute_channels(&sym_l, &sym_r, 64),
+        expected_sym,
+        "symmetric opposite lags",
+    );
+
+    // NaN, Inf, and subnormal values below FLOOR must be sanitized identically.
+    let mut dirty_l = vec![0.0_f32; 256];
+    let mut dirty_r = vec![0.0_f32; 256];
+    for i in 0..256 {
+        dirty_l[i] = ((i as f64 * 0.31).sin()) as f32;
+        if i >= 17 {
+            dirty_r[i] = dirty_l[i - 17];
+        }
+    }
+    dirty_l[5] = f32::NAN;
+    dirty_l[10] = f32::INFINITY;
+    dirty_l[15] = f32::NEG_INFINITY;
+    dirty_r[20] = f32::NAN;
+    dirty_r[25] = 1e-30_f32;
+    let expected_dirty = scalar_reference_channels(&dirty_l, &dirty_r, 64);
+    assert_iacc_close(
+        ws.compute_channels(&dirty_l, &dirty_r, 64),
+        expected_dirty,
+        "sanitized nan/inf/subnormal",
+    );
+
+    // All-NaN / subnormal-only signals must return Iacc::default().
+    let all_bad = vec![f32::NAN; 128];
+    let all_subnormal = vec![1e-30_f32; 128];
+    assert_eq!(ws.compute_channels(&all_bad, &all_bad, 32), Iacc::default());
+    assert_eq!(
+        ws.compute_channels(&all_subnormal, &all_subnormal, 32),
+        Iacc::default()
+    );
+}
+
+#[test]
+fn fft_iacc_matches_scalar_reference_at_binaspect_analysis_size() {
+    const ANALYSIS_SIZE: usize = 4096;
+    const MAX_LAG: usize = ANALYSIS_SIZE / 4;
+    let delay = 217usize;
+    let mut left = vec![0.0_f32; ANALYSIS_SIZE];
+    let mut right = vec![0.0_f32; ANALYSIS_SIZE];
+    for i in 0..ANALYSIS_SIZE {
+        let mut x = (i as u64)
+            .wrapping_add(0x1234_5678)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^= x >> 31;
+        left[i] = ((x >> 40) as f32 / ((1u32 << 23) as f32)) - 1.0;
+        if i >= delay {
+            right[i] = 0.8 * left[i - delay];
+        }
+    }
+    let expected = scalar_reference_channels(&left, &right, MAX_LAG);
+    let mut ws = IaccWorkspace::with_capacity(ANALYSIS_SIZE, MAX_LAG);
+    let actual_ws = ws.compute_channels(&left, &right, MAX_LAG);
+    let actual_fn = true_lag_iacc_channels(&left, &right, MAX_LAG);
+    assert_eq!(expected.lag_frames, delay as i32);
+    assert_iacc_close(actual_ws, expected, "binaspect 4096/1024 workspace");
+    assert_iacc_close(actual_fn, expected, "binaspect 4096/1024 fn");
 }

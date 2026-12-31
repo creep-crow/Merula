@@ -450,6 +450,8 @@ fn run_worker(shared: Arc<Shared>) {
         .collect();
     let mut buf_l = vec![Complex::new(0.0_f32, 0.0); ANALYSIS_SIZE];
     let mut buf_r = vec![Complex::new(0.0_f32, 0.0); ANALYSIS_SIZE];
+    let mut iacc_workspace =
+        nsp_binaural::metrics::IaccWorkspace::with_capacity(ANALYSIS_SIZE, ANALYSIS_SIZE / 4);
     let mut snapshot = NativeBinaspectSnapshotV2::default();
     macro_rules! publish_window {
         () => {{
@@ -643,7 +645,7 @@ fn run_worker(shared: Arc<Shared>) {
                     yy += r * r;
                 }
                 zero_lag_sum += (xy / (xx * yy + 1e-24).sqrt()).clamp(-1.0, 1.0);
-                let iacc = nsp_binaural::metrics::true_lag_iacc_channels(
+                let iacc = iacc_workspace.compute_channels(
                     &left[..ANALYSIS_SIZE],
                     &right[..ANALYSIS_SIZE],
                     ANALYSIS_SIZE / 4,
