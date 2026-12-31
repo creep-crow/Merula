@@ -5,7 +5,6 @@ Telemetry processes start on control threads, never on the receiver callback.
 Their addresses remain separate: samples and object identities are not mixed.
 """
 
-import importlib.util
 import json
 import pathlib
 import sys
@@ -152,11 +151,12 @@ class Dispatcher:
         self.current = {}
         self.mutex = threading.RLock()
         if pipeline_factory is None:
-            spec = importlib.util.spec_from_file_location(
-                "multi_native", ROOT / "tools/endpoint-probe/Native-Roar.py"
-            )
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
+            probe_dir = str(pathlib.Path(__file__).resolve().parent)
+            if probe_dir not in sys.path:
+                sys.path.insert(0, probe_dir)
+            import probe_harness
+
+            module = probe_harness.load_sibling("multi_native", "Native-Roar.py")
             pipeline_factory = module.NativePipeline
         self.factory = pipeline_factory
         self.publish()

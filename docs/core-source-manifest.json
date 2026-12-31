@@ -13,7 +13,7 @@
     },
     {
       "path": ".github/workflows/windows-build.yml",
-      "sha256": "57dd71b4fbc5e0350b942165b7dabbadfbf1f570e64fc80a53624e22c5add6bc"
+      "sha256": "6f640b704292722a090fec1f47eeaa554e548f86d0c494b0d463b1d6b533018a"
     },
     {
       "path": ".github/workflows/windows-release.yml",
@@ -29,7 +29,7 @@
     },
     {
       "path": "AGENTS.md",
-      "sha256": "0342ceac00d33c039c6b96515cf6238a5bf64e4b42ca07452708ba0d6f8c0612"
+      "sha256": "fc826cd0a7b7de2324c24257d0d287e31679720a22179d72313e5961b47d9710"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -53,7 +53,7 @@
     },
     {
       "path": "MODIFICATIONS.md",
-      "sha256": "f6a306f941cbb31252434a05270f71f41e16bb5ce50319f32421df35b29bfecc"
+      "sha256": "3e7429b150e501aebb96af3ca36c7f1dbc50bbc68c44395d995ba24f6da9e050"
     },
     {
       "path": "NOTICE",
@@ -529,7 +529,7 @@
     },
     {
       "path": "modules/audio-backends/src/spatial_endpoint_windows.cpp",
-      "sha256": "108ef68e30bdeb40b4f8d651a8eb28a36d28ebf507b0ee892834ac494910151a"
+      "sha256": "3a47c4868ad443c13b3527c54aaf0be9c6fc8609194765c4559598457c8d1b88"
     },
     {
       "path": "modules/audio-backends/src/spatial_endpoint_windows.h",
@@ -613,7 +613,7 @@
     },
     {
       "path": "modules/audio-backends/tests/spatial_endpoint_windows_tests.cpp",
-      "sha256": "751082d0a341d4bd83e2e0c4de9fb34aa31c0c62edda3647cd464d7e8d6fcf25"
+      "sha256": "c86e6b1ca4182bf3f71373cf8cee59bbd2ef3be3247328f2e05560b2c743aeb5"
     },
     {
       "path": "modules/audio-backends/tests/spatial_renderer_planar_soa_tests.cpp",
@@ -741,11 +741,11 @@
     },
     {
       "path": "modules/binaural-renderer/src/bin/merula_binaural_inspect.rs",
-      "sha256": "7c304a6cfc46c11c8d4d7fc7a4448298d8166e93f772f738fee04a8a796e68db"
+      "sha256": "8944a56d96d94e5a78bb1bf8b76e7cb92e9c25853ecd870955f01e196cb4e87e"
     },
     {
       "path": "modules/binaural-renderer/src/brir.rs",
-      "sha256": "c7a421f4e40b6550f2b4fb60344eb2ebf68178ec27e8f1b69ff7812dd93ae6fa"
+      "sha256": "4df627d92046878d8df92030466b324de6feacfda3afde390433728a135f97cd"
     },
     {
       "path": "modules/binaural-renderer/src/brir/projection.rs",
@@ -877,7 +877,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/nupols.rs",
-      "sha256": "c3e7a10374fd94b26c0b73f9790bdbeb2059175da498722e7244dba607c1e084"
+      "sha256": "4ff22d9ff7efcdd738bf64d43bb8b51314c772dc09dbd3e4ea4b03b8537e16d3"
     },
     {
       "path": "modules/binaural-renderer/src/pose.rs",
@@ -1521,7 +1521,7 @@
     },
     {
       "path": "modules/croksor/src/render/binaspect.rs",
-      "sha256": "22deef7a7db51be0f5c590c01927f45f1aff0faf05bb9752a986c87d94a35365"
+      "sha256": "611f42501c13757ef9d2544f5e8fdd981f8baa0bffec630df52f9f76faa7a670"
     },
     {
       "path": "modules/croksor/src/render/binaural.rs",
@@ -1748,10 +1748,6 @@
       "sha256": "33e4ea29c0e248bd556fc89cf90e858a2412f4c8e3a9d67c27928b9d8f5c6a01"
     },
     {
-      "path": "modules/fsa-integration/native/build.ps1",
-      "sha256": "cc65cf994b80b2b9d33eb66bf089a0af494b0c76a533dc1208851e37edf5f682"
-    },
-    {
       "path": "modules/fsa-integration/native/capture_profile.h",
       "sha256": "906bd66aba5f89ddd4afb0120c91be0a1b860325b0009a11aaf65fc1fded19d7"
     },
@@ -1825,7 +1821,7 @@
     },
     {
       "path": "modules/fsa-integration/native/nsp_control.h",
-      "sha256": "b944ce072b8d1b2a11c3badd8fc46bf6fdc17bcc59abc8702ff3dcf78d32c19e"
+      "sha256": "d1f8c9a4436be47f6606a902b17b0b4c208a1c7a3fa1308c4bf18c732e9d31f2"
     },
     {
       "path": "modules/fsa-integration/native/nsp_control_test.c",
@@ -1925,11 +1921,15 @@
     },
     {
       "path": "modules/fsa-integration/native/web_host.h",
-      "sha256": "755c0eb8a77550261e114ca0ded2db14d4b52a50d17d55c965e7c936704ce86c"
+      "sha256": "98e02293a5d08f3bc5ff810222bb8621890e21ad14cebffa90060dc26ffaca7a"
     },
     {
       "path": "modules/fsa-integration/native/web_host_test.c",
       "sha256": "2aad91d265a899179384e8f396353cfcb5da2bce029b9f8946d62b9509689c05"
+    },
+    {
+      "path": "modules/fsa-integration/native/ws2_loopback.h",
+      "sha256": "cf81d0da034803ac73133102568d9dd31283c08465d03072fa581f724aa84e57"
     },
     {
       "path": "modules/inferno-windows/.dockerignore",
@@ -3825,7 +3825,7 @@
     },
     {
       "path": "modules/telemetry/service.py",
-      "sha256": "3153c4db178046f691ee68479bdd7ec212c2a026afc59d00c578ad9e89bdf3f2"
+      "sha256": "e19a3eda47debfea917f990e128113958cd1911e4cf2d27211b2f1cf940e5e1c"
     },
     {
       "path": "modules/telemetry/soundscape.py",
@@ -3849,7 +3849,7 @@
     },
     {
       "path": "modules/telemetry/test_service.py",
-      "sha256": "456c898edd1f2f474fd932732a55f85a047346e064f2787c2b18c0ec92a4ff6a"
+      "sha256": "12a0119b386dd64bd9a9965d573e89ef64b0390ce3976063c7b08f0a609a835f"
     },
     {
       "path": "modules/telemetry/test_soundscape.py",
@@ -4001,7 +4001,7 @@
     },
     {
       "path": "modules/visualization-frontend/configuration.css",
-      "sha256": "58a268efac928ba8182207b9afb6e3a9913c67cbc16d53f312a6f85ea2a20398"
+      "sha256": "23876fc757103b1d3ffdc33a570a3f869c0f6db5f221cc1d529e6ad4345d519e"
     },
     {
       "path": "modules/visualization-frontend/configuration.html",
@@ -4009,7 +4009,7 @@
     },
     {
       "path": "modules/visualization-frontend/configuration.js",
-      "sha256": "2bf7fb8f2b3faadee0ca5cbe2fe6026b002a3c3c37537ab37a1dbeb575936539"
+      "sha256": "8b3ce2102c030b54642ae29d9b6daba0c9fd39d30bc97d87fcd2b8ea65f10f53"
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -4049,7 +4049,7 @@
     },
     {
       "path": "modules/visualization-frontend/i18n-messages.js",
-      "sha256": "2f3560c490ddcfc290498e5ebc8b38a448726f07e5b6a6634c37b5068795f8f1"
+      "sha256": "09a04b7cb4728aa8c09e58c156dda6b41f947eeb843690c5f94279a860cdb2fb"
     },
     {
       "path": "modules/visualization-frontend/i18n.js",
@@ -4153,7 +4153,7 @@
     },
     {
       "path": "modules/visualization-frontend/sofa-library-panel.js",
-      "sha256": "d685cd8c2699522aa5dbe22709dc55b840f53d511e1cf6377d33e9debbbc1f36"
+      "sha256": "7838ee2aeaacd2ee0634f593e10ebc23544ce9fa989b9974ffdc3df95339580e"
     },
     {
       "path": "modules/visualization-frontend/sofa-library.js",
@@ -4161,7 +4161,7 @@
     },
     {
       "path": "modules/visualization-frontend/sofa-wizard.css",
-      "sha256": "f46cf5753376795dadfe5adb24913b7aa7721a4378a2571896dd274932a2fe4f"
+      "sha256": "5d5fed3648c0163b5768b26275a60d3c25e6e60bf9b6eee859e54cf5d41117a9"
     },
     {
       "path": "modules/visualization-frontend/spatial-pattern.js",
@@ -4209,7 +4209,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-configuration-page.js",
-      "sha256": "724037c77b0b23dfa70a09be29d60fe125bb321f986bb1dd5403ed3909a1f970"
+      "sha256": "6d5ad6189eaee682e3059b1bb6b2b6b2718a7962c0cd8e5daf2938205727b10d"
     },
     {
       "path": "modules/visualization-frontend/test-configuration.js",
@@ -4285,7 +4285,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-sofa-library.js",
-      "sha256": "0999274fba42e7f2ad8109caed670ca4f1730617ded760bd41dcfcf61b16560f"
+      "sha256": "79ac453ebeab43f4a4f6af21984c0ca7c51115a9e4d3433a9638fc4e89abc832"
     },
     {
       "path": "modules/visualization-frontend/test-spatial-pattern.js",
@@ -4393,7 +4393,7 @@
     },
     {
       "path": "modules/zig-scheduler/Test-WebHost.py",
-      "sha256": "da8a14aa6ac8d952b1d16a2499af3dc58fd10527abebb7940d612e13a1a2cf7e"
+      "sha256": "39a0b558f1793f677a08df81abbf4a5717d618370931c4575af8e82973e58851"
     },
     {
       "path": "modules/zig-scheduler/_scheduler_test_support.py",
@@ -4681,7 +4681,7 @@
     },
     {
       "path": "modules/zig-scheduler/web_host.zig",
-      "sha256": "baef3d338646aedc5c0a870b60858fcada4cb27889c369b00a067154aa26b72b"
+      "sha256": "e1f19e195b13d26a2612ae32a5e0a3d3bfd351386c051ad4ee72f8dee4e50b76"
     },
     {
       "path": "ruff.toml",
@@ -4872,6 +4872,10 @@
       "sha256": "63a6eea71ce144115c23bbacfb14c711e289878448eda3425fc56972e68b151f"
     },
     {
+      "path": "tools/ci/classify_windows_dispatch.py",
+      "sha256": "98fb07ab46bdc2e9dba283a1067e2ab0674d7b373d6355268afe8dd257aa794a"
+    },
+    {
       "path": "tools/ci/phase2_evidence.py",
       "sha256": "14b989593a21237fac42f6829724af219739d227e1f9288d2c1f97c17b22dd57"
     },
@@ -4956,6 +4960,10 @@
       "sha256": "96b3d8e71392e44b6e3209b75766ea0877e71101e3f0155823ee8d213884d6ee"
     },
     {
+      "path": "tools/ci/test_windows_dispatch.py",
+      "sha256": "b82cd04e1f3a5568b25aa7ff9933570ab5106aa9cd1e731b1f92f00dbc81e7b2"
+    },
+    {
       "path": "tools/ci/test_workflow_action_pins.py",
       "sha256": "32a819d2bf9f5ce4d79ae8b9f5599ea87749a7f2e7429f12643a326a3cb91c62"
     },
@@ -4973,7 +4981,7 @@
     },
     {
       "path": "tools/endpoint-probe/Multi-Stream.py",
-      "sha256": "c468fe377b9dbfae81c03a24b6f15408e788e1f5d1caf2d75e7914ab11a2ae8f"
+      "sha256": "4f40f9b8cff2e24a66a8aa47117887f9affbe5d1cb8eef722f35d19497eaf16b"
     },
     {
       "path": "tools/endpoint-probe/Native-FixtureHost.c",
@@ -4981,7 +4989,7 @@
     },
     {
       "path": "tools/endpoint-probe/Native-Receiver.py",
-      "sha256": "2ac5c002946a732e234eeebe4b0e492dbc44ece876a5616276cfde8b30a60437"
+      "sha256": "529af6f4172fad989fec86de39c6b73f3d57635c13993c58f626d11606b90d40"
     },
     {
       "path": "tools/endpoint-probe/Native-Roar.py",
@@ -5004,32 +5012,28 @@
       "sha256": "ade3e5f2dff56ee4177716f469e8eea889004bd4ffeac08f6d7f79a96f2d89c2"
     },
     {
-      "path": "tools/endpoint-probe/Set-EndpointSpatialOff.c",
-      "sha256": "d171e73601f4a447c5ef5a35fc9e6de74291b4cbabe682e61af4930de26fedb1"
-    },
-    {
-      "path": "tools/endpoint-probe/Set-RenderEndpointEnabled.c",
-      "sha256": "bcce7a74060fc51cab53eb564d0715ed6deb0e56e4504dbfe093d44b357b96c0"
-    },
-    {
       "path": "tools/endpoint-probe/Test-MultiStream.py",
-      "sha256": "0146329d051b313c68bbf3d6437dcf2803b2278d65b843d2bc89b70bd2b4409c"
+      "sha256": "844c2bd98ac5c96cd39dbbe2526cdcb8de5529c73d597b5f8890eb2e1011d867"
     },
     {
       "path": "tools/endpoint-probe/Test-NativeReceiver.py",
-      "sha256": "ff56428f2b77980f1bb7ee21a83524b6d2f7b80507e0100e6323167ab00161f0"
+      "sha256": "93a69839b49ec29dd4e500fddd75eca0f91dc51a121f46e28b15c4bfaeb4713e"
     },
     {
       "path": "tools/endpoint-probe/Test-NativeSend.py",
-      "sha256": "ca3da8dc764674ec098f60fa258abeb2c152a27cc16599344c2be4ed9daafcf3"
+      "sha256": "36441ef0d221a719b9c39f9a28ab6175b441d8aabbc900217453307fd9f8748b"
     },
     {
       "path": "tools/endpoint-probe/Test-PriorityReceiver.py",
-      "sha256": "6a55c862063fce7819c07e81661861ffd8f56cb0a1356e2d34db8dd41344db35"
+      "sha256": "4fb5b1a1a6e57ebafa5b28787cb001cb273d8e3395e54fdc87c4aa60fbec1545"
     },
     {
       "path": "tools/endpoint-probe/Test-Telemetry.py",
-      "sha256": "5c182d7ac2dbc9be8704882419c0fc4dd9b1acdec50c5362110db525e45c47ee"
+      "sha256": "d06fd0658c3ebb0d5fa486974b1112eed1f85cc0c83e78f6e7f911be8766d8ce"
+    },
+    {
+      "path": "tools/endpoint-probe/probe_harness.py",
+      "sha256": "2cd2d44eca94d101dec2691aa6a1ee325c624538bd21284d412d722dc9a2e74c"
     },
     {
       "path": "tools/mat-capture/GenerateNspMft.py",

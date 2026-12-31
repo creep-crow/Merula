@@ -1,7 +1,6 @@
 # Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Real Rust pipelines: interleaved streams, frame epochs and isolation."""
 
-import importlib.util
 import json
 import pathlib
 import struct
@@ -9,12 +8,10 @@ import tempfile
 import time
 import unittest
 
+import probe_harness
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-spec = importlib.util.spec_from_file_location(
-    "multi", pathlib.Path(__file__).with_name("Multi-Stream.py")
-)
-multi = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(multi)
+multi = probe_harness.load_sibling("multi", "Multi-Stream.py")
 DLL = ROOT / "build/telemetry-objects/release/nsp_croksor.dll"
 
 
