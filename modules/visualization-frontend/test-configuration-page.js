@@ -68,7 +68,6 @@ class Element {
  scrollIntoView(){}
  remove(){if(this.parentElement)this.parentElement.children=this.parentElement.children.filter(c=>c!==this);}
  addEventListener(key,fn){(this._listenerLists??={})[key]??=[];this._listenerLists[key].push(fn);this.listeners[key]=(...args)=>{let out;for(const handler of [...this._listenerLists[key]])out=handler(...args);return out;};}
- dispatchEvent(event){return this.listeners[event?.type]?.(event);}
  removeEventListener(key,fn){const list=this._listenerLists?.[key];if(!list)return;this._listenerLists[key]=list.filter(h=>h!==fn);if(this._listenerLists[key].length===0)delete this.listeners[key];}
  dispatchEvent(event){this.listeners[event?.type]?.(event);return true;}
  querySelectorAll(selector){const result=[];const attrMatches=selector.startsWith('[')?[...selector.matchAll(/\[([^=\]]+)(?:="([^"]*)")?\]/g)]:null;for(const child of this.children){const match=selector==='[data-path]'?Boolean(child.dataset.path):attrMatches?.length?attrMatches.every(([,attr,expected])=>{const actual=attr.startsWith('data-')?(child.dataset[attr.slice(5).replace(/-([a-z])/g,(_,c)=>c.toUpperCase())]??child.attrs[attr]):child.attrs[attr];return expected===undefined?actual!==undefined:String(actual)===expected;}):selector.startsWith('.')?String(child.className||child.attrs.class||'').split(/\s+/).includes(selector.slice(1)):child.tag===selector;if(match)result.push(child);result.push(...child.querySelectorAll(selector));}return result;}

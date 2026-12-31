@@ -4206,7 +4206,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-configuration-page.js",
-      "sha256": "9d9703993a61bffdf5ee8368f2a0a22d58d1a54a637698ee1fd2e28f8d7aefca"
+      "sha256": "d8b1175818ff1a935b26a2fa122ff40ab66e0bcf89ec433b1ee6bbf230694b27"
     },
     {
       "path": "modules/visualization-frontend/test-configuration.js",
