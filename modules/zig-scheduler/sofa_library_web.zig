@@ -151,7 +151,11 @@ fn resolveCatalogDestination(home: []const u8, raw: []const u8) ![]u8 {
         std.fs.path.resolve(u.a, &.{home}) catch return error.InvalidPath;
     defer u.a.free(resolved_home);
 
-    const candidate = if (module_guard.isWindowsDriveAbsolute(trimmed))
+    const is_abs = if (builtin.os.tag == .windows)
+        module_guard.isWindowsDriveAbsolute(trimmed)
+    else
+        module_guard.isPosixAbsolute(trimmed);
+    const candidate = if (is_abs)
         try u.a.dupe(u8, trimmed)
     else
         try u.join(&.{ resolved_home, trimmed });
@@ -268,6 +272,23 @@ const CatalogDownloadJob = struct {
         };
         defer u.a.free(verified_dest_pre);
 
+        const resolved_home = (if (module_guard.isWindowsDriveAbsolute(self.home))
+            u.a.dupe(u8, self.home)
+        else
+            std.fs.path.resolve(u.a, &.{self.home})) catch {
+            self.writeStatus("failed", 0, 0, "", 0, null, "InvalidPath");
+            return;
+        };
+        defer u.a.free(resolved_home);
+
+        // Create (step-by-step without reparse) and pin the destination directory handle
+        // for the full download -> scan -> upsert lifecycle to block delete/rename-to-junction TOCTOU.
+        var dest_pin = module_guard.pinConfinedDirectoryNoReparse(u.a, resolved_home, verified_dest_pre) catch {
+            self.writeStatus("failed", 0, 0, "", 0, null, "InvalidPath");
+            return;
+        };
+        defer dest_pin.deinit();
+
         const ps = module_guard.systemPowerShellPath(u.a) catch {
             self.writeStatus("failed", 0, 0, "", 0, null, "PowerShellUnavailable");
             return;
@@ -284,7 +305,9 @@ const CatalogDownloadJob = struct {
             "-PackId",
             self.pack_id,
             "-Destination",
-            verified_dest_pre,
+            dest_pin.canonical_path,
+            "-AllowedRoot",
+            resolved_home,
             "-StatusFile",
             self.status_path,
             "-CancelFile",
@@ -319,7 +342,11 @@ const CatalogDownloadJob = struct {
             return;
         }
 
-        const verified_dest_post = resolveCatalogDestination(self.home, self.destination) catch {
+        dest_pin.verifyStillConfined(u.a, resolved_home) catch {
+            self.writeStatus("failed", 0, 0, "", 0, null, "InvalidPath");
+            return;
+        };
+        const verified_dest_post = resolveCatalogDestination(self.home, dest_pin.canonical_path) catch {
             self.writeStatus("failed", 0, 0, "", 0, null, "InvalidPath");
             return;
         };
@@ -368,7 +395,11 @@ const CatalogDownloadJob = struct {
         };
         if (inspected) |metadata| {
             defer u.a.free(metadata);
-            const verified_dest_commit = resolveCatalogDestination(self.home, self.destination) catch {
+            dest_pin.verifyStillConfined(u.a, resolved_home) catch {
+                self.writeStatus("failed", file_count, file_count, "", downloaded_bytes, null, "InvalidPath");
+                return;
+            };
+            const verified_dest_commit = resolveCatalogDestination(self.home, dest_pin.canonical_path) catch {
                 self.writeStatus("failed", file_count, file_count, "", downloaded_bytes, null, "InvalidPath");
                 return;
             };
@@ -1019,6 +1050,10 @@ fn compileFr(ctx: RequestContext, stream: std.net.Stream, method: []const u8, bo
     }
 
     const sanitized_body = sanitizeCompileFrRequest(ctx, &request_document) catch |err| switch (err) {
+        error.InvalidRequest => {
+            try send(stream, 400, .{ .ok = false, .@"error" = "InvalidRequest", .detail = "Expected a JSON object" });
+            return;
+        },
         error.InvalidPath => {
             try send(stream, 400, .{ .ok = false, .@"error" = "InvalidPath" });
             return;
@@ -2094,9 +2129,48 @@ test "catalog destination confinement enforces home boundary and rejects travers
     try std.testing.expectError(error.InvalidPath, resolveCatalogDestination("D:\\merula\\home", "D:\\merula\\home"));
 
     if (builtin.os.tag != .windows) {
-        const confined = try resolveCatalogDestination("D:\\merula\\home", "D:\\merula\\home\\sofa-libraries\\custom");
-        defer u.a.free(confined);
-        try std.testing.expectEqualStrings("D:\\merula\\home\\sofa-libraries\\custom", confined);
+        // Windows drive paths cannot be verified on non-Windows and must fail closed.
+        try std.testing.expectError(
+            error.InvalidPath,
+            resolveCatalogDestination("D:\\merula\\home", "D:\\merula\\home\\sofa-libraries\\custom"),
+        );
+
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.makePath("Home/sofa-libraries");
+        try tmp.dir.makePath("home");
+        try tmp.dir.makePath("outside");
+
+        const home_path = try tmp.dir.realpathAlloc(u.a, "Home");
+        defer u.a.free(home_path);
+        const lower_home = try tmp.dir.realpathAlloc(u.a, "home");
+        defer u.a.free(lower_home);
+        const outside_path = try tmp.dir.realpathAlloc(u.a, "outside");
+        defer u.a.free(outside_path);
+
+        const default_pack = try u.join(&.{ home_path, "sofa-libraries", "sadie2-v2-2-human-48k" });
+        defer u.a.free(default_pack);
+        const resolved_default = try resolveCatalogDestination(home_path, default_pack);
+        defer u.a.free(resolved_default);
+        try std.testing.expectEqualStrings(default_pack, resolved_default);
+
+        const relative_custom = try resolveCatalogDestination(home_path, "sofa-libraries/custom-pack");
+        defer u.a.free(relative_custom);
+        try std.testing.expect(std.mem.endsWith(u8, relative_custom, "/sofa-libraries/custom-pack"));
+
+        const wrong_case = try u.join(&.{ lower_home, "pack" });
+        defer u.a.free(wrong_case);
+        try std.testing.expectError(error.InvalidPath, resolveCatalogDestination(home_path, wrong_case));
+        try std.testing.expectError(error.InvalidPath, resolveCatalogDestination(home_path, outside_path));
+
+        const link_dir = try u.join(&.{ home_path, "link-outside" });
+        defer u.a.free(link_dir);
+        try std.fs.cwd().symLink(outside_path, link_dir, .{ .is_directory = true });
+        try std.testing.expectError(error.InvalidPath, resolveCatalogDestination(home_path, link_dir));
+        const under_link = try u.join(&.{ link_dir, "nested-pack" });
+        defer u.a.free(under_link);
+        try std.testing.expectError(error.InvalidPath, resolveCatalogDestination(home_path, under_link));
+        try std.testing.expectError(error.InvalidPath, resolveCatalogDestination(home_path, "link-outside/nested-pack"));
         return;
     }
 
@@ -2245,5 +2319,14 @@ test "compileFr request sanitizer confines FR file paths to home and preserves i
         var doc = try u.parse(raw_json);
         defer doc.deinit();
         try std.testing.expectError(error.InvalidPath, sanitizeCompileFrRequest(ctx, &doc));
+    }
+}
+
+test "compileFr request sanitizer rejects non-object JSON roots with InvalidRequest" {
+    const ctx = RequestContext{ .home = "compile-fr-test-home", .root = "compile-fr-test-root" };
+    for ([_][]const u8{ "[]", "null", "1", "\"text\"", "true" }) |non_object_json| {
+        var doc = try u.parse(non_object_json);
+        defer doc.deinit();
+        try std.testing.expectError(error.InvalidRequest, sanitizeCompileFrRequest(ctx, &doc));
     }
 }

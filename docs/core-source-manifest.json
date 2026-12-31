@@ -4365,7 +4365,8 @@
     },
     {
       "path": "modules/zig-scheduler/Download-SofaCatalog.ps1",
-      "sha256": "bc1d4abd9ad68d039925717a6bb7b67bd65fe2ca78b5579ae47c5368bbd343cb"
+      "sha256": "86a71a8d7112aa81e0639bcf320f6a642d722b207c3ccb76ba350a9fbab4c373",
+      "bytes": 39423
     },
     {
       "path": "modules/zig-scheduler/README.md",
@@ -4389,7 +4390,8 @@
     },
     {
       "path": "modules/zig-scheduler/Test-WebHost.py",
-      "sha256": "1eb7a7cfd703e1df5a0f32c3b87e43dcc8fd27715d365727946485864b8ad890"
+      "sha256": "56597463b94a5d6a73679fa27f5fb957b15127b3c5d9d2d02cf4fc3cd550b002",
+      "bytes": 172338
     },
     {
       "path": "modules/zig-scheduler/_scheduler_test_support.py",
@@ -4493,7 +4495,8 @@
     },
     {
       "path": "modules/zig-scheduler/module_guard.zig",
-      "sha256": "04f857dadf194c5fd9acf4fc6d750385431b593bd097c2e1fd9dee0cfe19a3df"
+      "sha256": "62d7c765446a044d68d92ef1affb4171c02caa7b33b554c42d8914a2cc3de5df",
+      "bytes": 119345
     },
     {
       "path": "modules/zig-scheduler/native.zig",
@@ -4641,7 +4644,8 @@
     },
     {
       "path": "modules/zig-scheduler/sofa_library_web.zig",
-      "sha256": "9b5c9541dedfc19efbb001c60d85d3e61483d0c6b3b65cc7483ed565a9ab5aeb"
+      "sha256": "0bdea8eaccc977a7273fdf2dfae4ff2e5d4cd5ece99ff9c56f376325071320ca",
+      "bytes": 107279
     },
     {
       "path": "modules/zig-scheduler/stop_proof.zig",

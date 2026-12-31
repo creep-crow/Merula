@@ -837,15 +837,16 @@ def test_binaural_library_routes(host_executable, root):
                     {**headers, "Content-Type": "text/plain"},
                 )
                 assert code == 415, code
-                code, payload, _ = request(
-                    "POST", compile_path, "{bad", headers=headers
-                )
-                invalid = json.loads(payload)
-                assert (
-                    code == 400
-                    and invalid["ok"] is False
-                    and invalid["error"] == "InvalidRequest"
-                ), (code, invalid)
+                for bad_json_body in ("{bad", "[]", "null", "1"):
+                    code, payload, _ = request(
+                        "POST", compile_path, bad_json_body, headers=headers
+                    )
+                    invalid = json.loads(payload)
+                    assert (
+                        code == 400
+                        and invalid["ok"] is False
+                        and invalid["error"] == "InvalidRequest"
+                    ), (bad_json_body, code, invalid)
 
                 fr_curve = "0.0,-20.0\n" * 7500
                 compile_body = json.dumps(

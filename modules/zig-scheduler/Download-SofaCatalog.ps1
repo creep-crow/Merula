@@ -7,12 +7,428 @@ param(
     [string]$Destination,
     [Parameter(Mandatory = $true)]
     [string]$StatusFile,
-    [string]$CancelFile = ''
+    [string]$CancelFile = '',
+    [string]$AllowedRoot = ''
 )
 
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+if (-not ('Merula.CatalogConfinedWriter' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+namespace Merula {
+    public sealed class PinnedDirectory : IDisposable {
+        private IntPtr _handle;
+        public string CanonicalPath { get; private set; }
+
+        internal PinnedDirectory(IntPtr handle, string canonicalPath) {
+            _handle = handle;
+            CanonicalPath = canonicalPath;
+        }
+
+        public void VerifyStillConfined(string canonicalAllowedRoot) {
+            if (_handle == IntPtr.Zero) throw new ObjectDisposedException("PinnedDirectory");
+            CatalogConfinedWriter.VerifyPinnedHandle(_handle, CanonicalPath, canonicalAllowedRoot);
+        }
+
+        public void Dispose() {
+            if (_handle != IntPtr.Zero) {
+                CatalogConfinedWriter.CloseNativeHandle(_handle);
+                _handle = IntPtr.Zero;
+            }
+        }
+    }
+
+    public static class CatalogConfinedWriter {
+        private const uint GENERIC_WRITE = 0x40000000;
+        private const uint FILE_READ_ATTRIBUTES = 0x0080;
+        private const uint FILE_SHARE_READ = 0x00000001;
+        private const uint FILE_SHARE_WRITE = 0x00000002;
+        private const uint OPEN_EXISTING = 3;
+        private const uint OPEN_ALWAYS = 4;
+        private const uint FILE_ATTRIBUTE_DIRECTORY = 0x00000010;
+        private const uint FILE_ATTRIBUTE_NORMAL = 0x00000080;
+        private const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400;
+        private const uint INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF;
+        private const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+        private const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+        private const uint MOVEFILE_REPLACE_EXISTING = 0x00000001;
+        private const uint FILE_BEGIN = 0;
+        private const int ERROR_FILE_NOT_FOUND = 2;
+        private const int ERROR_PATH_NOT_FOUND = 3;
+        private const int ERROR_ALREADY_EXISTS = 183;
+        private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct FILETIME {
+            public uint dwLowDateTime;
+            public uint dwHighDateTime;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BY_HANDLE_FILE_INFORMATION {
+            public uint dwFileAttributes;
+            public FILETIME ftCreationTime;
+            public FILETIME ftLastAccessTime;
+            public FILETIME ftLastWriteTime;
+            public uint dwVolumeSerialNumber;
+            public uint nFileSizeHigh;
+            public uint nFileSizeLow;
+            public uint nNumberOfLinks;
+            public uint nFileIndexHigh;
+            public uint nFileIndexLow;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint GetFileAttributesW(string lpFileName);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool CreateDirectoryW(string lpPathName, IntPtr lpSecurityAttributes);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr CreateFileW(
+            string lpFileName,
+            uint dwDesiredAccess,
+            uint dwShareMode,
+            IntPtr lpSecurityAttributes,
+            uint dwCreationDisposition,
+            uint dwFlagsAndAttributes,
+            IntPtr hTemplateFile);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetFileInformationByHandle(IntPtr hFile, out BY_HANDLE_FILE_INFORMATION lpFileInformation);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint GetFinalPathNameByHandleW(IntPtr hFile, StringBuilder lpszFilePath, uint cchFilePath, uint dwFlags);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetFilePointerEx(IntPtr hFile, long liDistanceToMove, out long lpNewFilePointer, uint dwMoveMethod);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetEndOfFile(IntPtr hFile);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool MoveFileExW(string lpExistingFileName, string lpNewFileName, uint dwFlags);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        internal static void CloseNativeHandle(IntPtr h) {
+            if (h != IntPtr.Zero && h != INVALID_HANDLE_VALUE) {
+                CloseHandle(h);
+            }
+        }
+
+        private static bool IsSafeDrivePath(string path) {
+            if (string.IsNullOrWhiteSpace(path) || path.Length < 3 || path.Length > 1024) return false;
+            if (path.IndexOf('\0') >= 0) return false;
+            char drive = path[0];
+            bool isAlpha = (drive >= 'A' && drive <= 'Z') || (drive >= 'a' && drive <= 'z');
+            if (!isAlpha || path[1] != ':' || (path[2] != '\\' && path[2] != '/')) return false;
+            if (path.IndexOf(':', 2) >= 0) return false;
+            string[] segs = path.Substring(2).Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries);
+            foreach (string seg in segs) {
+                if (seg == "." || seg == "..") return false;
+            }
+            return true;
+        }
+
+        private static string CanonicalizeLexical(string path) {
+            if (!IsSafeDrivePath(path)) throw new IOException("Untrusted local drive path: " + path);
+            StringBuilder sb = new StringBuilder();
+            sb.Append(char.ToUpperInvariant(path[0]));
+            sb.Append(":\\");
+            string[] segs = path.Substring(2).Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < segs.Length; i++) {
+                if (i > 0) sb.Append('\\');
+                sb.Append(segs[i]);
+            }
+            return sb.ToString();
+        }
+
+        private static bool IsStrictlyWithinRoot(string canonicalRoot, string canonicalCandidate) {
+            if (string.IsNullOrEmpty(canonicalRoot) || string.IsNullOrEmpty(canonicalCandidate)) return false;
+            if (canonicalCandidate.Length <= canonicalRoot.Length) return false;
+            if (!canonicalCandidate.StartsWith(canonicalRoot, StringComparison.OrdinalIgnoreCase)) return false;
+            if (canonicalRoot.EndsWith("\\", StringComparison.Ordinal)) return true;
+            return canonicalCandidate[canonicalRoot.Length] == '\\';
+        }
+
+        private static string FinalPathFromHandle(IntPtr handle) {
+            StringBuilder sb = new StringBuilder(4096);
+            uint len = GetFinalPathNameByHandleW(handle, sb, (uint)sb.Capacity, 0);
+            if (len == 0 || len >= sb.Capacity) throw new IOException("GetFinalPathNameByHandleW failed");
+            string raw = sb.ToString();
+            if (raw.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) {
+                throw new IOException("UNC path rejected: " + raw);
+            }
+            if (raw.StartsWith(@"\\?\", StringComparison.Ordinal)) {
+                raw = raw.Substring(4);
+            }
+            return CanonicalizeLexical(raw);
+        }
+
+        private static void AssertNoReparseAncestors(string canonicalPath) {
+            string probe = canonicalPath;
+            while (!string.IsNullOrEmpty(probe) && probe.Length > 3) {
+                uint attrs = GetFileAttributesW(probe);
+                if (attrs != INVALID_FILE_ATTRIBUTES) {
+                    if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+                        throw new IOException("Reparse point rejected in path: " + probe);
+                    }
+                } else {
+                    int err = Marshal.GetLastWin32Error();
+                    if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) {
+                        throw new IOException("Unable to inspect path attributes: " + probe);
+                    }
+                }
+                int idx = probe.LastIndexOf('\\');
+                if (idx <= 2) break;
+                probe = probe.Substring(0, idx);
+            }
+        }
+
+        public static string ResolveCanonicalRoot(string allowedRoot) {
+            if (string.IsNullOrWhiteSpace(allowedRoot)) return string.Empty;
+            string lexRoot = CanonicalizeLexical(allowedRoot);
+            AssertNoReparseAncestors(lexRoot);
+            IntPtr h = CreateFileW(
+                lexRoot,
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                IntPtr.Zero,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                IntPtr.Zero);
+            if (h == INVALID_HANDLE_VALUE) throw new IOException("AllowedRoot cannot be opened: " + lexRoot);
+            try {
+                BY_HANDLE_FILE_INFORMATION info;
+                if (!GetFileInformationByHandle(h, out info)) throw new IOException("GetFileInformationByHandle failed for AllowedRoot");
+                if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) throw new IOException("Reparse point rejected on AllowedRoot");
+                if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) throw new IOException("AllowedRoot is not a directory");
+                return FinalPathFromHandle(h);
+            } finally {
+                CloseHandle(h);
+            }
+        }
+
+        internal static void VerifyPinnedHandle(IntPtr handle, string expectedCanonicalPath, string canonicalAllowedRoot) {
+            BY_HANDLE_FILE_INFORMATION info;
+            if (!GetFileInformationByHandle(handle, out info)) throw new IOException("Pinned directory handle invalid");
+            if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) throw new IOException("Pinned directory became reparse point");
+            if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) throw new IOException("Pinned handle is not a directory");
+            string livePath = FinalPathFromHandle(handle);
+            if (!string.Equals(livePath, expectedCanonicalPath, StringComparison.OrdinalIgnoreCase)) {
+                throw new IOException("Pinned directory path drifted: " + livePath);
+            }
+            if (!string.IsNullOrEmpty(canonicalAllowedRoot) && !IsStrictlyWithinRoot(canonicalAllowedRoot, livePath)) {
+                throw new IOException("Pinned directory escaped AllowedRoot: " + livePath);
+            }
+        }
+
+        public static PinnedDirectory PinConfinedDirectory(string destination, string allowedRoot) {
+            string lexDest = CanonicalizeLexical(destination);
+            if (lexDest.Length <= 3) throw new IOException("Drive root destination rejected: " + lexDest);
+
+            string canonicalRoot = string.Empty;
+            if (!string.IsNullOrWhiteSpace(allowedRoot)) {
+                canonicalRoot = ResolveCanonicalRoot(allowedRoot);
+                string lexRoot = CanonicalizeLexical(allowedRoot);
+                if (!IsStrictlyWithinRoot(lexRoot, lexDest) && !IsStrictlyWithinRoot(canonicalRoot, lexDest)) {
+                    throw new IOException("Destination outside AllowedRoot: " + lexDest);
+                }
+            }
+
+            AssertNoReparseAncestors(lexDest);
+
+            // Step-by-step directory creation without traversing reparse points.
+            int pos = 3;
+            while (pos <= lexDest.Length) {
+                int nextSep = lexDest.IndexOf('\\', pos);
+                if (nextSep < 0) nextSep = lexDest.Length;
+                string prefix = lexDest.Substring(0, nextSep);
+                uint attrs = GetFileAttributesW(prefix);
+                if (attrs == INVALID_FILE_ATTRIBUTES) {
+                    if (!CreateDirectoryW(prefix, IntPtr.Zero)) {
+                        int err = Marshal.GetLastWin32Error();
+                        if (err != ERROR_ALREADY_EXISTS) {
+                            throw new IOException("CreateDirectoryW failed (" + err + "): " + prefix);
+                        }
+                    }
+                    attrs = GetFileAttributesW(prefix);
+                    if (attrs == INVALID_FILE_ATTRIBUTES) throw new IOException("Failed to verify created directory: " + prefix);
+                }
+                if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) throw new IOException("Reparse point rejected: " + prefix);
+                if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) throw new IOException("Expected directory: " + prefix);
+                if (nextSep == lexDest.Length) break;
+                pos = nextSep + 1;
+            }
+
+            // Pin directory handle WITHOUT FILE_SHARE_DELETE to block delete/rename swaps.
+            IntPtr h = CreateFileW(
+                lexDest,
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                IntPtr.Zero,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                IntPtr.Zero);
+            if (h == INVALID_HANDLE_VALUE) throw new IOException("Failed to pin destination directory: " + lexDest);
+            try {
+                BY_HANDLE_FILE_INFORMATION info;
+                if (!GetFileInformationByHandle(h, out info)) throw new IOException("GetFileInformationByHandle failed: " + lexDest);
+                if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) throw new IOException("Reparse point rejected: " + lexDest);
+                if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) throw new IOException("Expected directory: " + lexDest);
+                string finalDest = FinalPathFromHandle(h);
+                if (finalDest.Length <= 3) throw new IOException("Drive root destination rejected: " + finalDest);
+                if (!string.IsNullOrEmpty(canonicalRoot) && !IsStrictlyWithinRoot(canonicalRoot, finalDest)) {
+                    throw new IOException("Destination escaped AllowedRoot: " + finalDest);
+                }
+                return new PinnedDirectory(h, finalDest);
+            } catch {
+                CloseHandle(h);
+                throw;
+            }
+        }
+
+        public static string ValidateSingleFileName(string fileName) {
+            if (string.IsNullOrWhiteSpace(fileName)) throw new IOException("Empty filename rejected");
+            if (fileName == "." || fileName == "..") throw new IOException("Traversal filename rejected");
+            if (fileName.IndexOfAny(new[] { '\\', '/', ':', '\0' }) >= 0) {
+                throw new IOException("Invalid filename rejected: " + fileName);
+            }
+            for (int i = 0; i < fileName.Length; i++) {
+                if (fileName[i] < 0x20) throw new IOException("Control char in filename rejected");
+            }
+            return fileName;
+        }
+
+        public static FileStream OpenConfinedWriteStream(string canonicalDir, string fileName) {
+            ValidateSingleFileName(fileName);
+            string fullPath = Path.Combine(canonicalDir, fileName);
+            IntPtr h = CreateFileW(
+                fullPath,
+                GENERIC_WRITE | FILE_READ_ATTRIBUTES,
+                0,
+                IntPtr.Zero,
+                OPEN_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                IntPtr.Zero);
+            if (h == INVALID_HANDLE_VALUE) {
+                throw new IOException("Failed to open confined write target (" + Marshal.GetLastWin32Error() + "): " + fullPath);
+            }
+            try {
+                BY_HANDLE_FILE_INFORMATION info;
+                if (!GetFileInformationByHandle(h, out info)) throw new IOException("GetFileInformationByHandle failed: " + fullPath);
+                if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) throw new IOException("Reparse point file rejected: " + fullPath);
+                if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) throw new IOException("Directory target rejected: " + fullPath);
+                if (info.nNumberOfLinks > 1) throw new IOException("Hard-linked file rejected: " + fullPath);
+
+                string finalPath = FinalPathFromHandle(h);
+                if (!IsStrictlyWithinRoot(canonicalDir, finalPath)) {
+                    throw new IOException("Write target escaped confined directory: " + finalPath);
+                }
+                string finalParent = Path.GetDirectoryName(finalPath);
+                if (!string.Equals(finalParent, canonicalDir, StringComparison.OrdinalIgnoreCase)) {
+                    throw new IOException("Write target parent mismatch: " + finalPath);
+                }
+
+                long ignored;
+                if (!SetFilePointerEx(h, 0, out ignored, FILE_BEGIN) || !SetEndOfFile(h)) {
+                    throw new IOException("Failed to truncate confined write target: " + fullPath);
+                }
+                SafeFileHandle safe = new SafeFileHandle(h, true);
+                return new FileStream(safe, FileAccess.Write);
+            } catch {
+                CloseHandle(h);
+                throw;
+            }
+        }
+
+        public static void WriteAllBytesConfined(string canonicalDir, string fileName, byte[] data) {
+            using (FileStream fs = OpenConfinedWriteStream(canonicalDir, fileName)) {
+                if (data != null && data.Length > 0) {
+                    fs.Write(data, 0, data.Length);
+                }
+                fs.Flush();
+            }
+        }
+
+        public static void WriteAllTextConfined(string canonicalDir, string fileName, string text) {
+            byte[] bytes = new UTF8Encoding(false).GetBytes(text ?? string.Empty);
+            WriteAllBytesConfined(canonicalDir, fileName, bytes);
+        }
+
+        private static void VerifyExistingRegularFileConfined(string canonicalDir, string fileName) {
+            ValidateSingleFileName(fileName);
+            string fullPath = Path.Combine(canonicalDir, fileName);
+            IntPtr h = CreateFileW(
+                fullPath,
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                IntPtr.Zero,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                IntPtr.Zero);
+            if (h == INVALID_HANDLE_VALUE) throw new IOException("Failed to verify confined file: " + fullPath);
+            try {
+                BY_HANDLE_FILE_INFORMATION info;
+                if (!GetFileInformationByHandle(h, out info)) throw new IOException("GetFileInformationByHandle failed: " + fullPath);
+                if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) throw new IOException("Reparse point file rejected: " + fullPath);
+                if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) throw new IOException("Directory target rejected: " + fullPath);
+                if (info.nNumberOfLinks > 1) throw new IOException("Hard-linked file rejected: " + fullPath);
+                string finalPath = FinalPathFromHandle(h);
+                if (!IsStrictlyWithinRoot(canonicalDir, finalPath)) throw new IOException("File escaped confined directory: " + finalPath);
+                string finalParent = Path.GetDirectoryName(finalPath);
+                if (!string.Equals(finalParent, canonicalDir, StringComparison.OrdinalIgnoreCase)) {
+                    throw new IOException("File parent mismatch: " + finalPath);
+                }
+            } finally {
+                CloseHandle(h);
+            }
+        }
+
+        public static void CommitPartFileConfined(string canonicalDir, string partFileName, string targetFileName) {
+            VerifyExistingRegularFileConfined(canonicalDir, partFileName);
+            string partPath = Path.Combine(canonicalDir, partFileName);
+            string targetPath = Path.Combine(canonicalDir, ValidateSingleFileName(targetFileName));
+            uint targetAttrs = GetFileAttributesW(targetPath);
+            if (targetAttrs != INVALID_FILE_ATTRIBUTES) {
+                VerifyExistingRegularFileConfined(canonicalDir, targetFileName);
+            }
+            if (!MoveFileExW(partPath, targetPath, MOVEFILE_REPLACE_EXISTING)) {
+                throw new IOException("MoveFileExW failed (" + Marshal.GetLastWin32Error() + "): " + targetPath);
+            }
+        }
+
+        public static void DeleteFileConfined(string canonicalDir, string fileName) {
+            ValidateSingleFileName(fileName);
+            string fullPath = Path.Combine(canonicalDir, fileName);
+            uint attrs = GetFileAttributesW(fullPath);
+            if (attrs == INVALID_FILE_ATTRIBUTES) return;
+            VerifyExistingRegularFileConfined(canonicalDir, fileName);
+            File.Delete(fullPath);
+        }
+    }
+}
+'@
+}
+
+$script:CanonicalAllowedRoot = if ($AllowedRoot) { [Merula.CatalogConfinedWriter]::ResolveCanonicalRoot($AllowedRoot) } else { '' }
+$script:PinnedStatusDir = $null
+$script:StatusFileName = [System.IO.Path]::GetFileName($StatusFile)
+$statusParentDir = Split-Path -Parent $StatusFile
+if ($statusParentDir) {
+    $script:PinnedStatusDir = [Merula.CatalogConfinedWriter]::PinConfinedDirectory($statusParentDir, $AllowedRoot)
+}
+$script:PinnedDest = $null
 
 $Hdf5Magic = [byte[]](0x89, 0x48, 0x44, 0x46, 0x0D, 0x0A, 0x1A, 0x0A)
 $UserAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) MerulaSofaCatalog/1.0'
@@ -30,10 +446,6 @@ function Write-StatusJson {
         [long]$DownloadedBytes,
         [string]$ErrorMessage = ''
     )
-    $statusDir = Split-Path -Parent $StatusFile
-    if ($statusDir -and -not (Test-Path -LiteralPath $statusDir)) {
-        New-Item -ItemType Directory -Force -Path $statusDir | Out-Null
-    }
     $payload = [ordered]@{
         packId          = $PackId
         status          = $Status
@@ -45,9 +457,12 @@ function Write-StatusJson {
         error           = if ($ErrorMessage) { $ErrorMessage } else { $null }
     }
     $json = $payload | ConvertTo-Json -Compress -Depth 4
-    $tmp = "$StatusFile.tmp.$PID"
-    [System.IO.File]::WriteAllText($tmp, $json, [System.Text.UTF8Encoding]::new($false))
-    Move-Item -LiteralPath $tmp -Destination $StatusFile -Force
+    if ($script:PinnedStatusDir) {
+        $script:PinnedStatusDir.VerifyStillConfined($script:CanonicalAllowedRoot)
+        $tmpName = "$($script:StatusFileName).tmp.$PID"
+        [Merula.CatalogConfinedWriter]::WriteAllTextConfined($script:PinnedStatusDir.CanonicalPath, $tmpName, $json)
+        [Merula.CatalogConfinedWriter]::CommitPartFileConfined($script:PinnedStatusDir.CanonicalPath, $tmpName, $script:StatusFileName)
+    }
 }
 
 function Test-Hdf5File {
@@ -81,18 +496,23 @@ function Test-Hdf5Bytes {
 function Invoke-DownloadFile {
     param(
         [string]$Url,
-        [string]$TargetPath,
+        [string]$FileName,
         [bool]$VerifyHdf5 = $true
     )
-    if ($VerifyHdf5 -and (Test-Hdf5File -Path $TargetPath)) {
-        return (Get-Item -LiteralPath $TargetPath).Length
+    $safeName = [Merula.CatalogConfinedWriter]::ValidateSingleFileName($FileName)
+    $script:PinnedDest.VerifyStillConfined($script:CanonicalAllowedRoot)
+    $targetPath = Join-Path $Destination $safeName
+    if ($VerifyHdf5 -and (Test-Hdf5File -Path $targetPath)) {
+        return (Get-Item -LiteralPath $targetPath).Length
     }
-    $partPath = "$TargetPath.part"
-    if (Test-Path -LiteralPath $partPath) { Remove-Item -LiteralPath $partPath -Force }
+    $partName = "$safeName.part"
+    $partPath = Join-Path $Destination $partName
+    [Merula.CatalogConfinedWriter]::DeleteFileConfined($Destination, $partName)
     $lastError = $null
     for ($attempt = 1; $attempt -le 3; $attempt++) {
         if (Test-Cancelled) { throw 'CANCELLED' }
         try {
+            $script:PinnedDest.VerifyStillConfined($script:CanonicalAllowedRoot)
             $req = [System.Net.HttpWebRequest]::Create($Url)
             $req.UserAgent = $UserAgent
             $req.Timeout = 60000
@@ -101,7 +521,7 @@ function Invoke-DownloadFile {
             $resp = $req.GetResponse()
             try {
                 $inStream = $resp.GetResponseStream()
-                $outStream = [System.IO.File]::Create($partPath)
+                $outStream = [Merula.CatalogConfinedWriter]::OpenConfinedWriteStream($Destination, $partName)
                 try {
                     $buffer = New-Object byte[] 131072
                     $totalRead = [long]0
@@ -118,12 +538,13 @@ function Invoke-DownloadFile {
                 $resp.Dispose()
             }
             if ($VerifyHdf5 -and -not (Test-Hdf5File -Path $partPath)) {
-                throw "Downloaded file failed HDF5 header verification: $TargetPath"
+                throw "Downloaded file failed HDF5 header verification: $targetPath"
             }
-            Move-Item -LiteralPath $partPath -Destination $TargetPath -Force
-            return (Get-Item -LiteralPath $TargetPath).Length
+            $script:PinnedDest.VerifyStillConfined($script:CanonicalAllowedRoot)
+            [Merula.CatalogConfinedWriter]::CommitPartFileConfined($Destination, $partName, $safeName)
+            return (Get-Item -LiteralPath $targetPath).Length
         } catch {
-            if (Test-Path -LiteralPath $partPath) { Remove-Item -LiteralPath $partPath -Force }
+            try { [Merula.CatalogConfinedWriter]::DeleteFileConfined($Destination, $partName) } catch {}
             if ($_.Exception.Message -eq 'CANCELLED') { throw 'CANCELLED' }
             $lastError = $_.Exception.Message
             if ($attempt -lt 3) { Start-Sleep -Seconds ($attempt * 2) }
@@ -153,14 +574,16 @@ function Invoke-DownloadText {
 }
 
 try {
-    New-Item -ItemType Directory -Force -Path $Destination | Out-Null
+    $script:PinnedDest = [Merula.CatalogConfinedWriter]::PinConfinedDirectory($Destination, $AllowedRoot)
+    $Destination = $script:PinnedDest.CanonicalPath
     $downloadedBytes = [long]0
     Write-StatusJson -Status 'downloading' -Completed 0 -Total 0 -CurrentFile 'Preparing catalog...' -DownloadedBytes 0
 
     if ($PackId -eq 'sonicom-chinese-east-asian-48k') {
         $metaUrl = 'https://transfer.ic.ac.uk:9090/2022_SONICOM-HRTF-DATASET/metadata_and_readme/metadata.csv'
         $metaText = Invoke-DownloadText -Url $metaUrl
-        [System.IO.File]::WriteAllText((Join-Path $Destination 'metadata.csv'), $metaText, [System.Text.UTF8Encoding]::new($false))
+        $script:PinnedDest.VerifyStillConfined($script:CanonicalAllowedRoot)
+        [Merula.CatalogConfinedWriter]::WriteAllTextConfined($Destination, 'metadata.csv', $metaText)
         $rows = $metaText | ConvertFrom-Csv
         $subjects = New-Object System.Collections.Generic.List[object]
         foreach ($row in $rows) {
@@ -184,7 +607,8 @@ try {
             }
         }
         if ($subjects.Count -eq 0) { throw 'No Chinese or East Asian HRTF subjects matched in SONICOM metadata.csv' }
-        $subjects | Export-Csv -LiteralPath (Join-Path $Destination 'east-asian-subjects.csv') -NoTypeInformation -Encoding UTF8
+        $csvText = ($subjects | ConvertTo-Csv -NoTypeInformation) -join "`r`n"
+        [Merula.CatalogConfinedWriter]::WriteAllTextConfined($Destination, 'east-asian-subjects.csv', $csvText)
         $total = $subjects.Count
         $done = 0
         foreach ($item in $subjects) {
@@ -192,7 +616,7 @@ try {
             $fname = $item.File
             Write-StatusJson -Status 'downloading' -Completed $done -Total $total -CurrentFile $fname -DownloadedBytes $downloadedBytes
             $url = "https://transfer.ic.ac.uk:9090/2022_SONICOM-HRTF-DATASET/$($item.Subject)/HRTF/HRTF/48kHz/$fname"
-            $bytes = Invoke-DownloadFile -Url $url -TargetPath (Join-Path $Destination $fname) -VerifyHdf5 $true
+            $bytes = Invoke-DownloadFile -Url $url -FileName $fname -VerifyHdf5 $true
             $downloadedBytes += $bytes
             $done++
             Write-StatusJson -Status 'downloading' -Completed $done -Total $total -CurrentFile $fname -DownloadedBytes $downloadedBytes
@@ -214,7 +638,7 @@ try {
             $zipPath = Join-Path $Destination $zipName
             Write-StatusJson -Status 'downloading' -Completed $done -Total $total -CurrentFile $zipName -DownloadedBytes $downloadedBytes
             $url = "https://zenodo.org/records/12092466/files/${subj}_HRIR_SOFA.zip?download=1"
-            [void](Invoke-DownloadFile -Url $url -TargetPath $zipPath -VerifyHdf5 $false)
+            [void](Invoke-DownloadFile -Url $url -FileName $zipName -VerifyHdf5 $false)
             try {
                 $zip = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
                 try {
@@ -230,8 +654,9 @@ try {
                         $raw = $ms.ToArray()
                         $ms.Dispose()
                         if (-not (Test-Hdf5Bytes -Bytes $raw)) { continue }
-                        $outFile = Join-Path $Destination $entry.Name
-                        [System.IO.File]::WriteAllBytes($outFile, $raw)
+                        $entryName = [Merula.CatalogConfinedWriter]::ValidateSingleFileName([System.IO.Path]::GetFileName($entry.Name))
+                        $script:PinnedDest.VerifyStillConfined($script:CanonicalAllowedRoot)
+                        [Merula.CatalogConfinedWriter]::WriteAllBytesConfined($Destination, $entryName, $raw)
                         $downloadedBytes += $raw.Length
                         $extracted++
                     }
@@ -240,7 +665,7 @@ try {
                     $zip.Dispose()
                 }
             } finally {
-                if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+                try { [Merula.CatalogConfinedWriter]::DeleteFileConfined($Destination, $zipName) } catch {}
             }
             $done++
             Write-StatusJson -Status 'downloading' -Completed $done -Total $total -CurrentFile "${subj}_48K.sofa" -DownloadedBytes $downloadedBytes
@@ -254,7 +679,7 @@ try {
             $fname = 'RIEC_hrir_subject_{0:D3}.sofa' -f $idx
             Write-StatusJson -Status 'downloading' -Completed $done -Total $total -CurrentFile $fname -DownloadedBytes $downloadedBytes
             $url = "https://www.riec.tohoku.ac.jp/pub/hrtf/data/$fname"
-            $bytes = Invoke-DownloadFile -Url $url -TargetPath (Join-Path $Destination $fname) -VerifyHdf5 $true
+            $bytes = Invoke-DownloadFile -Url $url -FileName $fname -VerifyHdf5 $true
             $downloadedBytes += $bytes
             $done++
             Write-StatusJson -Status 'downloading' -Completed $done -Total $total -CurrentFile $fname -DownloadedBytes $downloadedBytes
@@ -266,19 +691,20 @@ try {
             Write-StatusJson -Status 'downloaded' -Completed $existingCount -Total $existingCount -CurrentFile 'HUTUBS measured HRIRs' -DownloadedBytes $downloadedBytes
             exit 0
         }
-        $zipPath = Join-Path $Destination '_HUTUBS_HRIRs.zip'
+        $zipName = '_HUTUBS_HRIRs.zip'
+        $zipPath = Join-Path $Destination $zipName
         Write-StatusJson -Status 'downloading' -Completed 0 -Total 96 -CurrentFile 'HRIRs.zip' -DownloadedBytes 0
         $primaryUrl = 'https://depositonce.tu-berlin.de/bitstreams/9f8b8874-c567-43fa-9085-eac010599a66/download'
         $fallbackUrl = 'https://depositonce.tu-berlin.de/server/api/core/bitstreams/9f8b8874-c567-43fa-9085-eac010599a66/content'
         try {
-            [void](Invoke-DownloadFile -Url $primaryUrl -TargetPath $zipPath -VerifyHdf5 $false)
+            [void](Invoke-DownloadFile -Url $primaryUrl -FileName $zipName -VerifyHdf5 $false)
             $testSig = New-Object byte[] 2
             $fs = [System.IO.File]::OpenRead($zipPath)
             try { [void]$fs.Read($testSig, 0, 2) } finally { $fs.Dispose() }
             if ($testSig[0] -ne 0x50 -or $testSig[1] -ne 0x4B) { throw 'Primary URL did not return a ZIP archive' }
         } catch {
             if ($_.Exception.Message -eq 'CANCELLED') { throw 'CANCELLED' }
-            [void](Invoke-DownloadFile -Url $fallbackUrl -TargetPath $zipPath -VerifyHdf5 $false)
+            [void](Invoke-DownloadFile -Url $fallbackUrl -FileName $zipName -VerifyHdf5 $false)
         }
         try {
             Write-StatusJson -Status 'extracting' -Completed 0 -Total 96 -CurrentFile 'HRIRs.zip' -DownloadedBytes 0
@@ -298,12 +724,13 @@ try {
                     $raw = $ms.ToArray()
                     $ms.Dispose()
                     if (-not (Test-Hdf5Bytes -Bytes $raw)) { continue }
-                    $outFile = Join-Path $Destination $entry.Name
-                    [System.IO.File]::WriteAllBytes($outFile, $raw)
+                    $entryName = [Merula.CatalogConfinedWriter]::ValidateSingleFileName([System.IO.Path]::GetFileName($entry.Name))
+                    $script:PinnedDest.VerifyStillConfined($script:CanonicalAllowedRoot)
+                    [Merula.CatalogConfinedWriter]::WriteAllBytesConfined($Destination, $entryName, $raw)
                     $downloadedBytes += $raw.Length
                     $done++
                     if (($done % 4) -eq 0 -or $done -eq $total) {
-                        Write-StatusJson -Status 'extracting' -Completed $done -Total $total -CurrentFile $entry.Name -DownloadedBytes $downloadedBytes
+                        Write-StatusJson -Status 'extracting' -Completed $done -Total $total -CurrentFile $entryName -DownloadedBytes $downloadedBytes
                     }
                 }
                 if ($done -eq 0) { throw 'No valid measured SOFA files extracted from HUTUBS HRIRs.zip' }
@@ -311,10 +738,11 @@ try {
                 $zip.Dispose()
             }
         } finally {
-            if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+            try { [Merula.CatalogConfinedWriter]::DeleteFileConfined($Destination, $zipName) } catch {}
         }
     }
 
+    $script:PinnedDest.VerifyStillConfined($script:CanonicalAllowedRoot)
     $sofaFiles = @(Get-ChildItem -LiteralPath $Destination -Filter '*.sofa' -ErrorAction SilentlyContinue)
     Write-StatusJson -Status 'downloaded' -Completed $sofaFiles.Count -Total $sofaFiles.Count -CurrentFile '' -DownloadedBytes $downloadedBytes
     exit 0
@@ -326,4 +754,7 @@ try {
     Write-StatusJson -Status 'failed' -Completed 0 -Total 0 -CurrentFile '' -DownloadedBytes 0 -ErrorMessage $_.Exception.Message
     Write-Error $_.Exception.Message
     exit 1
+} finally {
+    if ($script:PinnedDest) { $script:PinnedDest.Dispose() }
+    if ($script:PinnedStatusDir) { $script:PinnedStatusDir.Dispose() }
 }
