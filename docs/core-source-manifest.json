@@ -4649,7 +4649,7 @@
     },
     {
       "path": "modules/zig-scheduler/sofa_library_web.zig",
-      "sha256": "3f01d648d8f476c9c0ca77510772b8abbeaa94473335e861bfffa28ea2403716"
+      "sha256": "188e843667fc34f50f616cd2fef115652bd690e53c223fa04f55e77df735a785"
     },
     {
       "path": "modules/zig-scheduler/stop_proof.zig",

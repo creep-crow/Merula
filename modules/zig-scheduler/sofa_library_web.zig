@@ -836,10 +836,12 @@ const PipeCollector = struct {
     allocator: std.mem.Allocator,
     max_bytes: usize,
     stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    finished: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     output: []u8 = &.{},
     failed: bool = false,
 
     fn run(self: *PipeCollector) void {
+        defer self.finished.store(true, .release);
         var list = std.ArrayList(u8).init(self.allocator);
         defer list.deinit();
         var scratch: [4096]u8 = undefined;
@@ -1080,10 +1082,114 @@ fn posixPollChildNoHang(pid: std.posix.pid_t) PosixChildPollResult {
     }
 }
 
+fn posixSetPgid(pid: std.posix.pid_t, pgid: std.posix.pid_t) void {
+    if (builtin.os.tag == .windows) unreachable;
+    if (builtin.link_libc) {
+        const extern_c = struct {
+            extern "c" fn setpgid(p: std.posix.pid_t, g: std.posix.pid_t) c_int;
+        };
+        _ = extern_c.setpgid(pid, pgid);
+    } else if (builtin.os.tag == .linux) {
+        _ = std.os.linux.syscall2(.setpgid, @bitCast(@as(isize, pid)), @bitCast(@as(isize, pgid)));
+    }
+}
+
+fn spawnPosixChildInNewProcessGroup(
+    allocator: std.mem.Allocator,
+    argv: []const []const u8,
+) !std.process.Child {
+    if (builtin.os.tag == .windows) unreachable;
+    if (argv.len == 0) return error.InvalidArgument;
+
+    const stdout_pipe = try std.posix.pipe2(.{ .CLOEXEC = true });
+    var stdout_read_open = true;
+    var stdout_write_open = true;
+    errdefer {
+        if (stdout_read_open) std.posix.close(stdout_pipe[0]);
+        if (stdout_write_open) std.posix.close(stdout_pipe[1]);
+    }
+
+    const stderr_pipe = try std.posix.pipe2(.{ .CLOEXEC = true });
+    var stderr_read_open = true;
+    var stderr_write_open = true;
+    errdefer {
+        if (stderr_read_open) std.posix.close(stderr_pipe[0]);
+        if (stderr_write_open) std.posix.close(stderr_pipe[1]);
+    }
+
+    const err_pipe = try std.posix.pipe2(.{ .CLOEXEC = true });
+    var err_read_open = true;
+    var err_write_open = true;
+    errdefer {
+        if (err_read_open) std.posix.close(err_pipe[0]);
+        if (err_write_open) std.posix.close(err_pipe[1]);
+    }
+
+    const dev_null_fd = try std.posix.openZ("/dev/null", .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
+    defer std.posix.close(dev_null_fd);
+
+    var arena_allocator = std.heap.ArenaAllocator.init(allocator);
+    defer arena_allocator.deinit();
+    const arena = arena_allocator.allocator();
+    const argv_buf = try arena.allocSentinel(?[*:0]const u8, argv.len, null);
+    for (argv, 0..) |arg, i| {
+        argv_buf[i] = (try arena.dupeZ(u8, arg)).ptr;
+    }
+    const envp: [*:null]const ?[*:0]const u8 = if (builtin.link_libc)
+        std.c.environ
+    else
+        @ptrCast(std.os.environ.ptr);
+
+    const pid = try std.posix.fork();
+    if (pid == 0) {
+        posixSetPgid(0, 0);
+        std.posix.dup2(dev_null_fd, std.posix.STDIN_FILENO) catch std.posix.exit(127);
+        std.posix.dup2(stdout_pipe[1], std.posix.STDOUT_FILENO) catch std.posix.exit(127);
+        std.posix.dup2(stderr_pipe[1], std.posix.STDERR_FILENO) catch std.posix.exit(127);
+        switch (std.posix.execvpeZ(argv_buf.ptr[0].?, argv_buf.ptr, envp)) {
+            else => {},
+        }
+        _ = std.posix.write(err_pipe[1], &.{1}) catch {};
+        std.posix.exit(127);
+    }
+
+    posixSetPgid(pid, pid);
+    std.posix.close(stdout_pipe[1]);
+    stdout_write_open = false;
+    std.posix.close(stderr_pipe[1]);
+    stderr_write_open = false;
+    std.posix.close(err_pipe[1]);
+    err_write_open = false;
+
+    var exec_err_byte: [1]u8 = undefined;
+    const err_n = std.posix.read(err_pipe[0], &exec_err_byte) catch 1;
+    std.posix.close(err_pipe[0]);
+    err_read_open = false;
+    if (err_n != 0) {
+        _ = std.posix.waitpid(pid, 0);
+        return error.FileNotFound;
+    }
+
+    stdout_read_open = false;
+    stderr_read_open = false;
+    var child = std.process.Child.init(argv, allocator);
+    child.stdin_behavior = .Ignore;
+    child.stdout_behavior = .Pipe;
+    child.stderr_behavior = .Pipe;
+    child.id = pid;
+    child.stdin = null;
+    child.stdout = .{ .handle = stdout_pipe[0] };
+    child.stderr = .{ .handle = stderr_pipe[0] };
+    child.term = null;
+    child.err_pipe = null;
+    return child;
+}
+
 fn awaitPosixChildOutcome(
     timeout_ms: u32,
     ctx: anytype,
     comptime poll_fn: fn (@TypeOf(ctx)) PosixChildPollResult,
+    comptime pipes_finished_fn: fn (@TypeOf(ctx)) bool,
     comptime now_ms_fn: fn (@TypeOf(ctx)) i64,
     comptime sleep_ms_fn: fn (@TypeOf(ctx), u32) void,
     comptime terminate_fn: fn (@TypeOf(ctx)) bool,
@@ -1094,24 +1200,35 @@ fn awaitPosixChildOutcome(
 ) error{ ChildTimedOut, ChildWaitFailed }!std.process.Child.Term {
     const start_ms = now_ms_fn(ctx);
     const timeout_i64: i64 = @intCast(timeout_ms);
+    var exited_term: ?std.process.Child.Term = null;
     while (true) {
-        switch (poll_fn(ctx)) {
-            .exited => |term| {
+        if (exited_term) |term| {
+            if (pipes_finished_fn(ctx)) {
                 join_pipes_fn(ctx);
                 return term;
-            },
-            .wait_failed => {
-                runBoundedTerminateAndReap(
-                    ctx,
-                    terminate_fn,
-                    close_pipes_fn,
-                    join_pipes_fn,
-                    bounded_wait_reap_fn,
-                    close_process_handles_fn,
-                );
-                return error.ChildWaitFailed;
-            },
-            .running => {},
+            }
+        } else {
+            switch (poll_fn(ctx)) {
+                .exited => |term| {
+                    exited_term = term;
+                    if (pipes_finished_fn(ctx)) {
+                        join_pipes_fn(ctx);
+                        return term;
+                    }
+                },
+                .wait_failed => {
+                    runBoundedTerminateAndReap(
+                        ctx,
+                        terminate_fn,
+                        close_pipes_fn,
+                        join_pipes_fn,
+                        bounded_wait_reap_fn,
+                        close_process_handles_fn,
+                    );
+                    return error.ChildWaitFailed;
+                },
+                .running => {},
+            }
         }
         const elapsed_ms = now_ms_fn(ctx) - start_ms;
         if (elapsed_ms >= timeout_i64) {
@@ -1133,8 +1250,11 @@ fn awaitPosixChildOutcome(
 fn PosixChildCleanupContext(comptime ChildType: type, comptime ThreadType: type) type {
     return struct {
         child: *ChildType,
+        process_group_leader: bool = false,
         stdout_stop: ?*std.atomic.Value(bool) = null,
         stderr_stop: ?*std.atomic.Value(bool) = null,
+        stdout_done: ?*const std.atomic.Value(bool) = null,
+        stderr_done: ?*const std.atomic.Value(bool) = null,
         stdout_thread: ?ThreadType = null,
         stderr_thread: ?ThreadType = null,
 
@@ -1144,6 +1264,18 @@ fn PosixChildCleanupContext(comptime ChildType: type, comptime ThreadType: type)
                 return posixPollChildNoHang(self.child.id);
             }
             return self.child.pollNoHang();
+        }
+
+        fn pipesFinished(self: *@This()) bool {
+            const stdout_ok = if (self.stdout_thread != null)
+                if (self.stdout_done) |done| done.load(.acquire) else true
+            else
+                true;
+            const stderr_ok = if (self.stderr_thread != null)
+                if (self.stderr_done) |done| done.load(.acquire) else true
+            else
+                true;
+            return stdout_ok and stderr_ok;
         }
 
         fn nowMs(_: *@This()) i64 {
@@ -1156,6 +1288,10 @@ fn PosixChildCleanupContext(comptime ChildType: type, comptime ThreadType: type)
 
         fn terminate(self: *@This()) bool {
             if (ChildType == std.process.Child) {
+                if (builtin.os.tag == .windows) unreachable;
+                if (self.process_group_leader and self.child.id > 0) {
+                    std.posix.kill(-self.child.id, std.posix.SIG.KILL) catch {};
+                }
                 std.posix.kill(self.child.id, std.posix.SIG.KILL) catch {};
             } else {
                 self.child.killSigkill();
@@ -1225,11 +1361,14 @@ fn runChildBounded(
     max_output_bytes: usize,
     timeout_ms: u32,
 ) !BoundedChildResult {
-    var child = std.process.Child.init(argv, allocator);
-    child.stdin_behavior = .Ignore;
-    child.stdout_behavior = .Pipe;
-    child.stderr_behavior = .Pipe;
-    try child.spawn();
+    var child = if (builtin.os.tag == .windows) blk: {
+        var c_child = std.process.Child.init(argv, allocator);
+        c_child.stdin_behavior = .Ignore;
+        c_child.stdout_behavior = .Pipe;
+        c_child.stderr_behavior = .Pipe;
+        try c_child.spawn();
+        break :blk c_child;
+    } else try spawnPosixChildInNewProcessGroup(allocator, argv);
 
     var stdout_collector = PipeCollector{
         .file = child.stdout.?,
@@ -1316,8 +1455,11 @@ fn runChildBounded(
         const PosixCleanup = PosixChildCleanupContext(std.process.Child, std.Thread);
         var wait_ctx = PosixCleanup{
             .child = &child,
+            .process_group_leader = true,
             .stdout_stop = &stdout_collector.stop,
             .stderr_stop = &stderr_collector.stop,
+            .stdout_done = &stdout_collector.finished,
+            .stderr_done = &stderr_collector.finished,
         };
         const PosixSpawnContext = struct {
             wait_ctx: *PosixCleanup,
@@ -1375,6 +1517,7 @@ fn runChildBounded(
             timeout_ms,
             &wait_ctx,
             PosixCleanup.pollNoHang,
+            PosixCleanup.pipesFinished,
             PosixCleanup.nowMs,
             PosixCleanup.sleepMs,
             PosixCleanup.terminate,
@@ -3421,9 +3564,17 @@ test "POSIX bounded child wait enforces timeout terminates and reaps" {
         cleanup: *MockCleanup,
         log: *StepLog,
         now_ms: i64 = 1000,
+        sleeps_before_pipes_done: ?usize = null,
+        sleep_count: usize = 0,
+        stdout_done_flag: ?*std.atomic.Value(bool) = null,
+        stderr_done_flag: ?*std.atomic.Value(bool) = null,
 
         fn pollNoHang(self: *@This()) PosixChildPollResult {
             return self.cleanup.pollNoHang();
+        }
+
+        fn pipesFinished(self: *@This()) bool {
+            return self.cleanup.pipesFinished();
         }
 
         fn nowMs(self: *@This()) i64 {
@@ -3433,6 +3584,13 @@ test "POSIX bounded child wait enforces timeout terminates and reaps" {
         fn sleepMs(self: *@This(), ms: u32) void {
             self.log.record(.sleep);
             self.now_ms += @intCast(ms);
+            self.sleep_count += 1;
+            if (self.sleeps_before_pipes_done) |target| {
+                if (self.sleep_count >= target) {
+                    if (self.stdout_done_flag) |done| done.store(true, .release);
+                    if (self.stderr_done_flag) |done| done.store(true, .release);
+                }
+            }
         }
 
         fn terminate(self: *@This()) bool {
@@ -3456,11 +3614,13 @@ test "POSIX bounded child wait enforces timeout terminates and reaps" {
         }
     };
 
-    // Case 1: child exits before timeout -> joins pipes and returns term without killing or re-reaping.
+    // Case 1: child exits before timeout and readers finish -> joins pipes and returns term without killing or re-reaping.
     {
         var log = StepLog{};
         var stdout_stop = std.atomic.Value(bool).init(false);
         var stderr_stop = std.atomic.Value(bool).init(false);
+        var stdout_done = std.atomic.Value(bool).init(true);
+        var stderr_done = std.atomic.Value(bool).init(true);
         var child = MockPosixChild{
             .log = &log,
             .stdout = .{ .log = &log, .step = .close_stdout },
@@ -3472,6 +3632,8 @@ test "POSIX bounded child wait enforces timeout terminates and reaps" {
             .child = &child,
             .stdout_stop = &stdout_stop,
             .stderr_stop = &stderr_stop,
+            .stdout_done = &stdout_done,
+            .stderr_done = &stderr_done,
             .stdout_thread = .{ .log = &log, .step = .join_stdout },
             .stderr_thread = .{ .log = &log, .step = .join_stderr },
         };
@@ -3480,6 +3642,7 @@ test "POSIX bounded child wait enforces timeout terminates and reaps" {
             50,
             &ctx,
             MockWaitContext.pollNoHang,
+            MockWaitContext.pipesFinished,
             MockWaitContext.nowMs,
             MockWaitContext.sleepMs,
             MockWaitContext.terminate,
@@ -3524,6 +3687,7 @@ test "POSIX bounded child wait enforces timeout terminates and reaps" {
                 25,
                 &ctx,
                 MockWaitContext.pollNoHang,
+                MockWaitContext.pipesFinished,
                 MockWaitContext.nowMs,
                 MockWaitContext.sleepMs,
                 MockWaitContext.terminate,
@@ -3590,6 +3754,7 @@ test "POSIX bounded child wait enforces timeout terminates and reaps" {
                 50,
                 &ctx,
                 MockWaitContext.pollNoHang,
+                MockWaitContext.pipesFinished,
                 MockWaitContext.nowMs,
                 MockWaitContext.sleepMs,
                 MockWaitContext.terminate,
@@ -3616,6 +3781,131 @@ test "POSIX bounded child wait enforces timeout terminates and reaps" {
         );
     }
 
+    // Case 4: child exits first, but descendant keeps stdout pipe open past deadline ->
+    // bounded reader wait expires, kills process group, stops/closes pipes, joins, reaps, returns ChildTimedOut.
+    {
+        var log = StepLog{};
+        var stdout_stop = std.atomic.Value(bool).init(false);
+        var stderr_stop = std.atomic.Value(bool).init(false);
+        var stdout_done = std.atomic.Value(bool).init(false);
+        var stderr_done = std.atomic.Value(bool).init(true);
+        var child = MockPosixChild{
+            .log = &log,
+            .stdout = .{ .log = &log, .step = .close_stdout },
+            .stderr = .{ .log = &log, .step = .close_stderr },
+            .stdin = .{ .log = &log, .step = .close_stdin },
+            .polls_before_exit = 1,
+        };
+        var cleanup = MockCleanup{
+            .child = &child,
+            .process_group_leader = true,
+            .stdout_stop = &stdout_stop,
+            .stderr_stop = &stderr_stop,
+            .stdout_done = &stdout_done,
+            .stderr_done = &stderr_done,
+            .stdout_thread = .{ .log = &log, .step = .join_stdout },
+            .stderr_thread = .{ .log = &log, .step = .join_stderr },
+        };
+        var ctx = MockWaitContext{ .cleanup = &cleanup, .log = &log };
+        try std.testing.expectError(
+            error.ChildTimedOut,
+            awaitPosixChildOutcome(
+                25,
+                &ctx,
+                MockWaitContext.pollNoHang,
+                MockWaitContext.pipesFinished,
+                MockWaitContext.nowMs,
+                MockWaitContext.sleepMs,
+                MockWaitContext.terminate,
+                MockWaitContext.closePipes,
+                MockWaitContext.joinPipes,
+                MockWaitContext.boundedWaitReap,
+                MockWaitContext.closeProcessHandles,
+            ),
+        );
+        try std.testing.expect(stdout_stop.load(.acquire));
+        try std.testing.expect(stderr_stop.load(.acquire));
+        try std.testing.expect(child.stdout == null);
+        try std.testing.expect(child.stderr == null);
+        try std.testing.expect(child.stdin == null);
+        try std.testing.expect(cleanup.stdout_thread == null);
+        try std.testing.expect(cleanup.stderr_thread == null);
+        try std.testing.expect(child.waited);
+        try std.testing.expectEqual(@as(i64, 1025), ctx.now_ms);
+        try std.testing.expectEqualSlices(
+            Step,
+            &.{
+                .poll,
+                .sleep,
+                .sleep,
+                .sleep,
+                .kill_sigkill,
+                .close_stdout,
+                .close_stderr,
+                .close_stdin,
+                .join_stdout,
+                .join_stderr,
+                .child_wait,
+            },
+            log.slice(),
+        );
+    }
+
+    // Case 5: child exits first and readers finish draining before deadline -> returns term without killing.
+    {
+        var log = StepLog{};
+        var stdout_stop = std.atomic.Value(bool).init(false);
+        var stderr_stop = std.atomic.Value(bool).init(false);
+        var stdout_done = std.atomic.Value(bool).init(false);
+        var stderr_done = std.atomic.Value(bool).init(false);
+        var child = MockPosixChild{
+            .log = &log,
+            .stdout = .{ .log = &log, .step = .close_stdout },
+            .stderr = .{ .log = &log, .step = .close_stderr },
+            .stdin = .{ .log = &log, .step = .close_stdin },
+            .polls_before_exit = 1,
+        };
+        var cleanup = MockCleanup{
+            .child = &child,
+            .process_group_leader = true,
+            .stdout_stop = &stdout_stop,
+            .stderr_stop = &stderr_stop,
+            .stdout_done = &stdout_done,
+            .stderr_done = &stderr_done,
+            .stdout_thread = .{ .log = &log, .step = .join_stdout },
+            .stderr_thread = .{ .log = &log, .step = .join_stderr },
+        };
+        var ctx = MockWaitContext{
+            .cleanup = &cleanup,
+            .log = &log,
+            .sleeps_before_pipes_done = 1,
+            .stdout_done_flag = &stdout_done,
+            .stderr_done_flag = &stderr_done,
+        };
+        const term = try awaitPosixChildOutcome(
+            50,
+            &ctx,
+            MockWaitContext.pollNoHang,
+            MockWaitContext.pipesFinished,
+            MockWaitContext.nowMs,
+            MockWaitContext.sleepMs,
+            MockWaitContext.terminate,
+            MockWaitContext.closePipes,
+            MockWaitContext.joinPipes,
+            MockWaitContext.boundedWaitReap,
+            MockWaitContext.closeProcessHandles,
+        );
+        try std.testing.expectEqual(std.process.Child.Term{ .Exited = 0 }, term);
+        try std.testing.expect(!stdout_stop.load(.acquire));
+        try std.testing.expect(!stderr_stop.load(.acquire));
+        try std.testing.expect(!child.waited);
+        try std.testing.expectEqualSlices(
+            Step,
+            &.{ .poll, .sleep, .join_stdout, .join_stderr },
+            log.slice(),
+        );
+    }
+
     if (builtin.os.tag != .windows) {
         // Real POSIX child timeout through runChildBounded returns ChildTimedOut promptly.
         const start_ms = monotonicNowMs();
@@ -3625,6 +3915,97 @@ test "POSIX bounded child wait enforces timeout terminates and reaps" {
         );
         const elapsed_ms = monotonicNowMs() - start_ms;
         try std.testing.expect(elapsed_ms < 5_000);
+
+        // Real POSIX child-exits-first with same-group descendant holding stdout/stderr pipe open:
+        // wrapper exits immediately while `/bin/sleep 30` keeps pipes open; runChildBounded must
+        // enforce bounded reader shutdown, kill the process group, and return ChildTimedOut promptly.
+        {
+            const pg_start_ms = monotonicNowMs();
+            try std.testing.expectError(
+                error.ChildTimedOut,
+                runChildBounded(
+                    std.testing.allocator,
+                    &.{ "/bin/sh", "-c", "/bin/sleep 30 & exit 0" },
+                    4096,
+                    150,
+                ),
+            );
+            const pg_elapsed_ms = monotonicNowMs() - pg_start_ms;
+            try std.testing.expect(pg_elapsed_ms < 5_000);
+        }
+
+        // Verify process-group SIGKILL actually terminates same-group grandchild holding pipes open.
+        {
+            var child = try spawnPosixChildInNewProcessGroup(
+                std.testing.allocator,
+                &.{ "/bin/sh", "-c", "/bin/sleep 30 & exit 0" },
+            );
+            const pgid = child.id;
+
+            var stdout_collector = PipeCollector{
+                .file = child.stdout.?,
+                .allocator = std.testing.allocator,
+                .max_bytes = 1024,
+            };
+            var stderr_collector = PipeCollector{
+                .file = child.stderr.?,
+                .allocator = std.testing.allocator,
+                .max_bytes = 1024,
+            };
+            const RealPosixCleanup = PosixChildCleanupContext(std.process.Child, std.Thread);
+            var wait_ctx = RealPosixCleanup{
+                .child = &child,
+                .process_group_leader = true,
+                .stdout_stop = &stdout_collector.stop,
+                .stderr_stop = &stderr_collector.stop,
+                .stdout_done = &stdout_collector.finished,
+                .stderr_done = &stderr_collector.finished,
+            };
+            wait_ctx.stdout_thread = try std.Thread.spawn(.{}, PipeCollector.run, .{&stdout_collector});
+            wait_ctx.stderr_thread = try std.Thread.spawn(.{}, PipeCollector.run, .{&stderr_collector});
+
+            const pg_start_ms = monotonicNowMs();
+            try std.testing.expectError(
+                error.ChildTimedOut,
+                awaitPosixChildOutcome(
+                    150,
+                    &wait_ctx,
+                    RealPosixCleanup.pollNoHang,
+                    RealPosixCleanup.pipesFinished,
+                    RealPosixCleanup.nowMs,
+                    RealPosixCleanup.sleepMs,
+                    RealPosixCleanup.terminate,
+                    RealPosixCleanup.closePipes,
+                    RealPosixCleanup.joinPipes,
+                    RealPosixCleanup.boundedWaitReap,
+                    RealPosixCleanup.closeProcessHandles,
+                ),
+            );
+            const pg_elapsed_ms = monotonicNowMs() - pg_start_ms;
+            try std.testing.expect(pg_elapsed_ms < 5_000);
+            try std.testing.expect(child.stdout == null);
+            try std.testing.expect(child.stderr == null);
+            try std.testing.expect(wait_ctx.stdout_thread == null);
+            try std.testing.expect(wait_ctx.stderr_thread == null);
+
+            // Wait briefly for kernel teardown of the SIGKILL'd grandchild in -pgid.
+            var pgrp_gone = false;
+            var attempt: usize = 0;
+            while (attempt < 50) : (attempt += 1) {
+                if (std.posix.kill(-pgid, 0)) |_| {
+                    std.time.sleep(20 * std.time.ns_per_ms);
+                } else |err| {
+                    if (err == error.ProcessNotFound) {
+                        pgrp_gone = true;
+                        break;
+                    }
+                    return err;
+                }
+            }
+            try std.testing.expect(pgrp_gone);
+            if (stdout_collector.output.len != 0) std.testing.allocator.free(stdout_collector.output);
+            if (stderr_collector.output.len != 0) std.testing.allocator.free(stderr_collector.output);
+        }
 
         // Real POSIX child completing before timeout returns exit status and captured output.
         const ok_res = try runChildBounded(
@@ -3662,6 +4043,8 @@ test "POSIX bounded child wait enforces timeout terminates and reaps" {
             .child = &child,
             .stdout_stop = &stdout_collector.stop,
             .stderr_stop = &stderr_collector.stop,
+            .stdout_done = &stdout_collector.finished,
+            .stderr_done = &stderr_collector.finished,
         };
         wait_ctx.stdout_thread = try std.Thread.spawn(.{}, PipeCollector.run, .{&stdout_collector});
         wait_ctx.stderr_thread = try std.Thread.spawn(.{}, PipeCollector.run, .{&stderr_collector});
@@ -3671,6 +4054,7 @@ test "POSIX bounded child wait enforces timeout terminates and reaps" {
                 100,
                 &wait_ctx,
                 RealPosixCleanup.pollNoHang,
+                RealPosixCleanup.pipesFinished,
                 RealPosixCleanup.nowMs,
                 RealPosixCleanup.sleepMs,
                 RealPosixCleanup.terminate,
