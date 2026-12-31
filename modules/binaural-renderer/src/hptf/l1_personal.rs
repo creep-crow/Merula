@@ -19,22 +19,6 @@ impl PersonalHpIrInput {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PersonalSensitivity {
-    Conservative,
-    Nominal,
-    Sensitive,
-}
-impl PersonalSensitivity {
-    pub const fn k(self) -> f32 {
-        match self {
-            Self::Conservative => 0.5,
-            Self::Nominal => 1.0,
-            Self::Sensitive => 1.5,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PersonalL1Options {
     /// Upper-envelope multiplier.  The supported values are 0.5, 1.0 and 1.5.
@@ -118,16 +102,12 @@ pub enum CalibrationSession {
 pub struct CalibrationTransaction {
     active: CalibrationSession,
     staged: Option<CalibrationSession>,
-    active_fir: Option<Vec<f32>>,
-    staged_fir: Option<Vec<f32>>,
 }
 impl CalibrationTransaction {
     pub fn new(active: CalibrationSession) -> Self {
         Self {
             active,
             staged: None,
-            active_fir: None,
-            staged_fir: None,
         }
     }
     pub fn active(&self) -> CalibrationSession {
@@ -135,23 +115,13 @@ impl CalibrationTransaction {
     }
     pub fn stage(&mut self, mode: CalibrationSession) {
         self.staged = Some(mode);
-        self.staged_fir = None;
-    }
-    pub fn stage_with_fir(&mut self, mode: CalibrationSession, fir: Vec<f32>) {
-        self.staged = Some(mode);
-        self.staged_fir = Some(fir);
-    }
-    pub fn active_fir(&self) -> Option<&[f32]> {
-        self.active_fir.as_deref()
     }
     pub fn cancel(&mut self) {
         self.staged = None;
-        self.staged_fir = None;
     }
     pub fn commit(&mut self) -> CalibrationSession {
         if let Some(mode) = self.staged.take() {
             self.active = mode;
-            self.active_fir = self.staged_fir.take();
         }
         self.active
     }
@@ -164,13 +134,11 @@ impl CalibrationTransaction {
         F: FnOnce() -> Result<(), String>,
     {
         let previous = self.active;
-        let previous_fir = self.active_fir.clone();
         self.stage(mode);
         match operation() {
             Ok(()) => Ok(self.commit()),
             Err(error) => {
                 self.active = previous;
-                self.active_fir = previous_fir;
                 self.cancel();
                 Err(error)
             }
@@ -373,19 +341,6 @@ fn interpolate(grid: &[f32], values: &[f32], frequency: f32) -> f32 {
     values[low] + (values[high] - values[low]) * fraction
 }
 
-pub fn design_personal_l1(
-    input: &PersonalHpIrInput,
-) -> Result<PersonalL1Calibration, PersonalCalibrationError> {
-    calibrate_personal_l1(input, PersonalL1Options::default())
-}
-
-pub fn calibrate_personal_hptf(
-    input: &PersonalHpIrInput,
-    options: PersonalL1Options,
-) -> Result<PersonalL1Calibration, PersonalCalibrationError> {
-    calibrate_personal_l1(input, options)
-}
-
 pub fn evaluate_personal_loo(
     input: &PersonalHpIrInput,
 ) -> Result<PersonalLooReport, PersonalCalibrationError> {
@@ -419,33 +374,3 @@ pub fn evaluate_personal_loo(
         mean_right_rms_db: right.iter().sum::<f32>() / 5.,
     })
 }
-
-pub use PersonalCalibrationError as L1CalibrationError;
-
-/// Compatibility spelling used by the calibration protocol.
-pub fn personal_l1_calibration(
-    input: &PersonalHpIrInput,
-    options: PersonalL1Options,
-) -> Result<PersonalL1Calibration, PersonalCalibrationError> {
-    calibrate_personal_l1(input, options)
-}
-
-/// Short alias for the five-fold leave-one-out diagnostic.
-pub fn personal_loo(
-    input: &PersonalHpIrInput,
-) -> Result<PersonalLooReport, PersonalCalibrationError> {
-    evaluate_personal_loo(input)
-}
-
-impl CalibrationTransaction {
-    /// Begin an atomic update. The active mode remains unchanged until commit.
-    pub fn begin(&mut self, mode: CalibrationSession) {
-        self.stage(mode);
-    }
-    /// Roll back any staged update and return the unchanged active mode.
-    pub fn rollback(&mut self) -> CalibrationSession {
-        self.cancel();
-        self.active
-    }
-}
-pub type CalibrationSessionState = CalibrationTransaction;

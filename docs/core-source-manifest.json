@@ -842,7 +842,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/hptf.rs",
-      "sha256": "cdde86f29c4d7a7f5bd71c093ec32e81dd121f7c437ba2afecf2754a69d9a956"
+      "sha256": "0d5e3150511cf6e5fa9147920ca6d00509c930c4508f2dffd14362adee278d4e"
     },
     {
       "path": "modules/binaural-renderer/src/hptf/fr_compile.rs",
@@ -850,7 +850,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/hptf/l1_personal.rs",
-      "sha256": "490bfb20a88985f0a964d5efb1f8f83aeb38e36cac19848ecc68d6bec37c947a"
+      "sha256": "420b65369e13d63ba8726677097712baf49fa1b75e5bd0fd245e084ed8b46d6d"
     },
     {
       "path": "modules/binaural-renderer/src/hrtf.rs",
