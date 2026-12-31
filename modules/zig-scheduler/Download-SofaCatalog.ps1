@@ -52,6 +52,7 @@ namespace Merula {
         private const uint FILE_READ_ATTRIBUTES = 0x0080;
         private const uint FILE_SHARE_READ = 0x00000001;
         private const uint FILE_SHARE_WRITE = 0x00000002;
+        private const uint FILE_SHARE_DELETE = 0x00000004;
         private const uint OPEN_EXISTING = 3;
         private const uint OPEN_ALWAYS = 4;
         private const uint FILE_ATTRIBUTE_DIRECTORY = 0x00000010;
@@ -231,6 +232,28 @@ namespace Merula {
             }
             if (!string.IsNullOrEmpty(canonicalAllowedRoot) && !IsStrictlyWithinRoot(canonicalAllowedRoot, livePath)) {
                 throw new IOException("Pinned directory escaped AllowedRoot: " + livePath);
+            }
+            IntPtr liveHandle = CreateFileW(
+                expectedCanonicalPath,
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                IntPtr.Zero,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                IntPtr.Zero);
+            if (liveHandle == INVALID_HANDLE_VALUE) throw new IOException("Pinned directory disappeared: " + expectedCanonicalPath);
+            try {
+                BY_HANDLE_FILE_INFORMATION liveInfo;
+                if (!GetFileInformationByHandle(liveHandle, out liveInfo)) throw new IOException("GetFileInformationByHandle failed for live directory");
+                if ((liveInfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) throw new IOException("Live directory became reparse point");
+                if ((liveInfo.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) throw new IOException("Live path is no longer a directory");
+                if (liveInfo.dwVolumeSerialNumber != info.dwVolumeSerialNumber ||
+                    liveInfo.nFileIndexHigh != info.nFileIndexHigh ||
+                    liveInfo.nFileIndexLow != info.nFileIndexLow) {
+                    throw new IOException("Pinned directory identity mismatch: " + expectedCanonicalPath);
+                }
+            } finally {
+                CloseHandle(liveHandle);
             }
         }
 

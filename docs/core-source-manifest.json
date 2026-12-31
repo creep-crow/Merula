@@ -845,7 +845,8 @@
     },
     {
       "path": "modules/binaural-renderer/src/hptf/fr_compile.rs",
-      "sha256": "7d6d3471b84ba48dc14c9cf043d1f7fb05588d01f82f9d9def11cbabcd2e05ce"
+      "sha256": "adc9cb30496a59f6af3df239b860f6b5c45aad40a73014f05cf3c8e2c039efbf",
+      "bytes": 89885
     },
     {
       "path": "modules/binaural-renderer/src/hptf/l1_personal.rs",
@@ -885,7 +886,8 @@
     },
     {
       "path": "modules/binaural-renderer/src/profile_file.rs",
-      "sha256": "0cd04cd55c62df18bb4bf4ab5d4ec24ecaa6bbb71d74f1f4bee524be6cefb3d0"
+      "sha256": "ae7cfb8de2cff2e0c41b46debdb3c75b89e0766d91a1c34054b83ae1d4f711c1",
+      "bytes": 35969
     },
     {
       "path": "modules/binaural-renderer/src/room.rs",
@@ -4365,8 +4367,8 @@
     },
     {
       "path": "modules/zig-scheduler/Download-SofaCatalog.ps1",
-      "sha256": "1e3782609b73b2b51fb91a3ae01c066ed65b7ed3608026b043a991e1a3448336",
-      "bytes": 39585
+      "sha256": "ba19bd0e04933d3db2e00e72f00b76c1e9a7bd9899d8e42d0e96f740807562db",
+      "bytes": 41097
     },
     {
       "path": "modules/zig-scheduler/README.md",
@@ -4496,8 +4498,8 @@
     },
     {
       "path": "modules/zig-scheduler/module_guard.zig",
-      "sha256": "c9bcf6a3a99eeb86fb1d562900a9d525ed62578f8ef0cf97c019463c5383f424",
-      "bytes": 142234
+      "sha256": "8cb798b2d46f99c5b56c6d884b0cdc0fef56e3495234c4a70c031f328b8b5527",
+      "bytes": 143520
     },
     {
       "path": "modules/zig-scheduler/native.zig",

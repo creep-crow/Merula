@@ -2467,16 +2467,13 @@ mod tests {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
+            let home_str = home.to_str().unwrap();
+            let home_cmd = home_str.strip_prefix(r"\\?\").unwrap_or(home_str);
+            let outside_str = outside.to_str().unwrap();
+            let outside_cmd = outside_str.strip_prefix(r"\\?\").unwrap_or(outside_str);
             let status = std::process::Command::new("cmd.exe")
-                .current_dir(&home)
-                .args([
-                    "/d",
-                    "/c",
-                    "mklink",
-                    "/J",
-                    "linked",
-                    outside.to_str().unwrap(),
-                ])
+                .current_dir(home_cmd)
+                .args(["/d", "/c", "mklink", "/J", "linked", outside_cmd])
                 .creation_flags(0x0800_0000)
                 .output()
                 .unwrap();

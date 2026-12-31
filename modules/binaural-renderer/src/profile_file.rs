@@ -37,12 +37,28 @@ fn reserved_device(component: &str) -> bool {
     )
 }
 
+/// On Windows, strips a valid verbatim local-drive prefix (`\\?\X:\` where `X`
+/// is an ASCII drive letter followed by `\`) and returns `X:\...`.
+/// Leaves `\\?\UNC\...`, `\\?\Volume{...}\...`, `\\.\...`, and `\\server\share`
+/// unchanged so they remain rejected by local drive validation.
+#[cfg(windows)]
+fn normalize_windows_verbatim_drive(path: &str) -> &str {
+    if let Some(rest) = path.strip_prefix(r"\\?\")
+        && matches!(rest.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic())
+    {
+        return rest;
+    }
+    path
+}
+
 impl ProfileKind {
     /// Lexical preflight for both configuration fields, without filesystem I/O.
     pub fn validate(self, path: &str) -> io::Result<()> {
         if path.len() > 1024 || !Path::new(path).is_absolute() || path.starts_with("//") {
             return Err(unsafe_path());
         }
+        #[cfg(windows)]
+        let path = normalize_windows_verbatim_drive(path);
         #[cfg(windows)]
         let relative = match path.as_bytes() {
             [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => &path[3..],
@@ -94,6 +110,8 @@ pub fn validate_local_file(path: &str, extensions: &[&str]) -> io::Result<()> {
     if path.len() > 1024 || !Path::new(path).is_absolute() || path.starts_with("//") {
         return Err(unsafe_path());
     }
+    #[cfg(windows)]
+    let path = normalize_windows_verbatim_drive(path);
     #[cfg(windows)]
     let relative = match path.as_bytes() {
         [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => &path[3..],
@@ -189,8 +207,12 @@ pub fn canonicalize_allowed_root(allowed_root: &Path) -> io::Result<PathBuf> {
         return Err(unsafe_path());
     };
     let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 1024 {
+        return Err(unsafe_path());
+    }
+    #[cfg(windows)]
+    let trimmed = normalize_windows_verbatim_drive(trimmed);
     if trimmed.is_empty()
-        || trimmed.len() > 1024
         || trimmed.starts_with(r"\\")
         || trimmed.starts_with("//")
         || trimmed.bytes().any(|byte| byte < 0x20)
@@ -407,6 +429,7 @@ fn open_profile_with_handle_path(path: &str) -> io::Result<(File, PathBuf)> {
     const FILE_SHARE_READ: u32 = 1;
     const FILE_SHARE_WRITE: u32 = 2;
 
+    let path = normalize_windows_verbatim_drive(path);
     if !nsp_profile_windows::is_local_drive(path.as_bytes()[0]) {
         return Err(unsafe_path());
     }
@@ -634,10 +657,24 @@ mod tests {
             r"C:relative.sofa",
             r"\\server\share\test.sofa",
             "//server/share/test.sofa",
-            r"\\?\C:\test.sofa",
+            r"\\?\UNC\server\share\test.sofa",
+            r"\\?\Volume{00000000-0000-0000-0000-000000000000}\test.sofa",
             r"\\.\C:\test.sofa",
         ] {
             assert!(ProfileKind::Sofa.validate(name).is_err(), "{name}");
+            assert!(validate_local_file(name, &["sofa"]).is_err(), "{name}");
+        }
+        #[cfg(windows)]
+        {
+            assert!(ProfileKind::Sofa.validate(r"\\?\C:\test.sofa").is_ok());
+            assert!(validate_local_file(r"\\?\C:\test.csv", &["csv"]).is_ok());
+            assert!(validate_local_file(r"\\?\C:\sub\..\escape.csv", &["csv"]).is_err());
+            assert!(validate_local_file(r"\\?\C:\test.csv:ads", &["csv"]).is_err());
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(ProfileKind::Sofa.validate(r"\\?\C:\test.sofa").is_err());
+            assert!(validate_local_file(r"\\?\C:\test.csv", &["csv"]).is_err());
         }
         for name in [
             "sub/../file",
@@ -842,16 +879,11 @@ mod tests {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
+            let allowed_cmd = normalize_windows_verbatim_drive(allowed.to_str().unwrap());
+            let outside_cmd = normalize_windows_verbatim_drive(outside.to_str().unwrap());
             let status = std::process::Command::new("cmd.exe")
-                .current_dir(&allowed)
-                .args([
-                    "/d",
-                    "/c",
-                    "mklink",
-                    "/J",
-                    "linked-outside",
-                    outside.to_str().unwrap(),
-                ])
+                .current_dir(allowed_cmd)
+                .args(["/d", "/c", "mklink", "/J", "linked-outside", outside_cmd])
                 .creation_flags(0x0800_0000)
                 .output()
                 .unwrap();
@@ -875,16 +907,11 @@ mod tests {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
+            let base_cmd = normalize_windows_verbatim_drive(base_canon.to_str().unwrap());
+            let allowed_cmd = normalize_windows_verbatim_drive(allowed.to_str().unwrap());
             let status = std::process::Command::new("cmd.exe")
-                .current_dir(&base_canon)
-                .args([
-                    "/d",
-                    "/c",
-                    "mklink",
-                    "/J",
-                    "linked-home",
-                    allowed.to_str().unwrap(),
-                ])
+                .current_dir(base_cmd)
+                .args(["/d", "/c", "mklink", "/J", "linked-home", allowed_cmd])
                 .creation_flags(0x0800_0000)
                 .output()
                 .unwrap();

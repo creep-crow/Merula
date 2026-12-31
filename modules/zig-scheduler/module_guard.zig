@@ -1789,6 +1789,8 @@ pub const ConfinedDirPin = struct {
             const rechecked = try resolveConfinedDirectoryNoReparse(allocator, root_dir, self.canonical_path);
             defer allocator.free(rechecked);
             if (!std.ascii.eqlIgnoreCase(rechecked, self.canonical_path)) return error.UntrustedRuntimePath;
+
+            try verifyPinnedWindowsIdentity(allocator, self.canonical_path, info);
             return;
         }
 
@@ -1821,6 +1823,33 @@ pub const ConfinedDirPin = struct {
         if (!std.ascii.eqlIgnoreCase(handle_path, self.canonical_path)) return error.UntrustedRuntimePath;
 
         try verifyRuntimeHandleFinalPath(allocator, self.handle, self.canonical_path, required_root);
+        try verifyPinnedWindowsIdentity(allocator, self.canonical_path, info);
+    }
+
+    fn verifyPinnedWindowsIdentity(
+        allocator: std.mem.Allocator,
+        canonical_path: []const u8,
+        pin_info: win.BY_HANDLE_FILE_INFORMATION,
+    ) !void {
+        const live_handle = openNonReparseDirectoryHandle(
+            allocator,
+            canonical_path,
+            win.FILE_READ_ATTRIBUTES,
+        ) catch |err| switch (err) {
+            error.ReparsePoint => return error.ReparsePointRejected,
+            error.NotDirectory => return error.NotDir,
+            else => return error.UntrustedRuntimePath,
+        };
+        defer _ = win.CloseHandle(live_handle);
+
+        var live_info: win.BY_HANDLE_FILE_INFORMATION = std.mem.zeroes(win.BY_HANDLE_FILE_INFORMATION);
+        if (win.GetFileInformationByHandle(live_handle, &live_info) == 0) return error.UntrustedRuntimePath;
+        if (live_info.dwVolumeSerialNumber != pin_info.dwVolumeSerialNumber or
+            live_info.nFileIndexHigh != pin_info.nFileIndexHigh or
+            live_info.nFileIndexLow != pin_info.nFileIndexLow)
+        {
+            return error.UntrustedRuntimePath;
+        }
     }
 };
 
