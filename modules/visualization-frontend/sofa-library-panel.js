@@ -35,7 +35,7 @@ const CATALOG_PHASE_KEYS = {
 };
 
 export class SofaLibraryPanel {
-  constructor({container, client = new SofaLibraryClient(), getConfig = () => ({}), onChange = () => {}, onStartWizard = null, onLibrariesChanged = () => {}, loadLibraries = null} = {}) {
+  constructor({container, client = new SofaLibraryClient(), getConfig = () => ({}), onChange = () => {}, onStartWizard = () => {}, onLibrariesChanged = () => {}, loadLibraries = null} = {}) {
     this.container = container;
     this.client = client;
     this.getConfig = getConfig;
@@ -371,13 +371,11 @@ export class SofaLibraryPanel {
       const entryList = el('ul', '', {className: 'sofa-library-entries'});
       for (const entry of entries) {
         const entryRole = role(entry);
-        const item = el('li', '');
-        const meta = el('div', '', {className: 'sofa-library-entry-meta'});
-        append(meta, el('span', `${entry.path ?? ''} · ${entryRole} · ${libraryEntryStatusLabel(entry)}`));
+        const item = el('li');
+        const pathLabel = el('span', `${entry.path ?? ''} · ${entryRole} · ${libraryEntryStatusLabel(entry)}`, {className: 'sofa-library-entry-path'});
         if (accepted(entry)) {
           const applicable = isLibraryRoleApplicableForMode(entryRole, activeMode);
           const mismatch = applicable ? '' : modeMismatchNotice(entryRole);
-          if (mismatch) append(meta, el('small', mismatch, {className: 'sofa-library-mode-hint'}));
           const use = el('button', t('config.sofaLibrary.useProfile'), {
             type: 'button',
             title: mismatch || undefined,
@@ -388,9 +386,15 @@ export class SofaLibraryPanel {
             use.disabled = !applicable;
             use.addEventListener?.('click', () => this.setProfile(entry));
           }
-          append(item, meta, use);
+          if (mismatch) {
+            const meta = el('div', '', {className: 'sofa-library-entry-meta'});
+            append(meta, pathLabel, el('small', mismatch, {className: 'sofa-library-mode-hint'}));
+            append(item, meta, use);
+          } else {
+            append(item, pathLabel, use);
+          }
         } else {
-          append(item, meta);
+          append(item, pathLabel);
         }
         append(entryList, item);
       }
