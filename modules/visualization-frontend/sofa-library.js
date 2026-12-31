@@ -68,12 +68,13 @@ export function libraryEntryStatusLabel(row, locale) {
 }
 
 export class SofaLibraryClient {
-  constructor({base = '/api/web/binaural', fetchImpl = null, token = null, getToken = null, onUnauthorized = null} = {}) {
+  constructor({base = '/api/web/binaural', fetchImpl = null, token = null, getToken = null, onUnauthorized = null, scanTimeoutMs = 120000} = {}) {
     this.base = String(base).replace(/\/$/, '');
     this.fetch = fetchImpl;
     this.token = token;
     this.getToken = typeof getToken === 'function' ? getToken : null;
     this.onUnauthorized = typeof onUnauthorized === 'function' ? onUnauthorized : null;
+    this.scanTimeoutMs = Number.isFinite(Number(scanTimeoutMs)) && Number(scanTimeoutMs) > 0 ? Number(scanTimeoutMs) : 120000;
     this.activeScans = new Map();
   }
   #callFetch(url, options) {
@@ -97,6 +98,7 @@ export class SofaLibraryClient {
       try {
         return await operation();
       } catch (error) {
+        if (error?.name === 'AbortError' || error?.name === 'TimeoutError' || error?.code === 'RequestTimeout') throw error;
         if (retried || error?.status !== 403 || error?.code !== 'WriteAuthorizationRequired' || !this.onUnauthorized) throw error;
         retried = true;
         const refreshed = await this.onUnauthorized(error);
@@ -105,9 +107,57 @@ export class SofaLibraryClient {
     }
   }
   async request(path, options = {}) {
+    const {signal: externalSignal, timeoutMs, ...restOptions} = options ?? {};
+    const effectiveTimeoutMs = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? Number(timeoutMs) : 0;
     return this.#withUnauthorizedRetry(async () => {
-      const headers = this.headers(options.body !== undefined ? {'Content-Type': 'application/json', ...options.headers} : options.headers);
-      return asJson(await this.#callFetch(`${this.base}${path}`, {...options, headers}));
+      const headers = this.headers(restOptions.body !== undefined ? {'Content-Type': 'application/json', ...restOptions.headers} : restOptions.headers);
+      if (!externalSignal && !effectiveTimeoutMs) {
+        return asJson(await this.#callFetch(`${this.base}${path}`, {...restOptions, headers}));
+      }
+      const makeAbortError = () => Object.assign(new Error('Request cancelled'), {name: 'AbortError', code: 'ScanCancelled'});
+      const makeTimeoutError = () => Object.assign(new Error(`Request timed out after ${Math.round(effectiveTimeoutMs / 1000)}s`), {name: 'TimeoutError', code: 'RequestTimeout', timedOut: true, timeoutMs: effectiveTimeoutMs});
+      if (externalSignal?.aborted) throw makeAbortError();
+
+      const controller = typeof AbortController === 'function' ? new AbortController() : null;
+      const effectiveSignal = controller ? controller.signal : externalSignal;
+      let timedOut = false;
+      let timerId = null;
+      let onExternalAbort = null;
+      let rejectOnAbort = null;
+
+      const abortPromise = new Promise((_, reject) => {
+        rejectOnAbort = reject;
+      });
+      // Prevent unhandled rejection if fetch settles before abort triggers.
+      abortPromise.catch(() => {});
+
+      const triggerAbort = (isTimeout) => {
+        if (isTimeout) timedOut = true;
+        try { controller?.abort?.(); } catch { /* ignore abort errors */ }
+        rejectOnAbort?.(isTimeout ? makeTimeoutError() : makeAbortError());
+      };
+
+      if (externalSignal) {
+        onExternalAbort = () => triggerAbort(false);
+        externalSignal.addEventListener?.('abort', onExternalAbort, {once: true});
+      }
+      if (effectiveTimeoutMs > 0) {
+        timerId = setTimeout(() => triggerAbort(true), effectiveTimeoutMs);
+      }
+
+      try {
+        const fetchOptions = {...restOptions, headers, ...(effectiveSignal ? {signal: effectiveSignal} : {})};
+        const fetchPromise = Promise.resolve().then(() => this.#callFetch(`${this.base}${path}`, fetchOptions));
+        const response = await Promise.race([fetchPromise, abortPromise]);
+        return await asJson(response);
+      } catch (error) {
+        if (timedOut) throw makeTimeoutError();
+        if (externalSignal?.aborted || error?.name === 'AbortError') throw makeAbortError();
+        throw error;
+      } finally {
+        if (timerId !== null) clearTimeout(timerId);
+        if (externalSignal && onExternalAbort) externalSignal.removeEventListener?.('abort', onExternalAbort);
+      }
     });
   }
   libraries() { return this.request('/libraries'); }
@@ -138,10 +188,11 @@ export class SofaLibraryClient {
   }
   get(id) { return this.request(`/libraries/${encodeLibraryId(id)}`); }
   async scan(inputs, options = {}) {
+    const {signal, timeoutMs = this.scanTimeoutMs, ...scanOptions} = options ?? {};
     const entries = (Array.isArray(inputs) ? inputs : [inputs]).map(normalizeImportEntry);
-    const mode = options.mode ?? (entries.some(entry => entry.kind === 'directory') ? 'directory' : 'files');
-    const request = {mode, inputs: entries.map(entry => entry.path), ...(options.root ? {root: options.root} : {}), ...(options.name !== undefined ? {name: String(options.name)} : {}), ...(options.enabled !== undefined ? {enabled: Boolean(options.enabled)} : {})};
-    const body = await this.request('/libraries/scan', {method: 'POST', body: JSON.stringify(request)});
+    const mode = scanOptions.mode ?? (entries.some(entry => entry.kind === 'directory') ? 'directory' : 'files');
+    const request = {mode, inputs: entries.map(entry => entry.path), ...(scanOptions.root ? {root: scanOptions.root} : {}), ...(scanOptions.name !== undefined ? {name: String(scanOptions.name)} : {}), ...(scanOptions.enabled !== undefined ? {enabled: Boolean(scanOptions.enabled)} : {})};
+    const body = await this.request('/libraries/scan', {method: 'POST', body: JSON.stringify(request), signal, timeoutMs});
     if (body?.scanId) this.activeScans.set(body.scanId, {cancelled: false});
     return body;
   }
@@ -151,7 +202,10 @@ export class SofaLibraryClient {
     this.activeScans.delete(id);
     return result;
   }
-  rescan(id, options = {}) { return this.request(`/libraries/${encodeLibraryId(id)}/rescan`, {method: 'POST', body: JSON.stringify(options)}); }
+  rescan(id, options = {}) {
+    const {signal, timeoutMs = this.scanTimeoutMs, ...payload} = options ?? {};
+    return this.request(`/libraries/${encodeLibraryId(id)}/rescan`, {method: 'POST', body: JSON.stringify(payload), signal, timeoutMs});
+  }
   update(id, patch) { return this.request(`/libraries/${encodeLibraryId(id)}`, {method: 'PATCH', body: JSON.stringify(patch)}); }
   remove(id, {revision} = {}) { return this.request(`/libraries/${encodeLibraryId(id)}`, {method: 'DELETE', body: JSON.stringify({revision})}); }
   candidates(payload = {}) { return this.request('/selection/candidates', {method: 'POST', body: JSON.stringify(payload)}); }
