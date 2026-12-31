@@ -1763,7 +1763,7 @@
     },
     {
       "path": "modules/fsa-integration/native/final_spatial_audio.c",
-      "sha256": "80b7ff9467cbb2a1cfc03710ddb7d0bc7f9329d2e0f255be0930748cce3f6b97"
+      "sha256": "730216f04b8c2d63e849c9aa93df4d151cb48dd06bb04ddb4f87a8f39a1a0eda"
     },
     {
       "path": "modules/fsa-integration/native/final_spatial_audio.manifest",
@@ -1859,7 +1859,7 @@
     },
     {
       "path": "modules/fsa-integration/native/pcm_format_test.c",
-      "sha256": "5ebac6bbe51f13d893cfa91d852856e69749744a1b81642cbbeaeaf0390e220b"
+      "sha256": "b0046356f994ce83ae49b4b200c447007775a9189526d30d33ba6aeb08ba49be"
     },
     {
       "path": "modules/fsa-integration/native/pipeline_init.h",
@@ -3655,7 +3655,7 @@
     },
     {
       "path": "modules/pipeline-init/Spatial-Format.ps1",
-      "sha256": "f2fe77d7d11b1e0213a110e3dfa8a6cde147f9c26d37a25084b6fd3dd8d670d2"
+      "sha256": "9c794183e330023f599593c667f2e3ebd1575a92d718573205104ece2d178948"
     },
     {
       "path": "modules/pipeline-init/Validate-EndpointChange.ps1",
@@ -3675,7 +3675,8 @@
     },
     {
       "path": "modules/pipeline-init/edid_menu.py",
-      "sha256": "3c5bf2bfa2988bf7f2092c65df48fb620a63bc27d9a9db6d13cae6d91b24de62"
+      "sha256": "8a81abaea74f15cf88499f4be7464f7ef3c37f8c34de7eeef65b12fe9b0aa2a4",
+      "bytes": 8103
     },
     {
       "path": "modules/pipeline-init/edid_probe.py",
@@ -3707,7 +3708,8 @@
     },
     {
       "path": "modules/pipeline-init/test_edid_menu.py",
-      "sha256": "6e879d16aaa1e353589d4f80c997607de45c60e98341b2a143c0337a7ddc333d"
+      "sha256": "3fb116944861e7b306b9665dc26138c10d837a71097e6f43e3cf2552ee1df190",
+      "bytes": 28108
     },
     {
       "path": "modules/pipeline-init/test_edid_reload.py",
