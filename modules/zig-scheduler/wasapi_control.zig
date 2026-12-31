@@ -41,6 +41,13 @@ pub const SpatialAudio = struct {
                 .unknown, .off, .unavailable => false,
             };
         }
+
+        fn validWarning(self: Format, shared: bool, max_dynamic_objects: ?u32, count_mismatch: bool, warning: bool) bool {
+            if (self == .unknown and shared and !count_mismatch and (max_dynamic_objects orelse 0) > 0) {
+                return true;
+            }
+            return warning == self.conflicts(shared);
+        }
     };
     format: Format = .unavailable,
     maxDynamicObjects: ?u32 = null,
@@ -60,12 +67,14 @@ pub const SpatialAudio = struct {
         const name = u.string(u.field(value, "format")) catch return null;
         const format = std.meta.stringToEnum(Format, name) orelse return null;
         const count = u.field(value, "maxDynamicObjects");
+        const max_dynamic_objects: ?u32 = if (count == .null) null else std.math.cast(u32, u.number(count) catch return null) orelse return null;
         const mismatch = u.field(value, "countMismatch");
         const warning = u.field(value, "doubleSpatialization");
-        if (mismatch != .bool or warning != .bool or warning.bool != format.conflicts(std.mem.eql(u8, mode, "shared"))) return null;
+        if (mismatch != .bool or warning != .bool or
+            !format.validWarning(std.mem.eql(u8, mode, "shared"), max_dynamic_objects, mismatch.bool, warning.bool)) return null;
         return .{
             .format = format,
-            .maxDynamicObjects = if (count == .null) null else std.math.cast(u32, u.number(count) catch return null) orelse return null,
+            .maxDynamicObjects = max_dynamic_objects,
             .countMismatch = mismatch.bool,
             .doubleSpatialization = warning.bool,
         };
@@ -239,14 +248,16 @@ pub const Session = struct {
         var wire = NativeSpatialStatus{};
         if (read(self.handle, &wire) != 0 or wire.size != @sizeOf(NativeSpatialStatus) or wire.version != 1 or
             wire.exclusive != @intFromBool(std.mem.eql(u8, self.mode, "exclusive")) or
-            wire.count_valid > 1 or wire.count_mismatch > 1) return;
+            wire.count_valid > 1 or wire.count_mismatch > 1 or wire.double_spatialization > 1) return;
         const format = std.meta.intToEnum(SpatialAudio.Format, wire.format) catch return;
-        const warning = format.conflicts(std.mem.eql(u8, self.mode, "shared"));
-        if (wire.double_spatialization != @intFromBool(warning)) return;
+        const max_dynamic_objects: ?u32 = if (wire.count_valid == 1) wire.max_dynamic_objects else null;
+        const count_mismatch = wire.count_mismatch == 1;
+        const warning = wire.double_spatialization == 1;
+        if (!format.validWarning(std.mem.eql(u8, self.mode, "shared"), max_dynamic_objects, count_mismatch, warning)) return;
         self.spatial_audio = .{
             .format = format,
-            .maxDynamicObjects = if (wire.count_valid == 1) wire.max_dynamic_objects else null,
-            .countMismatch = wire.count_mismatch == 1,
+            .maxDynamicObjects = max_dynamic_objects,
+            .countMismatch = count_mismatch,
             .doubleSpatialization = warning,
         };
     }
@@ -480,6 +491,105 @@ test "WASAPI binaural spatial report uses the active format and clears stale ale
             try std.testing.expectEqual(fake.wire.max_dynamic_objects, observed.maxDynamicObjects.?);
             try std.testing.expectEqual(fake.wire.count_mismatch == 1, observed.countMismatch);
         }
+    }
+    session.mode = "shared";
+    // Shared unknown OEM GUID with dynamic objects warns and survives report round-trip.
+    const shared_cfg = playback.Config{ .renderer = "binaural", .outputBackend = "wasapi", .wasapi = .{ .endpointId = "sink", .mode = "shared" } };
+    const exclusive_cfg = playback.Config{ .renderer = "binaural", .outputBackend = "wasapi", .wasapi = .{ .endpointId = "sink", .mode = "exclusive" } };
+    for ([_]struct {
+        mode: []const u8,
+        wire: NativeSpatialStatus,
+        expected_count: ?u32,
+        expected_warning: bool,
+    }{
+        .{
+            .mode = "shared",
+            .wire = .{ .format = 0, .count_valid = 1, .max_dynamic_objects = 4, .double_spatialization = 1 },
+            .expected_count = 4,
+            .expected_warning = true,
+        },
+        .{
+            .mode = "shared",
+            .wire = .{ .format = 0, .count_valid = 1, .max_dynamic_objects = 4, .double_spatialization = 0 },
+            .expected_count = 4,
+            .expected_warning = false,
+        },
+        .{
+            .mode = "shared",
+            .wire = .{ .format = 0, .count_valid = 1, .max_dynamic_objects = 0, .double_spatialization = 0 },
+            .expected_count = 0,
+            .expected_warning = false,
+        },
+        .{
+            .mode = "shared",
+            .wire = .{ .format = 0, .count_valid = 0, .max_dynamic_objects = 4, .double_spatialization = 0 },
+            .expected_count = null,
+            .expected_warning = false,
+        },
+        .{
+            .mode = "exclusive",
+            .wire = .{ .format = 0, .exclusive = 1, .count_valid = 1, .max_dynamic_objects = 4, .double_spatialization = 0 },
+            .expected_count = 4,
+            .expected_warning = false,
+        },
+    }) |case| {
+        session.mode = case.mode;
+        fake.wire = case.wire;
+        session.pollSpatial("running");
+        try session.report(path, "sink", 0);
+        const report = try u.load(path);
+        defer report.deinit();
+        const cfg = if (std.mem.eql(u8, case.mode, "exclusive")) &exclusive_cfg else &shared_cfg;
+        const observed = SpatialAudio.fromReport(report.value, cfg).?;
+        try std.testing.expectEqual(SpatialAudio.Format.unknown, observed.format);
+        try std.testing.expectEqual(case.expected_count, observed.maxDynamicObjects);
+        try std.testing.expect(!observed.countMismatch);
+        try std.testing.expectEqual(case.expected_warning, observed.doubleSpatialization);
+    }
+    session.mode = "shared";
+    for ([_]NativeSpatialStatus{
+        .{ .format = 0, .count_valid = 1, .max_dynamic_objects = 0, .double_spatialization = 1 },
+        .{ .format = 0, .count_valid = 0, .max_dynamic_objects = 4, .double_spatialization = 1 },
+        .{ .format = 0, .count_valid = 1, .max_dynamic_objects = 4, .count_mismatch = 1, .double_spatialization = 1 },
+        .{ .format = 0, .count_valid = 1, .max_dynamic_objects = 4, .double_spatialization = 2 },
+    }) |invalid| {
+        fake.wire = invalid;
+        session.pollSpatial("running");
+        try std.testing.expect(session.spatial_audio == null);
+    }
+    session.mode = "exclusive";
+    fake.wire = .{ .format = 0, .exclusive = 1, .count_valid = 1, .max_dynamic_objects = 4, .double_spatialization = 1 };
+    session.pollSpatial("running");
+    try std.testing.expect(session.spatial_audio == null);
+    for ([_]struct { json: []const u8, cfg: *const playback.Config }{
+        .{
+            .json =
+            \\{"endpointId":"sink","mode":"shared","spatialAudio":{"format":"unknown","maxDynamicObjects":0,"countMismatch":false,"doubleSpatialization":true}}
+            ,
+            .cfg = &shared_cfg,
+        },
+        .{
+            .json =
+            \\{"endpointId":"sink","mode":"shared","spatialAudio":{"format":"unknown","maxDynamicObjects":null,"countMismatch":false,"doubleSpatialization":true}}
+            ,
+            .cfg = &shared_cfg,
+        },
+        .{
+            .json =
+            \\{"endpointId":"sink","mode":"shared","spatialAudio":{"format":"unknown","maxDynamicObjects":4,"countMismatch":true,"doubleSpatialization":true}}
+            ,
+            .cfg = &shared_cfg,
+        },
+        .{
+            .json =
+            \\{"endpointId":"sink","mode":"exclusive","spatialAudio":{"format":"unknown","maxDynamicObjects":4,"countMismatch":false,"doubleSpatialization":true}}
+            ,
+            .cfg = &exclusive_cfg,
+        },
+    }) |invalid_report| {
+        const parsed = try u.parse(invalid_report.json);
+        defer parsed.deinit();
+        try std.testing.expect(SpatialAudio.fromReport(parsed.value, invalid_report.cfg) == null);
     }
     session.mode = "shared";
     fake.wire = .{ .format = 2, .double_spatialization = 1 };

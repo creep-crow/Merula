@@ -1,7 +1,8 @@
 use nsp_binaural::hptf::{
-    CalibrationCurve, CalibrationError, CalibrationOptions, FrequencyResponse, Hptf5128Input,
-    SofaDirectionResponse, calibrate_5128, derive_sofa_common_response, evaluate_5128_holdout,
-    parse_autoeq_csv, parse_rew_txt, verify_t7_fir,
+    CalibrationCurve, CalibrationError, CalibrationOptions, CompensationState, FrequencyResponse,
+    Hptf5128Input, Rig, SofaDirectionResponse, T7Report, T7Summary, calibrate_5128,
+    derive_sofa_common_response, evaluate_5128_holdout, parse_autoeq_csv, parse_fr_text,
+    parse_rew_txt, verify_t7_fir,
 };
 
 fn grid() -> Vec<f32> {
@@ -351,4 +352,126 @@ fn compile_personal_l1_cli_accepts_large_10_reseating_payload_and_passes_t7() {
         );
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parsers_share_fr_compile_semantics_for_bom_target_diffuse_rigs_and_errors() {
+    let csv = "\u{feff}# Model: HD600\n# Rig: B&K\n# Target: diffuse\n\"frequency\",\"raw\",\"target\"\n\"20\",\"1.25\",\"0\"\n\"1000\",\"0.0\",\"0\"\n\"20000\",\"-1.75\",\"0\"\n";
+    let parsed_csv = parse_autoeq_csv(csv).unwrap();
+    let parsed_fr_csv = parse_fr_text(csv, "csv", None).unwrap();
+    assert_eq!(parsed_csv, parsed_fr_csv);
+    assert_eq!(parsed_csv.rig, Rig::Bk5128);
+    assert_eq!(parsed_csv.compensation, CompensationState::None);
+    assert_eq!(parsed_csv.response.db, vec![1.25, 0.0, -1.75]);
+
+    for (rig_label, expected_rig) in [
+        ("45ca", Rig::Gras711),
+        ("kemar", Rig::Gras711),
+        ("iec60318", Rig::Gras711),
+        ("b&k", Rig::Bk5128),
+    ] {
+        let rew = format!(
+            "\u{feff}* Model: fixture\n* Rig: {rig_label}\n* Target: diffuse\n* Freq(Hz) SPL(dB) Phase(degrees)\n20 1.0 -30\n1000 0.0 0\n20000 -1.0 30\n"
+        );
+        let parsed_rew = parse_rew_txt(&rew).unwrap();
+        let parsed_fr_rew = parse_fr_text(&rew, "txt", None).unwrap();
+        assert_eq!(parsed_rew, parsed_fr_rew, "{rig_label}");
+        assert_eq!(parsed_rew.rig, expected_rig, "{rig_label}");
+        assert_eq!(parsed_rew.compensation, CompensationState::None);
+    }
+
+    assert_eq!(
+        parse_autoeq_csv("frequency,magnitude\n20,1\n1000,0\n"),
+        Err(CalibrationError::UnknownUnits)
+    );
+    assert_eq!(
+        parse_autoeq_csv("frequency,raw\n20,1\n20,0\n"),
+        Err(CalibrationError::NonMonotonicGrid)
+    );
+    assert_eq!(
+        parse_autoeq_csv("frequency,raw\n20,NaN\n1000,0\n"),
+        Err(CalibrationError::NonFinite)
+    );
+    assert_eq!(
+        parse_rew_txt("20 1\n1000 not-a-number\n"),
+        Err(CalibrationError::MismatchedGrid)
+    );
+
+    let mut valid = vec![0.0f32; 256];
+    valid[0] = 1.0;
+    let report: T7Report = verify_t7_fir(&valid, 0.0);
+    let summary: T7Summary = report;
+    let copied = report;
+    assert_eq!(summary, copied);
+}
+
+#[test]
+fn legacy_parsers_distinguish_target_diffuse_from_compensation_diffuse() {
+    let csv_target = "# Target: diffuse\nfrequency,raw\n20,0\n1000,0\n20000,0\n";
+    let csv_comp = "# Compensation: diffuse\nfrequency,raw\n20,0\n1000,0\n20000,0\n";
+    assert_eq!(
+        parse_autoeq_csv(csv_target).unwrap().compensation,
+        CompensationState::None
+    );
+    assert_eq!(
+        parse_autoeq_csv(csv_target).unwrap(),
+        parse_fr_text(csv_target, "csv", None).unwrap()
+    );
+    assert_eq!(
+        parse_autoeq_csv(csv_comp).unwrap().compensation,
+        CompensationState::DiffuseField
+    );
+    assert_eq!(
+        parse_autoeq_csv(csv_comp).unwrap(),
+        parse_fr_text(csv_comp, "csv", None).unwrap()
+    );
+
+    let rew_target = "* Target: diffuse\n20 0\n1000 0\n20000 0\n";
+    let rew_comp = "* Compensation: diffuse\n20 0\n1000 0\n20000 0\n";
+    assert_eq!(
+        parse_rew_txt(rew_target).unwrap().compensation,
+        CompensationState::None
+    );
+    assert_eq!(
+        parse_rew_txt(rew_target).unwrap(),
+        parse_fr_text(rew_target, "txt", None).unwrap()
+    );
+    assert_eq!(
+        parse_rew_txt(rew_comp).unwrap().compensation,
+        CompensationState::DiffuseField
+    );
+    assert_eq!(
+        parse_rew_txt(rew_comp).unwrap(),
+        parse_fr_text(rew_comp, "txt", None).unwrap()
+    );
+}
+
+#[test]
+fn legacy_parsers_skip_trailing_metadata_lines() {
+    let csv = "# Model: HD600\nfrequency,raw\n20,-1.5\n1000,0.0\n20000,1.5\nMin: 20 Hz\nNotes: AutoEq export\nSource=AutoEq\n";
+    let parsed_csv = parse_autoeq_csv(csv).unwrap();
+    assert_eq!(
+        parsed_csv.response.frequencies_hz,
+        vec![20.0, 1000.0, 20000.0]
+    );
+    assert_eq!(parsed_csv.response.db, vec![-1.5, 0.0, 1.5]);
+    assert_eq!(parsed_csv, parse_fr_text(csv, "csv", None).unwrap());
+
+    let rew = "* Model: HD600\n* Freq(Hz) SPL(dB)\n20 -1.5\n1000 0.0\n20000 1.5\nMin: 20 Hz\nNotes: REW export\nSmoothing = 1/12\n";
+    let parsed_rew = parse_rew_txt(rew).unwrap();
+    assert_eq!(
+        parsed_rew.response.frequencies_hz,
+        vec![20.0, 1000.0, 20000.0]
+    );
+    assert_eq!(parsed_rew.response.db, vec![-1.5, 0.0, 1.5]);
+    assert_eq!(parsed_rew, parse_fr_text(rew, "txt", None).unwrap());
+
+    assert_eq!(
+        parse_autoeq_csv("frequency,raw\n20,0\n1000,0\nnot metadata\n"),
+        Err(CalibrationError::MismatchedGrid)
+    );
+    assert_eq!(
+        parse_rew_txt("20 0\n1000 0\n1000:2.0\n"),
+        Err(CalibrationError::MismatchedGrid)
+    );
 }

@@ -172,23 +172,10 @@ pub fn prepare_room(c: &HybridSpatialConfig) -> RoomPlan {
 }
 
 impl Bank {
-    #[allow(dead_code)]
-    fn new(c: &HybridSpatialConfig, materials: &early::Materials) -> Self {
-        let shape = early::Shape::new(c);
-        Self {
-            shape,
-            walls: early::Walls::new(shape, c.rt60_mid_s, materials),
-            late: late::Readout::new(c.rt60_mid_s, last_wall_frame(c)),
-            correction: None,
-            rt60: c.rt60_mid_s,
-            dims: c.room_dims_m,
-        }
-    }
-
-    fn from_plan(plan: RoomPlan, materials: &early::Materials) -> Self {
+    fn from_plan(plan: RoomPlan) -> Self {
         Self {
             shape: plan.shape,
-            walls: early::Walls::new(plan.shape, plan.rt60, materials),
+            walls: early::Walls::new_precomputed(plan.shape, plan.finishes),
             late: late::Readout::from_plan(plan.late),
             correction: None,
             rt60: plan.rt60,
@@ -198,25 +185,6 @@ impl Bank {
 
     fn matches(&self, c: &HybridSpatialConfig, correction: Option<Correction>) -> bool {
         self.rt60 == c.rt60_mid_s && self.dims == c.room_dims_m && self.correction == correction
-    }
-
-    #[allow(dead_code)]
-    fn configure(
-        &mut self,
-        c: &HybridSpatialConfig,
-        materials: &early::Materials,
-        correction: Option<Correction>,
-    ) {
-        self.shape = early::Shape::new(c);
-        self.walls.configure(self.shape, c.rt60_mid_s, materials);
-        self.late = late::Readout::new(c.rt60_mid_s, last_wall_frame(c));
-        if let Some(fit) = correction {
-            self.walls.apply(fit.walls);
-            self.late.set_mixing_frame(fit.mixing_frame);
-        }
-        self.correction = correction;
-        self.rt60 = c.rt60_mid_s;
-        self.dims = c.room_dims_m;
     }
 
     fn configure_precomputed(&mut self, plan: RoomPlan, correction: Option<Correction>) {
@@ -250,8 +218,6 @@ fn last_wall_frame(c: &HybridSpatialConfig) -> usize {
 }
 
 pub(crate) struct Room {
-    #[allow(dead_code)]
-    materials: early::Materials,
     correction: Option<Correction>,
     banks: [Bank; 3],
     fade: usize,
@@ -283,7 +249,6 @@ impl Room {
             })
             .sum::<usize>();
         std::mem::size_of::<Self>()
-            + self.materials.working_set_bytes()
             + bank_bytes
             + self.early.working_set_bytes()
             + self.late.working_set_bytes()
@@ -291,33 +256,11 @@ impl Room {
 }
 
 impl Room {
-    #[allow(dead_code)]
-    pub fn new(c: &HybridSpatialConfig) -> Self {
-        let materials = early::Materials::new();
-        let gain = clean(c.externalization);
-        Self {
-            banks: std::array::from_fn(|_| Bank::new(c, &materials)),
-            correction: None,
-            materials,
-            fade: 0,
-            queued: false,
-            gain,
-            target: gain,
-            gain_left: 0,
-            active: false,
-            slice_pose: None,
-            early: early::Early::new(c.head_radius_m),
-            late: late::Late::new(),
-        }
-    }
-
     pub fn new_precomputed(c: &HybridSpatialConfig, plan: RoomPlan) -> Self {
-        let materials = early::Materials::new();
         let gain = clean(c.externalization);
         Self {
-            banks: std::array::from_fn(|_| Bank::from_plan(plan, &materials)),
+            banks: std::array::from_fn(|_| Bank::from_plan(plan)),
             correction: None,
-            materials,
             fade: 0,
             queued: false,
             gain,
@@ -341,11 +284,6 @@ impl Room {
 
     pub(super) fn same_alignment(&self, other: &Self) -> bool {
         self.correction == other.correction
-    }
-
-    #[allow(dead_code)]
-    pub fn configure(&mut self, c: &HybridSpatialConfig) {
-        self.configure_precomputed(c, prepare_room(c));
     }
 
     pub fn configure_precomputed(&mut self, c: &HybridSpatialConfig, plan: RoomPlan) {
@@ -545,7 +483,8 @@ mod working_set_tests {
 
     #[test]
     fn all_three_preallocated_banks_fit_the_admission_ceiling() {
-        let room = Room::new(&crate::BinauralConfig::reference().hybrid);
+        let cfg = crate::BinauralConfig::reference().hybrid;
+        let room = Room::new_precomputed(&cfg, prepare_room(&cfg));
         assert!(room.working_set_bytes() <= Room::working_set_budget_bytes());
     }
 }
