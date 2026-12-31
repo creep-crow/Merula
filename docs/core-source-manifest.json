@@ -385,7 +385,7 @@
     },
     {
       "path": "modules/audio-backends/README.md",
-      "sha256": "2b2f22ef7984d073a980e59fa1e34efcf2244cc8983ce86c911daef7908aba20"
+      "sha256": "6d94a4a19437484be08e2c79f5155df549ab6262c6accac2d75a29f4b938a680"
     },
     {
       "path": "modules/audio-backends/UPSTREAM-LICENSE",
@@ -4369,7 +4369,7 @@
     },
     {
       "path": "modules/zig-scheduler/README.md",
-      "sha256": "6a56ed6c66897fbe41f60ab0dd48baba902b39201e76c14407ac2f3203c31b4f"
+      "sha256": "b5b9a24886d99c26cfb12bdfcc3a29dc0dab4bed69750598c2240547af2ec9ab"
     },
     {
       "path": "modules/zig-scheduler/Run-GameTelemetry.ps1",
@@ -4577,7 +4577,7 @@
     },
     {
       "path": "modules/zig-scheduler/playback.schema.json",
-      "sha256": "af714618c38baa7c93b57131fd57a2c1cd601384db06047ce0e5f0c0a3a530d4"
+      "sha256": "29030cf4ea9d82149fba276b10e1d5cfed5637a434987c91723edd096792f33a"
     },
     {
       "path": "modules/zig-scheduler/playback.wasapi.example.json",
@@ -4673,7 +4673,7 @@
     },
     {
       "path": "modules/zig-scheduler/wasapi_control.zig",
-      "sha256": "08bd59c4caa9584a3b0beb1634d159f82d6b421097bb56d641da366ca786856a"
+      "sha256": "c8bafed776369770d63fcdc27221f9c3fe64bb3725711b6fedd66af02e9262ad"
     },
     {
       "path": "modules/zig-scheduler/web_host.zig",
@@ -4929,7 +4929,7 @@
     },
     {
       "path": "tools/ci/test_docs_consistency.py",
-      "sha256": "9855ba437a339113ac69bdb9fb6e9377b5c35d1ac4a156a4a9e1b826de6a19ea"
+      "sha256": "d5c0b3139af1280059f983206090d6c7e22e5de19b302b3269250d5b29f2ff99"
     },
     {
       "path": "tools/ci/test_merula_identity.py",
