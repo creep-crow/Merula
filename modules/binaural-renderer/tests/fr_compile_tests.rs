@@ -427,3 +427,151 @@ fn t7_rejects_scaled_linear_phase_preringing_fir_with_real_pre_onset_db() {
     assert!(!report.passed);
     assert!(report.pre_onset_db > -30.0, "got {}", report.pre_onset_db);
 }
+
+#[test]
+fn cli_compile_hptf_fr_enforces_allowed_root_and_preserves_standalone_mode() {
+    let base = output_dir("cli-allowed-root");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let base_canon = fs::canonicalize(&base).unwrap();
+    let home = base_canon.join("home");
+    let outside = base_canon.join("outside");
+    let out_dir = home.join("headphone-calibrations");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    let inside_csv = home.join("inside-5128.csv");
+    let outside_csv = outside.join("outside-5128.csv");
+    fs::write(&inside_csv, BK).unwrap();
+    fs::write(&outside_csv, BK).unwrap();
+
+    let linked = home.join("linked");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let status = std::process::Command::new("cmd.exe")
+            .current_dir(&home)
+            .args([
+                "/d",
+                "/c",
+                "mklink",
+                "/J",
+                "linked",
+                outside.to_str().unwrap(),
+            ])
+            .creation_flags(0x0800_0000)
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "{status:?}");
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, &linked).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_merula-binaural-inspect");
+    let json_escape = |p: &Path| p.to_str().unwrap().replace('\\', "\\\\");
+
+    // 1. In-root FR file succeeds with --allowed-root.
+    let req_ok = home.join("req-ok.json");
+    fs::write(
+        &req_ok,
+        format!(
+            "{{\"leftPath\":\"{}\",\"taps\":256}}",
+            json_escape(&inside_csv)
+        ),
+    )
+    .unwrap();
+    let out_ok = std::process::Command::new(bin)
+        .args([
+            "compile-hptf-fr",
+            "--request-file",
+            req_ok.to_str().unwrap(),
+            "--output-dir",
+            out_dir.to_str().unwrap(),
+            "--allowed-root",
+            home.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_ok.status.code(), Some(0), "{out_ok:?}");
+    let stdout_ok = String::from_utf8_lossy(&out_ok.stdout);
+    assert!(stdout_ok.contains("\"ok\":true"), "{stdout_ok}");
+
+    // 2. Out-of-root FR file is rejected with exit code 20 and structured JSON error.
+    let req_out = home.join("req-out.json");
+    fs::write(
+        &req_out,
+        format!(
+            "{{\"leftPath\":\"{}\",\"taps\":256}}",
+            json_escape(&outside_csv)
+        ),
+    )
+    .unwrap();
+    let out_rejected = std::process::Command::new(bin)
+        .args([
+            "compile-hptf-fr",
+            "--request-file",
+            req_out.to_str().unwrap(),
+            "--output-dir",
+            out_dir.to_str().unwrap(),
+            "--allowed-root",
+            home.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_rejected.status.code(), Some(20), "{out_rejected:?}");
+    let stdout_rejected = String::from_utf8_lossy(&out_rejected.stdout);
+    assert!(
+        stdout_rejected.contains("\"ok\":false")
+            && stdout_rejected.contains("\"error\":\"InvalidOptions\""),
+        "{stdout_rejected}"
+    );
+
+    // 3. Symlink/junction escape inside allowed-root is rejected with exit code 20.
+    let req_link = home.join("req-link.json");
+    fs::write(
+        &req_link,
+        format!(
+            "{{\"leftPath\":\"{}\",\"taps\":256}}",
+            json_escape(&linked.join("outside-5128.csv"))
+        ),
+    )
+    .unwrap();
+    let out_link = std::process::Command::new(bin)
+        .args([
+            "compile-hptf-fr",
+            "--request-file",
+            req_link.to_str().unwrap(),
+            "--output-dir",
+            out_dir.to_str().unwrap(),
+            "--allowed-root",
+            home.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_link.status.code(), Some(20), "{out_link:?}");
+    let stdout_link = String::from_utf8_lossy(&out_link.stdout);
+    assert!(
+        stdout_link.contains("\"ok\":false")
+            && stdout_link.contains("\"error\":\"InvalidOptions\""),
+        "{stdout_link}"
+    );
+
+    // 4. Omitting --allowed-root preserves standalone backward compatibility.
+    let out_standalone = std::process::Command::new(bin)
+        .args([
+            "compile-hptf-fr",
+            "--request-file",
+            req_out.to_str().unwrap(),
+            "--output-dir",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_standalone.status.code(), Some(0), "{out_standalone:?}");
+
+    #[cfg(windows)]
+    let _ = fs::remove_dir(&linked);
+    #[cfg(unix)]
+    let _ = fs::remove_file(&linked);
+    let _ = fs::remove_dir_all(&base);
+}

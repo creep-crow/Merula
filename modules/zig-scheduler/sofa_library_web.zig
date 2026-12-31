@@ -129,16 +129,38 @@ fn isDigitsOnly(text: []const u8) bool {
     return true;
 }
 
-fn isSafeCustomDestination(raw: []const u8) bool {
+fn resolveCatalogDestination(home: []const u8, raw: []const u8) ![]u8 {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-    if (trimmed.len == 0) return false;
-    if (std.mem.startsWith(u8, trimmed, "\\") or std.mem.startsWith(u8, trimmed, "//")) return false;
-    if (hasShellMetacharacters(trimmed)) return false;
+    if (trimmed.len == 0) return error.InvalidPath;
+    if (std.mem.startsWith(u8, trimmed, "\\") or std.mem.startsWith(u8, trimmed, "//")) return error.InvalidPath;
+    if (hasShellMetacharacters(trimmed)) return error.InvalidPath;
+    for (trimmed) |ch| {
+        if (ch < 0x20) return error.InvalidPath;
+    }
+    if (std.mem.indexOfScalar(u8, trimmed, ':')) |colon_idx| {
+        if (colon_idx != 1 or !module_guard.isWindowsDriveAbsolute(trimmed)) return error.InvalidPath;
+    }
     var iter = std.mem.tokenizeAny(u8, trimmed, "\\/");
     while (iter.next()) |seg| {
-        if (std.mem.eql(u8, seg, "..")) return false;
+        if (std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return error.InvalidPath;
     }
-    return true;
+
+    const resolved_home = if (module_guard.isWindowsDriveAbsolute(home))
+        try u.a.dupe(u8, home)
+    else
+        std.fs.path.resolve(u.a, &.{home}) catch return error.InvalidPath;
+    defer u.a.free(resolved_home);
+
+    const candidate = if (module_guard.isWindowsDriveAbsolute(trimmed))
+        try u.a.dupe(u8, trimmed)
+    else
+        try u.join(&.{ resolved_home, trimmed });
+    defer u.a.free(candidate);
+
+    const verified = module_guard.resolveConfinedDirectoryNoReparse(u.a, resolved_home, candidate) catch return error.InvalidPath;
+    errdefer u.a.free(verified);
+    if (hasShellMetacharacters(verified)) return error.InvalidPath;
+    return verified;
 }
 
 fn countSofaFiles(dir_path: []const u8) usize {
@@ -240,6 +262,12 @@ const CatalogDownloadJob = struct {
 
     fn run(self: *CatalogDownloadJob) void {
         defer self.deinit();
+        const verified_dest_pre = resolveCatalogDestination(self.home, self.destination) catch {
+            self.writeStatus("failed", 0, 0, "", 0, null, "InvalidPath");
+            return;
+        };
+        defer u.a.free(verified_dest_pre);
+
         const ps = module_guard.systemPowerShellPath(u.a) catch {
             self.writeStatus("failed", 0, 0, "", 0, null, "PowerShellUnavailable");
             return;
@@ -256,7 +284,7 @@ const CatalogDownloadJob = struct {
             "-PackId",
             self.pack_id,
             "-Destination",
-            self.destination,
+            verified_dest_pre,
             "-StatusFile",
             self.status_path,
             "-CancelFile",
@@ -291,7 +319,13 @@ const CatalogDownloadJob = struct {
             return;
         }
 
-        const file_count = countSofaFiles(self.destination);
+        const verified_dest_post = resolveCatalogDestination(self.home, self.destination) catch {
+            self.writeStatus("failed", 0, 0, "", 0, null, "InvalidPath");
+            return;
+        };
+        defer u.a.free(verified_dest_post);
+
+        const file_count = countSofaFiles(verified_dest_post);
         var downloaded_bytes: u64 = 0;
         if (u.read(self.status_path)) |existing| {
             defer u.a.free(existing);
@@ -310,8 +344,8 @@ const CatalogDownloadJob = struct {
         self.writeStatus("scanning", file_count, file_count, "inspect-sofa", downloaded_bytes, null, null);
         const scan_body = u.json(.{
             .mode = "directory",
-            .inputs = [_][]const u8{self.destination},
-            .root = self.destination,
+            .inputs = [_][]const u8{verified_dest_post},
+            .root = verified_dest_post,
             .name = self.library_name,
             .enabled = true,
         }) catch {
@@ -334,6 +368,11 @@ const CatalogDownloadJob = struct {
         };
         if (inspected) |metadata| {
             defer u.a.free(metadata);
+            const verified_dest_commit = resolveCatalogDestination(self.home, self.destination) catch {
+                self.writeStatus("failed", file_count, file_count, "", downloaded_bytes, null, "InvalidPath");
+                return;
+            };
+            defer u.a.free(verified_dest_commit);
             _ = upsertLibrary(self.libraries_path, metadata) catch {
                 self.writeStatus("failed", file_count, file_count, "", downloaded_bytes, null, "LibrarySaveFailed");
                 return;
@@ -890,6 +929,55 @@ fn classifyCompileResponse(exit_code: ?u8, stdout: []const u8) CompileResponseCl
     return .unavailable;
 }
 
+fn resolveCompileFrPath(ctx: RequestContext, raw: []const u8) ![]u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0 or std.mem.startsWith(u8, trimmed, "\\") or std.mem.startsWith(u8, trimmed, "//")) {
+        return error.InvalidPath;
+    }
+    for (trimmed) |ch| {
+        if (ch < 0x20) return error.InvalidPath;
+    }
+    if (std.mem.indexOfScalar(u8, trimmed, ':')) |colon_idx| {
+        if (colon_idx != 1 or !module_guard.isWindowsDriveAbsolute(trimmed)) return error.InvalidPath;
+    }
+    var seg_iter = std.mem.tokenizeAny(u8, trimmed, "\\/");
+    while (seg_iter.next()) |seg| {
+        if (std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return error.InvalidPath;
+    }
+    const under = pathUnderHome(ctx, trimmed, false) catch return error.InvalidPath;
+    defer u.a.free(under);
+    const home = std.fs.path.resolve(u.a, &.{ctx.home}) catch return error.InvalidPath;
+    defer u.a.free(home);
+    if (builtin.os.tag == .windows) {
+        return module_guard.resolveConfinedFileNoReparse(u.a, home, under) catch return error.InvalidPath;
+    }
+    if (!pathIsUnder(under, home) or under.len == home.len) return error.InvalidPath;
+    const stat = std.fs.cwd().statFile(under) catch return error.InvalidPath;
+    if (stat.kind != .file) return error.InvalidPath;
+    return u.a.dupe(u8, under);
+}
+
+fn sanitizeCompileFrRequest(ctx: RequestContext, request_document: *std.json.Parsed(u.Value)) ![]u8 {
+    if (request_document.value != .object) return error.InvalidRequest;
+    for ([_][]const u8{ "leftPath", "rightPath", "targetPath" }) |key| {
+        if (request_document.value.object.get(key)) |value| {
+            switch (value) {
+                .null => continue,
+                .string => |raw| {
+                    const verified = try resolveCompileFrPath(ctx, raw);
+                    defer u.a.free(verified);
+                    try request_document.value.object.put(
+                        key,
+                        .{ .string = try request_document.arena.allocator().dupe(u8, verified) },
+                    );
+                },
+                else => return error.InvalidPath,
+            }
+        }
+    }
+    return u.json(request_document.value);
+}
+
 fn compileFr(ctx: RequestContext, stream: std.net.Stream, method: []const u8, body: []const u8) !void {
     if (!std.mem.eql(u8, method, "POST")) {
         try send(stream, 405, .{ .@"error" = "MethodNotAllowed" });
@@ -909,6 +997,15 @@ fn compileFr(ctx: RequestContext, stream: std.net.Stream, method: []const u8, bo
         return;
     }
 
+    const sanitized_body = sanitizeCompileFrRequest(ctx, &request_document) catch |err| switch (err) {
+        error.InvalidPath => {
+            try send(stream, 400, .{ .ok = false, .@"error" = "InvalidPath" });
+            return;
+        },
+        else => return err,
+    };
+    defer u.a.free(sanitized_body);
+
     const output_dir = try compileOutputDir(ctx);
     defer u.a.free(output_dir);
     std.fs.cwd().makePath(output_dir) catch |err| switch (err) {
@@ -919,7 +1016,10 @@ fn compileFr(ctx: RequestContext, stream: std.net.Stream, method: []const u8, bo
     const req_path = try compileRequestPath(output_dir);
     defer u.a.free(req_path);
     defer std.fs.cwd().deleteFile(req_path) catch {};
-    try u.writeAtomicNoSync(req_path, body);
+    try u.writeAtomicNoSync(req_path, sanitized_body);
+
+    const allowed_root = try std.fs.path.resolve(u.a, &.{ctx.home});
+    defer u.a.free(allowed_root);
 
     const executable = inspectExecutable(ctx) catch {
         try send(stream, 502, .{ .ok = false, .@"error" = "CalibrationCompilerUnavailable", .detail = "Failed to execute calibration compiler" });
@@ -930,7 +1030,7 @@ fn compileFr(ctx: RequestContext, stream: std.net.Stream, method: []const u8, bo
     defer argv.deinit();
     const is_batch = isBatchWrapper(executable);
     if (is_batch) {
-        if (hasShellMetacharacters(executable) or hasShellMetacharacters(req_path) or hasShellMetacharacters(output_dir)) {
+        if (hasShellMetacharacters(executable) or hasShellMetacharacters(req_path) or hasShellMetacharacters(output_dir) or hasShellMetacharacters(allowed_root)) {
             try send(stream, 502, .{ .ok = false, .@"error" = "CalibrationCompilerUnavailable", .detail = "Unsafe batch wrapper argument" });
             return;
         }
@@ -943,6 +1043,8 @@ fn compileFr(ctx: RequestContext, stream: std.net.Stream, method: []const u8, bo
     try argv.append(req_path);
     try argv.append("--output-dir");
     try argv.append(output_dir);
+    try argv.append("--allowed-root");
+    try argv.append(allowed_root);
 
     const result = runChildBounded(u.a, argv.items, 4 * 1024 * 1024, child_timeout_ms) catch |err| switch (err) {
         error.ChildTimedOut => {
@@ -1320,13 +1422,15 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
         };
         const custom_dest = u.string(u.field(req.value, "destination")) catch "";
         const trimmed_dest = std.mem.trim(u8, custom_dest, " \t\r\n");
-        const dest = if (trimmed_dest.len != 0) blk: {
-            if (!isSafeCustomDestination(trimmed_dest)) {
-                try send(stream, 400, .{ .@"error" = "InvalidPath" });
-                return true;
-            }
-            break :blk try u.a.dupe(u8, trimmed_dest);
-        } else try u.join(&.{ ctx.home, "sofa-libraries", pack.id });
+        const raw_dest = if (trimmed_dest.len != 0)
+            try u.a.dupe(u8, trimmed_dest)
+        else
+            try u.join(&.{ ctx.home, "sofa-libraries", pack.id });
+        defer u.a.free(raw_dest);
+        const dest = resolveCatalogDestination(ctx.home, raw_dest) catch {
+            try send(stream, 400, .{ .@"error" = "InvalidPath" });
+            return true;
+        };
         errdefer u.a.free(dest);
 
         const custom_name = u.string(u.field(req.value, "name")) catch "";
@@ -1957,8 +2061,151 @@ test "compile FR response classification maps compiler contracts" {
     try std.testing.expect(findCatalogPack("unknown-pack") == null);
     try std.testing.expect(isDigitsOnly("1798658000001"));
     try std.testing.expect(!isDigitsOnly("../etc"));
-    try std.testing.expect(isSafeCustomDestination("D:\\merula\\work\\sofa-personal\\custom"));
-    try std.testing.expect(!isSafeCustomDestination("\\\\server\\share\\sofa"));
-    try std.testing.expect(!isSafeCustomDestination("D:\\merula\\..\\escape"));
-    try std.testing.expect(!isSafeCustomDestination("D:\\sofa & whoami"));
+}
+
+test "catalog destination confinement enforces home boundary and rejects traversal and junctions" {
+    try std.testing.expectError(error.InvalidPath, resolveCatalogDestination("D:\\merula\\home", ""));
+    try std.testing.expectError(error.InvalidPath, resolveCatalogDestination("D:\\merula\\home", "\\\\server\\share\\sofa"));
+    try std.testing.expectError(error.InvalidPath, resolveCatalogDestination("D:\\merula\\home", "D:\\merula\\home\\..\\escape"));
+    try std.testing.expectError(error.InvalidPath, resolveCatalogDestination("D:\\merula\\home", "D:\\merula\\home\\sofa & whoami"));
+    try std.testing.expectError(error.InvalidPath, resolveCatalogDestination("D:\\merula\\home", "D:\\outside\\sofa"));
+    try std.testing.expectError(error.InvalidPath, resolveCatalogDestination("D:\\merula\\home", "D:\\"));
+    try std.testing.expectError(error.InvalidPath, resolveCatalogDestination("D:\\merula\\home", "D:\\merula\\home"));
+
+    if (builtin.os.tag != .windows) {
+        const confined = try resolveCatalogDestination("D:\\merula\\home", "D:\\merula\\home\\sofa-libraries\\custom");
+        defer u.a.free(confined);
+        try std.testing.expectEqualStrings("D:\\merula\\home\\sofa-libraries\\custom", confined);
+        return;
+    }
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.makePath("home/sofa-libraries");
+    try tmp.dir.makePath("outside");
+
+    const home_path = try tmp.dir.realpathAlloc(u.a, "home");
+    defer u.a.free(home_path);
+    const outside_path = try tmp.dir.realpathAlloc(u.a, "outside");
+    defer u.a.free(outside_path);
+
+    const default_pack = try u.join(&.{ home_path, "sofa-libraries", "sadie2-v2-2-human-48k" });
+    defer u.a.free(default_pack);
+    const resolved_default = try resolveCatalogDestination(home_path, default_pack);
+    defer u.a.free(resolved_default);
+    try std.testing.expect(std.mem.endsWith(u8, resolved_default, "sadie2-v2-2-human-48k"));
+
+    const relative_custom = try resolveCatalogDestination(home_path, "sofa-libraries\\custom-pack");
+    defer u.a.free(relative_custom);
+    try std.testing.expect(std.mem.endsWith(u8, relative_custom, "custom-pack"));
+
+    try std.testing.expectError(error.InvalidPath, resolveCatalogDestination(home_path, outside_path));
+
+    const junction_dir = try u.join(&.{ home_path, "junction-dest" });
+    defer u.a.free(junction_dir);
+    var mklink = std.process.Child.init(&.{ "cmd.exe", "/c", "mklink", "/J", junction_dir, outside_path }, u.a);
+    mklink.stdin_behavior = .Ignore;
+    mklink.stdout_behavior = .Ignore;
+    mklink.stderr_behavior = .Ignore;
+    const term = try mklink.spawnAndWait();
+    try std.testing.expectEqual(std.process.Child.Term{ .Exited = 0 }, term);
+    try std.testing.expectError(error.InvalidPath, resolveCatalogDestination(home_path, junction_dir));
+}
+
+test "compileFr request sanitizer confines FR file paths to home and preserves inline requests" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.makePath("home/curves");
+    try tmp.dir.makePath("root/curves");
+    try tmp.dir.makePath("outside");
+    try tmp.dir.writeFile(.{ .sub_path = "home/curves/left.csv", .data = "frequency,raw\n20,0\n1000,0\n20000,0\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "home/curves/right.txt", .data = "20 0\n1000 0\n20000 0\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "home/curves/target.csv", .data = "frequency,raw\n20,0\n1000,0\n20000,0\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "root/curves/in-root.csv", .data = "frequency,raw\n20,0\n1000,0\n20000,0\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "outside/secret.csv", .data = "frequency,raw\n20,0\n1000,0\n20000,0\n" });
+
+    const home_path = try tmp.dir.realpathAlloc(u.a, "home");
+    defer u.a.free(home_path);
+    const root_path = try tmp.dir.realpathAlloc(u.a, "root");
+    defer u.a.free(root_path);
+    const left_file = try tmp.dir.realpathAlloc(u.a, "home/curves/left.csv");
+    defer u.a.free(left_file);
+    const right_file = try tmp.dir.realpathAlloc(u.a, "home/curves/right.txt");
+    defer u.a.free(right_file);
+    const target_file = try tmp.dir.realpathAlloc(u.a, "home/curves/target.csv");
+    defer u.a.free(target_file);
+    const in_root_file = try tmp.dir.realpathAlloc(u.a, "root/curves/in-root.csv");
+    defer u.a.free(in_root_file);
+    const outside_file = try tmp.dir.realpathAlloc(u.a, "outside/secret.csv");
+    defer u.a.free(outside_file);
+    const curves_dir = try tmp.dir.realpathAlloc(u.a, "home/curves");
+    defer u.a.free(curves_dir);
+
+    const ctx = RequestContext{ .home = home_path, .root = root_path };
+
+    // Inline FR compilation without paths continues to work.
+    {
+        var doc = try u.parse("{\"leftText\":\"frequency,raw\\n20,0\\n1000,0\\n20000,0\\n\",\"taps\":256}");
+        defer doc.deinit();
+        const sanitized = try sanitizeCompileFrRequest(ctx, &doc);
+        defer u.a.free(sanitized);
+        try std.testing.expect(std.mem.indexOf(u8, sanitized, "leftText") != null);
+    }
+
+    // Valid in-home leftPath, rightPath, and targetPath succeed and are canonicalized.
+    {
+        const raw_json = try u.json(.{
+            .leftPath = left_file,
+            .rightPath = right_file,
+            .targetPath = target_file,
+            .curveMode = "raw-custom-target",
+        });
+        defer u.a.free(raw_json);
+        var doc = try u.parse(raw_json);
+        defer doc.deinit();
+        const sanitized = try sanitizeCompileFrRequest(ctx, &doc);
+        defer u.a.free(sanitized);
+        try std.testing.expect(std.mem.indexOf(u8, sanitized, "left.csv") != null);
+        try std.testing.expect(std.mem.indexOf(u8, sanitized, "right.txt") != null);
+        try std.testing.expect(std.mem.indexOf(u8, sanitized, "target.csv") != null);
+    }
+
+    // Outside-home, root-only, directory, UNC, and traversal paths are rejected.
+    const bad_cases = [_][]const u8{
+        outside_file,
+        in_root_file,
+        curves_dir,
+        "\\\\server\\share\\fr.csv",
+        "..\\outside\\secret.csv",
+    };
+    for ([_][]const u8{ "leftPath", "rightPath", "targetPath" }) |field_key| {
+        for (bad_cases) |bad_path| {
+            const raw_json = try std.fmt.allocPrint(u.a, "{{\"{s}\":{}}}", .{ field_key, std.json.fmt(bad_path, .{}) });
+            defer u.a.free(raw_json);
+            var doc = try u.parse(raw_json);
+            defer doc.deinit();
+            try std.testing.expectError(error.InvalidPath, sanitizeCompileFrRequest(ctx, &doc));
+        }
+    }
+
+    if (builtin.os.tag == .windows) {
+        const outside_dir = try tmp.dir.realpathAlloc(u.a, "outside");
+        defer u.a.free(outside_dir);
+        const junction_dir = try u.join(&.{ home_path, "fr-junction" });
+        defer u.a.free(junction_dir);
+        var mklink = std.process.Child.init(&.{ "cmd.exe", "/c", "mklink", "/J", junction_dir, outside_dir }, u.a);
+        mklink.stdin_behavior = .Ignore;
+        mklink.stdout_behavior = .Ignore;
+        mklink.stderr_behavior = .Ignore;
+        const term = try mklink.spawnAndWait();
+        try std.testing.expectEqual(std.process.Child.Term{ .Exited = 0 }, term);
+
+        const through_junction = try u.join(&.{ junction_dir, "secret.csv" });
+        defer u.a.free(through_junction);
+        const raw_json = try u.json(.{ .leftPath = through_junction });
+        defer u.a.free(raw_json);
+        var doc = try u.parse(raw_json);
+        defer doc.deinit();
+        try std.testing.expectError(error.InvalidPath, sanitizeCompileFrRequest(ctx, &doc));
+    }
 }

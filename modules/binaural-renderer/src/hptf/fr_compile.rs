@@ -9,7 +9,9 @@ use super::{
     Hptf5128Import, Hptf5128Input, Rig, RigConversionTable, T7Report, apply_l0_guardrails,
     calibrate_5128, verify_t7_fir,
 };
-use crate::profile_file::{ProfileKind, read_local_file};
+use crate::profile_file::{
+    ProfileKind, canonicalize_allowed_root, read_local_file, read_local_file_confined,
+};
 use crate::sofa_library::sha256_hex;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -1157,8 +1159,12 @@ fn curve_for_input(
     Ok((curve, source, reference, warnings))
 }
 
-fn read_input_path(path: &str) -> Result<String, FrCompileError> {
-    let bytes = read_local_file(path, MAX_FILE_BYTES, &["csv", "txt"]).map_err(|error| {
+fn read_input_path(path: &str, allowed_root: Option<&Path>) -> Result<String, FrCompileError> {
+    let bytes = match allowed_root {
+        Some(root) => read_local_file_confined(path, root, MAX_FILE_BYTES, &["csv", "txt"]),
+        None => read_local_file(path, MAX_FILE_BYTES, &["csv", "txt"]),
+    }
+    .map_err(|error| {
         FrCompileError::new(
             "InvalidOptions",
             format!("cannot read local .csv/.txt input path: {error}"),
@@ -1173,6 +1179,7 @@ fn text_or_path(
     path: &Option<String>,
     filename: Option<&str>,
     role: &str,
+    allowed_root: Option<&Path>,
 ) -> Result<(String, Option<String>), FrCompileError> {
     match (text, path) {
         (Some(text), None) => {
@@ -1185,7 +1192,7 @@ fn text_or_path(
             Ok((text.clone(), filename.map(str::to_owned)))
         }
         (None, Some(path)) => Ok((
-            read_input_path(path)?,
+            read_input_path(path, allowed_root)?,
             filename.map(str::to_owned).or_else(|| Some(path.clone())),
         )),
         (Some(_), Some(_)) => Err(FrCompileError::new(
@@ -1537,18 +1544,35 @@ pub fn compile_hptf_fr(
     request: &CompileRequest,
     output_dir: &Path,
 ) -> Result<CompileResult, FrCompileError> {
+    compile_hptf_fr_with_allowed_root(request, output_dir, None)
+}
+
+/// Compile one or two FR curves into a shared-preamp, minimum-phase FIR WAV,
+/// optionally confining any filesystem FR input paths strictly inside `allowed_root`.
+pub fn compile_hptf_fr_with_allowed_root(
+    request: &CompileRequest,
+    output_dir: &Path,
+    allowed_root: Option<&Path>,
+) -> Result<CompileResult, FrCompileError> {
     if request.taps < 2 || request.taps > 65_536 {
         return Err(FrCompileError::new(
             "InvalidOptions",
             "taps must be between 2 and 65536",
         ));
     }
+    let validated_allowed_root = match allowed_root {
+        Some(root) => Some(canonicalize_allowed_root(root).map_err(|error| {
+            FrCompileError::new("InvalidOptions", format!("invalid allowed-root: {error}"))
+        })?),
+        None => None,
+    };
     let output_dir = output_dir_path(output_dir)?;
     let (left_text, left_filename) = text_or_path(
         &request.left_text,
         &request.left_path,
         request.left_filename.as_deref(),
         "left input",
+        validated_allowed_root.as_deref(),
     )?;
     let left = parse_fr_input_internal(&left_text, &request.format, left_filename.as_deref())?;
     let right = match (&request.right_text, &request.right_path) {
@@ -1559,6 +1583,7 @@ pub fn compile_hptf_fr(
                 &request.right_path,
                 request.right_filename.as_deref(),
                 "right input",
+                validated_allowed_root.as_deref(),
             )?;
             Some(parse_fr_input_internal(
                 &text,
@@ -1579,7 +1604,7 @@ pub fn compile_hptf_fr(
                 (text.clone(), request.target_filename.clone())
             }
             (None, Some(path)) => (
-                read_input_path(path)?,
+                read_input_path(path, validated_allowed_root.as_deref())?,
                 request
                     .target_filename
                     .clone()
@@ -2352,5 +2377,133 @@ mod tests {
         .unwrap();
         assert_eq!(request.name.as_deref(), Some("HD 🎧"));
         assert_eq!(request.taps, 256);
+    }
+
+    #[test]
+    fn allowed_root_confines_left_right_and_target_paths_and_allows_inline() {
+        let base =
+            std::env::temp_dir().join(format!("merula-fr-compile-confined-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let base_canon = fs::canonicalize(&base).unwrap();
+        let home = base_canon.join("home");
+        let outside = base_canon.join("outside");
+        let out_dir = home.join("headphone-calibrations");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let inside_left = home.join("left-5128.csv");
+        let inside_right = home.join("right-5128.csv");
+        let inside_target = home.join("target-5128.csv");
+        let outside_file = outside.join("escape-5128.csv");
+        fs::write(&inside_left, FR).unwrap();
+        fs::write(&inside_right, FR).unwrap();
+        fs::write(&inside_target, FR).unwrap();
+        fs::write(&outside_file, FR).unwrap();
+
+        // Valid in-root left, right, and target paths succeed.
+        let ok_req = CompileRequest {
+            curve_mode: "raw-custom-target".into(),
+            left_path: Some(inside_left.to_str().unwrap().into()),
+            right_path: Some(inside_right.to_str().unwrap().into()),
+            target_path: Some(inside_target.to_str().unwrap().into()),
+            taps: 256,
+            ..CompileRequest::default()
+        };
+        let compiled = compile_hptf_fr_with_allowed_root(&ok_req, &out_dir, Some(&home)).unwrap();
+        assert_eq!(compiled.channels, 2);
+
+        // Inline FR text still works with allowed_root set.
+        let inline_req = CompileRequest {
+            left_text: Some(FR.into()),
+            left_filename: Some("inline-5128.csv".into()),
+            taps: 256,
+            ..CompileRequest::default()
+        };
+        assert!(compile_hptf_fr_with_allowed_root(&inline_req, &out_dir, Some(&home)).is_ok());
+
+        // Outside-root leftPath, rightPath, and targetPath are all rejected.
+        let bad_left = CompileRequest {
+            left_path: Some(outside_file.to_str().unwrap().into()),
+            taps: 256,
+            ..CompileRequest::default()
+        };
+        assert_eq!(
+            compile_hptf_fr_with_allowed_root(&bad_left, &out_dir, Some(&home))
+                .unwrap_err()
+                .code,
+            "InvalidOptions"
+        );
+
+        let bad_right = CompileRequest {
+            left_path: Some(inside_left.to_str().unwrap().into()),
+            right_path: Some(outside_file.to_str().unwrap().into()),
+            taps: 256,
+            ..CompileRequest::default()
+        };
+        assert_eq!(
+            compile_hptf_fr_with_allowed_root(&bad_right, &out_dir, Some(&home))
+                .unwrap_err()
+                .code,
+            "InvalidOptions"
+        );
+
+        let bad_target = CompileRequest {
+            curve_mode: "raw-custom-target".into(),
+            left_path: Some(inside_left.to_str().unwrap().into()),
+            target_path: Some(outside_file.to_str().unwrap().into()),
+            taps: 256,
+            ..CompileRequest::default()
+        };
+        assert_eq!(
+            compile_hptf_fr_with_allowed_root(&bad_target, &out_dir, Some(&home))
+                .unwrap_err()
+                .code,
+            "InvalidOptions"
+        );
+
+        // Linked directory escape inside allowed_root is rejected.
+        let linked = home.join("linked");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let status = std::process::Command::new("cmd.exe")
+                .current_dir(&home)
+                .args([
+                    "/d",
+                    "/c",
+                    "mklink",
+                    "/J",
+                    "linked",
+                    outside.to_str().unwrap(),
+                ])
+                .creation_flags(0x0800_0000)
+                .output()
+                .unwrap();
+            assert!(status.status.success(), "{status:?}");
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &linked).unwrap();
+
+        let bad_link = CompileRequest {
+            left_path: Some(linked.join("escape-5128.csv").to_str().unwrap().into()),
+            taps: 256,
+            ..CompileRequest::default()
+        };
+        assert_eq!(
+            compile_hptf_fr_with_allowed_root(&bad_link, &out_dir, Some(&home))
+                .unwrap_err()
+                .code,
+            "InvalidOptions"
+        );
+
+        // Without allowed_root, standalone CLI remains backward-compatible for local files.
+        assert!(compile_hptf_fr(&bad_left, &out_dir).is_ok());
+
+        #[cfg(windows)]
+        let _ = fs::remove_dir(&linked);
+        #[cfg(unix)]
+        let _ = fs::remove_file(&linked);
+        let _ = fs::remove_dir_all(&base);
     }
 }

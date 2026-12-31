@@ -992,13 +992,17 @@ fn compile_hptf_fr(args: &[String]) -> i32 {
     };
     let mut request_file = None;
     let mut output_dir = None;
+    let mut allowed_root = None;
     let mut index = 0;
     while index < args.len() {
         let value = match args[index].as_str() {
             "--request-file" => &mut request_file,
             "--output-dir" => &mut output_dir,
+            "--allowed-root" => &mut allowed_root,
             _ => {
-                bad_args("usage: compile-hptf-fr --request-file <path> --output-dir <dir>");
+                bad_args(
+                    "usage: compile-hptf-fr --request-file <path> --output-dir <dir> [--allowed-root <dir>]",
+                );
                 return 2;
             }
         };
@@ -1024,6 +1028,7 @@ fn compile_hptf_fr(args: &[String]) -> i32 {
             return 2;
         }
     };
+    let allowed_root = allowed_root.map(PathBuf::from);
     let contents =
         match nsp_binaural::profile_file::read_regular_file_bounded(&request_file, 1024 * 1024)
             .map_err(|error| error.to_string())
@@ -1049,7 +1054,11 @@ fn compile_hptf_fr(args: &[String]) -> i32 {
             return 20;
         }
     };
-    match nsp_binaural::hptf::compile_hptf_fr(&request, &output_dir) {
+    match nsp_binaural::hptf::compile_hptf_fr_with_allowed_root(
+        &request,
+        &output_dir,
+        allowed_root.as_deref(),
+    ) {
         Ok(result) => {
             println!("{}", nsp_binaural::hptf::compile_result_json(&result));
             0

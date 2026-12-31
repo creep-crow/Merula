@@ -1204,6 +1204,98 @@ pub fn resolveConfinedFileNoReparse(allocator: std.mem.Allocator, root_dir: []co
     return real_cand;
 }
 
+/// Resolves `candidate` to a canonical directory path strictly confined inside
+/// `root_dir` without creating missing leaf directories. Verifies that
+/// `root_dir` exists and is not a reparse point (nor any of its ancestors), and
+/// that every existing intermediate directory inside `root_dir` (and `candidate`
+/// itself if it exists) is a non-reparse directory whose canonical final path
+/// stays strictly inside the canonical final path of `root_dir`.
+pub fn resolveConfinedDirectoryNoReparse(allocator: std.mem.Allocator, root_dir: []const u8, candidate: []const u8) ![]u8 {
+    const lex_root = try canonicalizeLexical(allocator, root_dir);
+    defer allocator.free(lex_root);
+    const lex_cand = try canonicalizeLexical(allocator, candidate);
+    errdefer allocator.free(lex_cand);
+    if (lex_cand.len <= 3 or !isWithinRootLexical(lex_root, lex_cand) or lex_cand.len == lex_root.len) {
+        return error.UntrustedRuntimePath;
+    }
+    if (builtin.os.tag != .windows) {
+        return lex_cand;
+    }
+    defer allocator.free(lex_cand);
+
+    try verifyNoReparseAncestors(allocator, lex_root);
+    const real_root = try resolveNonReparseDirectoryFinalPath(allocator, lex_root);
+    defer allocator.free(real_root);
+
+    var deepest_real = try allocator.dupe(u8, real_root);
+    defer allocator.free(deepest_real);
+
+    var prefix = std.ArrayList(u8).init(allocator);
+    defer prefix.deinit();
+    try prefix.appendSlice(lex_root);
+
+    var missing_suffix = std.ArrayList(u8).init(allocator);
+    defer missing_suffix.deinit();
+
+    const tail = if (lex_root[lex_root.len - 1] == '\\')
+        lex_cand[lex_root.len..]
+    else
+        lex_cand[lex_root.len + 1 ..];
+
+    var missing_seen = false;
+    var seg_iter = std.mem.tokenizeScalar(u8, tail, '\\');
+    while (seg_iter.next()) |seg| {
+        if (!missing_seen) {
+            if (prefix.items.len == 0 or prefix.items[prefix.items.len - 1] != '\\') {
+                try prefix.append('\\');
+            }
+            try prefix.appendSlice(seg);
+
+            const wide = try std.unicode.utf8ToUtf16LeAllocZ(allocator, prefix.items);
+            defer allocator.free(wide);
+            const attrs = win.GetFileAttributesW(wide.ptr);
+            if (attrs == win.INVALID_FILE_ATTRIBUTES) {
+                const err = win.GetLastError();
+                if (err == win.ERROR_FILE_NOT_FOUND or err == win.ERROR_PATH_NOT_FOUND) {
+                    missing_seen = true;
+                    try missing_suffix.append('\\');
+                    try missing_suffix.appendSlice(seg);
+                    continue;
+                }
+                return error.UntrustedRuntimePath;
+            }
+            if ((attrs & win.FILE_ATTRIBUTE_REPARSE_POINT) != 0) return error.ReparsePointRejected;
+            if ((attrs & win.FILE_ATTRIBUTE_DIRECTORY) == 0) return error.NotDir;
+
+            const seg_real = try resolveNonReparseDirectoryFinalPath(allocator, prefix.items);
+            if (!isWithinRootLexical(real_root, seg_real) or seg_real.len == real_root.len) {
+                allocator.free(seg_real);
+                return error.UntrustedRuntimePath;
+            }
+            allocator.free(deepest_real);
+            deepest_real = seg_real;
+        } else {
+            try missing_suffix.append('\\');
+            try missing_suffix.appendSlice(seg);
+        }
+    }
+
+    const combined = if (missing_suffix.items.len == 0)
+        try allocator.dupe(u8, deepest_real)
+    else if (deepest_real[deepest_real.len - 1] == '\\')
+        try std.fmt.allocPrint(allocator, "{s}{s}", .{ deepest_real, missing_suffix.items[1..] })
+    else
+        try std.fmt.allocPrint(allocator, "{s}{s}", .{ deepest_real, missing_suffix.items });
+    defer allocator.free(combined);
+
+    const final_path = try canonicalizeLexical(allocator, combined);
+    errdefer allocator.free(final_path);
+    if (final_path.len <= 3 or !isWithinRootLexical(real_root, final_path) or final_path.len == real_root.len) {
+        return error.UntrustedRuntimePath;
+    }
+    return final_path;
+}
+
 /// Reads a regular file safely without following symlinks or junctions.
 pub fn readFileNoReparse(allocator: std.mem.Allocator, path: []const u8, max_bytes: usize) ![]u8 {
     if (builtin.os.tag != .windows) {
@@ -1995,4 +2087,90 @@ test "resolveConfinedFileNoReparse resolves confined regular files and rejects d
     const through_junction = try std.fmt.allocPrint(alloc, "{s}\\escape.json", .{junction_dir});
     defer alloc.free(through_junction);
     try std.testing.expectError(error.ReparsePointRejected, resolveConfinedFileNoReparse(alloc, root_path, through_junction));
+}
+
+test "resolveConfinedDirectoryNoReparse enforces root confinement and rejects junctions" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectError(
+        error.InvalidDesktopPlaybackPath,
+        resolveConfinedDirectoryNoReparse(alloc, "", "C:\\Merula\\sofa-libraries\\pack"),
+    );
+    try std.testing.expectError(
+        error.InvalidDesktopPlaybackPath,
+        resolveConfinedDirectoryNoReparse(alloc, "C:\\Merula", ""),
+    );
+    try std.testing.expectError(
+        error.InvalidDesktopPlaybackPath,
+        resolveConfinedDirectoryNoReparse(alloc, "C:\\Merula", "\\\\server\\share\\pack"),
+    );
+    try std.testing.expectError(
+        error.InvalidDesktopPlaybackPath,
+        resolveConfinedDirectoryNoReparse(alloc, "C:\\Merula", "C:\\Merula\\..\\escape"),
+    );
+    try std.testing.expectError(
+        error.InvalidDesktopPlaybackPath,
+        resolveConfinedDirectoryNoReparse(alloc, "C:\\Merula", "C:\\Merula\\pack:ads"),
+    );
+    try std.testing.expectError(
+        error.UntrustedRuntimePath,
+        resolveConfinedDirectoryNoReparse(alloc, "C:\\Merula", "C:\\"),
+    );
+    try std.testing.expectError(
+        error.UntrustedRuntimePath,
+        resolveConfinedDirectoryNoReparse(alloc, "C:\\Merula", "C:\\Merula"),
+    );
+    try std.testing.expectError(
+        error.UntrustedRuntimePath,
+        resolveConfinedDirectoryNoReparse(alloc, "C:\\Merula", "C:\\Merula-evil\\pack"),
+    );
+    try std.testing.expectError(
+        error.UntrustedRuntimePath,
+        resolveConfinedDirectoryNoReparse(alloc, "C:\\Merula", "D:\\Other\\pack"),
+    );
+
+    if (builtin.os.tag != .windows) {
+        const normalized = try resolveConfinedDirectoryNoReparse(alloc, "c:/Merula/", "c:/Merula/sofa-libraries/custom/");
+        defer alloc.free(normalized);
+        try std.testing.expectEqualStrings("C:\\Merula\\sofa-libraries\\custom", normalized);
+        return;
+    }
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.makePath("home/sofa-libraries");
+    try tmp.dir.writeFile(.{ .sub_path = "home/not-a-dir.txt", .data = "x" });
+    try tmp.dir.makePath("outside");
+
+    const home_path = try tmp.dir.realpathAlloc(alloc, "home");
+    defer alloc.free(home_path);
+    const existing_sub = try tmp.dir.realpathAlloc(alloc, "home/sofa-libraries");
+    defer alloc.free(existing_sub);
+    const regular_file = try tmp.dir.realpathAlloc(alloc, "home/not-a-dir.txt");
+    defer alloc.free(regular_file);
+    const outside_dir = try tmp.dir.realpathAlloc(alloc, "outside");
+    defer alloc.free(outside_dir);
+
+    const resolved_existing = try resolveConfinedDirectoryNoReparse(alloc, home_path, existing_sub);
+    defer alloc.free(resolved_existing);
+    const expected_existing = try canonicalizeLexical(alloc, existing_sub);
+    defer alloc.free(expected_existing);
+    try std.testing.expect(std.ascii.eqlIgnoreCase(expected_existing, resolved_existing));
+
+    const future_sub = try std.fmt.allocPrint(alloc, "{s}\\sofa-libraries\\new-pack\\nested", .{home_path});
+    defer alloc.free(future_sub);
+    const resolved_future = try resolveConfinedDirectoryNoReparse(alloc, home_path, future_sub);
+    defer alloc.free(resolved_future);
+    try std.testing.expect(isWithinRootLexical(expected_existing, resolved_future));
+
+    try std.testing.expectError(error.NotDir, resolveConfinedDirectoryNoReparse(alloc, home_path, regular_file));
+    try std.testing.expectError(error.UntrustedRuntimePath, resolveConfinedDirectoryNoReparse(alloc, home_path, outside_dir));
+
+    const junction_dir = try std.fmt.allocPrint(alloc, "{s}\\junction", .{home_path});
+    defer alloc.free(junction_dir);
+    try runIcaclsForTest(alloc, &.{ "cmd.exe", "/c", "mklink", "/J", junction_dir, outside_dir });
+    try std.testing.expectError(error.ReparsePointRejected, resolveConfinedDirectoryNoReparse(alloc, home_path, junction_dir));
+    const under_junction = try std.fmt.allocPrint(alloc, "{s}\\sub", .{junction_dir});
+    defer alloc.free(under_junction);
+    try std.testing.expectError(error.ReparsePointRejected, resolveConfinedDirectoryNoReparse(alloc, home_path, under_junction));
 }
