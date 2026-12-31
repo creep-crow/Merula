@@ -53,7 +53,7 @@
     },
     {
       "path": "MODIFICATIONS.md",
-      "sha256": "a109317779d4027fb12c00354677b01b0c4648c91e1eb873f42bc130c6e80877"
+      "sha256": "8fd5d9f6367c8dda64cc1e79405991599014deee89339e61ae8a5149f7f9d9e8"
     },
     {
       "path": "NOTICE",
@@ -465,7 +465,7 @@
     },
     {
       "path": "modules/audio-backends/src/diagnostics.cpp",
-      "sha256": "1af58500662914d7575d425dd71ce95707f55967e7f037d6dcf26184b402f626"
+      "sha256": "8e56b8a8fcf1110cc4c564d79ebbdcc8f66e297907bdfa2792e9d7c142450699"
     },
     {
       "path": "modules/audio-backends/src/diagnostics.h",
@@ -589,7 +589,7 @@
     },
     {
       "path": "modules/audio-backends/tests/asio_runtime_tests.cpp",
-      "sha256": "743050a16ece6d6441a564549c9b77451ada369f7027f4bef80f546bffeae6ea"
+      "sha256": "58620354f3795967cee5d490e72012c1878748aff315f1de245f232f192512b4"
     },
     {
       "path": "modules/audio-backends/tests/asio_test_driver.h",

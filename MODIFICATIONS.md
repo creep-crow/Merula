@@ -4,7 +4,7 @@ Modified by the Merula project through 2026-12-31. The base is [BestGreed/Native
 
 ## Changes since the upstream base
 
-- 2026-12-31. Removed unused public ASIO helpers, unused diagnostic structs and methods, and the unreachable incident-freezing diagnostics pipeline in `modules/audio-backends/src`.
+- 2026-12-31. Removed unused public ASIO helpers, unused diagnostic structs and methods, and the unreachable incident-freezing diagnostics pipeline (including its obsolete `maxIncidents`, `incidentPostSeconds`, and `incidentAppendSegments` fields in `manifest.json`) in `modules/audio-backends/src`.
 
 - 2026-12-29. Added directional room reflections, a diffuse tail, multichannel room responses and live profile replacement to the Merula headphone renderer. Added head tracking, Windows spatial sound diagnostics, output peak protection and [Phase 2 validation tools](docs/binaural/FOUNDATION-HANDOFF.md#6-phase-2-分段实施计划). Interoperability references include Martin Pollow’s [CCTrack protocol](https://github.com/mpollow/CCTrack/blob/main/docs/protocol.md) (2026, CC BY 4.0), Supperware’s [MIDI](https://github.com/Supperware/ht-api-juce/blob/main/supperware/Tracker.h) and [Bridgehead OSC](https://supperware.net/headtracker/profile-txt/) formats and the [Impulcifer speaker order](https://github.com/jaakkopasanen/Impulcifer/blob/master/constants.py).
 

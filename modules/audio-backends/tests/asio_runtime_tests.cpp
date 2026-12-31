@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
+// Modified by the Merula project, 2026-12-31. See MODIFICATIONS.md.
 #include "asio_test_driver.h"
 #include "asio_test_harnesses.h"
 #include "asio_backend.h"
@@ -516,6 +516,13 @@ int main() {
         { AsioRenderer next(config); }
         Expect(opens==releases,"driver could not reopen after failure");
         diagnostics.Finish(true);Expect(!diagnostics.Failed()&&diagnostics.Dropped()==0,"ASIO diagnostics failed");
+        {
+            std::ifstream manifestFile(diagnostics.Directory()/L"manifest.json");
+            std::string manifestText((std::istreambuf_iterator<char>(manifestFile)),{});
+            Expect(manifestText.find("\"schema\":\"SpatialASIO.Diagnostics.v1\"")!=std::string::npos,"diagnostics manifest schema missing");
+            Expect(manifestText.find("\"retainedSessions\":3")!=std::string::npos&&manifestText.find("\"rawRollingMiB\":640")!=std::string::npos,"diagnostics manifest rolling fields missing");
+            Expect(manifestText.find("\"maxIncidents\"")==std::string::npos&&manifestText.find("\"incidentPostSeconds\"")==std::string::npos&&manifestText.find("\"incidentAppendSegments\"")==std::string::npos,"diagnostics manifest still advertises removed incident capture fields");
+        }
         std::ifstream recorded(diagnostics.Directory()/L"asio-0.sad",std::ios::binary);
         DiagnosticHeader header{};AsioDiagnostic info{};recorded.read(reinterpret_cast<char*>(&header),sizeof(header));recorded.read(reinterpret_cast<char*>(&info),sizeof(info));
         Expect(header.kind==3&&info.frames==128&&info.channels==16&&info.missing==0,"ASIO evidence header mismatch");

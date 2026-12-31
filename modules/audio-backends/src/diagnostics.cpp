@@ -163,7 +163,7 @@ Diagnostics::Diagnostics(const std::filesystem::path& logs,const std::filesystem
         std::ofstream manifest(p->directory/L"manifest.json");
         manifest<<"{\"schema\":\"SpatialASIO.Diagnostics.v1\",\"version\":\""<<SPATIALASIO_VERSION<<"\",\"rendererRevision\":\"direct-layout-collision-isolation-20261014\",\"pid\":"<<GetCurrentProcessId()
             <<",\"qpcNs\":"<<p->startNs<<",\"utc\":"<<JsonString(name)<<",\"logicalProcessors\":"<<sys.dwNumberOfProcessors<<",\"physicalMemoryBytes\":"<<memory.ullTotalPhys
-            <<",\"rawAudio\":"<<(audio?"true":"false")<<",\"captureRingMiB\":32,\"workerRingMiB\":16,\"asioRingMiB\":16,\"ordinaryRingMiB\":16,\"eventRingMiB\":4,\"retainedSessions\":3,\"maxIncidents\":2,\"incidentPostSeconds\":600,\"incidentAppendSegments\":true,\"rawRollingMiB\":640}";
+            <<",\"rawAudio\":"<<(audio?"true":"false")<<",\"captureRingMiB\":32,\"workerRingMiB\":16,\"asioRingMiB\":16,\"ordinaryRingMiB\":16,\"eventRingMiB\":4,\"retainedSessions\":3,\"rawRollingMiB\":640}";
         if(!manifest)throw std::runtime_error("Cannot create diagnostics manifest");manifest.close();
         const std::size_t sizes[]{32*MiB,16*MiB,16*MiB,4*MiB,16*MiB};
         for(unsigned i=0;i<5;++i)p->rings[i]=std::make_unique<DiagnosticRing>(sizes[i]);
