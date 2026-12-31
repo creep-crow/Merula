@@ -109,12 +109,6 @@ std::vector<AsioDriverDescriptor> EnumerateAsioDrivers() {
     RegCloseKey(root);
     return result;
 }
-void PrintAsioDriversJson() {
-    for (const auto& d : EnumerateAsioDrivers()) {
-        // Enumeration never opens a driver or changes a running application's clock.
-        std::cout << "{\"id\":" << JsonString(d.id) << ",\"name\":" << JsonString(d.name) << "}\n";
-    }
-}
 void ProbeAsioDriverJson(const std::wstring& id) {
     Driver driver(id);
     long inputs{}, outputs{}, minimum{}, maximum{}, preferred{}, granularity{};
@@ -147,7 +141,6 @@ void ProbeAsioDriverJson(const std::wstring& id) {
     }
     std::cout << "]}\n";
 }
-void ShowAsioControlPanel(const std::wstring& id) { Driver driver(id); Check(driver.api->controlPanel(), "controlPanel"); }
 
 struct AsioRenderer::Impl {
     AsioDeviceConfig config;
@@ -822,7 +815,6 @@ std::uint32_t AsioRenderer::MaximumBufferFrames() const {
         std::ceil(impl_->bufferFrames * impl_->SoftwarePeriods() * maxStep));
     return (std::max)(std::uint32_t(1), reserve + lookahead);
 }
-double AsioRenderer::PeriodMilliseconds() const {return impl_->bufferFrames*1000.0/impl_->rate;}
 std::uint64_t AsioRenderer::RequiredWriteFrame() const {
     if(!impl_->started||!impl_->feeding)return 0;
     return static_cast<std::uint64_t>(std::max(0.,std::ceil(impl_->ConsumedFrame())))+MaximumBufferFrames();

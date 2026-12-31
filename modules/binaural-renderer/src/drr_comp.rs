@@ -362,20 +362,10 @@ pub(crate) struct WetDirectivityFilter {
 }
 
 impl WetDirectivityFilter {
-    #[allow(dead_code)]
-    pub(crate) fn new(h: &HybridSpatialConfig, active: bool) -> Self {
-        Self::new_precomputed(prepare_drr_comp(h), active)
-    }
-
     pub(crate) fn new_precomputed(plan: DrrCompPlan, active: bool) -> Self {
         Self {
             transition: FilterTransition::new(plan.wet_bank(None), active),
         }
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn configure(&mut self, h: &HybridSpatialConfig, active: bool) {
-        self.configure_precomputed(prepare_drr_comp(h), active)
     }
 
     pub(crate) fn configure_precomputed(&mut self, plan: DrrCompPlan, active: bool) {
@@ -406,20 +396,10 @@ pub(crate) struct DrrCompensator {
 }
 
 impl DrrCompensator {
-    #[allow(dead_code)]
-    pub(crate) fn new(h: &HybridSpatialConfig, active: bool) -> Self {
-        Self::new_precomputed(prepare_drr_comp(h), active)
-    }
-
     pub(crate) fn new_precomputed(plan: DrrCompPlan, active: bool) -> Self {
         Self {
             transition: FilterTransition::new(plan.post_bank(None), active),
         }
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn configure(&mut self, h: &HybridSpatialConfig, active: bool) {
-        self.configure_precomputed(prepare_drr_comp(h), active)
     }
 
     pub(crate) fn configure_precomputed(&mut self, plan: DrrCompPlan, active: bool) {
@@ -712,7 +692,7 @@ mod tests {
         assert_eq!(preview.direct_500hz_db, 0.);
         assert_eq!(preview.direct_8khz_db, 0.);
         assert_eq!(preview.trim_db, 0.);
-        let mut drr = DrrCompensator::new(h, true);
+        let mut drr = DrrCompensator::new_precomputed(prepare_drr_comp(h), true);
         let mut samples = [[1., -2.], [f32::MIN_POSITIVE / 2., 0.5]];
         let original = samples;
         drr.process(&mut samples);
@@ -786,7 +766,7 @@ mod tests {
     fn reset_state_preserves_active_configuration() {
         let mut config = BinauralConfig::reference();
         config.hybrid.drr_fr_comp = 1.;
-        let mut drr = DrrCompensator::new(&config.hybrid, true);
+        let mut drr = DrrCompensator::new_precomputed(prepare_drr_comp(&config.hybrid), true);
         assert!(!drr.is_bypassed());
         drr.reset_state();
         assert!(!drr.is_bypassed());
