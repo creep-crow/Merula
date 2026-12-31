@@ -34,8 +34,23 @@ const isPopupHost = (container, eventWindow) => Boolean(
   || (eventWindow && globalThis.window && eventWindow !== globalThis.window)
 );
 
+function randomSessionSeed(previousSeed = null) {
+  let seed;
+  if (typeof globalThis.crypto?.getRandomValues === 'function') {
+    const buf = new Uint32Array(1);
+    globalThis.crypto.getRandomValues(buf);
+    seed = buf[0] >>> 0;
+  } else {
+    seed = ((Math.floor(Math.random() * 0x100000000) ^ (Date.now() & 0xffffffff)) >>> 0);
+  }
+  if (previousSeed !== null && seed === (previousSeed >>> 0)) {
+    seed = (seed ^ 0x9E3779B9) >>> 0;
+  }
+  return seed;
+}
+
 export class EarSelectionWizard {
-  constructor({container, client = new SofaLibraryClient(), candidates = [], current = null, baseline = current, onApply = () => {}, onCancel = () => {}, config = null, candidatesFromServer = false} = {}) {
+  constructor({container, client = new SofaLibraryClient(), candidates = [], current = null, baseline = current, onApply = () => {}, onCancel = () => {}, config = null, candidatesFromServer = false, seed = null} = {}) {
     this.container = container;
     this.client = client;
     this.current = current;
@@ -43,6 +58,8 @@ export class EarSelectionWizard {
     this.onApply = onApply;
     this.onCancel = onCancel;
     this.config = config;
+    this.defaultSeed = seed;
+    this.lastSessionSeed = null;
     this.selection = null;
     this.round = null;
     this.auditionMode = 'wav';
@@ -120,7 +137,7 @@ export class EarSelectionWizard {
     else this.render();
     return this;
   }
-  async start(rounds = 7, auditionMode = 'wav', lockHptf = false) {
+  async start(rounds = 7, auditionMode = 'wav', lockHptf = false, seed = null) {
     const generation = ++this.previewGeneration;
     const wasMounted = this.mounted;
     const isStale = () => generation !== this.previewGeneration || (wasMounted && !this.mounted);
@@ -154,7 +171,12 @@ export class EarSelectionWizard {
       }
     }
     if (isStale()) return null;
-    this.selection = new EarSelection({candidates: this.candidates, current: this.current, baseline: this.baseline, rounds: this.selectedRounds});
+    const explicitSeed = seed ?? this.defaultSeed;
+    const sessionSeed = explicitSeed !== null && explicitSeed !== undefined
+      ? (Number(explicitSeed) >>> 0)
+      : randomSessionSeed(this.lastSessionSeed);
+    this.lastSessionSeed = sessionSeed;
+    this.selection = new EarSelection({candidates: this.candidates, current: this.current, baseline: this.baseline, rounds: this.selectedRounds, seed: sessionSeed});
     this.round = this.selection.start();
     if (!this.round) {
       this.livePreview = false;
@@ -331,7 +353,16 @@ export class EarSelectionWizard {
     const selected = reveal?.decision === 'select-candidate';
     const banner = make('p', t(selected ? 'config.earWizard.recommendationReady' : 'config.earWizard.recommendationKeep'), {className: 'ear-wizard-recommendation', role: 'status'});
     const scoreList = make('dl', '', {className: 'ear-wizard-score-summary'});
-    for (const [label, value] of [[t('config.earWizard.localizationScore'), reveal?.localizationScores ? Object.values(reveal.localizationScores).reduce((sum, score) => sum + Number(score), 0).toFixed(2) : '0.00'], [t('config.earWizard.timbreScore'), reveal?.timbreScores ? Object.values(reveal.timbreScores).reduce((sum, score) => sum + Number(score), 0).toFixed(2) : '0.00'], [t('config.earWizard.holdoutConsistency'), reveal?.holdoutConsistent ? t('config.earWizard.consistent') : t('config.earWizard.inconsistent')]]) {
+    const formatScore = (scalar, map) => (
+      typeof scalar === 'number' && Number.isFinite(scalar)
+        ? scalar
+        : map ? Object.values(map).reduce((sum, score) => sum + Number(score), 0) : 0
+    ).toFixed(2);
+    for (const [label, value] of [
+      [t('config.earWizard.localizationScore'), formatScore(reveal?.localizationScore, reveal?.localizationScores)],
+      [t('config.earWizard.timbreScore'), formatScore(reveal?.timbreScore, reveal?.timbreScores)],
+      [t('config.earWizard.holdoutConsistency'), reveal?.holdoutConsistent ? t('config.earWizard.consistent') : t('config.earWizard.inconsistent')],
+    ]) {
       const item = make('div', '', {className: 'ear-wizard-score-item'});
       append(item, make('dt', label), make('dd', value));
       append(scoreList, item);

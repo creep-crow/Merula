@@ -741,7 +741,8 @@
     },
     {
       "path": "modules/binaural-renderer/src/bin/merula_binaural_inspect.rs",
-      "sha256": "5e27803cf8b5161ef40166527322a57ef9edf85737a7d6e1efbc4d44805c7ab6"
+      "sha256": "dca21647a416cecda00b6f1fea69408aa8b4ef295f138667b16a038b790f7908",
+      "bytes": 54254
     },
     {
       "path": "modules/binaural-renderer/src/brir.rs",
@@ -1141,7 +1142,8 @@
     },
     {
       "path": "modules/binaural-renderer/tests/phase3_sofa_library.rs",
-      "sha256": "85458ca9545847961d53627e525ff72044a2ceb76e3b59b1ff370c9e19c32ec0"
+      "sha256": "ec66762242faf3199cbc19cca51eb963db726cf79a2bc6ea639448afdc4a9e4f",
+      "bytes": 6566
     },
     {
       "path": "modules/binaural-renderer/tests/realtime_floor.rs",
@@ -1761,7 +1763,7 @@
     },
     {
       "path": "modules/fsa-integration/native/final_spatial_audio.c",
-      "sha256": "80b7ff9467cbb2a1cfc03710ddb7d0bc7f9329d2e0f255be0930748cce3f6b97"
+      "sha256": "730216f04b8c2d63e849c9aa93df4d151cb48dd06bb04ddb4f87a8f39a1a0eda"
     },
     {
       "path": "modules/fsa-integration/native/final_spatial_audio.manifest",
@@ -1857,7 +1859,7 @@
     },
     {
       "path": "modules/fsa-integration/native/pcm_format_test.c",
-      "sha256": "5ebac6bbe51f13d893cfa91d852856e69749744a1b81642cbbeaeaf0390e220b"
+      "sha256": "b0046356f994ce83ae49b4b200c447007775a9189526d30d33ba6aeb08ba49be"
     },
     {
       "path": "modules/fsa-integration/native/pipeline_init.h",
@@ -3653,7 +3655,7 @@
     },
     {
       "path": "modules/pipeline-init/Spatial-Format.ps1",
-      "sha256": "f2fe77d7d11b1e0213a110e3dfa8a6cde147f9c26d37a25084b6fd3dd8d670d2"
+      "sha256": "9c794183e330023f599593c667f2e3ebd1575a92d718573205104ece2d178948"
     },
     {
       "path": "modules/pipeline-init/Validate-EndpointChange.ps1",
@@ -3673,7 +3675,8 @@
     },
     {
       "path": "modules/pipeline-init/edid_menu.py",
-      "sha256": "3c5bf2bfa2988bf7f2092c65df48fb620a63bc27d9a9db6d13cae6d91b24de62"
+      "sha256": "8a81abaea74f15cf88499f4be7464f7ef3c37f8c34de7eeef65b12fe9b0aa2a4",
+      "bytes": 8103
     },
     {
       "path": "modules/pipeline-init/edid_probe.py",
@@ -3705,7 +3708,8 @@
     },
     {
       "path": "modules/pipeline-init/test_edid_menu.py",
-      "sha256": "6e879d16aaa1e353589d4f80c997607de45c60e98341b2a143c0337a7ddc333d"
+      "sha256": "3fb116944861e7b306b9665dc26138c10d837a71097e6f43e3cf2552ee1df190",
+      "bytes": 28108
     },
     {
       "path": "modules/pipeline-init/test_edid_reload.py",
@@ -4017,11 +4021,13 @@
     },
     {
       "path": "modules/visualization-frontend/ear-selection-wizard.js",
-      "sha256": "47117785bad106a7a437150a36594b245cecf3c1bfbdc0e9bf23eaa8d0dd422e"
+      "sha256": "e0aa4f4669e68f1fcc43dc8f41e0a8d1d03969fe7d9e796a162156417e5b1faf",
+      "bytes": 25883
     },
     {
       "path": "modules/visualization-frontend/ear-selection.js",
-      "sha256": "efe9e104cdc7619bae6ba106d853f183e36cae6d5f687c4c862d4fb9a4c33b69"
+      "sha256": "dbdc60f4eb01314af3db2d74905f75745abbaa964da4c0286c0efe992f42ab4c",
+      "bytes": 24030
     },
     {
       "path": "modules/visualization-frontend/eq-probe.js",
@@ -4225,7 +4231,8 @@
     },
     {
       "path": "modules/visualization-frontend/test-ear-selection.js",
-      "sha256": "df3bedddb6654c1b153af9356b5e6a4300c40c9e7036ca1e0b326c3f8b200a1e"
+      "sha256": "c8bc56054b0c7cda8dfeb2227bcdbbbb8032cbd7056af45b3f5354667b92450f",
+      "bytes": 46190
     },
     {
       "path": "modules/visualization-frontend/test-eq-probe.js",
