@@ -4005,7 +4005,7 @@
     },
     {
       "path": "modules/visualization-frontend/configuration.js",
-      "sha256": "ca10b53a342b304ec09c1dd704ffa7604cc33144e769dee3bb242e0dc859112a"
+      "sha256": "20528e286f5bf33cc985bd3a4bc170d721afe0e2748992a0a61ff9a5848f4c36"
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -4017,7 +4017,7 @@
     },
     {
       "path": "modules/visualization-frontend/ear-selection-wizard.js",
-      "sha256": "d00f51ce0feca768fa3888bac6f6505ad743fe37839a5a40af93ed65a530e791",
+      "sha256": "f6699c49f8d9fcdaae807b448672e6c382a293d664a84081c4d1d2cb4ad9f78d",
       "bytes": 18103
     },
     {
@@ -4154,7 +4154,7 @@
     },
     {
       "path": "modules/visualization-frontend/sofa-library.js",
-      "sha256": "a463f603c631830bc1bcc42fe13ca74889344132eb009249b29c6f18842d8626"
+      "sha256": "310baf1b5f01ee1994d3e00536d89dd9e934eeb6fbb5fa81f1be8c8c70e30e73"
     },
     {
       "path": "modules/visualization-frontend/sofa-wizard.css",
@@ -4206,7 +4206,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-configuration-page.js",
-      "sha256": "41a6f6d1abd89ce0505d01823d9eab564adc939deb7bc512fba150da3d6bd270"
+      "sha256": "9d9703993a61bffdf5ee8368f2a0a22d58d1a54a637698ee1fd2e28f8d7aefca"
     },
     {
       "path": "modules/visualization-frontend/test-configuration.js",
@@ -4222,7 +4222,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-ear-selection.js",
-      "sha256": "350b8d8b221a7a48bf1b3c266ee13b7ee465775eeba2f0672b93f01f46e58916",
+      "sha256": "bf5001614588a9eebbdc103f7c0a575f6f7d1b405d486f53f3aeeb24b284acc3",
       "bytes": 21467
     },
     {
@@ -4283,7 +4283,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-sofa-library.js",
-      "sha256": "b2ee23d3b5337f54076615e0d6bb1c2153198f1a70d1ccfd6e31e8225cfe91da"
+      "sha256": "a2ff32e7bd10a5c15dc3ff45870d6edb97b2c1060825be39b13a6b0f1331daac"
     },
     {
       "path": "modules/visualization-frontend/test-spatial-pattern.js",

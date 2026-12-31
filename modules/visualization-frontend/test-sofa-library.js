@@ -39,12 +39,16 @@ assert.equal((await extendedClient.get('lib/1')).library.id, 'lib-1');
 assert.deepEqual(new Uint8Array(await extendedClient.auditionAudio({sofaPath: 'head.sofa', mode: 'timbre'})), new Uint8Array(audioBytes));
 await extendedClient.previewProfile({action: 'preview', previewId: 'preview-1', sofaPath: 'head.sofa'});
 await extendedClient.restorePreview('preview-1');
+await extendedClient.restorePreview('preview-1', {keepalive: true});
 const compiled = await extendedClient.compilePersonalL1({sensitivity: 'nominal', leftFiles: ['left.wav'], rightFiles: ['right.wav']});
 assert.equal(compiled.digest.length, 64);
 assert.deepEqual(JSON.parse(calls[1].options.body), {sofaPath: 'head.sofa', mode: 'timbre'});
 assert.deepEqual(JSON.parse(calls[2].options.body), {action: 'preview', previewId: 'preview-1', sofaPath: 'head.sofa'});
 assert.deepEqual(JSON.parse(calls[3].options.body), {action: 'restore', previewId: 'preview-1'});
-assert.deepEqual(JSON.parse(calls[4].options.body), {sensitivity: 'nominal', leftFiles: ['left.wav'], rightFiles: ['right.wav']});
+assert.equal(calls[3].options.keepalive, undefined);
+assert.deepEqual(JSON.parse(calls[4].options.body), {action: 'restore', previewId: 'preview-1'});
+assert.equal(calls[4].options.keepalive, true);
+assert.deepEqual(JSON.parse(calls[5].options.body), {sensitivity: 'nominal', leftFiles: ['left.wav'], rightFiles: ['right.wav']});
 let typedError;
 const failingClient = new SofaLibraryClient({fetchImpl: async () => ({ok: false, status: 409, json: async () => ({error: 'StalePreviewSession'})})});
 try { await failingClient.auditionAudio({sofaPath: null, mode: 'localization'}); } catch (error) { typedError = error; }

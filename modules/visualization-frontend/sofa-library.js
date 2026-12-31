@@ -156,8 +156,8 @@ export class SofaLibraryClient {
       return response.arrayBuffer();
     });
   }
-  previewProfile(payload = {}) { return this.request('/selection/preview', {method: 'POST', body: JSON.stringify(payload)}); }
-  restorePreview(previewId) { return this.previewProfile({action: 'restore', previewId}); }
+  previewProfile(payload = {}, options = {}) { return this.request('/selection/preview', {method: 'POST', ...options, body: JSON.stringify(payload)}); }
+  restorePreview(previewId, options = {}) { return this.previewProfile({action: 'restore', previewId}, options); }
   compilePersonalL1(payload = {}) { return this.request('/calibration/compile-personal-l1', {method: 'POST', body: JSON.stringify(payload)}); }
   selectionSummary(payload = {}) { return this.request('/selection/summary', {method: 'POST', body: JSON.stringify(payload)}); }
   async scanUntilDone(id, {onProgress, signal, intervalMs = 250} = {}) {

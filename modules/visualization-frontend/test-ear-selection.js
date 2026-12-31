@@ -453,6 +453,141 @@ console.log('PASS wizard candidate playback, direction capture, and key-handler 
     unmountReject(new Error('AbortedAfterUnmount'));
     await pendingHandle;
     assert.equal(unmountErrWizard.playError, '', 'Post-unmount rejection does not set playError');
+
+    // 8. Live-preview pending-start + cancel({keepalive: true}) race (popup close during start)
+    const previewStartGate = deferred();
+    const previewEvents = [];
+    let cancelCallbackCount = 0;
+    const pendingHost = makeNode('div');
+    const pendingWizard = new EarSelectionWizard({
+      container: pendingHost,
+      candidates: [{clusterId: 'c0', sofaPath: 'D:/a.sofa'}, {clusterId: 'c1', sofaPath: 'D:/b.sofa'}],
+      candidatesFromServer: true,
+      onCancel: () => { cancelCallbackCount += 1; },
+      client: {
+        previewProfile: payload => {
+          previewEvents.push({type: 'preview', payload});
+          return previewStartGate.promise.then(() => ({ok: true, previewId: payload.previewId}));
+        },
+        restorePreview: (previewId, options) => {
+          previewEvents.push({type: 'restore', previewId, options});
+          return Promise.resolve({ok: true});
+        },
+      },
+    }).mount();
+    const pendingStartPromise = pendingWizard.start(6, 'live-preview');
+    assert.equal(pendingWizard.previewPending, true, 'previewPending is true while previewProfile is in flight');
+    assert.equal(pendingWizard.livePreview, false);
+    const pendingPreviewId = pendingWizard.previewId;
+    assert.ok(pendingPreviewId, 'previewId is assigned before awaiting previewProfile');
+    // Simulate popup beforeunload/pagehide calling cancel({keepalive: true}) before previewProfile resolves
+    const pendingCancelPromise = pendingWizard.cancel({keepalive: true});
+    assert.equal(pendingWizard.mounted, false, 'keepalive cancel unmounts synchronously');
+    assert.equal(pendingWizard.livePreview, false);
+    assert.equal(pendingWizard.previewPending, false);
+    assert.equal(pendingWizard.previewId, null);
+    assert.equal(cancelCallbackCount, 1);
+    const immediateRestores = previewEvents.filter(e => e.type === 'restore');
+    assert.equal(immediateRestores.length, 1, 'keepalive cancel dispatches restorePreview synchronously for pending preview');
+    assert.equal(immediateRestores[0].previewId, pendingPreviewId);
+    assert.deepEqual(immediateRestores[0].options, {keepalive: true});
+    await pendingCancelPromise;
+    // Now the in-flight previewProfile resolves late
+    previewStartGate.resolve();
+    const lateStartResult = await pendingStartPromise;
+    assert.equal(lateStartResult, null, 'Cancelled start() returns null after late previewProfile resolution');
+    assert.equal(pendingWizard.livePreview, false, 'Late previewProfile resolution never flips livePreview back to true');
+    assert.equal(pendingWizard.view, 'setup', 'Late previewProfile resolution does not enter round view');
+    assert.equal(pendingWizard.mounted, false);
+    const allRestores = previewEvents.filter(e => e.type === 'restore');
+    assert.equal(allRestores.length, 2, 'Late previewProfile resolution triggers safety rollback restorePreview');
+    assert.equal(allRestores[1].previewId, pendingPreviewId);
+    assert.deepEqual(allRestores[1].options, {keepalive: true});
+
+    // 9. Live-preview pending-start + bare unmount() also guards livePreview and rolls back
+    const unmountPreviewGate = deferred();
+    const unmountRestores = [];
+    const unmountPendingWizard = new EarSelectionWizard({
+      container: makeNode('div'),
+      candidates: [{clusterId: 'c0', sofaPath: 'D:/a.sofa'}, {clusterId: 'c1', sofaPath: 'D:/b.sofa'}],
+      candidatesFromServer: true,
+      client: {
+        previewProfile: payload => unmountPreviewGate.promise.then(() => ({ok: true, previewId: payload.previewId})),
+        restorePreview: (previewId, options) => { unmountRestores.push({previewId, options}); return Promise.resolve({ok: true}); },
+      },
+    }).mount();
+    const unmountStartPromise = unmountPendingWizard.start(6, 'live-preview');
+    const unmountPreviewId = unmountPendingWizard.previewId;
+    unmountPendingWizard.unmount();
+    unmountPreviewGate.resolve();
+    assert.equal(await unmountStartPromise, null);
+    assert.equal(unmountPendingWizard.livePreview, false);
+    assert.equal(unmountRestores.length, 1);
+    assert.equal(unmountRestores[0].previewId, unmountPreviewId);
+    assert.deepEqual(unmountRestores[0].options, {keepalive: true});
+
+    // 10. Pending-start rejection after cancel does not throw or re-render
+    let rejectPendingStart;
+    const rejectPendingWizard = new EarSelectionWizard({
+      container: makeNode('div'),
+      candidates: [{clusterId: 'c0', sofaPath: 'D:/a.sofa'}, {clusterId: 'c1', sofaPath: 'D:/b.sofa'}],
+      candidatesFromServer: true,
+      client: {
+        previewProfile: () => new Promise((_, reject) => { rejectPendingStart = reject; }),
+        restorePreview: async () => ({ok: true}),
+      },
+    }).mount();
+    const rejectStartPromise = rejectPendingWizard.start(6, 'live-preview');
+    await rejectPendingWizard.cancel({keepalive: true});
+    rejectPendingStart(new Error('AbortedByClose'));
+    assert.equal(await rejectStartPromise, null, 'Rejected previewProfile after cancel resolves cleanly to null');
+    assert.equal(rejectPendingWizard.livePreview, false);
+    assert.equal(rejectPendingWizard.mounted, false);
+
+    // 11. Pending candidates() + cancel never starts previewProfile
+    const candidatesGate = deferred();
+    let previewCalledAfterCandidatesCancel = false;
+    const candCancelWizard = new EarSelectionWizard({
+      container: makeNode('div'),
+      candidates: [],
+      client: {
+        candidates: () => candidatesGate.promise.then(() => ({candidates: [{clusterId: 'c0', sofaPath: 'D:/a.sofa'}, {clusterId: 'c1', sofaPath: 'D:/b.sofa'}]})),
+        previewProfile: async () => { previewCalledAfterCandidatesCancel = true; return {ok: true}; },
+      },
+    }).mount();
+    const candStartPromise = candCancelWizard.start(6, 'live-preview');
+    await candCancelWizard.cancel();
+    candidatesGate.resolve();
+    assert.equal(await candStartPromise, null);
+    assert.equal(previewCalledAfterCandidatesCancel, false, 'Cancelled candidates() fetch never calls previewProfile');
+
+    // 12. Normal cancel() (without keepalive) awaits restorePreview before onCancel/unmount
+    const restoreGate = deferred();
+    const closeOrder = [];
+    const awaitableWizard = new EarSelectionWizard({
+      container: makeNode('div'),
+      candidates: [{clusterId: 'c0', sofaPath: 'D:/a.sofa'}, {clusterId: 'c1', sofaPath: 'D:/b.sofa'}],
+      candidatesFromServer: true,
+      onCancel: () => { closeOrder.push('onCancel'); },
+      client: {
+        previewProfile: async payload => ({ok: true, previewId: payload.previewId}),
+        restorePreview: (previewId, options) => {
+          closeOrder.push({type: 'restore-start', previewId, options});
+          return restoreGate.promise.then(() => { closeOrder.push('restore-done'); return {ok: true}; });
+        },
+      },
+    }).mount();
+    await awaitableWizard.start(6, 'live-preview');
+    assert.equal(awaitableWizard.livePreview, true);
+    const normalCancelPromise = awaitableWizard.cancel();
+    assert.equal(awaitableWizard.mounted, true, 'Normal cancel waits for restorePreview before unmounting/closing');
+    assert.equal(closeOrder.length, 1);
+    assert.equal(closeOrder[0].type, 'restore-start');
+    assert.equal(closeOrder[0].options, undefined);
+    restoreGate.resolve();
+    await normalCancelPromise;
+    assert.equal(awaitableWizard.mounted, false);
+    assert.deepEqual(closeOrder.slice(1), ['restore-done', 'onCancel']);
   } finally {
     process.off('unhandledRejection', onUnhandled);
     if (priorDocument === undefined) delete globalThis.document; else globalThis.document = priorDocument;
