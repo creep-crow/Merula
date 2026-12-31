@@ -505,7 +505,7 @@
     },
     {
       "path": "modules/audio-backends/src/sinc_resampler.cpp",
-      "sha256": "c0566cfc8d031434e1de3760a4043ca80acd94d03c5189f50854a5d32f0001f3"
+      "sha256": "23ff68005919b0c2ae5cd8032de11bd619d07aa0d524c599b783b9170ad741dd"
     },
     {
       "path": "modules/audio-backends/src/sinc_resampler.h",
@@ -517,7 +517,11 @@
     },
     {
       "path": "modules/audio-backends/src/sinc_resampler_avx2_impl.h",
-      "sha256": "72eaa19073dfa1fab35eb9ecf39cbc12bcceccb879233d4202a5cf57c77117ac"
+      "sha256": "639e49647c63afb4d0f0c07918d1d1a29f86fa86beb9b7dd6b288025f973484b"
+    },
+    {
+      "path": "modules/audio-backends/src/sinc_resampler_helpers.h",
+      "sha256": "2ed5bfb26ae0e16100053cdebf2e50a3c0e88dd8f1c1d068967fee644d4dc59c"
     },
     {
       "path": "modules/audio-backends/src/spatial_endpoint_guard.cpp",
