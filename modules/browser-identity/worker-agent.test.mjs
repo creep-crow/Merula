@@ -2526,3 +2526,97 @@ test('agent createPeerConsumer detects route changes without calling JSON.string
     JSON.stringify = originalStringify;
   }
 });
+
+test('agent rejects non-object frames cleanly without destroying socket and hasSameRouteState handles null frames safely', () => {
+  let now = 5000;
+  const agent = createAgentPeerHarness(() => now);
+  const validTop = {frameId: 0, parentFrameId: -1, documentId: 'doc-top', processId: 101, lifecycle: 'active'};
+  const validChild = {frameId: 2, parentFrameId: 0, documentId: 'doc-child', processId: 102, lifecycle: 'active'};
+
+  const makeSnap = (seq, frames) => ({
+    version: 1,
+    instance: 'inst-1',
+    seq,
+    blockedTabs: [],
+    tabs: [
+      {
+        tabId: 1,
+        windowId: 1,
+        targetId: 't-1',
+        audible: true,
+        active: true,
+        bounds: {left: 0, top: 0, width: 1000, height: 700, state: 'normal'},
+        frames,
+      },
+    ],
+  });
+
+  // Establish a valid 2-frame snapshot first
+  const validSnap = makeSnap(1, [validChild, validTop]);
+  agent.sendJson(validSnap);
+  assert.equal(agent.peer.snapshotValid, true);
+  assert.equal(agent.state.destroyed, false);
+
+  // Same-length frames containing null must be rejected fail-closed without throwing or destroying the socket
+  now += 200;
+  const nullFrameSnap = makeSnap(2, [null, validTop]);
+  agent.sendJson(nullFrameSnap);
+  assert.equal(agent.state.destroyed, false, 'malformed null frame must not destroy peer socket');
+  assert.equal(agent.peer.snapshotValid, false, 'malformed null frame must invalidate peer snapshot');
+  assert.equal(agent.peer.latest, null);
+
+  // Non-object primitive or array frame entries must also fail closed without destroying the socket
+  now += 200;
+  agent.sendJson(makeSnap(3, [[], validTop]));
+  assert.equal(agent.state.destroyed, false);
+  assert.equal(agent.peer.snapshotValid, false);
+
+  // Subsequent valid snapshot recovers cleanly on the same peer socket
+  now += 200;
+  agent.sendJson(makeSnap(4, [validChild, validTop]));
+  assert.equal(agent.state.destroyed, false);
+  assert.equal(agent.peer.snapshotValid, true);
+
+  // Direct hasSameRouteState calls with same-length null frames must never throw
+  const nullFrameSnapA = makeSnap(10, [null, validTop]);
+  const nullFrameSnapB = makeSnap(11, [null, validTop]);
+  const undefinedFrameSnap = makeSnap(12, [undefined, validTop]);
+  assert.equal(hasSameRouteState(nullFrameSnapA, nullFrameSnapB), true);
+  assert.equal(hasSameRouteState(validSnap, nullFrameSnapA), false);
+  assert.equal(hasSameRouteState(nullFrameSnapA, validSnap), false);
+  assert.equal(hasSameRouteState(nullFrameSnapA, undefinedFrameSnap), false);
+});
+
+test('worker bounds digest distinguishes undefined, null, and 0 so bounds transitions are not skipped', async () => {
+  const worker = createWorkerHarness(1);
+  worker.windows.set(1, {id: 1, left: undefined, top: 0, width: 1280, height: 720, state: 'normal'});
+  const agent = createAgentPeerHarness(worker.clock.now);
+  worker.onSend(raw => agent.sendRaw(raw));
+
+  await worker.connectAndInitialSync();
+  assert.equal(agent.peer.latest.tabs[0].bounds.left, undefined);
+
+  // undefined -> null must emit a new snapshot
+  const sentAfterInit = worker.sentMessages.length;
+  const nullLeftWin = {id: 1, left: null, top: 0, width: 1280, height: 720, state: 'normal'};
+  worker.windows.set(1, nullLeftWin);
+  for (const fn of worker.listeners.onBoundsChanged) fn(nullLeftWin);
+  await worker.clock.advance(250);
+  assert.equal(worker.sentMessages.length, sentAfterInit + 1, 'undefined -> null bounds change must not be skipped');
+  assert.equal(agent.peer.latest.tabs[0].bounds.left, null);
+
+  // null -> 0 must emit a new snapshot
+  const sentAfterNull = worker.sentMessages.length;
+  const zeroLeftWin = {id: 1, left: 0, top: 0, width: 1280, height: 720, state: 'normal'};
+  worker.windows.set(1, zeroLeftWin);
+  for (const fn of worker.listeners.onBoundsChanged) fn(zeroLeftWin);
+  await worker.clock.advance(250);
+  assert.equal(worker.sentMessages.length, sentAfterNull + 1, 'null -> 0 bounds change must not be skipped');
+  assert.equal(agent.peer.latest.tabs[0].bounds.left, 0);
+
+  // Identical 0 -> 0 bounds must still be deduplicated
+  const sentAfterZero = worker.sentMessages.length;
+  for (const fn of worker.listeners.onBoundsChanged) fn({...zeroLeftWin});
+  await worker.clock.advance(250);
+  assert.equal(worker.sentMessages.length, sentAfterZero, 'identical bounds must still be deduplicated');
+});

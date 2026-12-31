@@ -131,10 +131,27 @@ function computeFramesDigestTuple(frames) {
   return [h1 >>> 0, h2 >>> 0, h3 >>> 0, h4 >>> 0];
 }
 
+function boundsFieldTag(v) {
+  if (v === undefined) return 0;
+  if (v === null) return 1;
+  if (typeof v === 'number') return Number.isNaN(v) ? 3 : 2;
+  return 4;
+}
+
 function computeBoundsDigestPair(b) {
   let h1 = 0x424e4401 | 0;
   let h2 = 0x9e3779b1 | 0;
-  if (!b) return [0x424e4400, 0];
+  if (!b) return [0x424e4400, b === null ? 1 : 0];
+  const st = b.state;
+  const stTag = st === undefined ? 0 : st === null ? 1 : typeof st === 'string' ? 2 : 3;
+  const tags =
+    boundsFieldTag(b.left) |
+    (boundsFieldTag(b.top) << 3) |
+    (boundsFieldTag(b.width) << 6) |
+    (boundsFieldTag(b.height) << 9) |
+    (stTag << 12);
+  h1 = imul(h1 ^ tags, 0x01000193);
+  h2 = imul((h2 + tags) | 0, 0x85ebca6b);
   const l = b.left | 0;
   const t = b.top | 0;
   const w = b.width | 0;
@@ -143,7 +160,6 @@ function computeBoundsDigestPair(b) {
   h2 = imul((h2 + t) | 0, 0x85ebca6b);
   h1 = imul(h1 ^ w, 0x01000193);
   h2 = imul((h2 + h) | 0, 0x85ebca6b);
-  const st = b.state;
   if (typeof st === 'string') {
     h1 = imul(h1 ^ st.length, 0x01000193);
     for (let i = 0; i < st.length; i++) {

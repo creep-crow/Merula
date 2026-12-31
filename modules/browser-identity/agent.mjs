@@ -18,11 +18,13 @@ export function frame(socket,opcode,payload=Buffer.alloc(0)){const h=payload.len
 
 function hasValidActiveTopFrame(frames){
  if(!Array.isArray(frames)||frames.length===0)return false;
+ let hasActiveTop=false;
  for(let i=0;i<frames.length;i++){
   const f=frames[i];
-  if(f&&typeof f==='object'&&f.frameId===0&&f.lifecycle==='active'&&f.processId>=0&&Boolean(f.documentId))return true;
+  if(!f||typeof f!=='object'||Array.isArray(f))return false;
+  if(!hasActiveTop&&f.frameId===0&&f.lifecycle==='active'&&f.processId>=0&&Boolean(f.documentId))hasActiveTop=true;
  }
- return false;
+ return hasActiveTop;
 }
 
 export function collectOwners(peers,targetIds,now=Date.now()){
@@ -72,11 +74,14 @@ export function hasSameRouteState(prev,next){
  if(!Array.isArray(pt)||!Array.isArray(nt)||pt.length!==nt.length)return false;
  for(let i=0;i<pt.length;i++){
   const a=pt[i],b=nt[i];
+  if(!a||!b||typeof a!=='object'||typeof b!=='object'||Array.isArray(a)||Array.isArray(b))return false;
   if(a.tabId!==b.tabId||a.targetId!==b.targetId)return false;
   const af=a.frames,bf=b.frames;
   if(!Array.isArray(af)||!Array.isArray(bf)||af.length!==bf.length)return false;
   for(let j=0;j<af.length;j++){
    const fa=af[j],fb=bf[j];
+   if(fa===fb)continue;
+   if(!fa||!fb||typeof fa!=='object'||typeof fb!=='object'||Array.isArray(fa)||Array.isArray(fb))return false;
    if(
     fa.frameId!==fb.frameId||
     fa.parentFrameId!==fb.parentFrameId||

@@ -1217,7 +1217,7 @@
     },
     {
       "path": "modules/browser-identity/agent.mjs",
-      "sha256": "8df4ad54b32e96b18b9ad0ec71e8a5e9856e21b00080c9dfde2a1ba33ae988d4"
+      "sha256": "be595f25dee9b3fa4537914b05401b1bc865b6d9dd2dda4facfff829cbc9908c"
     },
     {
       "path": "modules/browser-identity/atomic-file.mjs",
@@ -1249,7 +1249,7 @@
     },
     {
       "path": "modules/browser-identity/extension/worker.js",
-      "sha256": "02f2d67277784b18952ac5ef120252ac21f0baa1ba984fe81154886be4efbb76"
+      "sha256": "e8ebcde470a1e3814730bbadd67bdd151a7fcd5a2b45ff2456f4c9067f1b2096"
     },
     {
       "path": "modules/browser-identity/media-internals-cache.mjs",
@@ -1265,7 +1265,7 @@
     },
     {
       "path": "modules/browser-identity/worker-agent.test.mjs",
-      "sha256": "412409f24aa99a4d54842539b48ddf4df3c6b023ebcb90dfd58dff80ed712b41"
+      "sha256": "6a696fb0efe226f2c3defdee11fa4748cae2411b03114f764d597da92c59aba9"
     },
     {
       "path": "modules/croksor/Build.ps1",
