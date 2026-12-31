@@ -475,3 +475,160 @@ fn legacy_parsers_skip_trailing_metadata_lines() {
         Err(CalibrationError::MismatchedGrid)
     );
 }
+
+fn dense_log_grid(points: usize) -> Vec<f32> {
+    let mut grid: Vec<f32> = (0..points)
+        .map(|i| {
+            let ratio = i as f64 / (points - 1) as f64;
+            (20.0_f64 * (20_000.0_f64 / 20.0_f64).powf(ratio)) as f32
+        })
+        .collect();
+    grid[0] = 20.0;
+    *grid.last_mut().unwrap() = 20_000.0;
+    // Guarantee an exact 1 kHz anchor point while keeping strict monotonicity.
+    let nearest = grid
+        .iter()
+        .enumerate()
+        .min_by(|a, b| (a.1 - 1_000.0).abs().total_cmp(&(b.1 - 1_000.0).abs()))
+        .unwrap()
+        .0;
+    grid[nearest] = 1_000.0;
+    grid
+}
+
+#[test]
+fn calibration_smoothing_scales_linearly_on_dense_grids() {
+    use nsp_binaural::hptf::{
+        CompileRequest, PersonalHpIrInput, PersonalL1Options, calibrate_personal_l1,
+        compile_hptf_fr,
+    };
+    use std::fs;
+    use std::time::Instant;
+
+    let bk_csv = include_str!("../data/diffuse-field-5128.csv");
+    let out_dir =
+        std::env::temp_dir().join(format!("merula-perf-compile-fr-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&out_dir);
+    let stereo_req = CompileRequest {
+        left_text: Some(bk_csv.to_owned()),
+        left_filename: Some("HD600-L-5128.csv".to_owned()),
+        right_text: Some(bk_csv.to_owned()),
+        right_filename: Some("HD600-R-5128.csv".to_owned()),
+        taps: 256,
+        name: Some("HD600-Stereo".to_owned()),
+        ..CompileRequest::default()
+    };
+
+    // Warm up once so FFT planning and filesystem caches do not skew timings.
+    let _ = compile_hptf_fr(&stereo_req, &out_dir).unwrap();
+    let t0 = Instant::now();
+    for _ in 0..3 {
+        let compiled = compile_hptf_fr(&stereo_req, &out_dir).unwrap();
+        assert_eq!(compiled.channels, 2);
+        assert!(compiled.t7.passed);
+    }
+    let stereo_compile_ms = t0.elapsed().as_secs_f64() * 1_000.0 / 3.0;
+    let _ = fs::remove_dir_all(&out_dir);
+
+    let make_5128 = |n: usize| {
+        let freqs = dense_log_grid(n);
+        let hp_db: Vec<f32> = freqs
+            .iter()
+            .enumerate()
+            .map(|(i, hz)| 3.0 * (hz / 1_000.0).log2().sin() + 1.5 * ((i as f32) * 0.03).cos())
+            .collect();
+        let df_db: Vec<f32> = freqs.iter().map(|hz| 0.5 * (hz / 1_000.0).log2()).collect();
+        Hptf5128Input {
+            headphone: FrequencyResponse::new(freqs.clone(), hp_db).unwrap(),
+            diffuse_field: FrequencyResponse::new(freqs, df_db).unwrap(),
+            sofa: None,
+            diffuse_field_is_inverse_compensation: false,
+        }
+    };
+
+    let make_personal = |n: usize| {
+        let freqs = dense_log_grid(n);
+        let mut left = Vec::with_capacity(5);
+        let mut right = Vec::with_capacity(5);
+        for seat in 0..5 {
+            let l_db: Vec<f32> = freqs
+                .iter()
+                .enumerate()
+                .map(|(i, hz)| {
+                    2.5 * (hz / 1_000.0).log2().sin()
+                        + (seat as f32 - 2.0) * (0.25 + 0.1 * ((i as f32) * 0.05).cos())
+                })
+                .collect();
+            let r_db: Vec<f32> = freqs
+                .iter()
+                .enumerate()
+                .map(|(i, hz)| {
+                    2.0 * (hz / 1_000.0).log2().cos()
+                        + (seat as f32 - 2.0) * (0.25 + 0.1 * ((i as f32) * 0.07).sin())
+                })
+                .collect();
+            left.push(FrequencyResponse::new(freqs.clone(), l_db).unwrap());
+            right.push(FrequencyResponse::new(freqs.clone(), r_db).unwrap());
+        }
+        PersonalHpIrInput::new(left, right)
+    };
+
+    let opts_5128 = CalibrationOptions::default();
+    let input_4096 = make_5128(4_096);
+    let input_8192 = make_5128(8_192);
+
+    // Warm up once, then average enough iterations to smooth out OS scheduling jitter.
+    let _ = calibrate_5128(&input_4096, &opts_5128).unwrap();
+    let t1 = Instant::now();
+    for _ in 0..20 {
+        let res = calibrate_5128(&input_4096, &opts_5128).unwrap();
+        assert_eq!(res.gain_db.len(), 4_096);
+    }
+    let cal_4096_ms = t1.elapsed().as_secs_f64() * 1_000.0 / 20.0;
+
+    let t2 = Instant::now();
+    for _ in 0..20 {
+        let res = calibrate_5128(&input_8192, &opts_5128).unwrap();
+        assert_eq!(res.gain_db.len(), 8_192);
+    }
+    let cal_8192_ms = t2.elapsed().as_secs_f64() * 1_000.0 / 20.0;
+
+    let opts_l1 = PersonalL1Options::default();
+    let personal_4096 = make_personal(4_096);
+    let personal_8192 = make_personal(8_192);
+
+    let _ = calibrate_personal_l1(&personal_4096, opts_l1).unwrap();
+    let t3 = Instant::now();
+    for _ in 0..5 {
+        let l1_4096 = calibrate_personal_l1(&personal_4096, opts_l1).unwrap();
+        assert_eq!(l1_4096.left.len(), opts_l1.taps);
+    }
+    let l1_4096_ms = t3.elapsed().as_secs_f64() * 1_000.0 / 5.0;
+
+    let t4 = Instant::now();
+    for _ in 0..5 {
+        let l1_8192 = calibrate_personal_l1(&personal_8192, opts_l1).unwrap();
+        assert_eq!(l1_8192.left.len(), opts_l1.taps);
+    }
+    let l1_8192_ms = t4.elapsed().as_secs_f64() * 1_000.0 / 5.0;
+
+    let ratio_5128 = cal_8192_ms / cal_4096_ms.max(1e-6);
+    let ratio_l1 = l1_8192_ms / l1_4096_ms.max(1e-6);
+    eprintln!(
+        "BENCH stereo_compile_fr_961={stereo_compile_ms:.2}ms \
+         calibrate_5128_4096={cal_4096_ms:.2}ms \
+         calibrate_5128_8192={cal_8192_ms:.2}ms (ratio={ratio_5128:.2}x) \
+         personal_l1_4096={l1_4096_ms:.2}ms \
+         personal_l1_8192={l1_8192_ms:.2}ms (ratio={ratio_l1:.2}x)"
+    );
+
+    // Quadratic scaling yields ~4x when doubling N; linear scaling stays well below 3.2x.
+    assert!(
+        ratio_5128 < 3.2,
+        "calibrate_5128 did not scale linearly: 4096={cal_4096_ms:.2}ms 8192={cal_8192_ms:.2}ms ratio={ratio_5128:.2}x"
+    );
+    assert!(
+        ratio_l1 < 3.0,
+        "calibrate_personal_l1 did not scale linearly: 4096={l1_4096_ms:.2}ms 8192={l1_8192_ms:.2}ms ratio={ratio_l1:.2}x"
+    );
+}

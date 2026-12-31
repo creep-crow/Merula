@@ -253,6 +253,13 @@ fn seal_leak(rows: &[Vec<f32>], grid: &[f32]) -> bool {
 }
 
 fn target(grid: &[f32], rows: &[Vec<f32>], options: PersonalL1Options) -> Vec<f32> {
+    if grid.is_empty() {
+        return Vec::new();
+    }
+    assert!(
+        grid.iter().all(|f| f.is_finite() && *f > 0.0) && grid.windows(2).all(|w| w[0] <= w[1]),
+        "l1_personal::target requires finite, positive, monotonically non-decreasing frequencies"
+    );
     let k = options.sensitivity_k;
     let mut means = vec![0.0f32; grid.len()];
     let mut sigmas = vec![0.0f32; grid.len()];
@@ -270,28 +277,41 @@ fn target(grid: &[f32], rows: &[Vec<f32>], options: PersonalL1Options) -> Vec<f3
         .zip(&sigmas)
         .map(|(mean, sigma)| mean + k * sigma)
         .collect();
-    (0..grid.len())
-        .map(|i| {
-            let envelope = envelopes[i];
-            // A one-half octave moving average is the specified smooth E_1/2.
-            let mut smooth_sum: f32 = 0.;
-            let mut smooth_n: f32 = 0.;
-            for (j, &f) in grid.iter().enumerate() {
-                if (f / grid[i]).log2().abs() <= 0.25 {
-                    smooth_sum += envelopes[j];
-                    smooth_n += 1.;
-                }
-            }
-            let smooth = smooth_sum / smooth_n.max(1.);
-            let eps = (envelope - smooth).abs() + options.sigma_weight * sigmas[i];
-            // Norcross inverse, with a unit desired signal and bounded correction.
-            let signal = 10f32.powf(envelope / 20.0);
-            let regularization = 10f32.powf(eps / 20.0) - 1.0;
-            let correction =
-                signal / (signal * signal + options.beta * regularization * regularization);
-            (20.0 * correction.max(1e-12).log10()).clamp(-60., 6.)
-        })
-        .collect()
+    let mut prefix_envelopes = Vec::with_capacity(grid.len() + 1);
+    prefix_envelopes.push(0.0_f64);
+    let mut acc = 0.0_f64;
+    for &envelope in &envelopes {
+        acc += f64::from(envelope);
+        prefix_envelopes.push(acc);
+    }
+
+    const HALF_OCTAVE_RADIUS: f32 = 0.25;
+    let mut left = 0usize;
+    let mut right = 0usize;
+    let mut output = Vec::with_capacity(grid.len());
+    for (i, &center_hz) in grid.iter().enumerate() {
+        while left < i && (grid[left] / center_hz).log2().abs() > HALF_OCTAVE_RADIUS {
+            left += 1;
+        }
+        if right < i {
+            right = i;
+        }
+        while right < grid.len() && (grid[right] / center_hz).log2().abs() <= HALF_OCTAVE_RADIUS {
+            right += 1;
+        }
+        // A one-half octave moving average is the specified smooth E_1/2.
+        let count = (right - left).max(1) as f64;
+        let smooth = ((prefix_envelopes[right] - prefix_envelopes[left]) / count) as f32;
+        let envelope = envelopes[i];
+        let eps = (envelope - smooth).abs() + options.sigma_weight * sigmas[i];
+        // Norcross inverse, with a unit desired signal and bounded correction.
+        let signal = 10f32.powf(envelope / 20.0);
+        let regularization = 10f32.powf(eps / 20.0) - 1.0;
+        let correction =
+            signal / (signal * signal + options.beta * regularization * regularization);
+        output.push((20.0 * correction.max(1e-12).log10()).clamp(-60., 6.));
+    }
+    output
 }
 
 fn response(
@@ -476,3 +496,221 @@ impl CalibrationTransaction {
     }
 }
 pub type CalibrationSessionState = CalibrationTransaction;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hptf::canonical_log_grid;
+
+    fn naive_target_reference(
+        grid: &[f32],
+        rows: &[Vec<f32>],
+        options: PersonalL1Options,
+    ) -> Vec<f32> {
+        let k = options.sensitivity_k;
+        let mut means = vec![0.0f32; grid.len()];
+        let mut sigmas = vec![0.0f32; grid.len()];
+        for index in 0..grid.len() {
+            means[index] = rows.iter().map(|row| row[index]).sum::<f32>() / rows.len() as f32;
+            sigmas[index] = (rows
+                .iter()
+                .map(|row| (row[index] - means[index]).powi(2))
+                .sum::<f32>()
+                / (rows.len() - 1) as f32)
+                .sqrt();
+        }
+        let envelopes: Vec<f32> = means
+            .iter()
+            .zip(&sigmas)
+            .map(|(mean, sigma)| mean + k * sigma)
+            .collect();
+        (0..grid.len())
+            .map(|i| {
+                let envelope = envelopes[i];
+                let mut smooth_sum: f32 = 0.0;
+                let mut smooth_n: f32 = 0.0;
+                for (j, &f) in grid.iter().enumerate() {
+                    if (f / grid[i]).log2().abs() <= 0.25 {
+                        smooth_sum += envelopes[j];
+                        smooth_n += 1.0;
+                    }
+                }
+                let smooth = smooth_sum / smooth_n.max(1.0);
+                let eps = (envelope - smooth).abs() + options.sigma_weight * sigmas[i];
+                let signal = 10f32.powf(envelope / 20.0);
+                let regularization = 10f32.powf(eps / 20.0) - 1.0;
+                let correction =
+                    signal / (signal * signal + options.beta * regularization * regularization);
+                (20.0 * correction.max(1e-12).log10()).clamp(-60., 6.)
+            })
+            .collect()
+    }
+
+    fn synthetic_reseatings(grid: &[f32]) -> Vec<Vec<f32>> {
+        (0..5)
+            .map(|seat| {
+                grid.iter()
+                    .enumerate()
+                    .map(|(i, hz)| {
+                        3.0 * (hz / 1_000.0).log2().sin()
+                            + (seat as f32 - 2.0) * (0.3 + 0.15 * ((i as f32) * 0.11).cos())
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn target_matches_naive_reference_across_grids() {
+        let canonical = canonical_log_grid();
+        assert_eq!(canonical.len(), 961);
+
+        let uniform = uniform_log_grid();
+        assert_eq!(uniform.len(), 956);
+
+        let irregular = vec![
+            20.0, 27.5, 42.0, 75.0, 120.0, 215.0, 410.0, 690.0, 1_000.0, 1_450.0, 2_700.0, 4_900.0,
+            7_800.0, 12_300.0, 16_500.0, 20_000.0,
+        ];
+        let sparse = vec![
+            20.0, 100.0, 500.0, 1_000.0, 2_000.0, 4_000.0, 8_000.0, 16_000.0, 20_000.0,
+        ];
+        let dense: Vec<f32> = (0..8_192)
+            .map(|i| {
+                let ratio = i as f64 / 8_191.0;
+                (20.0_f64 * (20_000.0_f64 / 20.0_f64).powf(ratio)) as f32
+            })
+            .collect();
+
+        let options = PersonalL1Options::default();
+        for (label, grid) in [
+            ("canonical_961", canonical),
+            ("uniform_956", uniform),
+            ("irregular", irregular),
+            ("sparse_9", sparse),
+            ("dense_8192", dense),
+        ] {
+            let rows = synthetic_reseatings(&grid);
+            let expected = naive_target_reference(&grid, &rows, options);
+            let actual = target(&grid, &rows, options);
+            assert_eq!(actual.len(), expected.len(), "{label}");
+            let max_diff = actual
+                .iter()
+                .zip(&expected)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_diff <= 1e-5,
+                "{label} max_diff={max_diff} exceeded 1e-5 dB"
+            );
+        }
+    }
+
+    #[test]
+    fn target_preserves_f32_half_octave_boundary_semantics() {
+        // Specific boundary pair where f32 `(f / center).log2().abs() <= 0.25`
+        // includes `f`, whereas f64 `(f.log2() - center.log2()).abs() <= 0.25`
+        // would exclude `f`.
+        let center = 31.422_476_f32;
+        let boundary_hi = 37.367_832_f32;
+        assert!((boundary_hi / center).log2().abs() <= 0.25);
+        assert!((f64::from(boundary_hi).log2() - f64::from(center).log2()).abs() > 0.25);
+
+        let options = PersonalL1Options::default();
+
+        // 1. Minimal grid containing the exact pair with strongly contrasting
+        //    envelopes so any inclusion/exclusion mismatch causes a large shift.
+        let pair_grid = vec![20.0, center, boundary_hi, 1_000.0, 20_000.0];
+        let pair_rows: Vec<Vec<f32>> = (0..5)
+            .map(|seat| {
+                let offset = (seat as f32 - 2.0) * 0.25;
+                vec![
+                    0.0 + offset,
+                    0.0 + offset,
+                    12.0 + offset,
+                    0.0 + offset,
+                    0.0 + offset,
+                ]
+            })
+            .collect();
+        let expected_pair = naive_target_reference(&pair_grid, &pair_rows, options);
+        let actual_pair = target(&pair_grid, &pair_rows, options);
+        let max_pair_diff = actual_pair
+            .iter()
+            .zip(&expected_pair)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_pair_diff <= 1e-5,
+            "boundary pair max_diff={max_pair_diff} exceeded 1e-5 dB"
+        );
+
+        // 2. Dense cluster of ULP neighbors straddling both lower (-0.25 oct)
+        //    and upper (+0.25 oct) thresholds across multiple centers.
+        let mut threshold_grid = vec![20.0_f32, center, boundary_hi, 1_000.0, 20_000.0];
+        let ratio_hi = 2.0_f64.powf(0.25);
+        let ratio_lo = 2.0_f64.powf(-0.25);
+        for &c in &[center, 125.0_f32, 1_000.0_f32, 6_324.555_f32] {
+            threshold_grid.push(c);
+            for raw in [
+                (f64::from(c) * ratio_lo) as f32,
+                (f64::from(c) * ratio_hi) as f32,
+            ] {
+                let bits = raw.to_bits();
+                for delta in -2i32..=2 {
+                    let neighbor = f32::from_bits(bits.wrapping_add_signed(delta));
+                    if neighbor.is_finite() && neighbor > 0.0 {
+                        threshold_grid.push(neighbor);
+                    }
+                }
+            }
+        }
+        threshold_grid.sort_by(f32::total_cmp);
+        threshold_grid.dedup();
+
+        let threshold_rows: Vec<Vec<f32>> = (0..5)
+            .map(|seat| {
+                let seat_delta = (seat as f32 - 2.0) * 0.3;
+                threshold_grid
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, _)| if idx % 2 == 0 { -6.0 } else { 9.0 } + seat_delta)
+                    .collect()
+            })
+            .collect();
+
+        let expected = naive_target_reference(&threshold_grid, &threshold_rows, options);
+        let actual = target(&threshold_grid, &threshold_rows, options);
+        assert_eq!(actual.len(), expected.len());
+        let max_diff = actual
+            .iter()
+            .zip(&expected)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_diff <= 1e-5,
+            "threshold ULP grid max_diff={max_diff} exceeded 1e-5 dB"
+        );
+    }
+
+    #[test]
+    fn target_handles_empty_and_single_point_grids() {
+        let options = PersonalL1Options::default();
+        assert!(target(&[], &[], options).is_empty());
+        let rows = vec![vec![0.0], vec![0.5], vec![-0.5], vec![0.25], vec![-0.25]];
+        let single = target(&[1_000.0], &rows, options);
+        assert_eq!(single.len(), 1);
+        assert!(single[0].is_finite());
+    }
+
+    #[test]
+    #[should_panic(expected = "monotonically non-decreasing")]
+    fn target_guards_against_non_monotonic_grid() {
+        let rows = vec![vec![0.0, 0.0, 0.0]; 5];
+        let _ = target(
+            &[100.0, 1_000.0, 500.0],
+            &rows,
+            PersonalL1Options::default(),
+        );
+    }
+}

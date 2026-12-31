@@ -8,46 +8,31 @@ only after READY. Raw native spool and unsmoothed device timestamps retained.
 import json
 from pathlib import Path
 import sys
-import threading
 import time
 
-from .session import Session, replay_check
-from .windows import capture
-from .tracker_worker import supervised
-from .receiver_session import DLL, DLL_SHA, ROOT
-
-RECEIVER_B = "C0531DBB07-2YX"
-TRACKER = "LHR-7712DB4C"
-LAB = (
-    ROOT
-    / "work/lsac-binaries/LabRecorder-1.18.0/LabRecorder-1.18.0-Win_amd64/LabRecorderCLI.exe"
+from .capture_runner import (
+    DEFAULT_AUDIO,
+    LAB,
+    load_tap_policy,
+    run_capture_session,
 )
+from .receiver_session import DLL, DLL_SHA
+from .rig_session import RECEIVERS, TRACKERS, atomic_json
+from .tracker_worker import supervised
+from .windows import capture
+
+RECEIVER_B = RECEIVERS[1]
+TRACKER = TRACKERS["B"]
 
 
 def run(out, seconds=150):
     out = Path(out)
-    policy_path = Path(__file__).resolve().parents[1] / "tap-policy.json"
-    policy = (
-        json.loads(policy_path.read_text(encoding="utf-8"))
-        if policy_path.exists()
-        else dict(start_count=3, end_count=5)
-    )
+    policy = load_tap_policy(default=dict(start_count=3, end_count=5))
     config = dict(
         schema=1,
         capture_purpose="audio_raw_imu_time_alignment",
         tracking=dict(serials=[TRACKER], receiver_serial=RECEIVER_B, pairing=False),
-        audio=dict(
-            endpoint_id="{0.0.1.00000000}.{324d001e-318b-4f8c-b208-5cc6a9324821}",
-            rate=48000,
-            channels=4,
-            container_bits=24,
-            valid_bits=24,
-            format="PCM",
-            mode="exclusive",
-            channel_order_verified=False,
-            normalization="unverified",
-            mic_position="unchanged_not_read",
-        ),
+        audio=dict(DEFAULT_AUDIO),
         tapping_plan=dict(
             start_count=policy["start_count"],
             end_count=policy["end_count"],
@@ -56,122 +41,80 @@ def run(out, seconds=150):
         ),
         note="Raw channel order retained; no pose-timing/absolute acoustic calibration asserted",
     )
-    session = Session(out, config, LAB)
-    ready = threading.Event()
     counters = {"audio_block": 0, "raw_imu": 0}
-    failures = []
+    phase = "READY_FOR_USER_TAPS"
 
-    def submit(event, raw=None):
-        kind = event["kind"]
-        if kind in counters:
-            counters[kind] += 1
-        return session.submit(event, raw)
+    def start_producers(ctx):
+        def submit(event, raw=None):
+            kind = event["kind"]
+            if kind in counters:
+                counters[kind] += 1
+            return ctx.session.submit(event, raw)
 
-    def guard(fn):
-        def target():
-            try:
-                fn()
-            except BaseException as exc:
-                failures.append(repr(exc))
-                session.stop.set()
-
-        t = threading.Thread(target=target)
-        t.start()
-        return t
-
-    audio = guard(lambda: capture(config["audio"], session.stop, submit, ready))
-    tracker = guard(
-        lambda: supervised(
-            out / "tracking",
-            DLL,
-            [TRACKER],
-            True,
-            session.stop,
-            submit,
-            seconds + 20,
-            receiver_serials=[RECEIVER_B],
-            reviewed_sha256=DLL_SHA,
+        audio = ctx.guard(
+            lambda: capture(config["audio"], ctx.session.stop, submit, ctx.ready)
         )
+        tracker = ctx.guard(
+            lambda: supervised(
+                out / "tracking",
+                DLL,
+                [TRACKER],
+                True,
+                ctx.session.stop,
+                submit,
+                seconds + 20,
+                receiver_serials=[RECEIVER_B],
+                reviewed_sha256=DLL_SHA,
+            )
+        )
+        return audio, tracker
+
+    def on_ready(ctx, started):
+        atomic_json(
+            out / "live-status.json",
+            dict(
+                phase=phase,
+                ready_unix=started,
+                counts=dict(counters),
+                target_tracker=TRACKER,
+                receiver=RECEIVER_B,
+                duration_seconds=seconds,
+            ),
+        )
+
+    def build_live_status(ctx, started):
+        return dict(
+            phase=phase,
+            ready_unix=started,
+            counts=dict(counters),
+            elapsed_seconds=time.time() - started,
+            target_tracker=TRACKER,
+            receiver=RECEIVER_B,
+        )
+
+    result = run_capture_session(
+        out,
+        config,
+        seconds,
+        start_producers=start_producers,
+        is_ready=lambda session: (
+            counters["audio_block"] >= 10 and counters["raw_imu"] >= 25
+        ),
+        readiness_failure_message=lambda failures: (
+            "Both live streams not ready: " + str(counters) + str(failures)
+        ),
+        ready_marker="READY_FOR_USER_TAPS",
+        build_live_status=build_live_status,
+        get_closed_counts=lambda: counters,
+        poll_interval=0.25,
+        audio_join_timeout=8,
+        tracker_join_timeout=10,
+        producer_not_stopped_message="Producer did not stop",
+        on_ready=on_ready,
+        labrecorder=LAB,
     )
-    phase = "waiting_for_both_streams"
-    started = None
-    try:
-        deadline = time.monotonic() + 15
-        while time.monotonic() < deadline and not session.stop.is_set():
-            if (
-                ready.is_set()
-                and counters["audio_block"] >= 10
-                and counters["raw_imu"] >= 25
-            ):
-                break
-            time.sleep(0.05)
-        else:
-            raise RuntimeError(
-                "Both live streams not ready: " + str(counters) + str(failures)
-            )
-        phase = "READY_FOR_USER_TAPS"
-        started = time.time()
-        (out / "live-status.json").write_text(
-            json.dumps(
-                dict(
-                    phase=phase,
-                    ready_unix=started,
-                    counts=counters,
-                    target_tracker=TRACKER,
-                    receiver=RECEIVER_B,
-                    duration_seconds=seconds,
-                ),
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-        print("READY_FOR_USER_TAPS", flush=True)
-        end = time.monotonic() + seconds
-        while (
-            time.monotonic() < end
-            and not session.stop.is_set()
-            and not (out / "STOP").exists()
-        ):
-            (out / "live-status.json").write_text(
-                json.dumps(
-                    dict(
-                        phase=phase,
-                        ready_unix=started,
-                        counts=counters,
-                        elapsed_seconds=time.time() - started,
-                        target_tracker=TRACKER,
-                        receiver=RECEIVER_B,
-                    ),
-                    indent=2,
-                ),
-                encoding="utf-8",
-            )
-            time.sleep(0.25)
-    except BaseException as exc:
-        failures.append(repr(exc))
-        raise
-    finally:
-        session.stop.set()
-        audio.join(timeout=8)
-        tracker.join(timeout=10)
-        if audio.is_alive() or tracker.is_alive():
-            failures.append("Producer did not stop")
-        result = session.close()
-        result.update(capture_failures=failures, ready_unix=started)
-        if failures:
-            result["status"] = "incomplete"
-        (out / "result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
-        (out / "live-status.json").write_text(
-            json.dumps(
-                dict(phase="closed", counts=counters, failures=failures), indent=2
-            ),
-            encoding="utf-8",
-        )
-    result["replay"] = replay_check(out)
-    if result["replay"]["errors"]:
-        result["status"] = "incomplete"
-    (out / "result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     print(json.dumps(result, indent=2), flush=True)
+    return result
 
 
 if __name__ == "__main__":
