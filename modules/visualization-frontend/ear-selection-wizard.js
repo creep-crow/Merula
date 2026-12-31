@@ -1,4 +1,4 @@
-import {EarSelection, candidateKey, normalizeCandidate} from './ear-selection.js';
+import {EAR_DIRECTION_OPTIONS, EarSelection, candidateKey, normalizeCandidate} from './ear-selection.js';
 import SofaLibraryClient from './sofa-library.js';
 import {t} from './i18n.js';
 
@@ -279,7 +279,7 @@ export class EarSelectionWizard {
       const perceived = this.round.phase === 'localization' ? make('select', '', {dataset: {'earWizardPerceivedDirection': 'true'}, 'aria-label': t('config.earWizard.perceivedDirection')}) : null;
       if (perceived) {
         append(perceived, make('option', t('config.earWizard.perceivedChoose'), {value: ''}));
-        for (const [value, key] of [['front-left', 'config.earWizard.direction.front-left'], ['front-right', 'config.earWizard.direction.front-right'], ['back-left', 'config.earWizard.direction.back-left'], ['back-right', 'config.earWizard.direction.back-right'], ['elevated-front', 'config.earWizard.direction.elevated-front']]) append(perceived, make('option', t(key), {value}));
+        for (const option of EAR_DIRECTION_OPTIONS) append(perceived, make('option', t(`config.earWizard.direction.${option.key}`), {value: option.value}));
       }
       const submit = make('button', t('config.earWizard.submit'), {type: 'button'});
       submit?.addEventListener?.('click', () => this.answer(Number(choose.value), 1, perceived?.value || null));

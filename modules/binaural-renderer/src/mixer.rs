@@ -10,31 +10,44 @@ const ROOM_REFERENCE_DIMS: [f32; 3] = [4.2, 5.0, 2.8];
 const ROOM_WALL_LEVEL: f32 = 0.265;
 const ROOM_LATE_POWER: f32 = 0.049;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum RoomPowerSource {
+    Reference(f32),
+    Aligned(f32),
+}
+
 /// Estimate the uncorrelated room return power for the current geometry and
 /// front direct-to-reverberant protection. Keeping this calculation beside
 /// the mixer ensures scalar edits cannot leave a stale equal-loudness trim.
-fn room_power_for(c: &BinauralConfig, base_power: f32) -> f32 {
-    let reference_walls: f32 = ROOM_REFERENCE_DIMS
-        .into_iter()
-        .map(|distance| 4.0 * (ROOM_WALL_LEVEL / distance).powi(2))
-        .sum();
-    let walls: f32 = c
-        .hybrid
-        .room_dims_m
-        .into_iter()
-        .map(|distance| 4.0 * (ROOM_WALL_LEVEL / distance.max(1.0e-3)).powi(2))
-        .sum();
-    let base_geometry = (base_power - ROOM_LATE_POWER).max(0.0);
-    let geometry_scale = if reference_walls > 0.0 {
-        walls / reference_walls
-    } else {
-        1.0
+fn room_power_for(c: &BinauralConfig, source: RoomPowerSource) -> f32 {
+    let geometry_power = match source {
+        RoomPowerSource::Reference(base_power) => {
+            let reference_walls: f32 = ROOM_REFERENCE_DIMS
+                .into_iter()
+                .map(|distance| 4.0 * (ROOM_WALL_LEVEL / distance).powi(2))
+                .sum();
+            let walls: f32 = c
+                .hybrid
+                .room_dims_m
+                .into_iter()
+                .map(|distance| 4.0 * (ROOM_WALL_LEVEL / distance.max(1.0e-3)).powi(2))
+                .sum();
+            let base_geometry = (base_power - ROOM_LATE_POWER).max(0.0);
+            let geometry_scale = if reference_walls > 0.0 {
+                walls / reference_walls
+            } else {
+                1.0
+            };
+            ROOM_LATE_POWER + base_geometry * geometry_scale
+        }
+        RoomPowerSource::Aligned(power) => power,
     };
     // The reference profile is calibrated at the default 3 dB protection.
-    // More front protection attenuates the direct source and therefore raises
-    // the relative room return power by the corresponding energy ratio.
-    let drr_scale = 10.0_f32.powf((c.hybrid.drr_front_protect_db - 3.0) / 10.0);
-    (ROOM_LATE_POWER + base_geometry * geometry_scale) * drr_scale
+    // More front protection attenuates frontal wet room excitation while
+    // keeping the direct path unchanged, reducing room return power along
+    // the same angular-weighted slope used by drr_comp.
+    let drr_scale = 10.0_f32.powf(-0.5625 * (c.hybrid.drr_front_protect_db - 3.0) / 10.0);
+    geometry_power * drr_scale
 }
 
 #[derive(Clone, Copy)]
@@ -216,7 +229,7 @@ pub(crate) struct Mixer {
     measured_gain: f32,
     spatial: [f32; 2],
     room_power: f32,
-    room_power_base: f32,
+    room_power_source: RoomPowerSource,
     measured_warmup: usize,
     warming: usize,
     mode: BinauralMode,
@@ -241,7 +254,7 @@ impl Mixer {
             measured_gain,
             measured_warmup,
             spatial,
-            crate::room::reference_power(),
+            RoomPowerSource::Reference(crate::room::reference_power()),
         )
     }
 
@@ -250,14 +263,14 @@ impl Mixer {
         measured_gain: f32,
         measured_warmup: usize,
         spatial: [f32; 2],
-        room_power: f32,
+        room_power_source: RoomPowerSource,
     ) -> Self {
-        let adjusted_power = room_power_for(c, room_power);
+        let adjusted_power = room_power_for(c, room_power_source);
         Self {
             measured_gain,
             spatial,
             room_power: adjusted_power,
-            room_power_base: room_power,
+            room_power_source,
             measured_warmup,
             warming: 0,
             mode: c.mode,
@@ -281,16 +294,21 @@ impl Mixer {
             self.measured_gain,
             self.measured_warmup,
             self.spatial,
-            self.room_power_base,
+            self.room_power_source,
         );
     }
 
     /// A selected room fit changes the static reference, not the
     /// instantaneous level of a programme or its tail. Snap `trim[1]` only
     /// when both the wet room and the ramp are idle.
-    pub(super) fn set_room_power(&mut self, c: &BinauralConfig, power: f32, active: bool) {
-        self.room_power_base = power;
-        self.room_power = room_power_for(c, power);
+    pub(super) fn set_room_power(
+        &mut self,
+        c: &BinauralConfig,
+        source: RoomPowerSource,
+        active: bool,
+    ) {
+        self.room_power_source = source;
+        self.room_power = room_power_for(c, source);
         let hybrid = gains(c, self.measured_gain, self.spatial, self.room_power)[1];
         if active || self.trim[1].is_ramping() {
             self.trim[1].set(hybrid);
@@ -309,7 +327,7 @@ impl Mixer {
     }
 
     pub fn update(&mut self, c: &BinauralConfig) {
-        let next_power = room_power_for(c, self.room_power_base);
+        let next_power = room_power_for(c, self.room_power_source);
         if (next_power - self.room_power).abs() > f32::EPSILON {
             self.room_power = next_power;
             let hybrid = gains(c, self.measured_gain, self.spatial, next_power)[1];
@@ -437,14 +455,48 @@ mod tests {
     #[test]
     fn room_power_tracks_geometry_and_drr_protection() {
         let mut c = BinauralConfig::reference();
-        let base = crate::room::reference_power();
+        let base = RoomPowerSource::Reference(crate::room::reference_power());
         let reference = room_power_for(&c, base);
+        assert!((reference - crate::room::reference_power()).abs() < 1e-6);
         c.hybrid.room_dims_m = [2.5, 4.0, 3.0];
         let close_walls = room_power_for(&c, base);
         assert!(close_walls > reference);
         c.hybrid.drr_front_protect_db += 6.0;
         let protected = room_power_for(&c, base);
-        assert!(protected > close_walls);
+        assert!(protected < close_walls);
+        c.hybrid.drr_front_protect_db = 24.0;
+        let max_protected = room_power_for(&c, base);
+        assert!(max_protected < protected);
+    }
+
+    #[test]
+    fn aligned_room_power_skips_geometry_rescaling_across_update_and_reset() {
+        let mut small = BinauralConfig::reference();
+        small.hybrid.room_dims_m = [2.0, 2.5, 2.2];
+        let aligned_power = 0.42;
+        let mut mixer = Mixer::new(&small, 1.0, 0, [1.0, 1.0]);
+        mixer.set_room_power(&small, RoomPowerSource::Aligned(aligned_power), false);
+        assert_eq!(mixer.room_power, aligned_power);
+
+        // Scalar updates while aligned apply only drr_scale, never geometry_scale.
+        let mut protected = small.clone();
+        protected.hybrid.drr_front_protect_db = 12.0;
+        mixer.update(&protected);
+        let expected_protected = aligned_power * 10.0_f32.powf(-0.5625 * (12.0 - 3.0) / 10.0);
+        assert!((mixer.room_power - expected_protected).abs() < 1e-6);
+
+        // Reset preserves the Aligned variant so geometry is still not double-scaled.
+        mixer.reset(&small);
+        assert_eq!(
+            mixer.room_power_source,
+            RoomPowerSource::Aligned(aligned_power)
+        );
+        assert_eq!(mixer.room_power, aligned_power);
+
+        // Restoring Reference re-enables geometry scaling for non-reference rooms.
+        let reference = crate::room::reference_power();
+        mixer.set_room_power(&small, RoomPowerSource::Reference(reference), false);
+        assert!(mixer.room_power > reference);
     }
 
     #[test]
@@ -471,7 +523,7 @@ mod tests {
         let mut cold_wet = dry.clone();
         cold_wet.hybrid.externalization = 1.0;
         let mut cold_mixer = Mixer::new(&cold_wet, 1.0, 0, [1.0, 1.0]);
-        let alt_power = crate::room::reference_power() * 2.5;
+        let alt_power = RoomPowerSource::Aligned(crate::room::reference_power() * 2.5);
         cold_mixer.set_room_power(&cold_wet, alt_power, false);
         assert!(!cold_mixer.trim[1].is_ramping());
         let expected_wet_gain = gains(

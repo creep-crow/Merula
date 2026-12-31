@@ -330,6 +330,7 @@ fn low_elevation_crossover_survives_every_linear_segment() {
                 let position = Position {
                     direction: [az, el],
                     radius,
+                    dvf_radius: radius,
                     order,
                     distance: 1.,
                 };
@@ -565,6 +566,7 @@ fn deferred_pose_matches_eager_knots_across_reversals_and_drain() {
             let position = Position {
                 direction: [az, el],
                 radius,
+                dvf_radius: radius,
                 order: config.hoa_order,
                 distance: 1.,
             };
@@ -701,6 +703,7 @@ fn knot_order_and_silent_gaps_preserve_the_same_impulse() {
             let position = Position {
                 direction: [az, el],
                 radius,
+                dvf_radius: radius,
                 order: 3,
                 distance: 1.,
             };

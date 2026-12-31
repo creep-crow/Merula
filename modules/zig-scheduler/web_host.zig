@@ -2,6 +2,7 @@
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! HTTP configuration, status, and live DSP reload. Never starts/stops sessions.
 const std = @import("std");
+const builtin = @import("builtin");
 const Document = @import("config_document.zig");
 const config_file = @import("config_file.zig");
 const ProfileReload = @import("profile_reload.zig");
@@ -112,7 +113,7 @@ extern "ole32" fn CoUninitialize() callconv(std.os.windows.WINAPI) void;
 extern "ole32" fn CoCreateInstance(rclsid: *const ComGuid, pUnkOuter: ?*anyopaque, dwClsContext: u32, riid: *const ComGuid, ppv: *?*anyopaque) callconv(std.os.windows.WINAPI) i32;
 extern "ole32" fn CoTaskMemFree(pv: ?*anyopaque) callconv(std.os.windows.WINAPI) void;
 extern "ole32" fn PropVariantClear(pvar: *PropVariant) callconv(std.os.windows.WINAPI) i32;
-const Context = struct { root: []const u8, home: []const u8, backend_runtime_dir: []const u8, fallback_web_dir: ?[]const u8 = null, allow_runtime_fallback: bool = false, ini: []const u8, port: u16, token: []const u8, owner: u32, language: []const u8 = "en", isolated_preview: bool = false, profiles: *ProfileReload };
+const Context = struct { root: []const u8, home: []const u8, backend_runtime_dir: []const u8, fallback_web_dir: ?[]const u8 = null, allow_runtime_fallback: bool = false, ini: []const u8, port: u16, token: []const u8, owner: u32, language: []const u8 = "en", isolated_preview: bool = false, profiles: *ProfileReload, preset_cache: *PresetMetadataCache };
 
 fn send(stream: std.net.Stream, code: u16, value: anytype) !void {
     const bytes = try u.json(value);
@@ -679,6 +680,50 @@ fn getConfig(ctx: Context, id: []const u8, stream: std.net.Stream) !void {
     // file. JSON.parse alone may round an inactive draft on an unrelated save.
     try send(stream, 200, .{ .id = id, .path = path, .exists = saved != null, .revision = &revision(saved), .config = parsed.value.root, .raw = saved, .validationError = validation_error, .validationErrorDetail = validation_detail, .formDefaults = suggestions, .apply = if (std.mem.eql(u8, id, "playback")) "fsa-restart-for-output" else "backend-restart" });
 }
+const TestHooks = struct {
+    active_write_locks: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    total_lock_acquires: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    ipc_saw_lock_held: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    status_fn: ?*const fn (Context) ?[]u8 = null,
+    reload_fn: ?*const fn (Context, playback.Config, []const u8, bool) anyerror![]u8 = null,
+
+    fn reset(self: *TestHooks) void {
+        self.active_write_locks.store(0, .release);
+        self.total_lock_acquires.store(0, .release);
+        self.ipc_saw_lock_held.store(false, .release);
+        self.status_fn = null;
+        self.reload_fn = null;
+    }
+
+    fn noteIpc(self: *TestHooks) void {
+        if (self.active_write_locks.load(.acquire) != 0) {
+            self.ipc_saw_lock_held.store(true, .release);
+        }
+    }
+};
+
+var test_hooks: if (builtin.is_test) TestHooks else void = if (builtin.is_test) .{} else {};
+
+const PlaybackLock = struct {
+    inner: config_file.WriteLock,
+
+    fn acquire(path: []const u8) !PlaybackLock {
+        const inner = try config_file.WriteLock.acquire(path);
+        if (builtin.is_test) {
+            _ = test_hooks.active_write_locks.fetchAdd(1, .acq_rel);
+            _ = test_hooks.total_lock_acquires.fetchAdd(1, .acq_rel);
+        }
+        return .{ .inner = inner };
+    }
+
+    fn release(self: PlaybackLock) void {
+        if (builtin.is_test) {
+            _ = test_hooks.active_write_locks.fetchSub(1, .acq_rel);
+        }
+        self.inner.release();
+    }
+};
+
 const PriorConfig = struct {
     bytes: ?[]u8,
     fn deinit(self: PriorConfig) void {
@@ -692,14 +737,21 @@ const PriorConfig = struct {
         }
     }
 };
-fn verifyRevision(path: []const u8, expected_revision: []const u8, stream: std.net.Stream) !?PriorConfig {
+fn checkRevision(path: []const u8, expected_revision: []const u8) !PriorConfig {
     const prior = u.read(path) catch |err| if (err == error.FileNotFound) null else return err;
     if (!std.mem.eql(u8, expected_revision, &revision(prior))) {
-        defer if (prior) |value| a.free(value);
-        try send(stream, 409, .{ .@"error" = "RevisionConflict" });
-        return null;
+        if (prior) |value| a.free(value);
+        return error.RevisionConflict;
     }
     return .{ .bytes = prior };
+}
+fn writeWithRevisionCheck(path: []const u8, expected_revision: []const u8, write_backup: bool, bytes: []const u8) !void {
+    const lock = try PlaybackLock.acquire(path);
+    defer lock.release();
+    const prior = try checkRevision(path, expected_revision);
+    defer prior.deinit();
+    if (write_backup) try prior.writeBackup(path);
+    try u.write(path, bytes);
 }
 const BackendStatus = struct {
     observed: ?std.json.Parsed(u.Value) = null,
@@ -707,7 +759,7 @@ const BackendStatus = struct {
     active_revision: ?[]const u8 = null,
     active_playback: ?std.json.Parsed(playback.Config) = null,
     fn query(ctx: Context) BackendStatus {
-        const reply = backend.requestWeb(ctx.backend_runtime_dir, ctx.fallback_web_dir, ctx.allow_runtime_fallback, "status", .{}) catch return .{};
+        const reply = queryBackendStatusRaw(ctx) orelse return .{};
         defer a.free(reply);
         var observed = u.parse(reply) catch return .{};
         if (!std.mem.eql(u8, u.string(u.field(observed.value, "sessionState")) catch "", "running")) {
@@ -734,6 +786,14 @@ const LiveReloadResult = struct {
     rolled_back: bool = false,
     apply_state: []const u8 = "next-session",
     fn request(ctx: Context, next_playback: playback.Config, new_rev: []const u8, preserve_convolution: bool) !LiveReloadResult {
+        if (builtin.is_test) {
+            test_hooks.noteIpc();
+            if (test_hooks.reload_fn) |hook| {
+                const mocked = try hook(ctx, next_playback, new_rev, preserve_convolution);
+                defer a.free(mocked);
+                return fromReply(mocked, new_rev);
+            }
+        }
         const reloaded = try backend.requestWeb(ctx.backend_runtime_dir, ctx.fallback_web_dir, ctx.allow_runtime_fallback, "reload-dsp", .{
             .playback = next_playback,
             .revision = new_rev,
@@ -761,24 +821,34 @@ const LiveReloadResult = struct {
 };
 
 /// Persistent updates share the write lock with ordinary saves and preset
-/// activation. Only a profile change begins a rollback chain. Other live DSP
+/// activation only for local disk operations; never hold the file lock across
+/// network I/O. Only a profile change begins a rollback chain. Other live DSP
 /// edits preserve their existing saved-draft semantics.
-fn publishLive(ctx: Context, path: []const u8, prior: PriorConfig, bytes: []const u8, next: playback.Config, baseline: BackendStatus) !LiveReloadResult {
+fn publishLive(ctx: Context, path: []const u8, expected_revision: []const u8, write_backup: bool, bytes: []const u8, next: playback.Config, baseline: BackendStatus) !LiveReloadResult {
     const active = baseline.active_playback.?.value;
     const digest = revision(bytes);
     const replacing = backend.binauralFilesChanged(active, next);
-    if (!replacing and ctx.profiles.pending.load(.acquire) == 0) {
-        try u.write(path, bytes);
+    var ticket: u64 = 0;
+    var session: []const u8 = "";
+    {
+        const lock = try PlaybackLock.acquire(path);
+        defer lock.release();
+        const prior = try checkRevision(path, expected_revision);
+        defer prior.deinit();
+        if (write_backup) try prior.writeBackup(path);
+        if (replacing or ctx.profiles.pending.load(.acquire) != 0) {
+            session = try u.string(u.field(u.field(baseline.observed.?.value, "session"), "id"));
+            ticket = try ctx.profiles.stage(path, session, prior.bytes, digest, baseline.active_revision, replacing);
+            errdefer ctx.profiles.unstage(ticket);
+            try u.write(path, bytes);
+        } else {
+            try u.write(path, bytes);
+        }
+    }
+    if (ticket == 0) {
         return LiveReloadResult.request(ctx, next, &digest, false) catch error.DspReloadFailed;
     }
-    const session = try u.string(u.field(u.field(baseline.observed.?.value, "session"), "id"));
-    const ticket = try ctx.profiles.stage(path, session, prior.bytes, digest, baseline.active_revision, replacing);
-    u.write(path, bytes) catch |err| {
-        ctx.profiles.unstage(ticket);
-        return err;
-    };
     var result = LiveReloadResult.request(ctx, next, &digest, false) catch recover: {
-        if (ticket == 0) return error.DspReloadFailed;
         // A lost HTTP reply is not proof that the controller rejected the
         // request. Check the revision without resubmitting the file import.
         if (queryBackendStatusRaw(ctx)) |raw| {
@@ -793,17 +863,25 @@ fn publishLive(ctx: Context, path: []const u8, prior: PriorConfig, bytes: []cons
         break :recover LiveReloadResult{};
     };
     ctx.profiles.submitted(ticket);
-    if (ticket != 0 and !result.pending_live) {
+    if (!result.pending_live) {
         if (!result.applied_live) {
             if (result.pending_rev != null) {
                 defer result.deinit();
                 // An earlier request is still in flight. Keep monitoring its
                 // outcome instead of discarding its rollback snapshots.
-                try ctx.profiles.rejectLatest(ticket, path);
+                if (ctx.profiles.targets(ticket, path, session)) {
+                    const lock = try PlaybackLock.acquire(path);
+                    defer lock.release();
+                    try ctx.profiles.rejectLatest(ticket, path);
+                }
                 return error.DspReloadBusy;
             }
             errdefer result.deinit();
-            try ctx.profiles.settle(ticket, path, session, result.active_rev orelse baseline.active_revision, true);
+            if (ctx.profiles.targets(ticket, path, session)) {
+                const lock = try PlaybackLock.acquire(path);
+                defer lock.release();
+                try ctx.profiles.settle(ticket, path, session, result.active_rev orelse baseline.active_revision, true);
+            }
             result.rolled_back = true;
             return result;
         }
@@ -826,7 +904,7 @@ fn settleProfiles(ctx: Context, ticket: u64, observed: u.Value) !void {
     const path = try configPath(ctx, "playback");
     defer a.free(path);
     if (!ctx.profiles.targets(ticket, path, id)) return;
-    const lock = try config_file.WriteLock.acquire(path);
+    const lock = try PlaybackLock.acquire(path);
     defer lock.release();
     try ctx.profiles.settle(ticket, path, id, active, failed);
 }
@@ -960,12 +1038,10 @@ fn putConfig(ctx: Context, id: []const u8, bytes: []const u8, stream: std.net.St
     const path = try configPath(ctx, id);
     defer a.free(path);
     // Serialize Web saves and require external editors to respect revisions.
-    const lock = try config_file.WriteLock.acquire(path);
-    defer lock.release();
-    const prior = (try verifyRevision(path, parsed.value.revision, stream)) orelse return;
-    defer prior.deinit();
-    try prior.writeBackup(path);
-    try u.write(path, encoded);
+    writeWithRevisionCheck(path, parsed.value.revision, true, encoded) catch |err| switch (err) {
+        error.RevisionConflict => return send(stream, 409, .{ .@"error" = "RevisionConflict" }),
+        else => return err,
+    };
     // FSA resolves the same user default; default saves do not require write
     // access to the installation INI. Explicit custom paths are already set.
     try getConfig(ctx, id, stream);
@@ -1010,10 +1086,6 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
     }
     const path = try configPath(ctx, "playback");
     defer a.free(path);
-    const lock = try config_file.WriteLock.acquire(path);
-    defer lock.release();
-    const prior = (try verifyRevision(path, parsed.value.revision, stream)) orelse return;
-    defer prior.deinit();
     var backend_status = BackendStatus.query(ctx);
     defer backend_status.deinit();
     var active_matches_live = false;
@@ -1040,6 +1112,11 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
     }
     const suggestions = try formDefaults(ctx, arena.allocator());
     if (!parsed.value.persist) {
+        const prior = checkRevision(path, parsed.value.revision) catch |err| switch (err) {
+            error.RevisionConflict => return send(stream, 409, .{ .@"error" = "RevisionConflict" }),
+            else => return err,
+        };
+        defer prior.deinit();
         if (active_matches_live) {
             // The solo mask is transient. A gain edit in the form may still
             // be unsaved, so keep the active input target on the wire.
@@ -1058,7 +1135,8 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
     }
     const new_rev = revision(encoded);
     if (active_matches_live) {
-        var reload = publishLive(ctx, path, prior, encoded, live_playback, backend_status) catch |err| switch (err) {
+        var reload = publishLive(ctx, path, parsed.value.revision, false, encoded, live_playback, backend_status) catch |err| switch (err) {
+            error.RevisionConflict => return send(stream, 409, .{ .@"error" = "RevisionConflict" }),
             error.DspReloadFailed, error.DspReloadBusy => return send(stream, 409, .{ .@"error" = @errorName(err) }),
             else => return err,
         };
@@ -1071,7 +1149,10 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
         }
         return send(stream, 200, buildDspApplyResponse(path, &new_rev, parsed.value.config.root, suggestions, reload, any_solo));
     }
-    try u.write(path, encoded);
+    writeWithRevisionCheck(path, parsed.value.revision, false, encoded) catch |err| switch (err) {
+        error.RevisionConflict => return send(stream, 409, .{ .@"error" = "RevisionConflict" }),
+        else => return err,
+    };
     try send(stream, 200, buildDspApplyResponse(path, &new_rev, parsed.value.config.root, suggestions, .{}, any_solo));
 }
 const RecenterError = struct {
@@ -1264,13 +1345,223 @@ fn presetPath(ctx: Context, name: []const u8) ![]u8 {
     defer a.free(filename);
     return u.join(&.{ dir, filename });
 }
+fn statModifiedMs(mtime: i128) i64 {
+    const ms = @divFloor(mtime, std.time.ns_per_ms);
+    return if (ms < 0) 0 else @intCast(ms);
+}
 fn fileModifiedMs(path: []const u8) i64 {
     const file = std.fs.cwd().openFile(path, .{}) catch return 0;
     defer file.close();
     const stat = file.stat() catch return 0;
-    const ms = @divFloor(stat.mtime, std.time.ns_per_ms);
-    return if (ms < 0) 0 else @intCast(ms);
+    return statModifiedMs(stat.mtime);
 }
+fn openPresetFile(path: []const u8) !std.fs.File {
+    if (@import("builtin").os.tag == .windows and module_guard.isWindowsDriveAbsolute(path)) {
+        const file_handle = try module_guard.openFileNoReparse(
+            a,
+            path,
+            module_guard.win.GENERIC_READ,
+            module_guard.win.FILE_SHARE_READ | module_guard.win.FILE_SHARE_WRITE | module_guard.win.FILE_SHARE_DELETE,
+            null,
+            module_guard.win.OPEN_EXISTING,
+            module_guard.win.FILE_ATTRIBUTE_NORMAL,
+            null,
+        );
+        return .{ .handle = file_handle };
+    }
+    return std.fs.cwd().openFile(path, .{});
+}
+const PresetMetadataCache = struct {
+    const Entry = struct {
+        mtime: i128,
+        size: u64,
+        revision: [64]u8,
+        valid: bool,
+        structural_json: ?[]u8,
+    };
+
+    const Hit = struct {
+        revision: [64]u8,
+        valid: bool,
+        matches_active_structure: bool,
+    };
+
+    allocator: std.mem.Allocator,
+    mutex: std.Thread.Mutex = .{},
+    scope_dir: ?[]u8 = null,
+    scope_root: ?[]u8 = null,
+    entries: std.StringHashMapUnmanaged(Entry) = .{},
+
+    fn init(allocator: std.mem.Allocator) PresetMetadataCache {
+        return .{ .allocator = allocator };
+    }
+
+    fn clearEntriesLocked(self: *PresetMetadataCache) void {
+        var it = self.entries.iterator();
+        while (it.next()) |kv| {
+            self.allocator.free(kv.key_ptr.*);
+            if (kv.value_ptr.structural_json) |s| self.allocator.free(s);
+        }
+        self.entries.clearRetainingCapacity();
+    }
+
+    fn deinit(self: *PresetMetadataCache) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.clearEntriesLocked();
+        self.entries.deinit(self.allocator);
+        if (self.scope_dir) |d| self.allocator.free(d);
+        if (self.scope_root) |r| self.allocator.free(r);
+        self.scope_dir = null;
+        self.scope_root = null;
+    }
+
+    fn matchesScopeLocked(self: *const PresetMetadataCache, dir_path: []const u8, root: []const u8) bool {
+        const sd = self.scope_dir orelse return false;
+        const sr = self.scope_root orelse return false;
+        return std.mem.eql(u8, sd, dir_path) and std.mem.eql(u8, sr, root);
+    }
+
+    fn ensureScopeLocked(self: *PresetMetadataCache, dir_path: []const u8, root: []const u8) !void {
+        if (self.matchesScopeLocked(dir_path, root)) return;
+        const new_dir = try self.allocator.dupe(u8, dir_path);
+        errdefer self.allocator.free(new_dir);
+        const new_root = try self.allocator.dupe(u8, root);
+        self.clearEntriesLocked();
+        if (self.scope_dir) |d| self.allocator.free(d);
+        if (self.scope_root) |r| self.allocator.free(r);
+        self.scope_dir = new_dir;
+        self.scope_root = new_root;
+    }
+
+    fn lookup(
+        self: *PresetMetadataCache,
+        dir_path: []const u8,
+        root: []const u8,
+        filename: []const u8,
+        mtime: i128,
+        size: u64,
+        active_structural_json: ?[]const u8,
+    ) ?Hit {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (!self.matchesScopeLocked(dir_path, root)) return null;
+        const entry = self.entries.get(filename) orelse return null;
+        if (entry.mtime != mtime or entry.size != size) return null;
+        const matches_active = if (active_structural_json) |active_json|
+            (if (entry.structural_json) |s| std.mem.eql(u8, active_json, s) else false)
+        else
+            false;
+        return .{
+            .revision = entry.revision,
+            .valid = entry.valid,
+            .matches_active_structure = matches_active,
+        };
+    }
+
+    fn put(
+        self: *PresetMetadataCache,
+        dir_path: []const u8,
+        root: []const u8,
+        filename: []const u8,
+        mtime: i128,
+        size: u64,
+        rev: [64]u8,
+        valid: bool,
+        structural_json: ?[]const u8,
+    ) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        try self.ensureScopeLocked(dir_path, root);
+        const owned_json = if (structural_json) |s| try self.allocator.dupe(u8, s) else null;
+        errdefer if (owned_json) |s| self.allocator.free(s);
+        if (self.entries.getPtr(filename)) |existing| {
+            if (existing.structural_json) |old| self.allocator.free(old);
+            existing.* = .{
+                .mtime = mtime,
+                .size = size,
+                .revision = rev,
+                .valid = valid,
+                .structural_json = owned_json,
+            };
+            return;
+        }
+        const owned_key = try self.allocator.dupe(u8, filename);
+        errdefer self.allocator.free(owned_key);
+        try self.entries.put(self.allocator, owned_key, .{
+            .mtime = mtime,
+            .size = size,
+            .revision = rev,
+            .valid = valid,
+            .structural_json = owned_json,
+        });
+    }
+
+    fn pruneMissing(
+        self: *PresetMetadataCache,
+        dir_path: []const u8,
+        root: []const u8,
+        seen: *const std.StringHashMapUnmanaged(void),
+    ) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (!self.matchesScopeLocked(dir_path, root)) return;
+        var to_remove = std.ArrayListUnmanaged([]const u8){};
+        defer to_remove.deinit(self.allocator);
+        var it = self.entries.keyIterator();
+        while (it.next()) |key_ptr| {
+            if (!seen.contains(key_ptr.*)) {
+                to_remove.append(self.allocator, key_ptr.*) catch return;
+            }
+        }
+        for (to_remove.items) |key| {
+            if (self.entries.fetchRemove(key)) |removed| {
+                self.allocator.free(removed.key);
+                if (removed.value.structural_json) |s| self.allocator.free(s);
+            }
+        }
+    }
+
+    fn clearScope(self: *PresetMetadataCache, dir_path: []const u8, root: []const u8) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (!self.matchesScopeLocked(dir_path, root)) return;
+        self.clearEntriesLocked();
+    }
+
+    fn invalidateName(self: *PresetMetadataCache, dir_path: []const u8, root: []const u8, name: []const u8) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (!self.matchesScopeLocked(dir_path, root)) return;
+        var buf: [presets.max_name_len + 5]u8 = undefined;
+        const filename = std.fmt.bufPrint(&buf, "{s}.json", .{name}) catch return;
+        var to_remove = std.ArrayListUnmanaged([]const u8){};
+        defer to_remove.deinit(self.allocator);
+        var it = self.entries.keyIterator();
+        while (it.next()) |key_ptr| {
+            if (std.ascii.eqlIgnoreCase(key_ptr.*, filename)) {
+                to_remove.append(self.allocator, key_ptr.*) catch return;
+            }
+        }
+        for (to_remove.items) |key| {
+            if (self.entries.fetchRemove(key)) |removed| {
+                self.allocator.free(removed.key);
+                if (removed.value.structural_json) |s| self.allocator.free(s);
+            }
+        }
+    }
+
+    fn count(self: *PresetMetadataCache) usize {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.entries.count();
+    }
+};
+const PresetListMetrics = struct {
+    file_opens: usize = 0,
+    cache_hits: usize = 0,
+    cache_misses: usize = 0,
+};
 const PresetSummary = struct {
     name: []const u8,
     revision: []const u8,
@@ -1281,6 +1572,95 @@ const PresetSummary = struct {
 };
 fn presetSummaryLessThan(_: void, lhs: PresetSummary, rhs: PresetSummary) bool {
     return std.mem.lessThan(u8, lhs.name, rhs.name);
+}
+fn collectPresetSummaries(
+    alloc: std.mem.Allocator,
+    cache: *PresetMetadataCache,
+    dir_path: []const u8,
+    root: []const u8,
+    session_running: bool,
+    effective_active_rev: ?[]const u8,
+    active_playback: ?playback.Config,
+    metrics: ?*PresetListMetrics,
+) ![]PresetSummary {
+    var dir = std.fs.cwd().openDir(dir_path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => {
+            cache.clearScope(dir_path, root);
+            return &[_]PresetSummary{};
+        },
+        else => return err,
+    };
+    defer dir.close();
+
+    const active_structural_json: ?[]u8 = if (session_running)
+        if (active_playback) |ap| backend.normalizedStructuralJson(alloc, ap) catch null else null
+    else
+        null;
+
+    var items = std.ArrayList(PresetSummary).init(alloc);
+    var seen = std.StringHashMapUnmanaged(void){};
+    var iter = dir.iterate();
+    while (try iter.next()) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.name, ".json")) continue;
+        const name = entry.name[0 .. entry.name.len - ".json".len];
+        if (!presets.isValidName(name)) continue;
+        const file_path = try std.fs.path.join(alloc, &.{ dir_path, entry.name });
+        const file = openPresetFile(file_path) catch continue;
+        defer file.close();
+        if (metrics) |m| m.file_opens += 1;
+        const stat = file.stat() catch continue;
+        const modified_ms = statModifiedMs(stat.mtime);
+
+        var rev_buf: [64]u8 = undefined;
+        var valid = false;
+        var live_compatible: ?bool = if (session_running) false else null;
+
+        if (cache.lookup(dir_path, root, entry.name, stat.mtime, stat.size, active_structural_json)) |hit| {
+            if (metrics) |m| m.cache_hits += 1;
+            rev_buf = hit.revision;
+            valid = hit.valid;
+            if (session_running) {
+                live_compatible = hit.valid and hit.matches_active_structure;
+            }
+        } else {
+            if (metrics) |m| m.cache_misses += 1;
+            const bytes = file.readToEndAlloc(a, 8 * 1024 * 1024) catch continue;
+            defer a.free(bytes);
+            rev_buf = revision(bytes);
+            var structural_json: ?[]u8 = null;
+            defer if (structural_json) |s| a.free(s);
+            if (playback.parseConfined(a, bytes, root)) |parsed| {
+                defer parsed.deinit();
+                valid = true;
+                structural_json = backend.normalizedStructuralJson(a, parsed.value) catch null;
+                if (session_running) {
+                    live_compatible = if (active_structural_json) |active_json|
+                        (if (structural_json) |s| std.mem.eql(u8, active_json, s) else false)
+                    else
+                        false;
+                }
+            } else |_| {}
+            cache.put(dir_path, root, entry.name, stat.mtime, stat.size, rev_buf, valid, structural_json) catch {};
+        }
+
+        const rev_copy = try alloc.dupe(u8, &rev_buf);
+        const name_copy = try alloc.dupe(u8, name);
+        const seen_key = try alloc.dupe(u8, entry.name);
+        try seen.put(alloc, seen_key, {});
+        const active = if (effective_active_rev) |ar| std.mem.eql(u8, rev_copy, ar) else false;
+        try items.append(.{
+            .name = name_copy,
+            .revision = rev_copy,
+            .modifiedMs = modified_ms,
+            .active = active,
+            .liveCompatible = live_compatible,
+            .valid = valid,
+        });
+    }
+    cache.pruneMissing(dir_path, root, &seen);
+    std.mem.sort(PresetSummary, items.items, {}, presetSummaryLessThan);
+    return items.items;
 }
 fn listPresets(ctx: Context, stream: std.net.Stream) !void {
     var arena = std.heap.ArenaAllocator.init(a);
@@ -1304,52 +1684,19 @@ fn listPresets(ctx: Context, stream: std.net.Stream) !void {
 
     const dir_path = try presetsDir(ctx);
     defer a.free(dir_path);
-    var dir = std.fs.cwd().openDir(dir_path, .{ .iterate = true }) catch |err| switch (err) {
-        error.FileNotFound => return send(stream, 200, .{
-            .presets = &[_]PresetSummary{},
-            .sessionRunning = backend_status.running,
-            .activeRevision = effective_active_rev,
-        }),
-        else => return err,
-    };
-    defer dir.close();
-
-    var items = std.ArrayList(PresetSummary).init(alloc);
-    var iter = dir.iterate();
-    while (try iter.next()) |entry| {
-        if (entry.kind != .file) continue;
-        if (!std.mem.endsWith(u8, entry.name, ".json")) continue;
-        const name = entry.name[0 .. entry.name.len - ".json".len];
-        if (!presets.isValidName(name)) continue;
-        const file_path = try std.fs.path.join(alloc, &.{ dir_path, entry.name });
-        const bytes = u.read(file_path) catch continue;
-        defer a.free(bytes);
-        const rev_buf = revision(bytes);
-        const rev_copy = try alloc.dupe(u8, &rev_buf);
-        const name_copy = try alloc.dupe(u8, name);
-        const modified_ms = fileModifiedMs(file_path);
-        var valid = false;
-        var live_compatible: ?bool = if (backend_status.running) false else null;
-        if (playback.parseConfined(a, bytes, ctx.root)) |parsed| {
-            defer parsed.deinit();
-            valid = true;
-            if (backend_status.running) {
-                live_compatible = if (backend_status.active_playback) |ap| (backend.onlyLiveDspChanged(ap.value, parsed.value) catch false) else false;
-            }
-        } else |_| {}
-        const active = if (effective_active_rev) |ar| std.mem.eql(u8, rev_copy, ar) else false;
-        try items.append(.{
-            .name = name_copy,
-            .revision = rev_copy,
-            .modifiedMs = modified_ms,
-            .active = active,
-            .liveCompatible = live_compatible,
-            .valid = valid,
-        });
-    }
-    std.mem.sort(PresetSummary, items.items, {}, presetSummaryLessThan);
+    const active_playback: ?playback.Config = if (backend_status.active_playback) |ap| ap.value else null;
+    const items = try collectPresetSummaries(
+        alloc,
+        ctx.preset_cache,
+        dir_path,
+        ctx.root,
+        backend_status.running,
+        effective_active_rev,
+        active_playback,
+        null,
+    );
     try send(stream, 200, .{
-        .presets = items.items,
+        .presets = items,
         .sessionRunning = backend_status.running,
         .activeRevision = effective_active_rev,
     });
@@ -1481,6 +1828,7 @@ fn putPreset(ctx: Context, raw_name: []const u8, bytes: []const u8, stream: std.
     } else {
         try u.write(path, encoded);
     }
+    ctx.preset_cache.invalidateName(dir_path, ctx.root, name);
     const rev = revision(encoded);
     const modified_ms = fileModifiedMs(path);
     try send(stream, 200, .{
@@ -1498,12 +1846,15 @@ fn deletePreset(ctx: Context, raw_name: []const u8, stream: std.net.Stream) !voi
         return sendValidationError(stream, describePlaybackError(arena.allocator(), err, null));
     };
     defer a.free(name);
+    const dir_path = try presetsDir(ctx);
+    defer a.free(dir_path);
     const path = try presetPath(ctx, name);
     defer a.free(path);
     std.fs.cwd().deleteFile(path) catch |err| switch (err) {
         error.FileNotFound => return send(stream, 404, .{ .@"error" = "PresetNotFound", .field = "name", .expected = "Existing preset name" }),
         else => return err,
     };
+    ctx.preset_cache.invalidateName(dir_path, ctx.root, name);
     try send(stream, 200, .{ .deleted = true, .name = name });
 }
 fn activatePreset(ctx: Context, raw_name: []const u8, bytes: []const u8, stream: std.net.Stream) !void {
@@ -1536,12 +1887,6 @@ fn activatePreset(ctx: Context, raw_name: []const u8, bytes: []const u8, stream:
 
     const path = try configPath(ctx, "playback");
     defer a.free(path);
-    const lock = try config_file.WriteLock.acquire(path);
-    defer lock.release();
-
-    const prior = (try verifyRevision(path, parsed_req.value.revision, stream)) orelse return;
-    defer prior.deinit();
-    try prior.writeBackup(path);
     const new_rev = revision(preset_bytes);
     const suggestions = try formDefaults(ctx, arena.allocator());
 
@@ -1550,7 +1895,9 @@ fn activatePreset(ctx: Context, raw_name: []const u8, bytes: []const u8, stream:
     if (backend_status.running) {
         const live_compatible = if (backend_status.active_playback) |active_parsed| try backend.onlyLiveDspChanged(active_parsed.value, next_playback.value) else false;
         if (live_compatible) {
-            var reload = publishLive(ctx, path, prior, preset_bytes, next_playback.value, backend_status) catch |err| {
+            var reload = publishLive(ctx, path, parsed_req.value.revision, true, preset_bytes, next_playback.value, backend_status) catch |err| {
+                if (err == error.RevisionConflict)
+                    return send(stream, 409, .{ .@"error" = "RevisionConflict" });
                 if (err == error.DspReloadBusy)
                     return send(stream, 409, .{ .@"error" = @errorName(err) });
                 if (err != error.DspReloadFailed) return err;
@@ -1566,11 +1913,17 @@ fn activatePreset(ctx: Context, raw_name: []const u8, bytes: []const u8, stream:
             }
             return send(stream, 200, buildPresetActivationResponse(name, path, &new_rev, preset_json.value.root, suggestions, reload, false, true));
         }
-        try u.write(path, preset_bytes);
+        writeWithRevisionCheck(path, parsed_req.value.revision, true, preset_bytes) catch |err| switch (err) {
+            error.RevisionConflict => return send(stream, 409, .{ .@"error" = "RevisionConflict" }),
+            else => return err,
+        };
         const restart_reload = LiveReloadResult{ .apply_state = "restart-required", .active_rev = backend_status.active_revision };
         return send(stream, 200, buildPresetActivationResponse(name, path, &new_rev, preset_json.value.root, suggestions, restart_reload, true, false));
     }
-    try u.write(path, preset_bytes);
+    writeWithRevisionCheck(path, parsed_req.value.revision, true, preset_bytes) catch |err| switch (err) {
+        error.RevisionConflict => return send(stream, 409, .{ .@"error" = "RevisionConflict" }),
+        else => return err,
+    };
     try send(stream, 200, buildPresetActivationResponse(name, path, &new_rev, preset_json.value.root, suggestions, .{}, false, null));
 }
 fn fsaSnapshot(ctx: Context) ?c.FSA_WebSnapshot {
@@ -1595,6 +1948,10 @@ fn fsaSnapshot(ctx: Context) ?c.FSA_WebSnapshot {
     return null;
 }
 fn queryBackendStatusRaw(ctx: Context) ?[]u8 {
+    if (builtin.is_test) {
+        test_hooks.noteIpc();
+        if (test_hooks.status_fn) |hook| return hook(ctx);
+    }
     return backend.requestWeb(ctx.backend_runtime_dir, ctx.fallback_web_dir, ctx.allow_runtime_fallback, "status", .{}) catch null;
 }
 
@@ -2171,8 +2528,11 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
     const fallback_web_dir: ?[]const u8 = if (explicit_home or std.ascii.eqlIgnoreCase(backend_runtime_dir, home)) null else home;
     var profiles = ProfileReload{};
     defer profiles.deinit();
+    var preset_cache = PresetMetadataCache.init(a);
+    defer preset_cache.deinit();
     const ctx = Context{
         .profiles = &profiles,
+        .preset_cache = &preset_cache,
         .root = root,
         .home = home,
         .backend_runtime_dir = backend_runtime_dir,
@@ -2274,4 +2634,648 @@ test "classifyRecenterFailure maps missing session, crossfeed, stale, faulted, a
     try std.testing.expectEqualStrings("TrackerFaulted", faulted_res.code);
     try std.testing.expectEqualStrings("socket", faulted_res.fault.?);
     try std.testing.expectEqualStrings("udpPortInUse", faulted_res.faultDetail.?);
+}
+
+test "collectPresetSummaries caches metadata by mtime and size, handles invalid/modified/deleted presets, and resets on root change" {
+    const testing_alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realpathAlloc(testing_alloc, ".");
+    defer testing_alloc.free(dir_path);
+    const root_a = "C:\\fixture\\root-a";
+    const root_b = "C:\\fixture\\root-b";
+
+    const live_json = "{\"driver\":\"asio:test\",\"master\":0.75,\"sampleRate\":48000}";
+    const structural_json = "{\"driver\":\"asio:test\",\"master\":1.0,\"sampleRate\":96000}";
+    const invalid_json = "{not valid json";
+
+    try tmp.dir.writeFile(.{ .sub_path = "Alpha.json", .data = live_json });
+    try tmp.dir.writeFile(.{ .sub_path = "Beta.json", .data = structural_json });
+    try tmp.dir.writeFile(.{ .sub_path = "Broken.json", .data = invalid_json });
+
+    var active_parsed = try playback.parseConfined(testing_alloc, "{\"driver\":\"asio:test\",\"master\":1.0,\"sampleRate\":48000}", root_a);
+    defer active_parsed.deinit();
+    const alpha_rev = revision(live_json);
+
+    var cache = PresetMetadataCache.init(testing_alloc);
+    defer cache.deinit();
+
+    // 1. Cold scan while session is running: P opens, P misses, 0 hits.
+    var arena1 = std.heap.ArenaAllocator.init(testing_alloc);
+    defer arena1.deinit();
+    var m1 = PresetListMetrics{};
+    const first = try collectPresetSummaries(arena1.allocator(), &cache, dir_path, root_a, true, &alpha_rev, active_parsed.value, &m1);
+    try std.testing.expectEqual(@as(usize, 3), first.len);
+    try std.testing.expectEqual(@as(usize, 3), m1.file_opens);
+    try std.testing.expectEqual(@as(usize, 3), m1.cache_misses);
+    try std.testing.expectEqual(@as(usize, 0), m1.cache_hits);
+
+    try std.testing.expectEqualStrings("Alpha", first[0].name);
+    try std.testing.expectEqualStrings(&alpha_rev, first[0].revision);
+    try std.testing.expect(first[0].active);
+    try std.testing.expectEqual(@as(?bool, true), first[0].liveCompatible);
+    try std.testing.expect(first[0].valid);
+    try std.testing.expect(first[0].modifiedMs >= 0);
+
+    try std.testing.expectEqualStrings("Beta", first[1].name);
+    try std.testing.expect(!first[1].active);
+    try std.testing.expectEqual(@as(?bool, false), first[1].liveCompatible);
+    try std.testing.expect(first[1].valid);
+
+    try std.testing.expectEqualStrings("Broken", first[2].name);
+    try std.testing.expect(!first[2].active);
+    try std.testing.expectEqual(@as(?bool, false), first[2].liveCompatible);
+    try std.testing.expect(!first[2].valid);
+
+    // 2. Warm refresh: P opens, 0 misses, P hits, identical summary fields.
+    var arena2 = std.heap.ArenaAllocator.init(testing_alloc);
+    defer arena2.deinit();
+    var m2 = PresetListMetrics{};
+    const second = try collectPresetSummaries(arena2.allocator(), &cache, dir_path, root_a, true, &alpha_rev, active_parsed.value, &m2);
+    try std.testing.expectEqual(first.len, second.len);
+    try std.testing.expectEqual(@as(usize, 3), m2.file_opens);
+    try std.testing.expectEqual(@as(usize, 0), m2.cache_misses);
+    try std.testing.expectEqual(@as(usize, 3), m2.cache_hits);
+    for (first, second) |lhs, rhs| {
+        try std.testing.expectEqualStrings(lhs.name, rhs.name);
+        try std.testing.expectEqualStrings(lhs.revision, rhs.revision);
+        try std.testing.expectEqual(lhs.modifiedMs, rhs.modifiedMs);
+        try std.testing.expectEqual(lhs.active, rhs.active);
+        try std.testing.expectEqual(lhs.liveCompatible, rhs.liveCompatible);
+        try std.testing.expectEqual(lhs.valid, rhs.valid);
+    }
+
+    // 3. Idle session returns liveCompatible = null while still hitting the cache.
+    var arena_idle = std.heap.ArenaAllocator.init(testing_alloc);
+    defer arena_idle.deinit();
+    var m_idle = PresetListMetrics{};
+    const idle = try collectPresetSummaries(arena_idle.allocator(), &cache, dir_path, root_a, false, &alpha_rev, null, &m_idle);
+    try std.testing.expectEqual(@as(usize, 3), m_idle.cache_hits);
+    for (idle) |item| {
+        try std.testing.expectEqual(@as(?bool, null), item.liveCompatible);
+    }
+
+    // 4. Modifying a file (different size/content) invalidates only that preset.
+    const beta_now_live = "{\"driver\":\"asio:test\",\"master\":0.50,\"sampleRate\":48000,\"outputProcessing\":{\"limiter\":{\"enabled\":true,\"ceiling\":0.85}}}";
+    try tmp.dir.writeFile(.{ .sub_path = "Beta.json", .data = beta_now_live });
+    var arena3 = std.heap.ArenaAllocator.init(testing_alloc);
+    defer arena3.deinit();
+    var m3 = PresetListMetrics{};
+    const third = try collectPresetSummaries(arena3.allocator(), &cache, dir_path, root_a, true, &alpha_rev, active_parsed.value, &m3);
+    try std.testing.expectEqual(@as(usize, 1), m3.cache_misses);
+    try std.testing.expectEqual(@as(usize, 2), m3.cache_hits);
+    const beta_new_rev = revision(beta_now_live);
+    try std.testing.expectEqualStrings(&beta_new_rev, third[1].revision);
+    try std.testing.expectEqual(@as(?bool, true), third[1].liveCompatible);
+
+    // 5. Explicit invalidation handles same-size/same-mtime overwrites safely.
+    cache.invalidateName(dir_path, root_a, "Alpha");
+    var arena4 = std.heap.ArenaAllocator.init(testing_alloc);
+    defer arena4.deinit();
+    var m4 = PresetListMetrics{};
+    _ = try collectPresetSummaries(arena4.allocator(), &cache, dir_path, root_a, true, &alpha_rev, active_parsed.value, &m4);
+    try std.testing.expectEqual(@as(usize, 1), m4.cache_misses);
+    try std.testing.expectEqual(@as(usize, 2), m4.cache_hits);
+
+    // 6. Deleting a preset prunes its cached entry on refresh.
+    try tmp.dir.deleteFile("Broken.json");
+    var arena5 = std.heap.ArenaAllocator.init(testing_alloc);
+    defer arena5.deinit();
+    var m5 = PresetListMetrics{};
+    const fifth = try collectPresetSummaries(arena5.allocator(), &cache, dir_path, root_a, true, &alpha_rev, active_parsed.value, &m5);
+    try std.testing.expectEqual(@as(usize, 2), fifth.len);
+    try std.testing.expectEqual(@as(usize, 2), cache.count());
+    try std.testing.expectEqual(@as(usize, 2), m5.cache_hits);
+
+    // 7. Changing ctx.root resets cache scope and forces re-parsing.
+    var arena6 = std.heap.ArenaAllocator.init(testing_alloc);
+    defer arena6.deinit();
+    var m6 = PresetListMetrics{};
+    _ = try collectPresetSummaries(arena6.allocator(), &cache, dir_path, root_b, true, &alpha_rev, active_parsed.value, &m6);
+    try std.testing.expectEqual(@as(usize, 2), m6.cache_misses);
+    try std.testing.expectEqual(@as(usize, 0), m6.cache_hits);
+}
+
+test "collectPresetSummaries scaling benchmark for 10, 50, and 200 presets" {
+    const testing_alloc = std.testing.allocator;
+    const counts = [_]usize{ 10, 50, 200 };
+    const root = "C:\\fixture\\bench-root";
+    var active_parsed = try playback.parseConfined(testing_alloc, "{\"driver\":\"asio:test\",\"master\":1.0,\"sampleRate\":48000}", root);
+    defer active_parsed.deinit();
+
+    for (counts) |preset_count| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir_path = try tmp.dir.realpathAlloc(testing_alloc, ".");
+        defer testing_alloc.free(dir_path);
+
+        for (0..preset_count) |i| {
+            var name_buf: [32]u8 = undefined;
+            const filename = try std.fmt.bufPrint(&name_buf, "Preset-{d:0>3}.json", .{i});
+            var body_buf: [128]u8 = undefined;
+            const sr: u32 = if (i % 2 == 0) 48000 else 96000;
+            const body = try std.fmt.bufPrint(&body_buf, "{{\"driver\":\"asio:test\",\"master\":0.{d:0>2},\"sampleRate\":{d}}}", .{ (i % 90) + 10, sr });
+            try tmp.dir.writeFile(.{ .sub_path = filename, .data = body });
+        }
+
+        var cache = PresetMetadataCache.init(testing_alloc);
+        defer cache.deinit();
+
+        var cold_arena = std.heap.ArenaAllocator.init(testing_alloc);
+        defer cold_arena.deinit();
+        var cold_metrics = PresetListMetrics{};
+        const cold_start = std.time.nanoTimestamp();
+        const cold_items = try collectPresetSummaries(cold_arena.allocator(), &cache, dir_path, root, true, null, active_parsed.value, &cold_metrics);
+        const cold_ns = std.time.nanoTimestamp() - cold_start;
+
+        var warm_arena = std.heap.ArenaAllocator.init(testing_alloc);
+        defer warm_arena.deinit();
+        var warm_metrics = PresetListMetrics{};
+        const warm_start = std.time.nanoTimestamp();
+        const warm_items = try collectPresetSummaries(warm_arena.allocator(), &cache, dir_path, root, true, null, active_parsed.value, &warm_metrics);
+        const warm_ns = std.time.nanoTimestamp() - warm_start;
+
+        try std.testing.expectEqual(preset_count, cold_items.len);
+        try std.testing.expectEqual(preset_count, warm_items.len);
+        try std.testing.expectEqual(preset_count, cold_metrics.file_opens);
+        try std.testing.expectEqual(preset_count, cold_metrics.cache_misses);
+        try std.testing.expectEqual(@as(usize, 0), cold_metrics.cache_hits);
+        try std.testing.expectEqual(preset_count, warm_metrics.file_opens);
+        try std.testing.expectEqual(@as(usize, 0), warm_metrics.cache_misses);
+        try std.testing.expectEqual(preset_count, warm_metrics.cache_hits);
+        try std.testing.expect(cold_ns >= 0 and warm_ns >= 0);
+    }
+}
+
+fn testPlaybackJson(master: []const u8, brir_file: ?[]const u8) ![]u8 {
+    if (brir_file) |brir| {
+        return u.fmt(
+            "{{\"renderer\":\"binaural\",\"outputBackend\":\"wasapi\",\"wasapi\":{{\"endpointId\":\"{{0.0.0.00000000}}.{{77b2c5f3-cf42-4d93-8770-8528e102135e}}\"}},\"master\":{s},\"binaural\":{{\"mode\":\"brir\",\"brirFile\":\"{s}\"}}}}",
+            .{ master, brir },
+        );
+    }
+    return u.fmt(
+        "{{\"renderer\":\"binaural\",\"outputBackend\":\"wasapi\",\"wasapi\":{{\"endpointId\":\"{{0.0.0.00000000}}.{{77b2c5f3-cf42-4d93-8770-8528e102135e}}\"}},\"master\":{s},\"binaural\":{{\"mode\":\"hybrid\"}}}}",
+        .{master},
+    );
+}
+
+fn testRunningStatusJson(root: []const u8, active_rev: []const u8, playback_json: []const u8, pending_rev: ?[]const u8, dsp_err: ?[]const u8) ![]u8 {
+    var confined = try playback.parseConfined(a, playback_json, root);
+    defer confined.deinit();
+    const active_playback_json = try u.json(confined.value);
+    defer a.free(active_playback_json);
+    const pending_json = if (pending_rev) |rev| try u.fmt("\"{s}\"", .{rev}) else try a.dupe(u8, "null");
+    defer a.free(pending_json);
+    const err_json = if (dsp_err) |msg| try u.fmt("\"{s}\"", .{msg}) else try a.dupe(u8, "null");
+    defer a.free(err_json);
+    return u.fmt(
+        "{{\"sessionState\":\"running\",\"session\":{{\"id\":\"test-session\",\"playback\":{s},\"activeConfigurationRevision\":\"{s}\",\"pendingConfigurationRevision\":{s},\"dspReloadError\":{s}}}}}",
+        .{ active_playback_json, active_rev, pending_json, err_json },
+    );
+}
+
+fn makeTestContext(root: []const u8, home: []const u8, ini: []const u8, profiles: *ProfileReload, preset_cache: *PresetMetadataCache) Context {
+    return .{
+        .root = root,
+        .home = home,
+        .backend_runtime_dir = home,
+        .ini = ini,
+        .port = 0,
+        .token = "test-token",
+        .owner = 0,
+        .isolated_preview = true,
+        .profiles = profiles,
+        .preset_cache = preset_cache,
+    };
+}
+
+fn testLoopbackPair() !struct { server_stream: std.net.Stream, client_stream: std.net.Stream } {
+    const addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var listener = try addr.listen(.{});
+    defer listener.deinit();
+    const port = listener.listen_address.getPort();
+    const connect_addr = try std.net.Address.parseIp4("127.0.0.1", port);
+    const client_stream = try std.net.tcpConnectToAddress(connect_addr);
+    errdefer client_stream.close();
+    const accepted = try listener.accept();
+    return .{ .server_stream = accepted.stream, .client_stream = client_stream };
+}
+
+fn readHttpResponseAlloc(stream: std.net.Stream) ![]u8 {
+    var io = try SocketIO.init(stream, 5000);
+    var out = std.ArrayList(u8).init(a);
+    errdefer out.deinit();
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = try io.read(&buf);
+        if (n == 0) break;
+        try out.appendSlice(buf[0..n]);
+    }
+    return out.toOwnedSlice();
+}
+
+test "publishLive releases WriteLock before reload-dsp IPC and preserves optimistic concurrency" {
+    test_hooks.reset();
+    defer test_hooks.reset();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(root);
+    const home = try u.join(&.{ root, "home" });
+    defer a.free(home);
+    try std.fs.cwd().makePath(home);
+    const ini = try u.join(&.{ root, "fsa.ini" });
+    defer a.free(ini);
+    try u.write(ini, "[NSP]\nScheduler=Zig\n");
+    const path = try u.join(&.{ home, "playback.json" });
+    defer a.free(path);
+
+    const initial_json = try testPlaybackJson("1.0", null);
+    defer a.free(initial_json);
+    const next_json = try testPlaybackJson("0.8", null);
+    defer a.free(next_json);
+    try u.write(path, initial_json);
+
+    const initial_rev = revision(initial_json);
+    const status_json = try testRunningStatusJson(root, &initial_rev, initial_json, null, null);
+    defer a.free(status_json);
+
+    const HookState = struct {
+        var status_body: []const u8 = "";
+        var playback_path: []const u8 = "";
+        var lock_free_during_ipc: bool = false;
+
+        fn statusHook(_: Context) ?[]u8 {
+            return a.dupe(u8, status_body) catch null;
+        }
+
+        fn reloadHook(_: Context, _: playback.Config, new_rev: []const u8, _: bool) anyerror![]u8 {
+            // Proves the OS file lock is actually released during reload-dsp IPC.
+            const probe_lock = try config_file.WriteLock.acquire(playback_path);
+            probe_lock.release();
+            lock_free_during_ipc = true;
+            return u.fmt(
+                "{{\"sessionState\":\"running\",\"session\":{{\"id\":\"test-session\",\"activeConfigurationRevision\":\"{s}\",\"pendingConfigurationRevision\":null,\"dspReloadError\":null}}}}",
+                .{new_rev},
+            );
+        }
+    };
+    HookState.status_body = status_json;
+    HookState.playback_path = path;
+    HookState.lock_free_during_ipc = false;
+    test_hooks.status_fn = HookState.statusHook;
+    test_hooks.reload_fn = HookState.reloadHook;
+
+    var profiles = ProfileReload{};
+    defer profiles.deinit();
+    var preset_cache = PresetMetadataCache.init(a);
+    defer preset_cache.deinit();
+    const ctx = makeTestContext(root, home, ini, &profiles, &preset_cache);
+
+    var baseline = BackendStatus.query(ctx);
+    defer baseline.deinit();
+    try std.testing.expect(baseline.running);
+    try std.testing.expect(baseline.active_playback != null);
+    try std.testing.expect(!test_hooks.ipc_saw_lock_held.load(.acquire));
+
+    var next_parsed = try playback.parseConfined(a, next_json, root);
+    defer next_parsed.deinit();
+
+    var reload = try publishLive(ctx, path, &initial_rev, false, next_json, next_parsed.value, baseline);
+    defer reload.deinit();
+    try std.testing.expect(reload.applied_live);
+    try std.testing.expect(HookState.lock_free_during_ipc);
+    try std.testing.expect(!test_hooks.ipc_saw_lock_held.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), test_hooks.active_write_locks.load(.acquire));
+
+    // A racing save on the stale base revision must still fail with RevisionConflict.
+    try std.testing.expectError(error.RevisionConflict, publishLive(ctx, path, &initial_rev, false, next_json, next_parsed.value, baseline));
+}
+
+test "publishLive rollback restores prior playback.json on failure and skips rollback if newer revision replaced it" {
+    test_hooks.reset();
+    defer test_hooks.reset();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(root);
+    const home = try u.join(&.{ root, "home" });
+    defer a.free(home);
+    try std.fs.cwd().makePath(home);
+    const ini = try u.join(&.{ root, "fsa.ini" });
+    defer a.free(ini);
+    try u.write(ini, "[NSP]\nScheduler=Zig\n");
+    const path = try u.join(&.{ home, "playback.json" });
+    defer a.free(path);
+
+    const initial_json = try testPlaybackJson("1.0", null);
+    defer a.free(initial_json);
+    const bad_brir_json = try testPlaybackJson("1.0", "C:/draft.sofa");
+    defer a.free(bad_brir_json);
+    const newer_json = try testPlaybackJson("0.65", null);
+    defer a.free(newer_json);
+    try u.write(path, initial_json);
+
+    const initial_rev = revision(initial_json);
+    const status_json = try testRunningStatusJson(root, &initial_rev, initial_json, null, null);
+    defer a.free(status_json);
+
+    const RollbackHook = struct {
+        var status_body: []const u8 = "";
+        var active_rev: []const u8 = "";
+        var playback_path: []const u8 = "";
+        var intervening_bytes: ?[]const u8 = null;
+
+        fn statusHook(_: Context) ?[]u8 {
+            return a.dupe(u8, status_body) catch null;
+        }
+
+        fn reloadFailHook(_: Context, _: playback.Config, _: []const u8, _: bool) anyerror![]u8 {
+            // Simulate a concurrent persisted save arriving while reload-dsp is in flight.
+            if (intervening_bytes) |replacement| {
+                const lock = try config_file.WriteLock.acquire(playback_path);
+                defer lock.release();
+                try u.write(playback_path, replacement);
+            }
+            return u.fmt(
+                "{{\"sessionState\":\"running\",\"session\":{{\"id\":\"test-session\",\"activeConfigurationRevision\":\"{s}\",\"pendingConfigurationRevision\":null,\"dspReloadError\":\"NoDspPipelineAvailable\"}}}}",
+                .{active_rev},
+            );
+        }
+    };
+    RollbackHook.status_body = status_json;
+    RollbackHook.active_rev = &initial_rev;
+    RollbackHook.playback_path = path;
+    RollbackHook.intervening_bytes = null;
+    test_hooks.status_fn = RollbackHook.statusHook;
+    test_hooks.reload_fn = RollbackHook.reloadFailHook;
+
+    var profiles = ProfileReload{};
+    defer profiles.deinit();
+    var preset_cache = PresetMetadataCache.init(a);
+    defer preset_cache.deinit();
+    const ctx = makeTestContext(root, home, ini, &profiles, &preset_cache);
+
+    var baseline = BackendStatus.query(ctx);
+    defer baseline.deinit();
+    try std.testing.expect(baseline.running);
+    try std.testing.expect(baseline.active_playback != null);
+    var bad_parsed = try playback.parseConfined(a, bad_brir_json, root);
+    defer bad_parsed.deinit();
+
+    // Case 1: No newer edit intervened -> rollback restores prior playback.json cleanly.
+    {
+        var reload = try publishLive(ctx, path, &initial_rev, false, bad_brir_json, bad_parsed.value, baseline);
+        defer reload.deinit();
+        try std.testing.expect(reload.rolled_back);
+        try std.testing.expect(!test_hooks.ipc_saw_lock_held.load(.acquire));
+        const on_disk = try u.read(path);
+        defer a.free(on_disk);
+        try std.testing.expectEqualStrings(initial_json, on_disk);
+    }
+
+    // Case 2: Newer persisted revision replaced playback.json while IPC was in flight -> skip rollback.
+    RollbackHook.intervening_bytes = newer_json;
+    {
+        var reload = try publishLive(ctx, path, &initial_rev, false, bad_brir_json, bad_parsed.value, baseline);
+        defer reload.deinit();
+        try std.testing.expect(reload.rolled_back);
+        try std.testing.expect(!test_hooks.ipc_saw_lock_held.load(.acquire));
+        const on_disk = try u.read(path);
+        defer a.free(on_disk);
+        try std.testing.expectEqualStrings(newer_json, on_disk);
+    }
+}
+
+test "applyDsp transient solo skips WriteLock and delayed reload-dsp allows concurrent writes" {
+    test_hooks.reset();
+    defer test_hooks.reset();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(root);
+    const home = try u.join(&.{ root, "home" });
+    defer a.free(home);
+    try std.fs.cwd().makePath(home);
+    const ini = try u.join(&.{ root, "fsa.ini" });
+    defer a.free(ini);
+    try u.write(ini, "[NSP]\nScheduler=Zig\n");
+    const path = try u.join(&.{ home, "playback.json" });
+    defer a.free(path);
+
+    const initial_json = try testPlaybackJson("1.0", null);
+    defer a.free(initial_json);
+    const next_json = try testPlaybackJson("0.75", null);
+    defer a.free(next_json);
+    try u.write(path, initial_json);
+
+    const initial_rev = revision(initial_json);
+    const status_json = try testRunningStatusJson(root, &initial_rev, initial_json, null, null);
+    defer a.free(status_json);
+
+    const SlowHook = struct {
+        var status_body: []const u8 = "";
+        var delay_ns: u64 = 0;
+        var entered = std.atomic.Value(bool).init(false);
+
+        fn statusHook(_: Context) ?[]u8 {
+            return a.dupe(u8, status_body) catch null;
+        }
+
+        fn reloadHook(_: Context, _: playback.Config, new_rev: []const u8, preserve_convolution: bool) anyerror![]u8 {
+            if (!preserve_convolution and delay_ns > 0) {
+                entered.store(true, .release);
+                std.time.sleep(delay_ns);
+            }
+            return u.fmt(
+                "{{\"sessionState\":\"running\",\"session\":{{\"id\":\"test-session\",\"activeConfigurationRevision\":\"{s}\",\"pendingConfigurationRevision\":null,\"dspReloadError\":null}}}}",
+                .{new_rev},
+            );
+        }
+    };
+    SlowHook.status_body = status_json;
+    SlowHook.delay_ns = 0;
+    SlowHook.entered.store(false, .release);
+    test_hooks.status_fn = SlowHook.statusHook;
+    test_hooks.reload_fn = SlowHook.reloadHook;
+
+    var profiles = ProfileReload{};
+    defer profiles.deinit();
+    var preset_cache = PresetMetadataCache.init(a);
+    defer preset_cache.deinit();
+    const ctx = makeTestContext(root, home, ini, &profiles, &preset_cache);
+
+    // 1. Transient solo toggle (persist == false) must acquire zero file locks.
+    {
+        const solo_req = try u.fmt(
+            "{{\"revision\":\"{s}\",\"config\":{s},\"solo\":[true,false],\"persist\":false}}",
+            .{ initial_rev, initial_json },
+        );
+        defer a.free(solo_req);
+        const pair = try testLoopbackPair();
+        defer pair.client_stream.close();
+        {
+            defer pair.server_stream.close();
+            try applyDsp(ctx, solo_req, pair.server_stream);
+        }
+        const resp = try readHttpResponseAlloc(pair.client_stream);
+        defer a.free(resp);
+        try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 "));
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"transient\":true") != null);
+        try std.testing.expectEqual(@as(usize, 0), test_hooks.total_lock_acquires.load(.acquire));
+        try std.testing.expect(!test_hooks.ipc_saw_lock_held.load(.acquire));
+    }
+
+    // 2. While a persisted applyDsp spends 500 ms inside reload-dsp IPC, a
+    // concurrent putConfig and transient solo toggle succeed without ConfigurationBusy.
+    SlowHook.delay_ns = 500 * std.time.ns_per_ms;
+    SlowHook.entered.store(false, .release);
+    const persist_req = try u.fmt(
+        "{{\"revision\":\"{s}\",\"config\":{s},\"persist\":true}}",
+        .{ initial_rev, next_json },
+    );
+    defer a.free(persist_req);
+
+    const Worker = struct {
+        ctx: Context,
+        req: []const u8,
+        ok: bool = false,
+        done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        fn run(self: *@This()) void {
+            defer self.done.store(true, .release);
+            const pair = testLoopbackPair() catch return;
+            defer pair.client_stream.close();
+            {
+                defer pair.server_stream.close();
+                applyDsp(self.ctx, self.req, pair.server_stream) catch return;
+            }
+            const resp = readHttpResponseAlloc(pair.client_stream) catch return;
+            defer a.free(resp);
+            self.ok = std.mem.startsWith(u8, resp, "HTTP/1.1 200 ");
+        }
+    };
+    var worker = Worker{ .ctx = ctx, .req = persist_req };
+    const thread = try std.Thread.spawn(.{}, Worker.run, .{&worker});
+    var joined = false;
+    defer if (!joined) thread.join();
+
+    while (!SlowHook.entered.load(.acquire) and !worker.done.load(.acquire)) {
+        std.time.sleep(5 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(SlowHook.entered.load(.acquire));
+
+    // Concurrent transient solo during 500 ms reload-dsp delay succeeds.
+    const staged_rev = revision(next_json);
+    {
+        const solo_req = try u.fmt(
+            "{{\"revision\":\"{s}\",\"config\":{s},\"solo\":[false,true],\"persist\":false}}",
+            .{ staged_rev, next_json },
+        );
+        defer a.free(solo_req);
+        const pair = try testLoopbackPair();
+        defer pair.client_stream.close();
+        {
+            defer pair.server_stream.close();
+            try applyDsp(ctx, solo_req, pair.server_stream);
+        }
+        const resp = try readHttpResponseAlloc(pair.client_stream);
+        defer a.free(resp);
+        try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 "));
+    }
+
+    // Concurrent putConfig during 500 ms reload-dsp delay succeeds without ConfigurationBusy.
+    {
+        const put_json = try testPlaybackJson("0.9", null);
+        defer a.free(put_json);
+        const put_req = try u.fmt("{{\"revision\":\"{s}\",\"config\":{s}}}", .{ staged_rev, put_json });
+        defer a.free(put_req);
+        const pair = try testLoopbackPair();
+        defer pair.client_stream.close();
+        {
+            defer pair.server_stream.close();
+            try putConfig(ctx, "playback", put_req, pair.server_stream);
+        }
+        const resp = try readHttpResponseAlloc(pair.client_stream);
+        defer a.free(resp);
+        try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 "));
+    }
+
+    joined = true;
+    thread.join();
+    try std.testing.expect(worker.ok);
+    try std.testing.expect(!test_hooks.ipc_saw_lock_held.load(.acquire));
+}
+
+test "activatePreset releases WriteLock before BackendStatus.query and publishLive IPC" {
+    test_hooks.reset();
+    defer test_hooks.reset();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(root);
+    const home = try u.join(&.{ root, "home" });
+    defer a.free(home);
+    const presets_dir = try u.join(&.{ home, "presets" });
+    defer a.free(presets_dir);
+    try std.fs.cwd().makePath(presets_dir);
+    const ini = try u.join(&.{ root, "fsa.ini" });
+    defer a.free(ini);
+    try u.write(ini, "[NSP]\nScheduler=Zig\n");
+    const path = try u.join(&.{ home, "playback.json" });
+    defer a.free(path);
+    const preset_file = try u.join(&.{ presets_dir, "LivePreset.json" });
+    defer a.free(preset_file);
+
+    const initial_json = try testPlaybackJson("1.0", null);
+    defer a.free(initial_json);
+    const preset_json = try testPlaybackJson("0.85", null);
+    defer a.free(preset_json);
+    try u.write(path, initial_json);
+    try u.write(preset_file, preset_json);
+
+    const initial_rev = revision(initial_json);
+    const status_json = try testRunningStatusJson(root, &initial_rev, initial_json, null, null);
+    defer a.free(status_json);
+
+    const PresetHook = struct {
+        var status_body: []const u8 = "";
+        fn statusHook(_: Context) ?[]u8 {
+            return a.dupe(u8, status_body) catch null;
+        }
+        fn reloadHook(_: Context, _: playback.Config, new_rev: []const u8, _: bool) anyerror![]u8 {
+            return u.fmt(
+                "{{\"sessionState\":\"running\",\"session\":{{\"id\":\"test-session\",\"activeConfigurationRevision\":\"{s}\",\"pendingConfigurationRevision\":null,\"dspReloadError\":null}}}}",
+                .{new_rev},
+            );
+        }
+    };
+    PresetHook.status_body = status_json;
+    test_hooks.status_fn = PresetHook.statusHook;
+    test_hooks.reload_fn = PresetHook.reloadHook;
+
+    var profiles = ProfileReload{};
+    defer profiles.deinit();
+    var preset_cache = PresetMetadataCache.init(a);
+    defer preset_cache.deinit();
+    const ctx = makeTestContext(root, home, ini, &profiles, &preset_cache);
+
+    const req = try u.fmt("{{\"revision\":\"{s}\"}}", .{initial_rev});
+    defer a.free(req);
+    const pair = try testLoopbackPair();
+    defer pair.client_stream.close();
+    {
+        defer pair.server_stream.close();
+        try activatePreset(ctx, "LivePreset", req, pair.server_stream);
+    }
+    const resp = try readHttpResponseAlloc(pair.client_stream);
+    defer a.free(resp);
+    try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 "));
+    try std.testing.expect(std.mem.indexOf(u8, resp, "\"appliedLive\":true") != null);
+    try std.testing.expect(!test_hooks.ipc_saw_lock_held.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), test_hooks.active_write_locks.load(.acquire));
 }

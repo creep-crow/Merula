@@ -464,7 +464,7 @@ mod tests {
         // frame, including a queued third bank, and reset determinism.
         let mut cfg = crate::BinauralConfig::reference().hybrid;
         cfg.externalization = 1.0;
-        let mut room = crate::room::Room::new(&cfg);
+        let mut room = crate::room::Room::new_precomputed(&cfg, crate::room::prepare_room(&cfg));
         let send: Vec<[f32; 4]> = (0..120)
             .map(|n| {
                 let p = n as f32 * 0.05;
@@ -477,11 +477,11 @@ mod tests {
             if step == 10 {
                 cfg.room_dims_m = [5.8, 6.2, 3.4];
                 cfg.rt60_mid_s = 0.55;
-                room.configure(&cfg);
+                room.configure_precomputed(&cfg, crate::room::prepare_room(&cfg));
             } else if step == 12 {
                 cfg.room_dims_m = [3.2, 4.1, 2.5];
                 cfg.rt60_mid_s = 0.18;
-                room.configure(&cfg);
+                room.configure_precomputed(&cfg, crate::room::prepare_room(&cfg));
             }
             block.fill([0.; 2]);
             room.add(&send, &mut block, &crate::HeadPose::default());
@@ -493,7 +493,8 @@ mod tests {
         assert!(crossfade_energy > 1e-3);
 
         room.reset();
-        let mut fresh_room = crate::room::Room::new(&cfg);
+        let mut fresh_room =
+            crate::room::Room::new_precomputed(&cfg, crate::room::prepare_room(&cfg));
         let mut out_reset = [[0_f32; 2]; 120];
         let mut out_fresh = [[0_f32; 2]; 120];
         for _ in 0..30 {
