@@ -241,7 +241,16 @@ export class EarSelectionWizard {
     const selected = reveal?.decision === 'select-candidate';
     const banner = make('p', t(selected ? 'config.earWizard.recommendationReady' : 'config.earWizard.recommendationKeep'), {className: 'ear-wizard-recommendation', role: 'status'});
     const scoreList = make('dl', '', {className: 'ear-wizard-score-summary'});
-    for (const [label, value] of [[t('config.earWizard.localizationScore'), reveal?.localizationScores ? Object.values(reveal.localizationScores).reduce((sum, score) => sum + Number(score), 0).toFixed(2) : '0.00'], [t('config.earWizard.timbreScore'), reveal?.timbreScores ? Object.values(reveal.timbreScores).reduce((sum, score) => sum + Number(score), 0).toFixed(2) : '0.00'], [t('config.earWizard.holdoutConsistency'), reveal?.holdoutConsistent ? t('config.earWizard.consistent') : t('config.earWizard.inconsistent')]]) {
+    const formatScore = (scalar, map) => (
+      typeof scalar === 'number' && Number.isFinite(scalar)
+        ? scalar
+        : map ? Object.values(map).reduce((sum, score) => sum + Number(score), 0) : 0
+    ).toFixed(2);
+    for (const [label, value] of [
+      [t('config.earWizard.localizationScore'), formatScore(reveal?.localizationScore, reveal?.localizationScores)],
+      [t('config.earWizard.timbreScore'), formatScore(reveal?.timbreScore, reveal?.timbreScores)],
+      [t('config.earWizard.holdoutConsistency'), reveal?.holdoutConsistent ? t('config.earWizard.consistent') : t('config.earWizard.inconsistent')],
+    ]) {
       append(scoreList, make('dt', label), make('dd', value));
     }
     const table = make('table', '', {className: 'ear-wizard-rounds'});

@@ -88,7 +88,8 @@ export function scoreDirectionAccuracy(perceived, target) {
   const uP = directionToUnitVector(perceivedCoords.azimuthDeg, perceivedCoords.elevationDeg);
   const uT = directionToUnitVector(targetCoords.azimuthDeg, targetCoords.elevationDeg);
   const dot = clamp(uP[0] * uT[0] + uP[1] * uT[1] + uP[2] * uT[2], -1, 1);
-  const angularErrorDeg = (Math.acos(dot) * 180) / Math.PI;
+  const exactCoords = perceivedCoords.azimuthDeg === targetCoords.azimuthDeg && perceivedCoords.elevationDeg === targetCoords.elevationDeg;
+  const angularErrorDeg = exactCoords ? 0 : (Math.acos(dot) * 180) / Math.PI;
   const frontBackError = (uT[0] > 0.15 && uP[0] < -0.15) || (uT[0] < -0.15 && uP[0] > 0.15);
   const elevationErrorDeg = Math.abs(perceivedCoords.elevationDeg - targetCoords.elevationDeg);
   const elevationSignFlip = targetCoords.elevationDeg * perceivedCoords.elevationDeg < 0;
@@ -167,6 +168,8 @@ export class EarSelection {
     this.initialBaseline = clone(config.baseline ?? this.current);
     this.localizationScores = new Map();
     this.timbreScores = new Map();
+    this.observedLocalizationScore = 0;
+    this.observedTimbreScore = 0;
     this.localizationPosterior = new Map();
     this.timbrePosterior = new Map();
     this.holdoutAnswers = [];
@@ -184,6 +187,8 @@ export class EarSelection {
     this.timbrePosterior = new Map();
     this.localizationScores = new Map();
     this.timbreScores = new Map();
+    this.observedLocalizationScore = 0;
+    this.observedTimbreScore = 0;
     const init = candidate => {
       if (!candidate) return;
       const id = candidateKey(candidate);
@@ -365,9 +370,11 @@ export class EarSelection {
     this.answers.push(answer);
     if (round.phase === 'localization') {
       const outcome = directionScore ? directionScore.accuracy : 1;
+      this.observedLocalizationScore += value * outcome;
       this.#updateBradleyTerry(this.localizationPosterior, this.localizationScores, selected.clusterId, other.clusterId, outcome, value);
     }
     if (round.phase === 'timbre') {
+      this.observedTimbreScore += value;
       this.#updateBradleyTerry(this.timbrePosterior, this.timbreScores, selected.clusterId, other.clusterId, 1, value);
     }
     if (round.phase === 'holdout') this.holdoutAnswers.push(selected.clusterId);
@@ -430,6 +437,8 @@ export class EarSelection {
     if (this.phase !== 'complete') return null;
     return {
       rounds: this.rounds.map(round => ({index: round.index, phase: round.phase, options: clone(round.options), target: round._target ? clone(round._target) : null, answer: clone(this.answers.find(item => item.round === round.index) ?? null)})),
+      localizationScore: this.observedLocalizationScore,
+      timbreScore: this.observedTimbreScore,
       localizationScores: Object.fromEntries(this.localizationScores),
       timbreScores: Object.fromEntries(this.timbreScores),
       holdoutConsistent: this.holdoutAnswers.length === 0 || this.holdoutAnswers.every(id => id === candidateKey(this.winner)),
@@ -445,8 +454,8 @@ export class EarSelection {
       mode: 'blind-ear-selection',
       roundCount: this.answers.length,
       rounds: this.answers.map(item => ({round: item.round, phase: item.phase, selectedClusterId: safeClusterId(item.selectedClusterId) ?? 'cluster-0', score: item.score})),
-      localizationScore: [...this.localizationScores.values()].reduce((sum, value) => sum + value, 0),
-      timbreScore: [...this.timbreScores.values()].reduce((sum, value) => sum + value, 0),
+      localizationScore: this.observedLocalizationScore,
+      timbreScore: this.observedTimbreScore,
       holdoutConsistent: Boolean(holdoutConsistent),
       decision: this.decision ?? (this.phase === 'cancelled' ? 'cancelled' : 'keep-current'),
       winnerClusterId: this.decision === 'select-candidate' ? candidateKey(this.winner) : this.decision === 'cancelled' ? null : 'control',

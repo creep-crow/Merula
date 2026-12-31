@@ -281,3 +281,83 @@ await seedWizard.start(7, 'wav', false, 0x12345678);
 assert.equal(seedWizard.selection.seed, explicitFirstSeed);
 assert.deepEqual(seedWizard.round.slotOrder, explicitFirstOrder);
 console.log('PASS wizard per-session random seeding and explicit deterministic seed override');
+
+// Telemetry and reveal UI regression: cumulative observed scores remain non-zero under Bradley-Terry updates
+const accurateTelemetry = accurateTrial.telemetrySummary('wav');
+const invertedTelemetry = invertedTrial.telemetrySummary('wav');
+assert.equal(accurateTelemetry.localizationScore, 4, 'accurate 7-round trial accumulates 4 localization points');
+assert.equal(accurateTelemetry.timbreScore, 1, 'accurate 7-round trial accumulates 1 timbre point');
+assert.ok(invertedTelemetry.localizationScore < accurateTelemetry.localizationScore, 'inverted direction lowers observed localization score');
+assert.equal(tie.telemetrySummary('wav').localizationScore, 0);
+assert.equal(tie.telemetrySummary('wav').timbreScore, 0);
+
+function makeFakeElement(tag) {
+  const el = {
+    tagName: tag.toUpperCase(),
+    className: '',
+    textContent: '',
+    dataset: {},
+    attributes: {},
+    children: [],
+    hidden: false,
+    append(...nodes) {
+      for (const node of nodes) {
+        if (node) this.children.push(node);
+      }
+    },
+    replaceChildren(...nodes) {
+      this.children = [];
+      this.append(...nodes);
+    },
+    setAttribute(key, value) { this.attributes[key] = String(value); },
+    addEventListener() {},
+    querySelector() { return null; },
+  };
+  return el;
+}
+
+const previousDocument = globalThis.document;
+try {
+  globalThis.document = {createElement: tag => makeFakeElement(tag)};
+  const container = makeFakeElement('div');
+  let submittedTelemetry = null;
+  const uiWizard = new EarSelectionWizard({
+    container,
+    client: {
+      auditionAudio: async () => null,
+      selectionSummary: async payload => { submittedTelemetry = payload; },
+    },
+    candidates: sixCandidates,
+    current: {clusterId: 'control', sofaPath: 'C:/private/current.sofa'},
+    candidatesFromServer: true,
+  });
+  await uiWizard.start(7, 'wav', false, 17);
+  let uiRound = uiWizard.round;
+  while (uiRound) {
+    const [optA, optB] = uiRound.options;
+    const pick = trueStrength[optA.clusterId] >= trueStrength[optB.clusterId] ? 0 : 1;
+    const target = uiWizard.selection.rounds.at(-1)._target;
+    const result = uiWizard.answer(pick, 1, uiRound.phase === 'localization' ? target.region : null);
+    if (result.done) break;
+    uiRound = result.round;
+  }
+  await Promise.resolve();
+  assert.ok(submittedTelemetry, 'wizard submits telemetry summary on reveal');
+  assert.ok(submittedTelemetry.localizationScore > 0, `expected non-zero telemetry localizationScore, got ${submittedTelemetry.localizationScore}`);
+  assert.ok(submittedTelemetry.timbreScore > 0, `expected non-zero telemetry timbreScore, got ${submittedTelemetry.timbreScore}`);
+  assert.equal(submittedTelemetry.localizationScore, 4);
+  assert.equal(submittedTelemetry.timbreScore, 1);
+
+  const scoreList = container.children.find(node => node.className === 'ear-wizard-score-summary');
+  assert.ok(scoreList, 'reveal UI renders score summary definition list');
+  const ddValues = scoreList.children.filter(node => node.tagName === 'DD').map(node => node.textContent);
+  assert.equal(ddValues.length, 3);
+  assert.notEqual(ddValues[0], '0.00', 'reveal UI localization score must not collapse to 0.00');
+  assert.notEqual(ddValues[1], '0.00', 'reveal UI timbre score must not collapse to 0.00');
+  assert.equal(ddValues[0], '4.00');
+  assert.equal(ddValues[1], '1.00');
+} finally {
+  if (previousDocument === undefined) delete globalThis.document;
+  else globalThis.document = previousDocument;
+}
+console.log('PASS non-zero telemetry and reveal UI cumulative observed score regression');
