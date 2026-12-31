@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from importlib.util import module_from_spec, spec_from_file_location
+import io
+import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -659,6 +662,254 @@ class ControlWorkerTests(unittest.TestCase):
                 icacls_calls[0][1:], ("/setowner", "*S-1-5-32-544", "/T", "/Q")
             )
             self.assertEqual(icacls_calls[1][1:], ("/reset", "/T", "/Q"))
+
+
+class ManagedWebHostTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.support = _load_module(
+            "test_scheduler_web_host_support",
+            REPO_ROOT / "modules/zig-scheduler/_scheduler_test_support.py",
+        )
+
+    def test_exports_managed_web_host_and_preserves_existing_symbols(self) -> None:
+        expected_exports = {
+            "FLAGS",
+            "WebHostClient",
+            "is_windows_elevated",
+            "managed_serve_host",
+            "managed_web_host",
+            "reserve_loopback_port",
+            "run_icacls",
+            "stage_trusted_install_subtree",
+            "wait_for",
+        }
+        self.assertTrue(expected_exports.issubset(set(self.support.__all__)))
+        for name in expected_exports:
+            self.assertTrue(hasattr(self.support, name), name)
+        port = self.support.reserve_loopback_port()
+        self.assertIsInstance(port, int)
+        self.assertGreater(port, 0)
+        self.assertLessEqual(port, 65535)
+
+    def test_managed_web_host_startup_optional_home_extra_args_and_client(
+        self,
+    ) -> None:
+        stub_code = """
+import http.server
+import json
+import os
+import sys
+
+args = sys.argv[1:]
+port = int(args[args.index("--port") + 1])
+marker = os.environ.get("MERULA_TEST_MARKER", "")
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, format, *fmt_args):
+        return
+
+    def do_GET(self):
+        payload = json.dumps({
+            "path": self.path,
+            "argv": args,
+            "marker": marker,
+        }).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(length).decode("utf-8")
+        payload = json.dumps({"echo": body, "token": self.headers.get("X-Token")}).encode("utf-8")
+        self.send_response(201)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+http.server.HTTPServer(("127.0.0.1", port), Handler).serve_forever()
+"""
+        real_popen = self.support.subprocess.Popen
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            stub = base / "fake_web_host.py"
+            stub.write_text(stub_code, encoding="utf-8")
+            root = base / "root"
+            ini = base / "fsa.ini"
+            home = base / "home"
+            observed_commands: list[list[str]] = []
+
+            def fake_popen(command, **kwargs):
+                observed_commands.append(list(command))
+                return real_popen(
+                    [sys.executable, str(stub), *command[1:]],
+                    **kwargs,
+                )
+
+            custom_env = dict(os.environ, MERULA_TEST_MARKER="custom-env-value")
+            with patch.object(self.support.subprocess, "Popen", fake_popen):
+                # With --home and extra_args
+                with self.support.managed_web_host(
+                    base / "merula-scheduler.exe",
+                    root,
+                    ini,
+                    home=home,
+                    extra_args=["--owner-pid", "42", "--isolated-preview"],
+                    env=custom_env,
+                    ready_path="/api/web/bootstrap",
+                    ready_timeout=5,
+                ) as client:
+                    self.assertIsInstance(client, self.support.WebHostClient)
+                    self.assertEqual(client.ready_payload["path"], "/api/web/bootstrap")
+                    self.assertEqual(client.ready_payload["marker"], "custom-env-value")
+                    self.assertIn("--home", client.ready_payload["argv"])
+                    self.assertIn(str(home), client.ready_payload["argv"])
+                    self.assertEqual(
+                        client.ready_payload["argv"][-3:],
+                        ["--owner-pid", "42", "--isolated-preview"],
+                    )
+                    status, body, headers = client.request(
+                        "POST",
+                        "/api/echo",
+                        body="hello",
+                        headers={"X-Token": "abc"},
+                    )
+                    self.assertEqual(status, 201)
+                    self.assertEqual(
+                        json.loads(body), {"echo": "hello", "token": "abc"}
+                    )
+                    self.assertIn("Content-Type", headers)
+                    fetched = client.get_json("/api/web/config/playback")
+                    self.assertEqual(fetched["path"], "/api/web/config/playback")
+                    proc_with_home = client.process
+                self.assertIsNotNone(proc_with_home.poll())
+                self.assertTrue(proc_with_home.stderr.closed)
+
+                # Without --home, polling /api/web/status
+                with self.support.managed_web_host(
+                    base / "merula-scheduler.exe",
+                    root,
+                    ini,
+                    env=custom_env,
+                    ready_path="/api/web/status",
+                    ready_timeout=5,
+                    request_timeout=2,
+                ) as client:
+                    self.assertEqual(client.ready_payload["path"], "/api/web/status")
+                    self.assertNotIn("--home", client.ready_payload["argv"])
+                    proc_no_home = client.process
+                self.assertIsNotNone(proc_no_home.poll())
+                self.assertTrue(proc_no_home.stderr.closed)
+
+            self.assertEqual(len(observed_commands), 2)
+            self.assertEqual(observed_commands[0][1], "web-host")
+            self.assertIn("--home", observed_commands[0])
+            self.assertNotIn("--home", observed_commands[1])
+
+    def test_managed_web_host_reports_early_exit_stderr_and_closes_pipe(self) -> None:
+        real_popen = self.support.subprocess.Popen
+        spawned: list[subprocess.Popen[bytes]] = []
+
+        def fake_popen(command, **kwargs):
+            script = (
+                r"import sys; "
+                r"sys.stderr.buffer.write(b'\xff early boot failure\n'); "
+                r"sys.exit(3)"
+            )
+            proc = real_popen([sys.executable, "-c", script], **kwargs)
+            spawned.append(proc)
+            return proc
+
+        with patch.object(self.support.subprocess, "Popen", fake_popen):
+            with self.assertRaisesRegex(
+                RuntimeError, r"exited early with code 3.*early boot failure"
+            ):
+                with self.support.managed_web_host(
+                    "fake-host.exe",
+                    "/tmp/root",
+                    "/tmp/fsa.ini",
+                    ready_timeout=5,
+                ):
+                    self.fail("managed_web_host should not yield after early exit")
+        self.assertEqual(len(spawned), 1)
+        self.assertTrue(spawned[0].stderr.closed)
+
+    def test_managed_web_host_readiness_timeout_reaps_process(self) -> None:
+        real_popen = self.support.subprocess.Popen
+        spawned: list[subprocess.Popen[bytes]] = []
+
+        def fake_popen(command, **kwargs):
+            proc = real_popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"], **kwargs
+            )
+            spawned.append(proc)
+            return proc
+
+        with patch.object(self.support.subprocess, "Popen", fake_popen):
+            with self.assertRaisesRegex(
+                RuntimeError,
+                r"did not become ready on /api/web/status within 0\.15s",
+            ):
+                with self.support.managed_web_host(
+                    "fake-host.exe",
+                    "/tmp/root",
+                    "/tmp/fsa.ini",
+                    ready_path="/api/web/status",
+                    ready_timeout=0.15,
+                    poll_interval=0.02,
+                ):
+                    self.fail("managed_web_host should not yield on readiness timeout")
+        self.assertEqual(len(spawned), 1)
+        self.assertIsNotNone(spawned[0].poll())
+        self.assertTrue(spawned[0].stderr.closed)
+
+    def test_managed_web_host_forced_teardown_falls_back_to_kill(self) -> None:
+        events: list[str] = []
+
+        class StubProcess:
+            def __init__(self) -> None:
+                self.returncode: int | None = None
+                self.stderr = io.BytesIO(b"")
+
+            def poll(self) -> int | None:
+                return self.returncode
+
+            def terminate(self) -> None:
+                events.append("terminate")
+
+            def kill(self) -> None:
+                events.append("kill")
+                self.returncode = -9
+
+            def wait(self, timeout: float | None = None) -> int:
+                events.append(f"wait:{timeout}")
+                if self.returncode is None:
+                    raise subprocess.TimeoutExpired(cmd="fake", timeout=timeout or 0)
+                return self.returncode
+
+        stub = StubProcess()
+        with (
+            patch.object(self.support.subprocess, "Popen", return_value=stub),
+            patch.object(
+                self.support.WebHostClient,
+                "request",
+                return_value=(200, b'{"token":"ok"}', {}),
+            ),
+        ):
+            with self.support.managed_web_host(
+                "fake-host.exe",
+                "/tmp/root",
+                "/tmp/fsa.ini",
+                exit_timeout=1.5,
+            ) as client:
+                self.assertEqual(client.ready_payload, {"token": "ok"})
+
+        self.assertEqual(events, ["terminate", "wait:1.5", "kill", "wait:1.5"])
+        self.assertTrue(stub.stderr.closed)
 
 
 if __name__ == "__main__":
