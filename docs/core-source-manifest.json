@@ -53,7 +53,7 @@
     },
     {
       "path": "MODIFICATIONS.md",
-      "sha256": "3e7429b150e501aebb96af3ca36c7f1dbc50bbc68c44395d995ba24f6da9e050"
+      "sha256": "74f7eb24f57c4d92494062bec95a9b9150965085435b532b787092befa58bece"
     },
     {
       "path": "NOTICE",
@@ -413,11 +413,11 @@
     },
     {
       "path": "modules/audio-backends/src/asio_backend.cpp",
-      "sha256": "353eab86645ee95788b388b5c6e0520842ddcae1e104628d5a190894fbcfe49d"
+      "sha256": "3fbbbe22f4cf905061a1ebd03533fb3416314cd63c28b2da06c95e11a3a3518f"
     },
     {
       "path": "modules/audio-backends/src/asio_backend.h",
-      "sha256": "75fccf0bb49614ae64628f87fe45d9164ddfcbaf417151ee12562ece93132f33"
+      "sha256": "07797f54a01d7114980777e4477c0d4cc684b67d1089794b8f2e6e126b2159df"
     },
     {
       "path": "modules/audio-backends/src/asio_device_config.h",
@@ -461,15 +461,15 @@
     },
     {
       "path": "modules/audio-backends/src/diagnostic_file.h",
-      "sha256": "836b985fd2f9f2e926b035b92e927e64e9f6b09614f0263789fac467bf7a1ac9"
+      "sha256": "5b0911c92d8883b80d64d9465d6139733b6de5e7e77603d0a9453990d5d1b328"
     },
     {
       "path": "modules/audio-backends/src/diagnostics.cpp",
-      "sha256": "9b6bcd16f152e5924390748cbf5372c9d6d5c4da135cc2d0a48b935db9f2f9f9"
+      "sha256": "8e56b8a8fcf1110cc4c564d79ebbdcc8f66e297907bdfa2792e9d7c142450699"
     },
     {
       "path": "modules/audio-backends/src/diagnostics.h",
-      "sha256": "a36d1b064d4afe7aaa59fce9d86c906ae2f4900d21670cae9b15ed35464d50e1"
+      "sha256": "3e76f1fbade4b959196de300359c022acc19da82893360841e4c2704e9a1ef4b"
     },
     {
       "path": "modules/audio-backends/src/json_text.h",
@@ -589,7 +589,7 @@
     },
     {
       "path": "modules/audio-backends/tests/asio_runtime_tests.cpp",
-      "sha256": "743050a16ece6d6441a564549c9b77451ada369f7027f4bef80f546bffeae6ea"
+      "sha256": "58620354f3795967cee5d490e72012c1878748aff315f1de245f232f192512b4"
     },
     {
       "path": "modules/audio-backends/tests/asio_test_driver.h",
@@ -957,7 +957,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/sofa_library.rs",
-      "sha256": "7306f6053c8f85065d5870c9ed460dab0c264d4867fecfeb542d5775bbeb9dca"
+      "sha256": "c321f284851346334ffaef16ceed34b6cd4a7fa288dc8263f3e0128ce5a99de6"
     },
     {
       "path": "modules/binaural-renderer/src/solver.rs",
@@ -4005,7 +4005,7 @@
     },
     {
       "path": "modules/visualization-frontend/configuration.js",
-      "sha256": "8b3ce2102c030b54642ae29d9b6daba0c9fd39d30bc97d87fcd2b8ea65f10f53"
+      "sha256": "86b573672988afea42161944720f0ef9e56d24e61724cda6d5fce90ec172ba08"
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -4017,7 +4017,7 @@
     },
     {
       "path": "modules/visualization-frontend/ear-selection-wizard.js",
-      "sha256": "d523a5d26be8c1a3fef85e1105489ef9e6883609baf366feea15cbbeca239975"
+      "sha256": "3f831dd4208c224c1b60e2136b58a2d47fa693f812c80acc2001a0d59a5ff306"
     },
     {
       "path": "modules/visualization-frontend/ear-selection.js",
@@ -4045,7 +4045,7 @@
     },
     {
       "path": "modules/visualization-frontend/i18n-messages.js",
-      "sha256": "5fa369a8ee7c90bf3e8ac401d30ceaac6b209e833a42e818eafb1e28ec0b4129"
+      "sha256": "6922e516a7a78297cd947bd624b03d13cbda76a7aba78159aca546118a9fc052"
     },
     {
       "path": "modules/visualization-frontend/i18n.js",
@@ -4153,11 +4153,11 @@
     },
     {
       "path": "modules/visualization-frontend/sofa-library.js",
-      "sha256": "a463f603c631830bc1bcc42fe13ca74889344132eb009249b29c6f18842d8626"
+      "sha256": "a58d77090c5a8680b8370a549262a03253a0af410bb6322501f8fa35e498952b"
     },
     {
       "path": "modules/visualization-frontend/sofa-wizard.css",
-      "sha256": "5d5fed3648c0163b5768b26275a60d3c25e6e60bf9b6eee859e54cf5d41117a9"
+      "sha256": "64a87a59ef57cfed91d5928e99fa096de7d93233d9d7690435d52f588c8c1ea9"
     },
     {
       "path": "modules/visualization-frontend/spatial-pattern.js",
@@ -4205,7 +4205,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-configuration-page.js",
-      "sha256": "6d5ad6189eaee682e3059b1bb6b2b6b2718a7962c0cd8e5daf2938205727b10d"
+      "sha256": "086211353107ce88664bfd746a7e8bb04505998dbe9e7df44ed26f725ff02180"
     },
     {
       "path": "modules/visualization-frontend/test-configuration.js",
@@ -4221,7 +4221,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-ear-selection.js",
-      "sha256": "fcd8f94382825197b80bc473c794d9e3b4a703e27a424c2935d208cf4a10ae39"
+      "sha256": "8ce46ff7b9ba3f0ab9ab4958215bca501aa67c1bf314a42320c041aab56d1480"
     },
     {
       "path": "modules/visualization-frontend/test-eq-probe.js",
@@ -4281,7 +4281,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-sofa-library.js",
-      "sha256": "79ac453ebeab43f4a4f6af21984c0ca7c51115a9e4d3433a9638fc4e89abc832"
+      "sha256": "ade83b0671a8fa7e7c449eddcce8d81ac01d66edbbaf07dab438a96935b4de34"
     },
     {
       "path": "modules/visualization-frontend/test-spatial-pattern.js",
@@ -4329,7 +4329,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-weak-field.js",
-      "sha256": "606af6b05866c45cc17b3947035850ec3980ef3eb957ad14e082a9b8a6902de8"
+      "sha256": "e95f2ddeefaaf5f8feefbdf1f445c7e1c863d44cc3af46021f1fd13f224b4612"
     },
     {
       "path": "modules/visualization-frontend/tokens.css",
@@ -4357,7 +4357,7 @@
     },
     {
       "path": "modules/visualization-frontend/weak-field.js",
-      "sha256": "6c60dafeb92e7917a26ecdc03f7ee4c15cc45b4120910f177583d71aac0946b7"
+      "sha256": "f5f837d7f9f69893bf411f7757b8c3aae2e75cf9d8ad4754a0ee6f77db956493"
     },
     {
       "path": "modules/zig-scheduler/Build.ps1",
