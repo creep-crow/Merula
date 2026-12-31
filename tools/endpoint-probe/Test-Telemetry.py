@@ -3,7 +3,6 @@
 
 import argparse
 import ctypes as C
-import importlib.util
 import json
 import math
 import os
@@ -11,6 +10,8 @@ from pathlib import Path
 import struct
 import tempfile
 import unittest
+
+import probe_harness
 
 ROOT = Path(__file__).resolve().parents[2]
 TAP_SCHEMA = "nsp-output-tap/0.2"
@@ -379,11 +380,7 @@ class TelemetryTests(unittest.TestCase):
         self.assertEqual(max(map(abs, ch11)), 2.0)
 
     def test_python_control_wrapper(self):
-        spec = importlib.util.spec_from_file_location(
-            "telemetry_control", ROOT / "tools/endpoint-probe/Native-Roar.py"
-        )
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+        module = probe_harness.load_sibling("telemetry_control", "Native-Roar.py")
         pipeline = module.NativePipeline(Path(self.temp.name), args.dll.resolve())
         pipeline.prepare(TAP_FRAMES)
         try:
