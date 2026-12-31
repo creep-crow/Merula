@@ -901,6 +901,114 @@ fn createKillOnCloseJob(child_id: std.process.Child.Id) if (builtin.os.tag == .w
     return job;
 }
 
+fn posixSetPgid(pid: std.posix.pid_t, pgid: std.posix.pid_t) void {
+    if (builtin.os.tag == .linux) {
+        _ = std.os.linux.syscall2(.setpgid, @bitCast(@as(isize, pid)), @bitCast(@as(isize, pgid)));
+    } else if (builtin.os.tag != .windows and builtin.link_libc) {
+        const c_pgid = struct {
+            extern "c" fn setpgid(p: std.posix.pid_t, g: std.posix.pid_t) c_int;
+        };
+        _ = c_pgid.setpgid(pid, pgid);
+    }
+}
+
+fn spawnPosixInNewProcessGroup(
+    allocator: std.mem.Allocator,
+    argv: []const []const u8,
+    child: *std.process.Child,
+) !void {
+    if (builtin.os.tag == .windows) unreachable;
+    if (argv.len == 0) return error.InvalidArgv;
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const argv_buf = try arena.allocSentinel(?[*:0]const u8, argv.len, null);
+    for (argv, 0..) |arg, i| {
+        argv_buf[i] = (try arena.dupeZ(u8, arg)).ptr;
+    }
+
+    const envp: [*:null]const ?[*:0]const u8 = blk: {
+        if (builtin.link_libc) {
+            break :blk (try std.process.createEnvironFromExisting(arena, std.c.environ, .{})).ptr;
+        } else {
+            break :blk (try std.process.createEnvironFromExisting(arena, @ptrCast(std.os.environ.ptr), .{})).ptr;
+        }
+    };
+
+    const stdout_pipe = try std.posix.pipe2(.{ .CLOEXEC = true });
+    errdefer {
+        std.posix.close(stdout_pipe[0]);
+        std.posix.close(stdout_pipe[1]);
+    }
+    const stderr_pipe = try std.posix.pipe2(.{ .CLOEXEC = true });
+    errdefer {
+        std.posix.close(stderr_pipe[0]);
+        std.posix.close(stderr_pipe[1]);
+    }
+    const exec_pipe = try std.posix.pipe2(.{ .CLOEXEC = true });
+    errdefer {
+        std.posix.close(exec_pipe[0]);
+        std.posix.close(exec_pipe[1]);
+    }
+    const dev_null_fd = try std.posix.openZ("/dev/null", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    errdefer std.posix.close(dev_null_fd);
+
+    const pid_result = try std.posix.fork();
+    if (pid_result == 0) {
+        // Put the child into its own process group (pgid == child pid) before exec
+        // so killing -pgid terminates shell-wrapped grandchildren as well.
+        posixSetPgid(0, 0);
+        std.posix.dup2(dev_null_fd, std.posix.STDIN_FILENO) catch {
+            _ = std.posix.write(exec_pipe[1], "1") catch {};
+            std.posix.exit(127);
+        };
+        std.posix.dup2(stdout_pipe[1], std.posix.STDOUT_FILENO) catch {
+            _ = std.posix.write(exec_pipe[1], "1") catch {};
+            std.posix.exit(127);
+        };
+        std.posix.dup2(stderr_pipe[1], std.posix.STDERR_FILENO) catch {
+            _ = std.posix.write(exec_pipe[1], "1") catch {};
+            std.posix.exit(127);
+        };
+        std.posix.close(stdout_pipe[0]);
+        std.posix.close(stderr_pipe[0]);
+        std.posix.close(exec_pipe[0]);
+
+        const exec_err = std.posix.execvpeZ_expandArg0(.no_expand, argv_buf.ptr[0].?, argv_buf.ptr, envp);
+        const marker = [_]u8{@max(@as(u8, @truncate(@intFromError(exec_err))), 1)};
+        _ = std.posix.write(exec_pipe[1], &marker) catch {};
+        std.posix.exit(127);
+    }
+
+    const pid: std.posix.pid_t = @intCast(pid_result);
+    // Race-free POSIX pattern: also setpgid from parent so the process group exists
+    // immediately even if the child has not executed its setpgid yet.
+    posixSetPgid(pid, pid);
+
+    std.posix.close(dev_null_fd);
+    std.posix.close(stdout_pipe[1]);
+    std.posix.close(stderr_pipe[1]);
+    std.posix.close(exec_pipe[1]);
+
+    var exec_err_byte: [1]u8 = undefined;
+    const n = std.posix.read(exec_pipe[0], &exec_err_byte) catch 1;
+    std.posix.close(exec_pipe[0]);
+    if (n != 0) {
+        std.posix.close(stdout_pipe[0]);
+        std.posix.close(stderr_pipe[0]);
+        _ = std.posix.waitpid(pid, 0);
+        return error.ChildSpawnFailed;
+    }
+
+    child.id = pid;
+    child.stdin = null;
+    child.stdout = .{ .handle = stdout_pipe[0] };
+    child.stderr = .{ .handle = stderr_pipe[0] };
+    child.err_pipe = null;
+}
+
 fn terminateChildProcess(active: ActiveChild) void {
     if (builtin.os.tag == .windows) {
         if (active.job) |job| {
@@ -908,7 +1016,12 @@ fn terminateChildProcess(active: ActiveChild) void {
         }
         _ = u.c.TerminateProcess(@ptrCast(active.id), 1);
     } else {
-        std.posix.kill(active.id, std.posix.SIG.KILL) catch {};
+        if (active.id > 1) {
+            std.posix.kill(-active.id, std.posix.SIG.KILL) catch {};
+        }
+        if (active.id > 0) {
+            std.posix.kill(active.id, std.posix.SIG.KILL) catch {};
+        }
     }
 }
 
@@ -926,8 +1039,8 @@ fn cancelScan(id_text: []const u8) !?[]u8 {
             continue;
         }
         if (record.isRunning()) {
-            record.cancel_requested = true;
             const cancelled_status = try u.a.dupe(u8, "cancelled");
+            record.cancel_requested = true;
             u.a.free(record.status);
             record.status = cancelled_status;
             if (record.active_child) |child_id| {
@@ -1316,7 +1429,11 @@ fn runChildBoundedWithCancel(
     child.stdin_behavior = .Ignore;
     child.stdout_behavior = .Pipe;
     child.stderr_behavior = .Pipe;
-    try child.spawn();
+    if (builtin.os.tag == .windows) {
+        try child.spawn();
+    } else {
+        try spawnPosixInNewProcessGroup(allocator, argv, &child);
+    }
     const child_job = createKillOnCloseJob(child.id);
     defer if (builtin.os.tag == .windows) {
         if (child_job) |job| _ = u.c.CloseHandle(job);
@@ -1450,7 +1567,7 @@ fn runChildBoundedWithCancel(
                             record.active_child = null;
                         }
                         if (!cancelled) timed_out = true;
-                        std.posix.kill(child.id, std.posix.SIG.KILL) catch {};
+                        terminateChildProcess(active_child);
                         scan_mutex.unlock();
                         break;
                     }
@@ -1467,7 +1584,7 @@ fn runChildBoundedWithCancel(
                     const now_ns = std.time.nanoTimestamp();
                     if (now_ns >= deadline_ns) {
                         timed_out = true;
-                        std.posix.kill(child.id, std.posix.SIG.KILL) catch {};
+                        terminateChildProcess(active_child);
                         break;
                     }
                     const remaining_ns = deadline_ns - now_ns;
@@ -2852,6 +2969,48 @@ test "runChildBounded terminates shell-wrapped grandchild subprocess without pip
     const elapsed_ms = std.time.milliTimestamp() - start_ms;
     try std.testing.expectError(error.ChildTimedOut, result);
     try std.testing.expect(elapsed_ms >= 100 and elapsed_ms < 5000);
+}
+
+test "runChildBounded kills POSIX process group including shell-wrapped grandchild" {
+    if (builtin.os.tag == .windows) return;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realpathAlloc(u.a, ".");
+    defer u.a.free(home);
+    const pid_file = try u.join(&.{ home, "grandchild.pid" });
+    defer u.a.free(pid_file);
+
+    const cmd = try u.fmt("/bin/sleep 30 & echo $! > \"{s}\"; wait", .{pid_file});
+    defer u.a.free(cmd);
+    const argv = [_][]const u8{ "/bin/sh", "-c", cmd };
+
+    const start_ms = std.time.milliTimestamp();
+    const result = runChildBounded(u.a, &argv, 64 * 1024, 250);
+    const elapsed_ms = std.time.milliTimestamp() - start_ms;
+    try std.testing.expectError(error.ChildTimedOut, result);
+    try std.testing.expect(elapsed_ms >= 200 and elapsed_ms < 5000);
+
+    const pid_text_raw = try u.read(pid_file);
+    defer u.a.free(pid_text_raw);
+    const grandchild_pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, pid_text_raw, " \r\n\t"), 10);
+    try std.testing.expect(grandchild_pid > 1);
+
+    // Wait briefly for the OS to finalize grandchild termination after SIGKILL to -pgid.
+    var dead = false;
+    var iter: usize = 0;
+    while (iter < 40) : (iter += 1) {
+        if (std.posix.kill(grandchild_pid, 0)) |_| {
+            std.time.sleep(10 * std.time.ns_per_ms);
+        } else |err| switch (err) {
+            error.ProcessNotFound => {
+                dead = true;
+                break;
+            },
+            else => return err,
+        }
+    }
+    try std.testing.expect(dead);
 }
 
 test "classifyWindowsWaitResult treats WAIT_FAILED and abnormal values as wait_failed" {
