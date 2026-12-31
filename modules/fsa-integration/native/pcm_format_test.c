@@ -85,6 +85,18 @@ int wmain(int argc,wchar_t **argv){
     pipeline_menu_action(414);assert(edid_requested==1 && !edid_process);
     exit_requested=1;assert(!exit_ready());exit_requested=0;
     edid_requested=edid_busy=0;
+    HANDLE test_stop=CreateEventW(NULL,TRUE,FALSE,NULL);
+    HANDLE test_wake=CreateEventW(NULL,FALSE,FALSE,NULL);
+    HANDLE test_edid=CreateEventW(NULL,TRUE,FALSE,NULL);
+    assert(test_stop && test_wake && test_edid);
+    HANDLE wait_handles[3]={0};
+    assert(fsa_edid_wait_handles(test_stop,test_wake,NULL,wait_handles)==2);
+    assert(fsa_edid_wait_handles(test_stop,test_wake,test_edid,wait_handles)==3 && wait_handles[2]==test_edid);
+    assert(SetEvent(test_edid));
+    ULONGLONG wait_start=GetTickCount64();
+    assert(fsa_edid_wait_step(test_stop,test_wake,test_edid,250)==WAIT_OBJECT_0+2);
+    assert(GetTickCount64()-wait_start<200);
+    CloseHandle(test_edid);CloseHandle(test_wake);CloseHandle(test_stop);
     /* Repair a known legacy built-in default only during profile loading. */
     default_profile(&fake_actual,0x3f,&profiles[1]);assert(save_profiles());
     assert(initialize_profiles(&first) && !first && profiles[1].physical==0x60f);
