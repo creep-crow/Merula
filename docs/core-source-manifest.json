@@ -745,7 +745,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/brir.rs",
-      "sha256": "c7a421f4e40b6550f2b4fb60344eb2ebf68178ec27e8f1b69ff7812dd93ae6fa"
+      "sha256": "4df627d92046878d8df92030466b324de6feacfda3afde390433728a135f97cd"
     },
     {
       "path": "modules/binaural-renderer/src/brir/projection.rs",
@@ -873,7 +873,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/nupols.rs",
-      "sha256": "c3e7a10374fd94b26c0b73f9790bdbeb2059175da498722e7244dba607c1e084"
+      "sha256": "4ff22d9ff7efcdd738bf64d43bb8b51314c772dc09dbd3e4ea4b03b8537e16d3"
     },
     {
       "path": "modules/binaural-renderer/src/pose.rs",
