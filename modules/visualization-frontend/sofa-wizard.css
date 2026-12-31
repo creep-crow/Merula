@@ -199,6 +199,18 @@
   overflow-wrap: anywhere;
   word-break: break-word;
 }
+.sofa-library-entry-meta {
+  display: grid;
+  gap: 0.2rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.sofa-library-mode-hint,
+.sofa-library-notice {
+  margin: 0;
+  color: var(--ink-secondary);
+}
 .sofa-library-panel button,
 .ear-selection-wizard button {
   min-height: 44px;
@@ -211,6 +223,11 @@
 }
 .sofa-library-panel button:hover,
 .ear-selection-wizard button:hover { transform: translateY(-1px); }
+.sofa-library-panel button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  transform: none;
+}
 .ear-selection-wizard button:disabled {
   opacity: 0.48;
   cursor: not-allowed;
