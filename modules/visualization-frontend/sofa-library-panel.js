@@ -1,4 +1,4 @@
-﻿import SofaLibraryClient, {isLibraryEntryAccepted, libraryEntryStatusLabel, normalizeLibraryEntryRole} from './sofa-library.js';
+import SofaLibraryClient, {isLibraryEntryAccepted, libraryEntryStatusLabel, normalizeLibraryEntryRole} from './sofa-library.js';
 import {t} from './i18n.js';
 
 const append = (parent, ...children) => parent?.append?.(...children);
@@ -25,12 +25,13 @@ const CATALOG_PHASE_KEYS = {
 };
 
 export class SofaLibraryPanel {
-  constructor({container, client = new SofaLibraryClient(), getConfig = () => ({}), onChange = () => {}, onStartWizard = () => {}, loadLibraries = null} = {}) {
+  constructor({container, client = new SofaLibraryClient(), getConfig = () => ({}), onChange = () => {}, onStartWizard = () => {}, onLibrariesChanged = () => {}, loadLibraries = null} = {}) {
     this.container = container;
     this.client = client;
     this.getConfig = getConfig;
     this.onChange = onChange;
     this.onStartWizard = onStartWizard;
+    this.onLibrariesChanged = onLibrariesChanged;
     this.loadLibraries = typeof loadLibraries === 'function' ? loadLibraries : null;
     this.libraries = [];
     this.error = null;
@@ -70,6 +71,7 @@ export class SofaLibraryPanel {
       this.libraries = Array.isArray(result?.libraries) ? result.libraries : [];
       this.error = null;
     } catch (error) { this.error = error; }
+    this.onLibrariesChanged(this.libraries);
     await this.refreshCatalog();
     this.render();
     return this.libraries;
@@ -346,7 +348,9 @@ export class SofaLibraryPanel {
       append(row, title, summary, controls);
       const entryList = el('ul', '', {className: 'sofa-library-entries'});
       for (const entry of entries) {
-        const item = el('li', `${entry.path ?? ''} · ${role(entry)} · ${libraryEntryStatusLabel(entry)}`);
+        const item = el('li');
+        const pathLabel = el('span', `${entry.path ?? ''} · ${role(entry)} · ${libraryEntryStatusLabel(entry)}`, {className: 'sofa-library-entry-path'});
+        append(item, pathLabel);
         if (accepted(entry)) {
           const use = el('button', t('config.sofaLibrary.useProfile'), {type: 'button', dataset: {'sofaLibraryAction': 'use'}});
           use?.addEventListener?.('click', () => this.setProfile(entry));

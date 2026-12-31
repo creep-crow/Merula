@@ -1073,6 +1073,7 @@ fn delayed(out: &mut [f32], fir: &[f32], delay: f32) {
 struct Position {
     direction: [f32; 2],
     radius: f32,
+    dvf_radius: f32,
     order: u8,
     distance: f32,
 }
@@ -1111,6 +1112,7 @@ impl Glide {
         let Position {
             direction: [az, el],
             radius,
+            dvf_radius,
             order,
             distance,
         } = position;
@@ -1192,7 +1194,13 @@ impl Glide {
             for (i, pair) in w.centered.iter_mut().enumerate() {
                 *pair = [w.direct[0][i], w.direct[1][i]];
             }
-            Dvf::default().process(&mut w.centered, az.sin() * el.cos(), distance, radius, true);
+            Dvf::default().process(
+                &mut w.centered,
+                az.sin() * el.cos(),
+                distance,
+                dvf_radius,
+                true,
+            );
             for (i, pair) in w.centered.iter().enumerate() {
                 w.direct[0][i] = pair[0];
                 w.direct[1][i] = pair[1];
@@ -1237,6 +1245,7 @@ impl Glide {
             direction: target.direction,
             order: input.config.hoa_order,
             radius: input.config.head_radius_m,
+            dvf_radius: input.head.dvf_radius_m(input.config.head_radius_m),
             distance: if input.config.near_field_dvf {
                 target.distance.min(1.)
             } else {

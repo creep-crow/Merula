@@ -1,4 +1,4 @@
-import {EarSelection, candidateKey, normalizeCandidate} from './ear-selection.js';
+import {EAR_DIRECTION_OPTIONS, EarSelection, candidateKey, normalizeCandidate} from './ear-selection.js';
 import SofaLibraryClient from './sofa-library.js';
 import {t} from './i18n.js';
 
@@ -53,6 +53,7 @@ export class EarSelectionWizard {
   }
   mount() {
     if (this.mounted) return this;
+    this.eventWindow = this.container?.ownerDocument?.defaultView ?? globalThis.window;
     this.keyHandler = event => {
       if (event.key === 'Escape') { event.preventDefault?.(); void this.cancel(); return; }
       if (this.view !== 'round') return;
@@ -60,14 +61,15 @@ export class EarSelectionWizard {
       else if (event.key === '2' || event.key.toLowerCase?.() === 'b') { event.preventDefault?.(); void this.handlePlay(1); }
       else if (event.key === ' ') { event.preventDefault?.(); void this.handlePlay(this.lastSlot ?? 0); }
     };
-    globalThis.window?.addEventListener?.('keydown', this.keyHandler);
+    this.eventWindow?.addEventListener?.('keydown', this.keyHandler);
     this.mounted = true;
     this.render();
     return this;
   }
   unmount() {
-    if (this.keyHandler) globalThis.window?.removeEventListener?.('keydown', this.keyHandler);
+    if (this.keyHandler) this.eventWindow?.removeEventListener?.('keydown', this.keyHandler);
     this.keyHandler = null;
+    this.eventWindow = null;
     this.mounted = false;
     this.previewGeneration += 1;
     this.audioSource?.stop?.();
@@ -277,7 +279,7 @@ export class EarSelectionWizard {
       const perceived = this.round.phase === 'localization' ? make('select', '', {dataset: {'earWizardPerceivedDirection': 'true'}, 'aria-label': t('config.earWizard.perceivedDirection')}) : null;
       if (perceived) {
         append(perceived, make('option', t('config.earWizard.perceivedChoose'), {value: ''}));
-        for (const [value, key] of [['front-left', 'config.earWizard.direction.front-left'], ['front-right', 'config.earWizard.direction.front-right'], ['back-left', 'config.earWizard.direction.back-left'], ['back-right', 'config.earWizard.direction.back-right'], ['elevated-front', 'config.earWizard.direction.elevated-front']]) append(perceived, make('option', t(key), {value}));
+        for (const option of EAR_DIRECTION_OPTIONS) append(perceived, make('option', t(`config.earWizard.direction.${option.key}`), {value: option.value}));
       }
       const submit = make('button', t('config.earWizard.submit'), {type: 'button'});
       submit?.addEventListener?.('click', () => this.answer(Number(choose.value), 1, perceived?.value || null));
