@@ -529,7 +529,7 @@
     },
     {
       "path": "modules/audio-backends/src/spatial_endpoint_windows.cpp",
-      "sha256": "108ef68e30bdeb40b4f8d651a8eb28a36d28ebf507b0ee892834ac494910151a"
+      "sha256": "3a47c4868ad443c13b3527c54aaf0be9c6fc8609194765c4559598457c8d1b88"
     },
     {
       "path": "modules/audio-backends/src/spatial_endpoint_windows.h",
@@ -613,7 +613,7 @@
     },
     {
       "path": "modules/audio-backends/tests/spatial_endpoint_windows_tests.cpp",
-      "sha256": "751082d0a341d4bd83e2e0c4de9fb34aa31c0c62edda3647cd464d7e8d6fcf25"
+      "sha256": "c86e6b1ca4182bf3f71373cf8cee59bbd2ef3be3247328f2e05560b2c743aeb5"
     },
     {
       "path": "modules/audio-backends/tests/spatial_renderer_planar_soa_tests.cpp",
