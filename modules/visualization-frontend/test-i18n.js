@@ -6,6 +6,10 @@ import {join} from 'node:path';
 import {messages} from './i18n-messages.js';
 import {deviceRateRows} from './diagnostics.js';
 import {t, hasMessage, localize, normalizeLanguage, setLanguage, getLanguage} from './i18n.js';
+import {renderBinaspectView} from './binaspect-view.js';
+import {SofaLibraryPanel} from './sofa-library-panel.js';
+import {EarSelectionWizard} from './ear-selection-wizard.js';
+import {formatFrCompilerError, formatSofaCatalogError} from './i18n-mappers.js';
 
 // 1. Language normalization
 assert.equal(normalizeLanguage('zh'), 'zh');
@@ -365,11 +369,18 @@ const usedKeys = new Set();
 const dynamicKeyPrefixes = [
   'app.quality.',
   'app.replay.status.',
+  'app.binaspect.tap.',
+  'app.binaspect.pose.',
+  'app.binaspect.state.',
+  'app.binaspect.histogram.',
   'channels.',
   'config.err.',
   'config.fault.category.',
   'config.fault.reason.',
   'config.earWizard.direction.',
+  'config.sofaLibrary.pack.',
+  'config.sofaLibrary.role.',
+  'config.sofaLibrary.status.',
 ];
 const strayCjk = [];
 let keyRefs = 0;
@@ -433,6 +444,10 @@ const bannedJargon = [
   'SysEx 输出（40/01）',
   'SimpleFreeFieldHRIR',
   'SingleRoomMIMOSRIR',
+  'Mode 2',
+  'Mode 3',
+  'T7 verification',
+  'T7 校验',
 ];
 for (const lang of ['en', 'zh']) {
   for (const [key, text] of Object.entries(messages[lang])) {
@@ -442,4 +457,209 @@ for (const lang of ['en', 'zh']) {
   }
 }
 
-console.log(`PASS keyed i18n: ${enKeys.length} paired keys, ${keyRefs} references, 0 missing, 0 unused, plural & placeholder parity verified`);
+// 9. Phase 3 binaural copy lint: dictionary copy, shelf units, and rendered EN/ZH DOM checks
+for (const [key, val] of Object.entries(messages.zh)) {
+  assert.ok(!val.includes('耳机选择'), `zh:${key} must use 耳廓/HRTF 盲测 terminology instead of 耳机选择`);
+}
+assert.ok(messages.zh['config.sofaLibrary.startWizard'].includes('耳廓/HRTF 盲测'));
+assert.ok(messages.zh['config.earWizard.title'].includes('耳廓/HRTF 盲测'));
+assert.ok(!/\bflat\b/i.test(messages.zh['config.fr.note']), 'zh:config.fr.note must translate flat');
+for (const lang of ['en', 'zh']) {
+  assert.ok(messages[lang]['config.fr.bassShelfDb'].includes('(dB)'), `${lang}:config.fr.bassShelfDb must include (dB)`);
+  assert.ok(messages[lang]['config.fr.trebleShelfDb'].includes('(dB)'), `${lang}:config.fr.trebleShelfDb must include (dB)`);
+  assert.ok(messages[lang]['config.fr.bassShelfHz'].includes('(Hz)'), `${lang}:config.fr.bassShelfHz must include (Hz)`);
+  assert.ok(messages[lang]['config.fr.trebleShelfHz'].includes('(Hz)'), `${lang}:config.fr.trebleShelfHz must include (Hz)`);
+}
+assert.ok(!configJsSource.includes("??'n/a'") && !configJsSource.includes(":'n/a'"), 'configuration.js must not hardcode n/a fallbacks');
+
+function createMockDom() {
+  const createElement = (tag) => {
+    const node = {
+      tagName: tag.toUpperCase(),
+      className: '',
+      textContent: '',
+      children: [],
+      attrs: {},
+      dataset: {},
+      style: {setProperty(k, v) { this[k] = v; }},
+      ownerDocument: null,
+      append(...items) {
+        for (const item of items) {
+          if (item && typeof item === 'object') {
+            item.parentElement = this;
+            this.children.push(item);
+          }
+        }
+      },
+      replaceChildren(...items) {
+        this.children = [];
+        this.append(...items);
+      },
+      classList: {
+        add(...names) {
+          const existing = new Set(node.className.split(/\s+/).filter(Boolean));
+          for (const n of names) existing.add(n);
+          node.className = [...existing].join(' ');
+        },
+      },
+      setAttribute(name, value) { this.attrs[name] = String(value); },
+      getAttribute(name) { return this.attrs[name] ?? null; },
+      addEventListener() {},
+      matches(selector) {
+        if (selector.startsWith('.')) return this.className.split(/\s+/).includes(selector.slice(1));
+        return this.tagName.toLowerCase() === selector.toLowerCase();
+      },
+      querySelectorAll(selector) {
+        const parts = selector.trim().split(/\s+/);
+        const matchesChain = (el, chain) => {
+          if (!el.matches(chain[chain.length - 1])) return false;
+          if (chain.length === 1) return true;
+          let cur = el.parentElement;
+          let idx = chain.length - 2;
+          while (cur && idx >= 0) {
+            if (cur.matches(chain[idx])) idx -= 1;
+            cur = cur.parentElement;
+          }
+          return idx < 0;
+        };
+        const out = [];
+        const walk = (el) => {
+          for (const child of el.children) {
+            if (matchesChain(child, parts)) out.push(child);
+            walk(child);
+          }
+        };
+        walk(this);
+        return out;
+      },
+      querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; },
+    };
+    node.ownerDocument = doc;
+    return node;
+  };
+  const doc = {createElement};
+  const collectText = (node) => [node.textContent, ...node.children.map(collectText)].filter(Boolean).join(' ');
+  return {doc, collectText};
+}
+
+const forbiddenBinaspectTokens = [
+  'binaural-output', 'post-binaural-pre-hptf', 'post-hptf', 'pre-binaural',
+  'post-binaural', 'pre-hptf', 'post-output-processing', 'render-ready',
+  'device-output', 'analysis-output', 'ITD_hist', 'ILR_hist', 'ITD_spect_diff',
+  'not-implemented',
+];
+const catalogErrorCodes = [
+  'PowerShellUnavailable', 'DownloadSpawnFailed', 'CatalogDownloadFailed',
+  'ScanRequestBuildFailed', 'BinauralInspectTimeout', 'LibrarySaveFailed',
+  'BinauralInspectFailed',
+];
+const frErrorCodes = [
+  'CalibrationCompilerUnavailable', 'CalibrationCompilerTimeout',
+  'CalibrationCompileFailed', 'CalibrationCompilerProtocolError',
+  'InvalidRequest', 'MethodNotAllowed', 'WriteAuthorizationRequired',
+];
+const rawDirectionSlugs = [
+  'front-left', 'front-right', 'back-left', 'back-right', 'elevated-front', 'elevated-back',
+];
+
+const savedLang = getLanguage();
+const savedDoc = globalThis.document;
+try {
+  for (const locale of ['en', 'zh']) {
+    setLanguage(locale);
+    const {doc, collectText} = createMockDom();
+    globalThis.document = doc;
+
+    // Binaspect rendered lint
+    for (let tapPoint = 0; tapPoint <= 8; tapPoint++) {
+      const container = doc.createElement('div');
+      renderBinaspectView(container, {
+        tapPoint,
+        headphoneCalibration: {source: 'model-5128', compensationPolicy: 'bypass-on-brir', active: false},
+        flags: tapPoint % 3 === 0 ? 2 : tapPoint % 3 === 1 ? 1 : 0,
+        validRatioQ16: 65535,
+      }, {document: doc});
+      const rendered = collectText(container);
+      for (const token of forbiddenBinaspectTokens) {
+        assert.ok(!rendered.includes(token), `Binaspect (${locale}, tap=${tapPoint}) leaked raw token "${token}"`);
+      }
+      if (locale === 'zh') {
+        for (const raw of ['inactive', 'stale', 'measured', 'synthetic', 'model-5128', 'bypass-on-brir']) {
+          assert.ok(!rendered.includes(raw), `Binaspect (zh) leaked untranslated token "${raw}"`);
+        }
+      }
+      const figures = container.querySelectorAll('.binaspect-histogram');
+      assert.deepEqual(figures.map(f => f.dataset.metric), ['ITD_hist', 'ILR_hist', 'ITD_spect_diff']);
+    }
+
+    // SOFA library download errors & FR compiler errors lint
+    for (const code of catalogErrorCodes) {
+      const msg = formatSofaCatalogError({code}, locale);
+      assert.ok(msg.length > 0 && !msg.includes(code), `Catalog error (${locale}) leaked raw code "${code}"`);
+    }
+    for (const code of frErrorCodes) {
+      const msg = formatFrCompilerError({code}, null, locale);
+      assert.ok(msg.length > 0 && !msg.includes(code), `FR error (${locale}) leaked raw code "${code}"`);
+    }
+
+    // SOFA library panel rendered lint
+    const sofaContainer = doc.createElement('div');
+    const panel = new SofaLibraryPanel({container: sofaContainer, client: {}});
+    panel.catalogPacks = [
+      {id: 'sonicom-chinese-east-asian-48k', name: 'Extended SONICOM (Chinese & East Asian 48 kHz)', region: 'Chinese / East Asian', subjectCount: 51, sampleRateHz: 48000, approxSizeMb: 137, license: 'Research / mixed', commercialSafe: false, recommendedForChinese: true},
+      {id: 'sadie2-v2-2-human-48k', name: 'SADIE II v2-2 (18 Human 48 kHz)', region: 'UK / High-Density Reference', subjectCount: 18, sampleRateHz: 48000, approxSizeMb: 170, license: 'Apache-2.0', commercialSafe: true, recommendedForChinese: false},
+      {id: 'riec-east-asian-human-48k', name: 'RIEC (103 Japanese Human 48 kHz)', region: 'East Asian', subjectCount: 103, sampleRateHz: 48000, approxSizeMb: 472, license: 'Non-profit academic', commercialSafe: false, recommendedForChinese: true},
+      {id: 'hutubs-measured-44k', name: 'HUTUBS (96 Subjects Measured 44.1 kHz)', region: 'Germany', subjectCount: 96, sampleRateHz: 44100, approxSizeMb: 180, license: 'CC BY 4.0', commercialSafe: true, recommendedForChinese: false},
+    ];
+    panel.libraries = [{
+      id: 'lib-1',
+      name: 'Personal HRTFs',
+      revision: 'rev-998877',
+      results: [
+        {path: 'p01.sofa', role: 'human_hrtf', duplicate: false},
+        {path: 'p02.sofa', role: 'room_brir', duplicate: true},
+        {path: 'p03.sofa', role: 'rejected', reason: 'bad'},
+      ],
+    }];
+    panel.render();
+    const h4 = sofaContainer.querySelector('h4');
+    assert.equal(h4.textContent, 'Personal HRTFs', `SOFA heading (${locale}) must not expose library.revision`);
+    assert.ok(!collectText(sofaContainer).includes('rev-998877'), `SOFA panel (${locale}) must not render revision counter`);
+    const entryText = sofaContainer.querySelectorAll('li').map(li => li.textContent).join('\n');
+    for (const raw of [' · head · ', ' · room · ', ' · accepted', ' · duplicate', ' · rejected']) {
+      assert.ok(!entryText.includes(raw), `SOFA entry (${locale}) leaked raw token "${raw}"`);
+    }
+    if (locale === 'zh') {
+      const panelText = collectText(sofaContainer);
+      assert.ok(panelText.includes('扩展 SONICOM'), 'SOFA panel (zh) must localize catalog pack names');
+      assert.ok(panelText.includes('耳廓/HRTF 盲测'), 'SOFA panel (zh) must use 耳廓/HRTF 盲测');
+      assert.ok(!panelText.includes('耳机选择'), 'SOFA panel (zh) must not contain 耳机选择');
+    }
+
+    // EarSelectionWizard reveal table rendered lint
+    const wizardContainer = doc.createElement('div');
+    const wizard = new EarSelectionWizard({
+      container: wizardContainer,
+      candidates: [{clusterId: 'c0', sofaPath: 'a.sofa'}, {clusterId: 'c1', sofaPath: 'b.sofa'}],
+    });
+    wizard.renderReveal({
+      decision: 'keep-current',
+      localizationScores: {c0: 1},
+      timbreScores: {c0: 1},
+      holdoutConsistent: true,
+      rounds: [
+        {index: 0, phase: 'localization', options: [{clusterId: 'c0', slot: 'A'}], target: {region: 'front-left'}, answer: {selectedClusterId: 'c0', perceivedDirection: {region: 'elevated-back'}}},
+        {index: 1, phase: 'localization', options: [{clusterId: 'c0', slot: 'A'}], target: {region: 'elevated-front'}, answer: {selectedClusterId: 'c0', perceivedDirection: {region: 'back-right'}}},
+      ],
+    });
+    const revealText = collectText(wizardContainer);
+    for (const slug of rawDirectionSlugs) {
+      assert.ok(!revealText.includes(slug), `EarSelectionWizard reveal (${locale}) leaked raw direction slug "${slug}"`);
+    }
+  }
+} finally {
+  setLanguage(savedLang);
+  globalThis.document = savedDoc;
+}
+
+console.log(`PASS keyed i18n: ${enKeys.length} paired keys, ${keyRefs} references, 0 missing, 0 unused, plural & placeholder parity + Phase 3 copy lint verified`);
