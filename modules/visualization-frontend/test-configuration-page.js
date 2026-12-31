@@ -2064,7 +2064,7 @@ try{
   assert.equal(input('outputProcessing.headphoneCalibration.reference').value,'Studio Reference (speaker target +3.5/-1.5 dB shelf)');
   assert.equal(input('outputProcessing.headphoneCalibration.compensationPolicy').value,'auto');
   assert.match(frPanel().querySelector('.fr-compiler-status').textContent,/Auto-preamp: -3\.25 dB/);
-  assert.match(frPanel().querySelector('.fr-compiler-status').textContent,/T7 verification: passed/);
+  assert.match(frPanel().querySelector('.fr-compiler-status').textContent,/Filter verification: passed/);
   assert.match(frPanel().querySelector('.fr-compiler-status').textContent,/Low-frequency extrapolation/);
   assert.equal(input('outputProcessing.headphoneCalibration.source')._fieldEdited,true);
   element('toJson').onclick();
