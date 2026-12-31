@@ -253,6 +253,34 @@ inline void ValidateRequest(double position, double step, std::size_t channels, 
     }
 }
 
+inline void ValidateRoutedRequest(
+    double position,
+    double step,
+    std::size_t sourceChannels,
+    std::span<const std::size_t> sourceChannelIndices,
+    std::span<float> out) {
+    if (!std::isfinite(position) || !std::isfinite(step) || step <= 0.0 || step > 32.0 ||
+        sourceChannels > kMaxChannels || sourceChannelIndices.size() > kMaxChannels ||
+        out.size() < sourceChannelIndices.size()) {
+        throw std::runtime_error("Invalid sinc interpolation request");
+    }
+    for (std::size_t idx : sourceChannelIndices) {
+        if (idx >= sourceChannels) {
+            throw std::runtime_error("Invalid sinc routed channel index");
+        }
+    }
+}
+
+inline bool IsIdentityChannelMap(
+    std::size_t sourceChannels,
+    std::span<const std::size_t> sourceChannelIndices) noexcept {
+    if (sourceChannelIndices.size() != sourceChannels) return false;
+    for (std::size_t c = 0; c < sourceChannels; ++c) {
+        if (sourceChannelIndices[c] != c) return false;
+    }
+    return true;
+}
+
 inline void ValidateRingCapacity(std::size_t ringCapacity) {
     if (ringCapacity == 0 || (ringCapacity & (ringCapacity - 1)) != 0) {
         throw std::runtime_error("Invalid sinc ring buffer capacity");
@@ -762,6 +790,321 @@ inline void EvaluatePolyphaseRing(
     for (std::size_t c = 0; c < channels; ++c) out[c] = sums[c];
 }
 
+inline void AccumulateSpanExactRouted(
+    const float* pcm,
+    const float* w,
+    std::size_t count,
+    std::size_t sourceChannels,
+    std::span<const std::size_t> sourceChannelIndices,
+    float* sums) noexcept {
+    if (count == 0) return;
+    const std::size_t outChannels = sourceChannelIndices.size();
+    if (outChannels == 1) {
+        const std::size_t i0 = sourceChannelIndices[0];
+        const float* p = pcm + i0;
+        std::size_t k = 0;
+#if defined(__x86_64__) || defined(_M_X64)
+        __m128 acc0 = _mm_setzero_ps();
+        __m128 acc1 = _mm_setzero_ps();
+        for (; k + 8 <= count; k += 8) {
+            const float* q0 = p + k * sourceChannels;
+            const __m128 v0 = _mm_set_ps(
+                q0[3 * sourceChannels], q0[2 * sourceChannels], q0[sourceChannels], q0[0]);
+            acc0 = _mm_add_ps(acc0, _mm_mul_ps(v0, _mm_loadu_ps(w + k)));
+            const float* q1 = q0 + 4 * sourceChannels;
+            const __m128 v1 = _mm_set_ps(
+                q1[3 * sourceChannels], q1[2 * sourceChannels], q1[sourceChannels], q1[0]);
+            acc1 = _mm_add_ps(acc1, _mm_mul_ps(v1, _mm_loadu_ps(w + k + 4)));
+        }
+        acc0 = _mm_add_ps(acc0, acc1);
+        alignas(16) float tmp[4];
+        _mm_store_ps(tmp, acc0);
+        float s0 = sums[0] + (tmp[0] + tmp[1]) + (tmp[2] + tmp[3]);
+#else
+        float a0 = sums[0], a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (; k + 4 <= count; k += 4) {
+            a0 += p[(k + 0) * sourceChannels] * w[k + 0];
+            a1 += p[(k + 1) * sourceChannels] * w[k + 1];
+            a2 += p[(k + 2) * sourceChannels] * w[k + 2];
+            a3 += p[(k + 3) * sourceChannels] * w[k + 3];
+        }
+        float s0 = (a0 + a1) + (a2 + a3);
+#endif
+        for (; k < count; ++k) {
+            s0 += p[k * sourceChannels] * w[k];
+        }
+        sums[0] = s0;
+        return;
+    }
+    if (outChannels == 2) {
+        const std::size_t i0 = sourceChannelIndices[0];
+        const std::size_t i1 = sourceChannelIndices[1];
+        std::size_t k = 0;
+#if defined(__x86_64__) || defined(_M_X64)
+        __m128 acc0 = _mm_setzero_ps();
+        __m128 acc1 = _mm_setzero_ps();
+        for (; k + 4 <= count; k += 4) {
+            const float* p0 = pcm + k * sourceChannels;
+            const float* p1 = p0 + sourceChannels;
+            const float* p2 = p1 + sourceChannels;
+            const float* p3 = p2 + sourceChannels;
+            const __m128 w4 = _mm_loadu_ps(w + k);
+            const __m128 v0 = _mm_set_ps(p3[i0], p2[i0], p1[i0], p0[i0]);
+            const __m128 v1 = _mm_set_ps(p3[i1], p2[i1], p1[i1], p0[i1]);
+            acc0 = _mm_add_ps(acc0, _mm_mul_ps(v0, w4));
+            acc1 = _mm_add_ps(acc1, _mm_mul_ps(v1, w4));
+        }
+        alignas(16) float tmp0[4], tmp1[4];
+        _mm_store_ps(tmp0, acc0);
+        _mm_store_ps(tmp1, acc1);
+        float s0 = sums[0] + (tmp0[0] + tmp0[1]) + (tmp0[2] + tmp0[3]);
+        float s1 = sums[1] + (tmp1[0] + tmp1[1]) + (tmp1[2] + tmp1[3]);
+#else
+        float a0 = sums[0], a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        float b0 = sums[1], b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+        for (; k + 4 <= count; k += 4) {
+            const float* p0 = pcm + (k + 0) * sourceChannels;
+            const float* p1 = p0 + sourceChannels;
+            const float* p2 = p1 + sourceChannels;
+            const float* p3 = p2 + sourceChannels;
+            const float w0 = w[k + 0];
+            const float w1 = w[k + 1];
+            const float w2 = w[k + 2];
+            const float w3 = w[k + 3];
+            a0 += p0[i0] * w0;
+            b0 += p0[i1] * w0;
+            a1 += p1[i0] * w1;
+            b1 += p1[i1] * w1;
+            a2 += p2[i0] * w2;
+            b2 += p2[i1] * w2;
+            a3 += p3[i0] * w3;
+            b3 += p3[i1] * w3;
+        }
+        float s0 = (a0 + a1) + (a2 + a3);
+        float s1 = (b0 + b1) + (b2 + b3);
+#endif
+        for (; k < count; ++k) {
+            const float wk = w[k];
+            const float* p = pcm + k * sourceChannels;
+            s0 += p[i0] * wk;
+            s1 += p[i1] * wk;
+        }
+        sums[0] = s0;
+        sums[1] = s1;
+        return;
+    }
+    alignas(32) float sums1[kMaxChannels]{};
+    std::size_t k = 0;
+    for (; k + 2 <= count; k += 2) {
+        const float w0 = w[k];
+        const float w1 = w[k + 1];
+        const float* p0 = pcm + k * sourceChannels;
+        const float* p1 = p0 + sourceChannels;
+        for (std::size_t c = 0; c < outChannels; ++c) {
+            const std::size_t idx = sourceChannelIndices[c];
+            sums[c] += p0[idx] * w0;
+            sums1[c] += p1[idx] * w1;
+        }
+    }
+    for (std::size_t c = 0; c < outChannels; ++c) {
+        sums[c] += sums1[c];
+    }
+    for (; k < count; ++k) {
+        const float wk = w[k];
+        const float* p = pcm + k * sourceChannels;
+        for (std::size_t c = 0; c < outChannels; ++c) {
+            sums[c] += p[sourceChannelIndices[c]] * wk;
+        }
+    }
+}
+
+inline void AccumulateSpanInterpRouted(
+    const float* pcm,
+    const float* w0,
+    const float* w1,
+    float alpha,
+    std::size_t count,
+    std::size_t sourceChannels,
+    std::span<const std::size_t> sourceChannelIndices,
+    float* sums) noexcept {
+    if (count == 0) return;
+    const std::size_t outChannels = sourceChannelIndices.size();
+    if (outChannels == 1) {
+        const std::size_t i0 = sourceChannelIndices[0];
+        const float* p = pcm + i0;
+        std::size_t k = 0;
+#if defined(__x86_64__) || defined(_M_X64)
+        const __m128 vAlpha = _mm_set1_ps(alpha);
+        __m128 acc0 = _mm_setzero_ps();
+        __m128 acc1 = _mm_setzero_ps();
+        for (; k + 8 <= count; k += 8) {
+            const __m128 a0 = _mm_loadu_ps(w0 + k);
+            const __m128 a1 = _mm_loadu_ps(w1 + k);
+            const __m128 wA = _mm_add_ps(a0, _mm_mul_ps(vAlpha, _mm_sub_ps(a1, a0)));
+            const float* q0 = p + k * sourceChannels;
+            const __m128 v0 = _mm_set_ps(
+                q0[3 * sourceChannels], q0[2 * sourceChannels], q0[sourceChannels], q0[0]);
+            acc0 = _mm_add_ps(acc0, _mm_mul_ps(v0, wA));
+
+            const __m128 b0 = _mm_loadu_ps(w0 + k + 4);
+            const __m128 b1 = _mm_loadu_ps(w1 + k + 4);
+            const __m128 wB = _mm_add_ps(b0, _mm_mul_ps(vAlpha, _mm_sub_ps(b1, b0)));
+            const float* q1 = q0 + 4 * sourceChannels;
+            const __m128 v1 = _mm_set_ps(
+                q1[3 * sourceChannels], q1[2 * sourceChannels], q1[sourceChannels], q1[0]);
+            acc1 = _mm_add_ps(acc1, _mm_mul_ps(v1, wB));
+        }
+        acc0 = _mm_add_ps(acc0, acc1);
+        alignas(16) float tmp[4];
+        _mm_store_ps(tmp, acc0);
+        float s0 = sums[0] + (tmp[0] + tmp[1]) + (tmp[2] + tmp[3]);
+#else
+        float a0 = sums[0], a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (; k + 4 <= count; k += 4) {
+            const float wk0 = w0[k + 0] + alpha * (w1[k + 0] - w0[k + 0]);
+            const float wk1 = w0[k + 1] + alpha * (w1[k + 1] - w0[k + 1]);
+            const float wk2 = w0[k + 2] + alpha * (w1[k + 2] - w0[k + 2]);
+            const float wk3 = w0[k + 3] + alpha * (w1[k + 3] - w0[k + 3]);
+            a0 += p[(k + 0) * sourceChannels] * wk0;
+            a1 += p[(k + 1) * sourceChannels] * wk1;
+            a2 += p[(k + 2) * sourceChannels] * wk2;
+            a3 += p[(k + 3) * sourceChannels] * wk3;
+        }
+        float s0 = (a0 + a1) + (a2 + a3);
+#endif
+        for (; k < count; ++k) {
+            const float wk = w0[k] + alpha * (w1[k] - w0[k]);
+            s0 += p[k * sourceChannels] * wk;
+        }
+        sums[0] = s0;
+        return;
+    }
+    if (outChannels == 2) {
+        const std::size_t i0 = sourceChannelIndices[0];
+        const std::size_t i1 = sourceChannelIndices[1];
+        std::size_t k = 0;
+#if defined(__x86_64__) || defined(_M_X64)
+        const __m128 vAlpha = _mm_set1_ps(alpha);
+        __m128 acc0 = _mm_setzero_ps();
+        __m128 acc1 = _mm_setzero_ps();
+        for (; k + 4 <= count; k += 4) {
+            const __m128 a0 = _mm_loadu_ps(w0 + k);
+            const __m128 a1 = _mm_loadu_ps(w1 + k);
+            const __m128 w4 = _mm_add_ps(a0, _mm_mul_ps(vAlpha, _mm_sub_ps(a1, a0)));
+            const float* p0 = pcm + k * sourceChannels;
+            const float* p1 = p0 + sourceChannels;
+            const float* p2 = p1 + sourceChannels;
+            const float* p3 = p2 + sourceChannels;
+            const __m128 v0 = _mm_set_ps(p3[i0], p2[i0], p1[i0], p0[i0]);
+            const __m128 v1 = _mm_set_ps(p3[i1], p2[i1], p1[i1], p0[i1]);
+            acc0 = _mm_add_ps(acc0, _mm_mul_ps(v0, w4));
+            acc1 = _mm_add_ps(acc1, _mm_mul_ps(v1, w4));
+        }
+        alignas(16) float tmp0[4], tmp1[4];
+        _mm_store_ps(tmp0, acc0);
+        _mm_store_ps(tmp1, acc1);
+        float s0 = sums[0] + (tmp0[0] + tmp0[1]) + (tmp0[2] + tmp0[3]);
+        float s1 = sums[1] + (tmp1[0] + tmp1[1]) + (tmp1[2] + tmp1[3]);
+#else
+        float a0 = sums[0], a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        float b0 = sums[1], b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+        for (; k + 4 <= count; k += 4) {
+            const float* p0 = pcm + (k + 0) * sourceChannels;
+            const float* p1 = p0 + sourceChannels;
+            const float* p2 = p1 + sourceChannels;
+            const float* p3 = p2 + sourceChannels;
+            const float wk0 = w0[k + 0] + alpha * (w1[k + 0] - w0[k + 0]);
+            const float wk1 = w0[k + 1] + alpha * (w1[k + 1] - w0[k + 1]);
+            const float wk2 = w0[k + 2] + alpha * (w1[k + 2] - w0[k + 2]);
+            const float wk3 = w0[k + 3] + alpha * (w1[k + 3] - w0[k + 3]);
+            a0 += p0[i0] * wk0;
+            b0 += p0[i1] * wk0;
+            a1 += p1[i0] * wk1;
+            b1 += p1[i1] * wk1;
+            a2 += p2[i0] * wk2;
+            b2 += p2[i1] * wk2;
+            a3 += p3[i0] * wk3;
+            b3 += p3[i1] * wk3;
+        }
+        float s0 = (a0 + a1) + (a2 + a3);
+        float s1 = (b0 + b1) + (b2 + b3);
+#endif
+        for (; k < count; ++k) {
+            const float wk = w0[k] + alpha * (w1[k] - w0[k]);
+            const float* p = pcm + k * sourceChannels;
+            s0 += p[i0] * wk;
+            s1 += p[i1] * wk;
+        }
+        sums[0] = s0;
+        sums[1] = s1;
+        return;
+    }
+    alignas(32) float sums1[kMaxChannels]{};
+    std::size_t k = 0;
+    for (; k + 2 <= count; k += 2) {
+        const float wk0 = w0[k] + alpha * (w1[k] - w0[k]);
+        const float wk1 = w0[k + 1] + alpha * (w1[k + 1] - w0[k + 1]);
+        const float* p0 = pcm + k * sourceChannels;
+        const float* p1 = p0 + sourceChannels;
+        for (std::size_t c = 0; c < outChannels; ++c) {
+            const std::size_t idx = sourceChannelIndices[c];
+            sums[c] += p0[idx] * wk0;
+            sums1[c] += p1[idx] * wk1;
+        }
+    }
+    for (std::size_t c = 0; c < outChannels; ++c) {
+        sums[c] += sums1[c];
+    }
+    for (; k < count; ++k) {
+        const float wk = w0[k] + alpha * (w1[k] - w0[k]);
+        const float* p = pcm + k * sourceChannels;
+        for (std::size_t c = 0; c < outChannels; ++c) {
+            sums[c] += p[sourceChannelIndices[c]] * wk;
+        }
+    }
+}
+
+template <bool ClampNonNegative>
+inline void EvaluatePolyphaseRingRouted(
+    const PolyphaseSpec& spec,
+    const float* ringData,
+    std::size_t ringCapacity,
+    std::int64_t validBegin,
+    std::int64_t validEnd,
+    std::size_t sourceChannels,
+    std::span<const std::size_t> sourceChannelIndices,
+    std::span<float> out) noexcept {
+    alignas(32) float sums[kMaxChannels]{};
+    const std::size_t outChannels = sourceChannelIndices.size();
+    if (ringData != nullptr && validEnd > validBegin) {
+        ContiguousSlice slices[2];
+        const std::size_t numSlices = BuildRingSlices<ClampNonNegative>(
+            ringData, ringCapacity, validBegin, validEnd, spec.firstFrame, spec.tapCount, sourceChannels, slices);
+        for (std::size_t s = 0; s < numSlices; ++s) {
+            if (spec.exactPhase) {
+                AccumulateSpanExactRouted(
+                    slices[s].pcm,
+                    spec.row0 + slices[s].tapOffset,
+                    slices[s].count,
+                    sourceChannels,
+                    sourceChannelIndices,
+                    sums);
+            } else {
+                AccumulateSpanInterpRouted(
+                    slices[s].pcm,
+                    spec.row0 + slices[s].tapOffset,
+                    spec.row1 + slices[s].tapOffset,
+                    spec.alpha,
+                    slices[s].count,
+                    sourceChannels,
+                    sourceChannelIndices,
+                    sums);
+            }
+        }
+    }
+    for (std::size_t c = 0; c < outChannels; ++c) out[c] = sums[c];
+}
+
 struct ContiguousFrameView {
     static constexpr bool kUseRing = false;
 
@@ -863,6 +1206,69 @@ void HalfBandDecimateBoundary(
         } else if (hasR) {
             const float* pR = view.FramePtr(fR, channels);
             for (std::size_t c = 0; c < channels; ++c) out[c] += pR[c] * w;
+        }
+    }
+}
+
+inline void HalfBandDecimateFrameRouted(
+    const float* center,
+    float centerWeight,
+    const float* oddWeights,
+    std::size_t numOddPairs,
+    std::size_t sourceChannels,
+    std::span<const std::size_t> sourceChannelIndices,
+    float* out) noexcept {
+    const std::size_t outChannels = sourceChannelIndices.size();
+    for (std::size_t c = 0; c < outChannels; ++c) {
+        const std::size_t srcIdx = sourceChannelIndices[c];
+        float acc = center[srcIdx] * centerWeight;
+        for (std::size_t j = 0; j < numOddPairs; ++j) {
+            const std::size_t off = (2 * j + 1) * sourceChannels;
+            acc += (center[-static_cast<std::ptrdiff_t>(off) + static_cast<std::ptrdiff_t>(srcIdx)] +
+                    center[off + srcIdx]) *
+                oddWeights[j];
+        }
+        out[c] = acc;
+    }
+}
+
+template <class FrameView>
+void HalfBandDecimateBoundaryRouted(
+    std::int64_t centerFrame,
+    const FrameView& view,
+    std::size_t sourceChannels,
+    std::span<const std::size_t> sourceChannelIndices,
+    const PolyphaseTables& tables,
+    float* out) noexcept {
+    const std::size_t outChannels = sourceChannelIndices.size();
+    for (std::size_t c = 0; c < outChannels; ++c) out[c] = 0.0f;
+    if (view.data == nullptr || view.validEnd <= view.validBegin) return;
+
+    if (centerFrame >= view.validBegin && centerFrame < view.validEnd) {
+        const float* p = view.FramePtr(centerFrame, sourceChannels);
+        const float w = tables.halfBandCenter;
+        for (std::size_t c = 0; c < outChannels; ++c) out[c] = p[sourceChannelIndices[c]] * w;
+    }
+    for (std::size_t j = 0; j < kHalfBandOddPairs; ++j) {
+        const std::int64_t off = static_cast<std::int64_t>(2 * j + 1);
+        const float w = tables.halfBandOdd[j];
+        const std::int64_t fL = centerFrame - off;
+        const std::int64_t fR = centerFrame + off;
+        const bool hasL = (fL >= view.validBegin && fL < view.validEnd);
+        const bool hasR = (fR >= view.validBegin && fR < view.validEnd);
+        if (hasL && hasR) {
+            const float* pL = view.FramePtr(fL, sourceChannels);
+            const float* pR = view.FramePtr(fR, sourceChannels);
+            for (std::size_t c = 0; c < outChannels; ++c) {
+                const std::size_t srcIdx = sourceChannelIndices[c];
+                out[c] += (pL[srcIdx] + pR[srcIdx]) * w;
+            }
+        } else if (hasL) {
+            const float* pL = view.FramePtr(fL, sourceChannels);
+            for (std::size_t c = 0; c < outChannels; ++c) out[c] += pL[sourceChannelIndices[c]] * w;
+        } else if (hasR) {
+            const float* pR = view.FramePtr(fR, sourceChannels);
+            for (std::size_t c = 0; c < outChannels; ++c) out[c] += pR[sourceChannelIndices[c]] * w;
         }
     }
 }
@@ -1036,6 +1442,9 @@ struct HighQualitySincSession::State {
     std::int64_t stage1Begin = 0;
     std::int64_t stage1End = 0;
     std::size_t stage1Channels = 0;
+    std::size_t stage1SourceChannels = 0;
+    std::array<std::size_t, kMaxChannels> stage1ChannelIndices{};
+    bool stage1Routed = false;
     const float* lastInputPtr = nullptr;
     std::size_t lastRingCapacity = 0;
     bool lastUseRing = false;
@@ -1049,9 +1458,24 @@ struct HighQualitySincSession::State {
         stage1Begin = 0;
         stage1End = 0;
         stage1Channels = 0;
+        stage1SourceChannels = 0;
+        stage1Routed = false;
         lastInputPtr = nullptr;
         lastRingCapacity = 0;
         stage1Valid = false;
+    }
+
+    bool MatchesStage1Routing(
+        std::size_t sourceChannels,
+        std::span<const std::size_t> sourceChannelIndices) const noexcept {
+        if (!stage1Routed || stage1SourceChannels != sourceChannels ||
+            stage1Channels != sourceChannelIndices.size()) {
+            return false;
+        }
+        for (std::size_t c = 0; c < stage1Channels; ++c) {
+            if (stage1ChannelIndices[c] != sourceChannelIndices[c]) return false;
+        }
+        return true;
     }
 
     void SelectSingleStageBank(
@@ -1104,13 +1528,15 @@ struct HighQualitySincSession::State {
         const std::int64_t needBegin = spec.firstFrame;
         const std::int64_t needEnd = spec.firstFrame + static_cast<std::int64_t>(spec.tapCount);
 
-        if (!stage1Valid || lastUseRing != FrameView::kUseRing || lastInputPtr != view.data ||
+        if (!stage1Valid || stage1Routed || lastUseRing != FrameView::kUseRing || lastInputPtr != view.data ||
             lastRingCapacity != view.CacheRingCapacity() || stage1Channels != channels ||
             needBegin < stage1Begin || needBegin > stage1End ||
             needEnd > stage1End + static_cast<std::int64_t>(kStage1RingFrames)) {
             stage1Begin = needBegin;
             stage1End = needBegin;
             stage1Channels = channels;
+            stage1SourceChannels = channels;
+            stage1Routed = false;
             lastInputPtr = view.data;
             lastRingCapacity = view.CacheRingCapacity();
             lastUseRing = FrameView::kUseRing;
@@ -1137,6 +1563,72 @@ struct HighQualitySincSession::State {
         stage1Begin = std::min<std::int64_t>(minKeep, stage1End);
 
         EvaluatePolyphaseRing<false>(spec, stage1Ring, kStage1RingFrames, needBegin, needEnd, channels, out);
+    }
+
+    template <class FrameView>
+    void SampleTwoStageRouted(
+        double position,
+        double step,
+        std::size_t sourceChannels,
+        std::span<const std::size_t> sourceChannelIndices,
+        const FrameView& view,
+        const PolyphaseTables& tables,
+        std::span<float> out) noexcept {
+        const std::size_t outChannels = sourceChannelIndices.size();
+        const double pos2 = position * 0.5;
+        const double step2 = step * 0.5;
+        PolyphaseSpec spec{};
+        SelectSingleStageBank(pos2, step2, tables, spec);
+
+        const std::int64_t needBegin = spec.firstFrame;
+        const std::int64_t needEnd = spec.firstFrame + static_cast<std::int64_t>(spec.tapCount);
+
+        if (!stage1Valid || !MatchesStage1Routing(sourceChannels, sourceChannelIndices) ||
+            lastUseRing != FrameView::kUseRing || lastInputPtr != view.data ||
+            lastRingCapacity != view.CacheRingCapacity() ||
+            needBegin < stage1Begin || needBegin > stage1End ||
+            needEnd > stage1End + static_cast<std::int64_t>(kStage1RingFrames)) {
+            stage1Begin = needBegin;
+            stage1End = needBegin;
+            stage1Channels = outChannels;
+            stage1SourceChannels = sourceChannels;
+            stage1Routed = true;
+            for (std::size_t c = 0; c < outChannels; ++c) {
+                stage1ChannelIndices[c] = sourceChannelIndices[c];
+            }
+            lastInputPtr = view.data;
+            lastRingCapacity = view.CacheRingCapacity();
+            lastUseRing = FrameView::kUseRing;
+            stage1Valid = true;
+        }
+
+        const std::int64_t completeEnd = FloorDiv2(view.validEnd - 1 - kHalfBandRadius) + 1;
+        const std::int64_t computeFrom = std::max<std::int64_t>(stage1End, needBegin);
+
+        for (std::int64_t m = computeFrom; m < needEnd; ++m) {
+            float* dst = stage1Ring + (static_cast<std::size_t>(m) & kStage1RingMask) * outChannels;
+            const std::int64_t centerFrame = m * 2;
+            if (const float* centerPtr = view.InteriorHalfBandCenterPtr(centerFrame, sourceChannels)) {
+                HalfBandDecimateFrameRouted(
+                    centerPtr,
+                    tables.halfBandCenter,
+                    tables.halfBandOdd,
+                    kHalfBandOddPairs,
+                    sourceChannels,
+                    sourceChannelIndices,
+                    dst);
+            } else {
+                HalfBandDecimateBoundaryRouted(
+                    centerFrame, view, sourceChannels, sourceChannelIndices, tables, dst);
+            }
+        }
+
+        const std::int64_t newCachedEnd = std::max<std::int64_t>(stage1End, std::min<std::int64_t>(needEnd, completeEnd));
+        stage1End = newCachedEnd;
+        const std::int64_t minKeep = std::max<std::int64_t>(stage1Begin, needEnd - static_cast<std::int64_t>(kStage1RingFrames));
+        stage1Begin = std::min<std::int64_t>(minKeep, stage1End);
+
+        EvaluatePolyphaseRing<false>(spec, stage1Ring, kStage1RingFrames, needBegin, needEnd, outChannels, out);
     }
 };
 
@@ -1223,6 +1715,72 @@ void HighQualitySincSession::SampleRing(
     }
     state_->stage1Valid = false;
     HighQualitySinc::SampleRing(position, step, channels, ringData, ringCapacity, validBegin, validEnd, out);
+}
+
+void HighQualitySincSession::SampleRing(
+    double position,
+    double step,
+    std::size_t sourceChannels,
+    const float* ringData,
+    std::size_t ringCapacity,
+    std::int64_t validBegin,
+    std::int64_t validEnd,
+    std::span<const std::size_t> sourceChannelIndices,
+    std::span<float> out) {
+    ValidateRoutedRequest(position, step, sourceChannels, sourceChannelIndices, out);
+    ValidateRingCapacity(ringCapacity);
+    const std::size_t outChannels = sourceChannelIndices.size();
+    if (outChannels == 0) return;
+    if (IsIdentityChannelMap(sourceChannels, sourceChannelIndices)) {
+        SampleRing(position, step, sourceChannels, ringData, ringCapacity, validBegin, validEnd, out);
+        return;
+    }
+
+    const PolyphaseTables& tables = GetTables();
+    if (step <= kTwoStageMinStep) {
+        state_->stage1Valid = false;
+        PolyphaseSpec spec{};
+        state_->SelectSingleStageBank(position, step, tables, spec);
+        EvaluatePolyphaseRingRouted<true>(
+            spec, ringData, ringCapacity, validBegin, validEnd, sourceChannels, sourceChannelIndices, out);
+        return;
+    }
+    if (step <= kTwoStageMaxStep) {
+        const RingFrameView view(ringData, ringCapacity, validBegin, validEnd);
+        state_->SampleTwoStageRouted(position, step, sourceChannels, sourceChannelIndices, view, tables, out);
+        return;
+    }
+
+    state_->stage1Valid = false;
+    alignas(32) float sums[kMaxChannels]{};
+    const double scale = 1.0 / step;
+    const std::int64_t first = static_cast<std::int64_t>(std::ceil(position - 143.0 / scale));
+    const std::int64_t last = static_cast<std::int64_t>(std::floor(position + 143.0 / scale));
+    alignas(32) float chunkWeights[kChunkTaps];
+    double dc = 0.0;
+
+    for (std::int64_t f = first; f <= last; f += static_cast<std::int64_t>(kChunkTaps)) {
+        const std::size_t count = static_cast<std::size_t>(
+            std::min<std::int64_t>(static_cast<std::int64_t>(kChunkTaps), last - f + 1));
+        dc += ComputeProtoWeightsChunk(tables.proto, f, count, position, scale, chunkWeights);
+        if (ringData != nullptr && validEnd > validBegin) {
+            ContiguousSlice slices[2];
+            const std::size_t numSlices = BuildRingSlices<true>(
+                ringData, ringCapacity, validBegin, validEnd, f, count, sourceChannels, slices);
+            for (std::size_t s = 0; s < numSlices; ++s) {
+                AccumulateSpanExactRouted(
+                    slices[s].pcm,
+                    chunkWeights + slices[s].tapOffset,
+                    slices[s].count,
+                    sourceChannels,
+                    sourceChannelIndices,
+                    sums);
+            }
+        }
+    }
+
+    const float invDc = (dc != 0.0) ? static_cast<float>(1.0 / dc) : 0.0f;
+    for (std::size_t c = 0; c < outChannels; ++c) out[c] = sums[c] * invDc;
 }
 
 }  // namespace spatial
