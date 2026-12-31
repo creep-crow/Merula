@@ -990,114 +990,20 @@ pub fn validate_binaural(
     }
 }
 
+const HPTF_WAVE_POLICY: crate::wav::WavePolicy<'static> = crate::wav::WavePolicy {
+    max_bytes: crate::profile_file::MAX_PROFILE_BYTES as usize,
+    allowed_channels: &[1, 2],
+    sample_rate_range: 48_000..=48_000,
+    frame_count_range: 2..=65_536,
+    float_validation: crate::wav::FloatValidation::FiniteOnly,
+};
+
 fn parse_hptf_wave(bytes: &[u8]) -> Option<(u16, usize)> {
-    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        return None;
-    }
-    let mut pos = 12usize;
-    let mut fmt = None;
-    let mut data = None;
-    while pos.checked_add(8)? <= bytes.len() {
-        let id = &bytes[pos..pos + 4];
-        let len =
-            usize::try_from(u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().ok()?)).ok()?;
-        let payload = pos.checked_add(8)?;
-        let end = payload.checked_add(len)?;
-        let next = end.checked_add(len & 1)?;
-        if next > bytes.len() {
-            return None;
-        }
-        if id == b"fmt " && len >= 16 {
-            if fmt.is_some() {
-                return None;
-            }
-            fmt = Some(&bytes[payload..end]);
-        } else if id == b"data" {
-            if data.is_some() {
-                return None;
-            }
-            data = Some(&bytes[payload..end]);
-        }
-        pos = next;
-    }
-    if pos != bytes.len() {
-        return None;
-    }
-    let f = fmt?;
-    let d = data?;
-    let format = u16::from_le_bytes(f[0..2].try_into().ok()?);
-    let channels = u16::from_le_bytes(f[2..4].try_into().ok()?);
-    let rate = u32::from_le_bytes(f[4..8].try_into().ok()?);
-    let bits = u16::from_le_bytes(f[14..16].try_into().ok()?);
-    let (format, valid_bits) = if format == 0xfffe {
-        if f.len() < 40 {
-            return None;
-        }
-        let valid = u16::from_le_bytes(f[18..20].try_into().ok()?);
-        let subformat = &f[24..40];
-        let pcm = [
-            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38,
-            0x9b, 0x71,
-        ];
-        let float = [
-            0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38,
-            0x9b, 0x71,
-        ];
-        let subtype = if subformat == pcm {
-            1
-        } else if subformat == float {
-            3
-        } else {
-            return None;
-        };
-        (subtype, valid)
-    } else {
-        (format, bits)
-    };
-    if rate != 48_000 || !(channels == 1 || channels == 2) || valid_bits == 0 || valid_bits > bits {
-        return None;
-    }
-    if !((format == 1 && matches!(bits, 16 | 24 | 32)) || (format == 3 && bits == 32)) {
-        return None;
-    }
-    let bytes_per_sample = usize::from(bits / 8);
-    let frame_bytes = bytes_per_sample.checked_mul(usize::from(channels))?;
-    let block_align = u16::from_le_bytes(f[12..14].try_into().ok()?);
-    let byte_rate = u32::from_le_bytes(f[8..12].try_into().ok()?);
-    if frame_bytes == 0
-        || usize::from(block_align) != frame_bytes
-        || byte_rate != rate.checked_mul(u32::try_from(frame_bytes).ok()?)?
-        || !d.len().is_multiple_of(frame_bytes)
-    {
-        return None;
-    }
-    let taps = d.len() / frame_bytes;
-    if !(2..=65_536).contains(&taps) {
-        return None;
-    }
-    for frame in d.chunks_exact(frame_bytes) {
-        for sample in frame.chunks_exact(bytes_per_sample) {
-            let value = match (format, bits) {
-                (1, 16) => i16::from_le_bytes(sample.try_into().ok()?) as f32,
-                (1, 24) => {
-                    let raw = i32::from_le_bytes([
-                        sample[0],
-                        sample[1],
-                        sample[2],
-                        if sample[2] & 0x80 != 0 { 0xff } else { 0 },
-                    ]);
-                    raw as f32
-                }
-                (1, 32) => i32::from_le_bytes(sample.try_into().ok()?) as f32,
-                (3, 32) => f32::from_le_bytes(sample.try_into().ok()?),
-                _ => return None,
-            };
-            if !value.is_finite() {
-                return None;
-            }
-        }
-    }
-    Some((channels, taps))
+    let parsed = crate::wav::parse_riff_wave(bytes, &HPTF_WAVE_POLICY).ok()?;
+    parsed
+        .validate_samples(HPTF_WAVE_POLICY.float_validation)
+        .ok()?;
+    Some((parsed.channels(), parsed.frames()))
 }
 
 /// Bounded, root-confined path collection used by the inspection CLI.
@@ -2568,6 +2474,32 @@ mod tests {
             }
             other => panic!("expected Clustered plan for degen_pool, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn hptf_wave_rejects_mismatched_riff_size_block_align_and_byte_rate() {
+        let base = hptf_wave(3, 32, 1, &[0, 0, 128, 63, 0, 0, 0, 64], true);
+        assert_eq!(parse_hptf_wave(&base), Some((1, 2)));
+
+        let mut bad_riff = base.clone();
+        let wrong_size = ((bad_riff.len() - 8) as u32) + 8;
+        bad_riff[4..8].copy_from_slice(&wrong_size.to_le_bytes());
+        assert!(parse_hptf_wave(&bad_riff).is_none());
+
+        let mut bad_align = base.clone();
+        bad_align[32..34].copy_from_slice(&8u16.to_le_bytes());
+        assert!(parse_hptf_wave(&bad_align).is_none());
+
+        let mut bad_rate = base;
+        bad_rate[28..32].copy_from_slice(&96_000u32.to_le_bytes());
+        assert!(parse_hptf_wave(&bad_rate).is_none());
+
+        // HpTF uses FiniteOnly float validation (no 1e6 magnitude cap).
+        let mut large_samples = Vec::new();
+        large_samples.extend_from_slice(&1.0e6_f32.to_le_bytes());
+        large_samples.extend_from_slice(&0.0_f32.to_le_bytes());
+        let large_finite = hptf_wave(3, 32, 1, &large_samples, false);
+        assert_eq!(parse_hptf_wave(&large_finite), Some((1, 2)));
     }
 
     #[test]
