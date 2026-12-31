@@ -555,8 +555,9 @@ fn erb_dft_table() -> &'static ErbDftTable {
         let mut cos = [[0.0; 128]; ERB_BANDS];
         let mut sin = [[0.0; 128]; ERB_BANDS];
         for (band_index, &freq) in centers.iter().enumerate() {
+            let step = std::f64::consts::TAU * freq / SAMPLE_RATE;
             for sample_index in 0..128 {
-                let phase = std::f64::consts::TAU * freq * sample_index as f64 / SAMPLE_RATE;
+                let phase = step * sample_index as f64;
                 cos[band_index][sample_index] = phase.cos();
                 sin[band_index][sample_index] = phase.sin();
             }
@@ -2241,25 +2242,47 @@ mod tests {
     }
 
     #[test]
-    fn compute_features_matches_naive_erb_dft_bit_for_bit() {
-        fn naive_response_db(ir: &[f32; 128], freq: f64) -> f32 {
+    fn compute_features_matches_previous_erb_dft_bit_for_bit() {
+        fn old_response_db(ir: &[f32; 128], freq: f64) -> f32 {
+            let step = std::f64::consts::TAU * freq / SAMPLE_RATE;
             let mut real = 0.;
             let mut imaginary = 0.;
             for (sample_index, &sample) in ir.iter().enumerate() {
-                let phase = std::f64::consts::TAU * freq * sample_index as f64 / SAMPLE_RATE;
+                let phase = step * sample_index as f64;
                 real += f64::from(sample) * phase.cos();
-                imaginary -= f64::from(sample) * phase.sin();
+                imaginary += f64::from(sample) * -phase.sin();
             }
             (20. * (real.hypot(imaginary).max(1e-12).log10())) as f32
         }
 
-        fn naive_broadband_db(ir: &[f32; 128], centers: &[f64; ERB_BANDS]) -> f32 {
+        fn old_broadband_db(ir: &[f32; 128], centers: &[f64; ERB_BANDS]) -> f32 {
             let power = centers
                 .iter()
-                .map(|&f| 10f64.powf(f64::from(naive_response_db(ir, f)) / 10.0))
+                .map(|&f| 10f64.powf(f64::from(old_response_db(ir, f)) / 10.0))
                 .sum::<f64>()
-                / centers.len() as f64;
+                / ERB_BANDS as f64;
             (10.0 * power.max(1e-12).log10()) as f32
+        }
+
+        // Verify the cached DFT table preserves the exact f64 phase operation order
+        // (`step = TAU * freq / SAMPLE_RATE; phase = step * sample_index`).
+        let centers = erb_centers();
+        let table = erb_dft_table();
+        for (band_index, &freq) in centers.iter().enumerate() {
+            let step = std::f64::consts::TAU * freq / SAMPLE_RATE;
+            for sample_index in 0..128 {
+                let phase = step * sample_index as f64;
+                assert_eq!(
+                    table.cos[band_index][sample_index].to_bits(),
+                    phase.cos().to_bits(),
+                    "cos mismatch at band {band_index}, sample {sample_index}"
+                );
+                assert_eq!(
+                    (-table.sin[band_index][sample_index]).to_bits(),
+                    (-phase.sin()).to_bits(),
+                    "sin mismatch at band {band_index}, sample {sample_index}"
+                );
+            }
         }
 
         let mut active_a = crate::hrtf::Kernel::default();
@@ -2291,14 +2314,13 @@ mod tests {
         let itds = [12.5, -8.25, 0.0, 0.5];
 
         let cached = compute_features(&dirs, &areas, &kernels, &itds);
-        let centers = erb_centers();
         let mut max_abs_diff = 0.0f32;
         let mut expected_values = [0.0f32; 58];
 
         for (index, kernel) in kernels.iter().enumerate() {
             let cell = &cached.direction_features[index];
-            let l_broad = naive_broadband_db(&kernel.ears[0], &centers);
-            let r_broad = naive_broadband_db(&kernel.ears[1], &centers);
+            let l_broad = old_broadband_db(&kernel.ears[0], &centers);
+            let r_broad = old_broadband_db(&kernel.ears[1], &centers);
             let expected_ild = l_broad - r_broad;
             max_abs_diff = max_abs_diff.max((cell.ild_db - expected_ild).abs());
             assert_eq!(cell.ild_db.to_bits(), expected_ild.to_bits());
@@ -2306,9 +2328,8 @@ mod tests {
             let mut expected_left = [0.0f32; ERB_BANDS];
             let mut expected_right = [0.0f32; ERB_BANDS];
             for band_index in 0..ERB_BANDS {
-                expected_left[band_index] = naive_response_db(&kernel.ears[0], centers[band_index]);
-                expected_right[band_index] =
-                    naive_response_db(&kernel.ears[1], centers[band_index]);
+                expected_left[band_index] = old_response_db(&kernel.ears[0], centers[band_index]);
+                expected_right[band_index] = old_response_db(&kernel.ears[1], centers[band_index]);
                 max_abs_diff = max_abs_diff
                     .max((cell.left_erb_db[band_index] - expected_left[band_index]).abs())
                     .max((cell.right_erb_db[band_index] - expected_right[band_index]).abs());

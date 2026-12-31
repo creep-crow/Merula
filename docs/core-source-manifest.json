@@ -957,7 +957,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/sofa_library.rs",
-      "sha256": "471f0fea72dda27fc1dde34e7cd01f37994662bf3822f0f1126f8735b65bc2c3"
+      "sha256": "c321f284851346334ffaef16ceed34b6cd4a7fa288dc8263f3e0128ce5a99de6"
     },
     {
       "path": "modules/binaural-renderer/src/solver.rs",
