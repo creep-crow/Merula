@@ -475,3 +475,83 @@ fn t7_rejects_scaled_linear_phase_preringing_fir_with_real_pre_onset_db() {
     assert!(!report.passed);
     assert!(report.pre_onset_db > -30.0, "got {}", report.pre_onset_db);
 }
+
+#[test]
+fn parse_autoeq_csv_parse_rew_txt_and_parse_fr_text_have_exact_parity() {
+    use nsp_binaural::hptf::{
+        CompensationState, Rig, parse_autoeq_csv, parse_fr_curve, parse_rew_txt,
+    };
+
+    let csv = "\u{feff}# Model: HD800S\n# Rig: KEMAR\n# Target: diffuse\nfrequency,raw,error\n20.0,-2.5,0.0\n1000.0,0.0,0.0\n20000.0,1.5,0.0\n";
+    let via_legacy_csv = parse_autoeq_csv(csv).unwrap();
+    let via_fr_text_csv = parse_fr_text(csv, "csv", None).unwrap();
+    let via_fr_curve_csv = parse_fr_curve(csv, "csv", None).unwrap();
+    assert_eq!(via_legacy_csv, via_fr_text_csv);
+    assert_eq!(via_legacy_csv, via_fr_curve_csv);
+    assert_eq!(via_legacy_csv.rig, Rig::Gras711);
+    assert_eq!(via_legacy_csv.compensation, CompensationState::None);
+
+    let rew = "\u{feff}* Model: HD800S\n* Rig: IEC60318\n* Target: diffuse\n* Freq(Hz) SPL(dB) Phase(degrees)\n20.0 -2.5 -10\n1000.0 0.0 0\n20000.0 1.5 10\n";
+    let via_legacy_rew = parse_rew_txt(rew).unwrap();
+    let via_fr_text_rew = parse_fr_text(rew, "txt", None).unwrap();
+    let via_fr_curve_rew = parse_fr_curve(rew, "txt", None).unwrap();
+    assert_eq!(via_legacy_rew, via_fr_text_rew);
+    assert_eq!(via_legacy_rew, via_fr_curve_rew);
+    assert_eq!(via_legacy_rew.rig, Rig::Gras711);
+    assert_eq!(via_legacy_rew.compensation, CompensationState::None);
+
+    let bk_csv = "\u{feff}# Rig: B&K\n# Target: diffuse\nfrequency,raw\n20,0\n1000,0\n20000,0\n";
+    assert_eq!(parse_autoeq_csv(bk_csv).unwrap().rig, Rig::Bk5128);
+    assert_eq!(
+        parse_autoeq_csv(bk_csv).unwrap(),
+        parse_fr_text(bk_csv, "csv", None).unwrap()
+    );
+
+    let gras_45ca = "\u{feff}* Rig: 45CA\n20 0\n1000 0\n20000 0\n";
+    assert_eq!(parse_rew_txt(gras_45ca).unwrap().rig, Rig::Gras711);
+    assert_eq!(
+        parse_rew_txt(gras_45ca).unwrap(),
+        parse_fr_text(gras_45ca, "txt", None).unwrap()
+    );
+}
+
+#[test]
+fn parser_skips_trailing_metadata_lines_in_rew_and_autoeq_exports() {
+    use nsp_binaural::hptf::{parse_autoeq_csv, parse_rew_txt};
+
+    let rew = "* Model: HD600\n* Rig: B&K 5128\n* Freq(Hz) SPL(dB) Phase(degrees)\n20.0 1.5 -30\n1000.0 0.0 0\n20000.0 -2.0 45\nMin: 20 Hz\nMax: 20000 Hz\nSmoothing = 1/12 octave\nNotes: exported from REW (raw SPL)\nNotes:\n";
+    let rew_via_fr = parse_fr_text(rew, "txt", None).unwrap();
+    let rew_via_auto = parse_fr_text(rew, "auto", Some("hd600.txt")).unwrap();
+    let rew_via_legacy = parse_rew_txt(rew).unwrap();
+    assert_eq!(rew_via_fr, rew_via_auto);
+    assert_eq!(rew_via_fr, rew_via_legacy);
+    assert_eq!(
+        rew_via_fr.response.frequencies_hz,
+        vec![20.0, 1000.0, 20000.0]
+    );
+    assert_eq!(rew_via_fr.response.db, vec![1.5, 0.0, -2.0]);
+    assert_eq!(rew_via_fr.model.as_deref(), Some("HD600"));
+
+    let autoeq = "# Model: HD650\n# Rig: GRAS 45CA\nfrequency,raw,error\n20.0,-1.0,0.0\n1000.0,0.0,0.0\n20000.0,1.25,0.0\nMin: 20 Hz\nNotes: AutoEq export, smoothed\nSource=AutoEq\nNotes:\n";
+    let csv_via_fr = parse_fr_text(autoeq, "csv", None).unwrap();
+    let csv_via_auto = parse_fr_text(autoeq, "auto", Some("hd650.csv")).unwrap();
+    let csv_via_legacy = parse_autoeq_csv(autoeq).unwrap();
+    assert_eq!(csv_via_fr, csv_via_auto);
+    assert_eq!(csv_via_fr, csv_via_legacy);
+    assert_eq!(
+        csv_via_fr.response.frequencies_hz,
+        vec![20.0, 1000.0, 20000.0]
+    );
+    assert_eq!(csv_via_fr.response.db, vec![-1.0, 0.0, 1.25]);
+    assert_eq!(csv_via_fr.model.as_deref(), Some("HD650"));
+
+    for bad_trailing in [
+        "frequency,raw\n20,1\n1000,0\ntrailing garbage\n",
+        "frequency,raw\n20,1\n1000,bad=value\n",
+        "frequency,raw\n20,1\n1000:2.0\n",
+        "20 1\n1000 bad\n",
+    ] {
+        let error = parse_fr_text(bad_trailing, "auto", None).unwrap_err();
+        assert_eq!(error.code, "MismatchedGrid", "{bad_trailing}");
+    }
+}

@@ -3,12 +3,10 @@
 
 import argparse
 import json
-import socket
-import subprocess
 import tempfile
-import time
 from pathlib import Path
-from urllib.request import urlopen
+
+from _scheduler_test_support import managed_web_host
 
 p = argparse.ArgumentParser()
 p.add_argument("--host", required=True, type=Path)
@@ -63,41 +61,17 @@ for case in (
                 data.replace(".75", ".25").replace("0.75", "0.25"), encoding="utf-8"
             )
         original_target = target.read_bytes() if target.exists() else None
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            port = sock.getsockname()[1]
-        command = [
-            str(args.host.resolve()),
-            "web-host",
-            "--root",
-            str(root),
-            "--home",
-            str(home),
-            "--fsa-config",
-            str(ini),
-            "--port",
-            str(port),
-        ]
         # Run twice to check idempotence and that an existing target is never replaced.
         for attempt in range(2):
-            proc = subprocess.Popen(
-                command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
-            )
-            try:
-                for _ in range(100):
-                    try:
-                        with urlopen(
-                            f"http://127.0.0.1:{port}/api/web/config/playback",
-                            timeout=1,
-                        ) as response:
-                            value = json.load(response)
-                        break
-                    except OSError:
-                        if proc.poll() is not None:
-                            raise AssertionError(proc.stderr.read())
-                        time.sleep(0.04)
-                else:
-                    raise AssertionError("Host startup timeout")
+            with managed_web_host(
+                args.host.resolve(),
+                root,
+                ini,
+                home=home,
+                ready_path="/api/web/config/playback",
+                request_timeout=1,
+            ) as web_host:
+                value = web_host.ready_payload
                 assert Path(value["path"]) == (
                     custom if case == "custom" else target
                 ), (case, value)
@@ -118,10 +92,6 @@ for case in (
                     if case == "invalid-legacy":
                         assert value["validationError"] == "InvalidJson"
                 assert not (home / "runtime.json").exists()
-            finally:
-                proc.terminate()
-                proc.wait(timeout=5)
-                proc.stderr.close()
         checks.append(case)
 result = dict(passed=True, checks=checks, idempotent=True, audioDevicesOpened=False)
 args.report.write_text(json.dumps(result, indent=2), encoding="utf-8")

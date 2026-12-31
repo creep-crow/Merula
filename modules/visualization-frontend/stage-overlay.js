@@ -73,6 +73,7 @@ const directions = [
   [1, -2], [-1, -2], [1, 2], [-1, 2], [0, -2], [0, 2],
 ];
 const dash = [4, 5], dotted = [2, 3], solid = [];
+const BOX_CELL = 64;
 const clamp = (n, lo, hi) => Math.max(lo, Math.min(n, hi));
 
 function circle(ctx, x, y, r, fill = false) {
@@ -103,6 +104,28 @@ export class StageOverlay {
     this.pool = [];
     this.items = [];
     this.boxes = [];
+    this.markerCell = 18;
+    this.markerCols = 1;
+    this.markerRows = 1;
+    this.markerCounts = new Int32Array(0);
+    this.markerBuckets = [];
+    this.markerTouched = [];
+    this.markerTouchedCount = 0;
+    this.boxCols = 1;
+    this.boxRows = 1;
+    this.boxCounts = new Int32Array(0);
+    this.boxBuckets = [];
+    this.boxTouched = [];
+    this.boxTouchedCount = 0;
+    this.boxStamp = 0;
+    this.secR = NaN;
+    this.secG = NaN;
+    this.secB = NaN;
+    this.secondaryRgb = '';
+    this.depthCache = Array.from({length: 4}, () => ({far: NaN, near: NaN, cx: NaN, secRgb: '', ink: '', gradient: null}));
+    this.depthCacheNext = 0;
+    this.apertureGradient = null;
+    this.apertureAccent = null;
     this.widths = new Map();
     this.header = scene.parentElement?.querySelector('.scene-top');
     this.footer = scene.parentElement?.querySelector('.scene-footer');
@@ -147,11 +170,61 @@ export class StageOverlay {
     return clamp(Math.min(free / (vertical * height), width / (1.14 * height)), .28, 1);
   }
 
+  resetMarkerGrid() {
+    const cell = this.compact ? 13 : 18;
+    const cols = Math.max(1, Math.ceil((this.w || 0) / cell));
+    const rows = Math.max(1, Math.ceil((this.h || 0) / cell));
+    this.markerCell = cell;
+    this.markerCols = cols;
+    this.markerRows = rows;
+    const needed = cols * rows;
+    if (needed > this.markerCounts.length) {
+      this.markerCounts = new Int32Array(needed);
+    } else {
+      for (let i = 0; i < this.markerTouchedCount; i++) this.markerCounts[this.markerTouched[i]] = 0;
+    }
+    this.markerTouchedCount = 0;
+  }
+
+  resetBoxGrid() {
+    const cols = Math.max(1, Math.ceil((this.w || 0) / BOX_CELL));
+    const rows = Math.max(1, Math.ceil((this.h || 0) / BOX_CELL));
+    this.boxCols = cols;
+    this.boxRows = rows;
+    this.boxCount = 0;
+    const needed = cols * rows;
+    if (needed > this.boxCounts.length) {
+      this.boxCounts = new Int32Array(needed);
+    } else {
+      for (let i = 0; i < this.boxTouchedCount; i++) this.boxCounts[this.boxTouched[i]] = 0;
+    }
+    this.boxTouchedCount = 0;
+  }
+
+  invalidateGradients() {
+    for (let i = 0; i < this.depthCache.length; i++) this.depthCache[i].gradient = null;
+    this.depthCacheNext = 0;
+    this.apertureGradient = null;
+    this.apertureAccent = null;
+  }
+
+  syncPalette(colors) {
+    const sec = colors?.secondary;
+    if (sec && (sec[0] !== this.secR || sec[1] !== this.secG || sec[2] !== this.secB)) {
+      this.secR = sec[0];
+      this.secG = sec[1];
+      this.secB = sec[2];
+      this.secondaryRgb = Math.round(sec[0] * 255) + ',' + Math.round(sec[1] * 255) + ',' + Math.round(sec[2] * 255);
+    }
+  }
+
   begin(project, width, height, dpr, colors, ground, grid, navigation, selected) {
+    const dimChanged = this.w !== width || this.h !== height;
     this.project = project;
     this.w = width;
     this.h = height;
     this.colors = colors;
+    this.syncPalette(colors);
     this.ground = ground;
     this.grid = grid;
     this.navigation = navigation;
@@ -159,14 +232,21 @@ export class StageOverlay {
     this.selected = selected;
     this.focus = null;
     this.items.length = 0;
-    this.boxCount = 0;
+    this.resetMarkerGrid();
+    this.resetBoxGrid();
     this.elevated = null;
     this.hasSpeakers = false;
-    if (!this.ctx) return;
+    if (!this.ctx) {
+      if (dimChanged) this.invalidateGradients();
+      return;
+    }
     const w = Math.round(width * dpr), h = Math.round(height * dpr);
     if (this.canvas.width !== w || this.canvas.height !== h) {
       this.canvas.width = w;
       this.canvas.height = h;
+      this.invalidateGradients();
+    } else if (dimChanged) {
+      this.invalidateGradients();
     }
     const ctx = this.ctx;
     ctx.setTransform(w / width, 0, 0, h / height, 0, 0);
@@ -199,11 +279,35 @@ export class StageOverlay {
       else if (this.elevated && Math.abs(this.elevated[1] - p[1]) > .001) this.elevated = false;
     }
     node.crowded = false;
-    for (let j = 0; j < i; j++) {
-      const other = this.items[j];
-      const dx = other.x - node.x, dy = other.y - node.y;
-      if (dx * dx + dy * dy < (this.compact ? 165 : 295)) other.crowded = node.crowded = true;
+    const cell = this.markerCell;
+    const cols = this.markerCols, rows = this.markerRows;
+    const gx = clamp(Math.floor(node.x / cell) || 0, 0, cols - 1);
+    const gy = clamp(Math.floor(node.y / cell) || 0, 0, rows - 1);
+    const threshold = this.compact ? 165 : 295;
+    const x0 = gx > 0 ? gx - 1 : 0, x1 = gx < cols - 1 ? gx + 1 : cols - 1;
+    const y0 = gy > 0 ? gy - 1 : 0, y1 = gy < rows - 1 ? gy + 1 : rows - 1;
+    for (let cy = y0; cy <= y1; cy++) {
+      const rowOff = cy * cols;
+      for (let cx = x0; cx <= x1; cx++) {
+        const idx = rowOff + cx;
+        const count = this.markerCounts[idx];
+        if (!count) continue;
+        const bucket = this.markerBuckets[idx];
+        for (let k = 0; k < count; k++) {
+          const other = bucket[k];
+          const dx = other.x - node.x, dy = other.y - node.y;
+          if (dx * dx + dy * dy < threshold) other.crowded = node.crowded = true;
+        }
+      }
     }
+    const cellIdx = gy * cols + gx;
+    const cellCount = this.markerCounts[cellIdx];
+    if (cellCount === 0) {
+      this.markerTouched[this.markerTouchedCount++] = cellIdx;
+      if (!this.markerBuckets[cellIdx]) this.markerBuckets[cellIdx] = [];
+    }
+    this.markerBuckets[cellIdx][cellCount] = node;
+    this.markerCounts[cellIdx] = cellCount + 1;
     node.drop = this.navigation && (node.upper || dynamic);
     if (node.drop) {
       this.point(p[0], gridHeightAt(this.grid, this.ground, p[0], p[2]), p[2]);
@@ -230,11 +334,26 @@ export class StageOverlay {
     this.point(-project.sy * radius, height, project.cy * radius);
     const near = this.xyz[1];
     if (Math.abs(near - far) < 4 || project.cx < .1) return colors.muted;
+    this.syncPalette(colors);
+    const cx = project.cx, secRgb = this.secondaryRgb, ink = colors.ink;
+    for (let i = 0; i < this.depthCache.length; i++) {
+      const entry = this.depthCache[i];
+      if (entry.gradient && entry.far === far && entry.near === near && entry.cx === cx && entry.secRgb === secRgb && entry.ink === ink) {
+        return entry.gradient;
+      }
+    }
     const gradient = ctx.createLinearGradient(0, far, 0, near);
-    const color = colors.secondary.map(c => Math.round(c * 255)).join(',');
-    gradient.addColorStop(0, 'rgba(' + color + ',' + (1 - .69 * project.cx) + ')');
-    gradient.addColorStop(.56, 'rgba(' + color + ',' + (1 - .19 * project.cx) + ')');
-    gradient.addColorStop(1, colors.ink);
+    gradient.addColorStop(0, 'rgba(' + secRgb + ',' + (1 - .69 * cx) + ')');
+    gradient.addColorStop(.56, 'rgba(' + secRgb + ',' + (1 - .19 * cx) + ')');
+    gradient.addColorStop(1, ink);
+    const entry = this.depthCache[this.depthCacheNext];
+    this.depthCacheNext = (this.depthCacheNext + 1) & (this.depthCache.length - 1);
+    entry.far = far;
+    entry.near = near;
+    entry.cx = cx;
+    entry.secRgb = secRgb;
+    entry.ink = ink;
+    entry.gradient = gradient;
     return gradient;
   }
 
@@ -488,9 +607,26 @@ export class StageOverlay {
   // Narrow or edge-on projections shed crowded labels before hiding a source.
   available(x, y, w, h) {
     if (x < 4 || x + w > this.w - 4 || y < this.top || y + h > this.bottom) return false;
-    for (let i = 0; i < this.boxCount; i++) {
-      const box = this.boxes[i];
-      if (x < box.right && box.left < x + w && y < box.bottom && box.top < y + h) return false;
+    const stamp = ++this.boxStamp;
+    const cols = this.boxCols, rows = this.boxRows;
+    const x0 = clamp(Math.floor(x / BOX_CELL) || 0, 0, cols - 1);
+    const x1 = clamp(Math.floor((x + w) / BOX_CELL) || 0, 0, cols - 1);
+    const y0 = clamp(Math.floor(y / BOX_CELL) || 0, 0, rows - 1);
+    const y1 = clamp(Math.floor((y + h) / BOX_CELL) || 0, 0, rows - 1);
+    for (let cy = y0; cy <= y1; cy++) {
+      const rowOff = cy * cols;
+      for (let cx = x0; cx <= x1; cx++) {
+        const idx = rowOff + cx;
+        const count = this.boxCounts[idx];
+        if (!count) continue;
+        const bucket = this.boxBuckets[idx];
+        for (let k = 0; k < count; k++) {
+          const box = bucket[k];
+          if (box.stamp === stamp) continue;
+          box.stamp = stamp;
+          if (x < box.right && box.left < x + w && y < box.bottom && box.top < y + h) return false;
+        }
+      }
     }
     return true;
   }
@@ -501,6 +637,25 @@ export class StageOverlay {
     box.top = y;
     box.right = x + w;
     box.bottom = y + h;
+    box.stamp = 0;
+    const cols = this.boxCols, rows = this.boxRows;
+    const x0 = clamp(Math.floor(box.left / BOX_CELL) || 0, 0, cols - 1);
+    const x1 = clamp(Math.floor(box.right / BOX_CELL) || 0, 0, cols - 1);
+    const y0 = clamp(Math.floor(box.top / BOX_CELL) || 0, 0, rows - 1);
+    const y1 = clamp(Math.floor(box.bottom / BOX_CELL) || 0, 0, rows - 1);
+    for (let cy = y0; cy <= y1; cy++) {
+      const rowOff = cy * cols;
+      for (let cx = x0; cx <= x1; cx++) {
+        const idx = rowOff + cx;
+        const count = this.boxCounts[idx];
+        if (count === 0) {
+          this.boxTouched[this.boxTouchedCount++] = idx;
+          if (!this.boxBuckets[idx]) this.boxBuckets[idx] = [];
+        }
+        this.boxBuckets[idx][count] = box;
+        this.boxCounts[idx] = count + 1;
+      }
+    }
   }
 
   label(text, x, y) {
@@ -569,11 +724,28 @@ export class StageOverlay {
       let penalty = Math.abs(l - targetX) + Math.abs(t - targetY);
       if (Math.abs(dy) === 1.7) penalty += 9;
       if (Math.abs(dy) === 2) penalty += 20 + Math.abs(y - targetY) * .3;
-      for (let i = 0; i < this.boxCount; i++) {
-        const box = this.boxes[i];
-        const overlapX = Math.min(l + width, box.right) - Math.max(l, box.left);
-        const overlapY = Math.min(t + height, box.bottom) - Math.max(t, box.top);
-        if (overlapX > 0 && overlapY > 0) penalty += 30 + overlapX * overlapY;
+      const stamp = ++this.boxStamp;
+      const cols = this.boxCols, rows = this.boxRows;
+      const x0 = clamp(Math.floor(l / BOX_CELL) || 0, 0, cols - 1);
+      const x1 = clamp(Math.floor((l + width) / BOX_CELL) || 0, 0, cols - 1);
+      const y0 = clamp(Math.floor(t / BOX_CELL) || 0, 0, rows - 1);
+      const y1 = clamp(Math.floor((t + height) / BOX_CELL) || 0, 0, rows - 1);
+      for (let cy = y0; cy <= y1; cy++) {
+        const rowOff = cy * cols;
+        for (let cx = x0; cx <= x1; cx++) {
+          const idx = rowOff + cx;
+          const count = this.boxCounts[idx];
+          if (!count) continue;
+          const bucket = this.boxBuckets[idx];
+          for (let k = 0; k < count; k++) {
+            const box = bucket[k];
+            if (box.stamp === stamp) continue;
+            box.stamp = stamp;
+            const overlapX = Math.min(l + width, box.right) - Math.max(l, box.left);
+            const overlapY = Math.min(t + height, box.bottom) - Math.max(t, box.top);
+            if (overlapX > 0 && overlapY > 0) penalty += 30 + overlapX * overlapY;
+          }
+        }
       }
       if (penalty < best) { best = penalty; left = l; top = t; }
       if (!penalty) break;
@@ -616,19 +788,29 @@ export class StageOverlay {
   paint() {
     if (!this.ctx) return;
     const {ctx, w, h, focus} = this;
-    this.boxCount = 0;
+    this.resetBoxGrid();
     for (const rect of this.hud) this.reserve(rect.x, rect.y, rect.w, rect.h);
     ctx.clearRect(0, 0, w, h);
     if (focus?.strength) {
       // One localized aperture, bounded by the room and the measured RMS.
       const {x, y, strength, alpha} = focus;
       const radius = Math.min(190, .28 * Math.min(w, h)) * (.6 + .4 * strength);
-      const aperture = ctx.createRadialGradient(x, y, 0, x, y, radius);
-      aperture.addColorStop(0, this.colors.accent);
-      aperture.addColorStop(1, 'transparent');
-      ctx.fillStyle = aperture;
-      ctx.globalAlpha = .28 * strength * alpha;
-      ctx.fillRect(x - radius, y - radius, 2 * radius, 2 * radius);
+      if (radius > 0) {
+        if (!this.apertureGradient || this.apertureAccent !== this.colors.accent) {
+          const aperture = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
+          aperture.addColorStop(0, this.colors.accent);
+          aperture.addColorStop(1, 'transparent');
+          this.apertureGradient = aperture;
+          this.apertureAccent = this.colors.accent;
+        }
+        ctx.save();
+        ctx.translate(x, y);
+        ctx.scale(radius, radius);
+        ctx.fillStyle = this.apertureGradient;
+        ctx.globalAlpha = .28 * strength * alpha;
+        ctx.fillRect(-1, -1, 2, 2);
+        ctx.restore();
+      }
     }
     this.guides();
     for (const node of this.items) {
