@@ -4149,7 +4149,7 @@
     },
     {
       "path": "modules/visualization-frontend/sofa-library-panel.js",
-      "sha256": "d685cd8c2699522aa5dbe22709dc55b840f53d511e1cf6377d33e9debbbc1f36"
+      "sha256": "7838ee2aeaacd2ee0634f593e10ebc23544ce9fa989b9974ffdc3df95339580e"
     },
     {
       "path": "modules/visualization-frontend/sofa-library.js",
@@ -4157,7 +4157,7 @@
     },
     {
       "path": "modules/visualization-frontend/sofa-wizard.css",
-      "sha256": "f46cf5753376795dadfe5adb24913b7aa7721a4378a2571896dd274932a2fe4f"
+      "sha256": "5d5fed3648c0163b5768b26275a60d3c25e6e60bf9b6eee859e54cf5d41117a9"
     },
     {
       "path": "modules/visualization-frontend/spatial-pattern.js",
@@ -4281,7 +4281,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-sofa-library.js",
-      "sha256": "0999274fba42e7f2ad8109caed670ca4f1730617ded760bd41dcfcf61b16560f"
+      "sha256": "79ac453ebeab43f4a4f6af21984c0ca7c51115a9e4d3433a9638fc4e89abc832"
     },
     {
       "path": "modules/visualization-frontend/test-spatial-pattern.js",
