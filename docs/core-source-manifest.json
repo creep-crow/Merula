@@ -781,11 +781,11 @@
     },
     {
       "path": "modules/binaural-renderer/src/direct_path.rs",
-      "sha256": "b5232824b2703c26d1bb31043f9a5f19b8192e3e136aea14b9d477ed00e114c4"
+      "sha256": "ea0692dbb2cbdbf724a7a5b0b5aa848f7d5fd1ed5d1eae3447d7b1799cc0255c"
     },
     {
       "path": "modules/binaural-renderer/src/drr_comp.rs",
-      "sha256": "bbcc810a67ca897a41845a1d6ba582b8881052229c3c9f8b7b440a27ce6f31d4"
+      "sha256": "2a303cb9f6643ab2ebb1bd7c413042adf08c73f25b8568f10245877e1bcee188"
     },
     {
       "path": "modules/binaural-renderer/src/dtf.rs",
@@ -889,7 +889,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/room.rs",
-      "sha256": "a18146037a018d086841ae23efb0dad1ebc16f4055d29054b3723d9344fe09fb"
+      "sha256": "1eb1b2f8cf45aa4a42193fbe22b664ce676e5caae7fb68202ccd0c45837b6d8f"
     },
     {
       "path": "modules/binaural-renderer/src/room/alignment.rs",
@@ -897,11 +897,11 @@
     },
     {
       "path": "modules/binaural-renderer/src/room/early.rs",
-      "sha256": "7eb0b70ed8fd07617b8a06220c3591ad1c855ca5b1b73be7dca6585a592c8a75"
+      "sha256": "07a23731b00d69581a17f8cb9c11c386fe44cc264094f95f158a59dd252baf8b"
     },
     {
       "path": "modules/binaural-renderer/src/room/late.rs",
-      "sha256": "21f0b61e91ad6736f291eec1cbdeebb8b9372d64e6e94e15152897ba692d6dc2"
+      "sha256": "5f2cc02a649ef4dcb68f4798774558efc0025d989612176944a0c8b40f9159ab"
     },
     {
       "path": "modules/binaural-renderer/src/room/late/bridge.rs",
@@ -909,7 +909,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/room/late/bridge/tests.rs",
-      "sha256": "7d2b75b94f0494d27cd8d671d9072d440336c21b546427f9564fab951814b336"
+      "sha256": "711821f9ec29d91233e064ed959a50300e08c53bc0c186b8bc18b0255f5d64af"
     },
     {
       "path": "modules/binaural-renderer/src/room/late/scatter.rs",
