@@ -11,9 +11,7 @@ namespace spatial {
 class Diagnostics;
 struct AsioDriverDescriptor { std::wstring id, name; };
 std::vector<AsioDriverDescriptor> EnumerateAsioDrivers();
-void PrintAsioDriversJson();
 void ProbeAsioDriverJson(const std::wstring& id);
-void ShowAsioControlPanel(const std::wstring& id);
 bool IsAsioEndpoint(std::wstring_view id);
 
 class AsioRateUnsupported : public std::runtime_error {
@@ -32,7 +30,6 @@ public:
     void DiscardConsumed(InterleavedPcmQueue& queue) const;
     std::uint64_t MinimumFramesAvailable(const InterleavedPcmQueue& queue) const;
     std::uint32_t MaximumBufferFrames() const;
-    double PeriodMilliseconds() const;
     std::uint64_t RequiredWriteFrame() const;
     bool IsDrained(const InterleavedPcmQueue& queue) const;
     bool IsStarted() const;

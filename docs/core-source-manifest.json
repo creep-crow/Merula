@@ -53,7 +53,7 @@
     },
     {
       "path": "MODIFICATIONS.md",
-      "sha256": "3e7429b150e501aebb96af3ca36c7f1dbc50bbc68c44395d995ba24f6da9e050"
+      "sha256": "74f7eb24f57c4d92494062bec95a9b9150965085435b532b787092befa58bece"
     },
     {
       "path": "NOTICE",
@@ -413,11 +413,11 @@
     },
     {
       "path": "modules/audio-backends/src/asio_backend.cpp",
-      "sha256": "353eab86645ee95788b388b5c6e0520842ddcae1e104628d5a190894fbcfe49d"
+      "sha256": "3fbbbe22f4cf905061a1ebd03533fb3416314cd63c28b2da06c95e11a3a3518f"
     },
     {
       "path": "modules/audio-backends/src/asio_backend.h",
-      "sha256": "75fccf0bb49614ae64628f87fe45d9164ddfcbaf417151ee12562ece93132f33"
+      "sha256": "07797f54a01d7114980777e4477c0d4cc684b67d1089794b8f2e6e126b2159df"
     },
     {
       "path": "modules/audio-backends/src/asio_device_config.h",
@@ -461,15 +461,15 @@
     },
     {
       "path": "modules/audio-backends/src/diagnostic_file.h",
-      "sha256": "836b985fd2f9f2e926b035b92e927e64e9f6b09614f0263789fac467bf7a1ac9"
+      "sha256": "5b0911c92d8883b80d64d9465d6139733b6de5e7e77603d0a9453990d5d1b328"
     },
     {
       "path": "modules/audio-backends/src/diagnostics.cpp",
-      "sha256": "9b6bcd16f152e5924390748cbf5372c9d6d5c4da135cc2d0a48b935db9f2f9f9"
+      "sha256": "8e56b8a8fcf1110cc4c564d79ebbdcc8f66e297907bdfa2792e9d7c142450699"
     },
     {
       "path": "modules/audio-backends/src/diagnostics.h",
-      "sha256": "a36d1b064d4afe7aaa59fce9d86c906ae2f4900d21670cae9b15ed35464d50e1"
+      "sha256": "3e76f1fbade4b959196de300359c022acc19da82893360841e4c2704e9a1ef4b"
     },
     {
       "path": "modules/audio-backends/src/json_text.h",
@@ -589,7 +589,7 @@
     },
     {
       "path": "modules/audio-backends/tests/asio_runtime_tests.cpp",
-      "sha256": "743050a16ece6d6441a564549c9b77451ada369f7027f4bef80f546bffeae6ea"
+      "sha256": "58620354f3795967cee5d490e72012c1878748aff315f1de245f232f192512b4"
     },
     {
       "path": "modules/audio-backends/tests/asio_test_driver.h",
