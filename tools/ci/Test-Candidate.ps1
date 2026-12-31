@@ -51,6 +51,8 @@ try {
  if (Test-ShouldRun 'Core') {
   & powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/Test-ResolveLlvmBin.ps1
   if($LASTEXITCODE){throw 'LLVM toolchain resolver regression tests failed'}
+  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/Test-MinHookSource.ps1
+  if($LASTEXITCODE){throw 'MinHook source and build helper regression tests failed'}
   & powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/ci/Test-PrepareWindows.ps1
   if($LASTEXITCODE){throw 'Windows toolchain preparation cleanup regression tests failed'}
   & powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/ci/Test-InstallLayoutStage.ps1 -Python $Python

@@ -29,7 +29,7 @@
     },
     {
       "path": "AGENTS.md",
-      "sha256": "c69b24df3e04fde5d2e3877e263074b2871cf6e58508989225d5c8444246b6f3"
+      "sha256": "4ac1be884af44c01b74804454b14ef3e512caf8a3fa1d539d120859b6adf7272"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -3051,7 +3051,7 @@
     },
     {
       "path": "modules/media-foundation/Build.ps1",
-      "sha256": "be694afe036bb7f68966575aad9a156aa998770ab32c6249da79c1f8e8128a6d"
+      "sha256": "10507f9edb820f5dbe495fa56b5bd6487ccc3dd0925a9eb36fb9ded6652c3c48"
     },
     {
       "path": "modules/media-foundation/LICENSING.md",
@@ -3495,7 +3495,7 @@
     },
     {
       "path": "modules/native-capture/Build-NativeHook.ps1",
-      "sha256": "62ae5a3161d00158b1fb75e257891e37340b8e8feec44879d4249b9442b441ac"
+      "sha256": "4897f466adae0a7caf0e19ce4db181b5cd93fe7707fd9d62afacf5560848cfda"
     },
     {
       "path": "modules/native-capture/Build-NativeSend.ps1",
@@ -4723,12 +4723,20 @@
       "sha256": "fdf43ef22e3c6a8f9dbbe76e2d3ef84f786f76a8e7451643443c9e00553dd8e7"
     },
     {
+      "path": "tools/MinHookSource.ps1",
+      "sha256": "ee8c8ea9672196a0cf51dda005d210103df4424e1ab9492d1dd9819ac3bb6411"
+    },
+    {
       "path": "tools/Resolve-LlvmBin.ps1",
       "sha256": "0240b6b64f88d970b254cc741362d062c66b5cd7dacaf66a920ef83be975ec0d"
     },
     {
       "path": "tools/Stage-CargoRuntime.ps1",
       "sha256": "8c091081b0a2b1d19579e450b4609d1e9622694faa296e5313aba1084b69990b"
+    },
+    {
+      "path": "tools/Test-MinHookSource.ps1",
+      "sha256": "a836cc596fbcb59d29abe27935991c2b93f837adb31fd8aa7d6deb807d3d46a4"
     },
     {
       "path": "tools/Test-ResolveLlvmBin.ps1",
@@ -4856,11 +4864,11 @@
     },
     {
       "path": "tools/ci/Prepare-Windows.ps1",
-      "sha256": "9d22880604a761788a35cc8fcbfb8e4ef3bad0dfcb121d26e92c9d32fc788444"
+      "sha256": "791d5194eeba536f21508b6af2956ef06c2437f074bffca1412d33f089ece80f"
     },
     {
       "path": "tools/ci/Test-Candidate.ps1",
-      "sha256": "690ffa9ca7db44052b03a679840bbb6ed5ddc5bb8f355c3e62e82ed382be76f1"
+      "sha256": "82b7b138fbf57bdfde31e9f471167be3dbd85f9becf99de81b344914acfc6809"
     },
     {
       "path": "tools/ci/Test-InstallLayoutStage.ps1",
@@ -4872,7 +4880,7 @@
     },
     {
       "path": "tools/ci/Test-PrepareWindows.ps1",
-      "sha256": "19b780d19fd489defb874da04016f6bd39f2a4c287cda4935ca77b328b81157a"
+      "sha256": "715ef6d797d39e74aedb1fab36f13f9f408f7f69a2a4394ef8ed58c5a8b56582"
     },
     {
       "path": "tools/ci/Test-WebHostUser.ps1",
