@@ -18,27 +18,42 @@ static int pipeline_index(void) {
     for(int i=0;i<7;i++)if(!wcscmp(name,pipeline_names[i]))return i;
     return -1;
 }
-static int pipeline_live_flags(const wchar_t *endpoint,int index,unsigned required_flags) {
-    if(index<0 || index>=7)return 0;
+#ifdef FSA_PROFILE_TEST
+static unsigned pipeline_shm_probe_count;
+static unsigned pipeline_pid_check_count;
+#endif
+static unsigned pipeline_live_mask_flags(const wchar_t *endpoint,unsigned required_flags) {
+    if(!endpoint || !endpoint[0])return 0;
+#ifdef FSA_PROFILE_TEST
+    pipeline_shm_probe_count++;
+#endif
     HANDLE map=OpenFileMappingW(FILE_MAP_READ,FALSE,L"Local\\Merula-PipelineInit-v1");if(!map)return 0;
     const volatile NSP_PipelineTag *v=(const volatile NSP_PipelineTag*)MapViewOfFile(map,FILE_MAP_READ,0,0,2048);
     NSP_PipelineTag tag={0};DWORD seq=0;int valid=0;
     if(v){seq=v->seq;MemoryBarrier();memcpy(&tag,(const void*)v,sizeof(tag));MemoryBarrier();valid=!(seq&1) && seq==v->seq;UnmapViewOfFile((const void*)v);}
     CloseHandle(map);
     ULONGLONG now=GetTickCount64();
-    if(!valid || tag.magic!=0x4950534e || tag.version!=1 || tag.state!=2 || (tag.flags&(1u|required_flags))!=(1u|required_flags) || !(tag.mask&(1u<<index)) || now<tag.heartbeat || now-tag.heartbeat>3000 || tag.endpoint[511] || _wcsicmp(tag.endpoint,endpoint))return 0;
+    if(!valid || tag.magic!=0x4950534e || tag.version!=1 || tag.state!=2 || (tag.flags&(1u|required_flags))!=(1u|required_flags) || !(tag.mask&0x7fu) || now<tag.heartbeat || now-tag.heartbeat>3000 || tag.endpoint[511] || _wcsicmp(tag.endpoint,endpoint))return 0;
+#ifdef FSA_PROFILE_TEST
+    pipeline_pid_check_count++;
+#endif
     HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,tag.pid);
     if(!process)return 0;
     FILETIME created={0},exit,kernel,user;ULARGE_INTEGER t;
     valid=WaitForSingleObject(process,0)==WAIT_TIMEOUT && GetProcessTimes(process,&created,&exit,&kernel,&user);
     t.LowPart=created.dwLowDateTime;t.HighPart=created.dwHighDateTime;
     valid=valid && t.QuadPart==tag.created;CloseHandle(process);
-    return valid;
+    return valid?(tag.mask&0x7fu):0u;
+}
+static unsigned pipeline_live_mask(const wchar_t *endpoint){return pipeline_live_mask_flags(endpoint,0);}
+static int pipeline_live_flags(const wchar_t *endpoint,int index,unsigned required_flags) {
+    if(index<0 || index>=7)return 0;
+    return (pipeline_live_mask_flags(endpoint,required_flags)&(1u<<index))!=0;
 }
 static int pipeline_live(const wchar_t *endpoint,int index){return pipeline_live_flags(endpoint,index,0);}
 /* Endpoint preparation owns spatial-format discovery. Read-only: never prepares,
    selects a format, changes PCM profiles or injects EDID. */
-static unsigned pipeline_query_capabilities(SpatialPolicy *p,const wchar_t *endpoint){
+static unsigned pipeline_query_capabilities_mask(SpatialPolicy *p,const wchar_t *endpoint,unsigned live_mask){
     unsigned flags=0;
     if(p){
         WAVEFORMATEX *f=NULL;SpatialSettings *s=NULL;BYTE *d=NULL;UINT32 n=0;
@@ -49,8 +64,11 @@ static unsigned pipeline_query_capabilities(SpatialPolicy *p,const wchar_t *endp
         }
         CoTaskMemFree(f);CoTaskMemFree(s);CoTaskMemFree(d);
     }
-    for(int i=0;i<7;i++)if(pipeline_live(endpoint,i))flags|=1u<<pipeline_modes[i];
+    for(int i=0;i<7;i++)if(live_mask&(1u<<i))flags|=1u<<pipeline_modes[i];
     return flags;
+}
+static unsigned pipeline_query_capabilities(SpatialPolicy *p,const wchar_t *endpoint){
+    return pipeline_query_capabilities_mask(p,endpoint,pipeline_live_mask(endpoint));
 }
 static int pipeline_selected(const SpatialSettings *settings) {
     int i=pipeline_index();GUID expected;

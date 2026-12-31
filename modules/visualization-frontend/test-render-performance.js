@@ -111,7 +111,7 @@ function trackPropertyWrites(obj,prop,counterMap,label){
   });
 }
 
-async function runHarness({search='',hash='',webgl=true,enableLiveSocket=false}={}){
+async function runHarness({search='',hash='',webgl=true,enableLiveSocket=false,beforeImport:extraBeforeImport=null}={}){
   const gl=createMockWebGL2();
   const overlay=createAnnotationCanvas();
   const projection=createAnnotationCanvas();
@@ -153,6 +153,7 @@ async function runHarness({search='',hash='',webgl=true,enableLiveSocket=false}=
         sceneEl.getContext=projection.getContext;
         sceneEl.getContext('2d').canvas=sceneEl;
       }
+      extraBeforeImport?.({getEl,sceneEl});
       getEl('fallback').hidden=true;
       sceneEl.after=node=>assert.equal(node,overlay,'overlay shares the scene panel');
       const origQuerySelector=MockElement.prototype.querySelector;
@@ -1077,6 +1078,183 @@ for(const hz of [60,75,120,144]){
   }finally{
     globalThis.document=prevDocument;
   }
+}
+
+// Test 9: Cached canvas CSS dimensions eliminate per-frame layout reads when ResizeObserver is present,
+// update immediately on resize (including 0x0 -> visible), and preserve direct-read fallback when absent.
+{
+  const trackLayoutReads=(el)=>{
+    let width=el.clientWidth;
+    let height=el.clientHeight;
+    const reads={clientWidth:0,clientHeight:0};
+    Object.defineProperty(el,'clientWidth',{
+      configurable:true,
+      enumerable:true,
+      get(){reads.clientWidth++;return width;},
+      set(v){width=v;},
+    });
+    Object.defineProperty(el,'clientHeight',{
+      configurable:true,
+      enumerable:true,
+      get(){reads.clientHeight++;return height;},
+      set(v){height=v;},
+    });
+    return {
+      reads,
+      reset(){reads.clientWidth=0;reads.clientHeight=0;},
+      total(){return reads.clientWidth+reads.clientHeight;},
+    };
+  };
+
+  const prevResizeObserver=globalThis.ResizeObserver;
+  let observedReadsAcross30Frames=0;
+  let fallbackReadsAcross30Frames=0;
+
+  // 9a: With ResizeObserver present, steady-state 30 Hz playback and setNamedView perform zero layout reads.
+  {
+    const instances=[];
+    class MockResizeObserver {
+      constructor(cb){this.cb=cb;this.observed=[];instances.push(this);}
+      observe(target){this.observed.push(target);}
+      disconnect(){}
+      trigger(){this.cb([],this);}
+    }
+    globalThis.ResizeObserver=MockResizeObserver;
+    let tracker=null;
+    const h=await runHarness({
+      search:'?demo=1',
+      beforeImport({sceneEl}){
+        tracker=trackLayoutReads(sceneEl);
+      },
+    });
+    try{
+      assert.equal(instances.length,1,'app.js creates one ResizeObserver when available');
+      const observer=instances[0];
+      assert(observer.observed.includes(h.sceneEl),'ResizeObserver observes the scene canvas');
+      assert.equal(tracker.reads.clientWidth,1,'initial StageOverlay.measure reads clientWidth once');
+      assert.equal(tracker.reads.clientHeight,1,'initial StageOverlay.measure reads clientHeight once');
+
+      tracker.reset();
+      for(let i=0;i<30;i++)h.tick(1000+i*34);
+      observedReadsAcross30Frames=tracker.total();
+      assert.equal(h.gl.frames,30,'30 Hz playback renders all 30 steady-state frames');
+      assert.equal(tracker.reads.clientWidth,0,'steady-state draw() performs zero clientWidth reads');
+      assert.equal(tracker.reads.clientHeight,0,'steady-state draw() performs zero clientHeight reads');
+
+      // setNamedView() reuses cached canvas dimensions without forcing a layout read.
+      h.viewButtons[1].click();
+      h.tick(2100);
+      assert.equal(tracker.total(),0,'setNamedView() performs zero clientWidth/clientHeight reads');
+
+      // ResizeObserver callback refreshes cached dimensions and DPR backing store immediately.
+      globalThis.devicePixelRatio=2;
+      h.sceneEl.clientWidth=1000;
+      h.sceneEl.clientHeight=500;
+      observer.trigger();
+      assert.equal(tracker.reads.clientWidth,1,'ResizeObserver refreshStage reads clientWidth once');
+      assert.equal(tracker.reads.clientHeight,1,'ResizeObserver refreshStage reads clientHeight once');
+
+      tracker.reset();
+      h.tick(2200);
+      assert.equal(h.sceneEl.width,1500,'WebGL backing width tracks resized CSS width at 1.5x cap');
+      assert.equal(h.sceneEl.height,750,'WebGL backing height tracks resized CSS height at 1.5x cap');
+      assert.equal(h.overlay.width,2000,'overlay backing width tracks resized CSS width at 2x DPR');
+      assert.equal(h.overlay.height,1000,'overlay backing height tracks resized CSS height at 2x DPR');
+      assert.equal(tracker.total(),0,'post-resize draw() returns to zero layout reads');
+
+      // Paused resize triggers refreshStage() -> measure() -> immediate draw() with updated dimensions.
+      h.getEl('pause').click();
+      h.sceneEl.clientWidth=640;
+      h.sceneEl.clientHeight=400;
+      tracker.reset();
+      observer.trigger();
+      assert.equal(h.sceneEl.width,960,'paused resize updates WebGL backing width immediately');
+      assert.equal(h.sceneEl.height,600,'paused resize updates WebGL backing height immediately');
+      assert.equal(tracker.reads.clientWidth,1,'paused resize reads clientWidth only in stage.measure');
+      assert.equal(tracker.reads.clientHeight,1,'paused resize reads clientHeight only in stage.measure');
+    }finally{
+      h.cleanup();
+      if(prevResizeObserver===undefined)delete globalThis.ResizeObserver;
+      else globalThis.ResizeObserver=prevResizeObserver;
+    }
+  }
+
+  // 9b: Hidden 0x0 initial canvas returns early with zero reads until ResizeObserver reports visible size.
+  {
+    const instances=[];
+    class MockResizeObserver {
+      constructor(cb){this.cb=cb;this.observed=[];instances.push(this);}
+      observe(target){this.observed.push(target);}
+      disconnect(){}
+      trigger(){this.cb([],this);}
+    }
+    globalThis.ResizeObserver=MockResizeObserver;
+    let tracker=null;
+    const h=await runHarness({
+      search:'?demo=1',
+      beforeImport({sceneEl}){
+        sceneEl.clientWidth=0;
+        sceneEl.clientHeight=0;
+        tracker=trackLayoutReads(sceneEl);
+      },
+    });
+    try{
+      tracker.reset();
+      for(let i=0;i<3;i++)h.tick(1000+i*34);
+      assert.equal(h.gl.frames,0,'0x0 hidden canvas skips rendering cleanly');
+      assert.equal(tracker.total(),0,'0x0 hidden canvas performs zero per-frame layout reads');
+
+      h.sceneEl.clientWidth=900;
+      h.sceneEl.clientHeight=600;
+      instances[0].trigger();
+      assert.equal(tracker.reads.clientWidth,1,'visibility resize reads clientWidth once');
+      assert.equal(tracker.reads.clientHeight,1,'visibility resize reads clientHeight once');
+
+      tracker.reset();
+      h.tick(1200);
+      assert.equal(h.gl.frames,1,'canvas renders once ResizeObserver reports non-zero dimensions');
+      assert.equal(h.sceneEl.width,900,'canvas backing width matches newly visible CSS width');
+      assert.equal(h.sceneEl.height,600,'canvas backing height matches newly visible CSS height');
+      assert.equal(tracker.total(),0,'post-visibility draw() performs zero layout reads');
+    }finally{
+      h.cleanup();
+      if(prevResizeObserver===undefined)delete globalThis.ResizeObserver;
+      else globalThis.ResizeObserver=prevResizeObserver;
+    }
+  }
+
+  // 9c: Without ResizeObserver, draw() falls back to reading clientWidth/clientHeight directly (60 reads / 30 frames).
+  {
+    delete globalThis.ResizeObserver;
+    let tracker=null;
+    const h=await runHarness({
+      search:'?demo=1',
+      beforeImport({sceneEl}){
+        tracker=trackLayoutReads(sceneEl);
+      },
+    });
+    try{
+      tracker.reset();
+      for(let i=0;i<30;i++)h.tick(1000+i*34);
+      fallbackReadsAcross30Frames=tracker.total();
+      assert.equal(h.gl.frames,30,'fallback playback renders all 30 frames');
+      assert.equal(tracker.reads.clientWidth,30,'fallback draw() reads clientWidth on each of 30 frames');
+      assert.equal(tracker.reads.clientHeight,30,'fallback draw() reads clientHeight on each of 30 frames');
+
+      h.sceneEl.clientWidth=1024;
+      h.sceneEl.clientHeight=512;
+      h.tick(2100);
+      assert.equal(h.sceneEl.width,1024,'fallback direct clientWidth mutation updates canvas width');
+      assert.equal(h.sceneEl.height,512,'fallback direct clientHeight mutation updates canvas height');
+    }finally{
+      h.cleanup();
+      if(prevResizeObserver!==undefined)globalThis.ResizeObserver=prevResizeObserver;
+    }
+  }
+
+  assert.equal(fallbackReadsAcross30Frames,60,'uncached fallback performs 60 layout reads per 30 frames');
+  assert.equal(observedReadsAcross30Frames,0,'ResizeObserver cache reduces steady-state layout reads from 60 to 0 per 30 frames');
+  console.log(`Canvas CSS dimension cache 30-frame check: ${observedReadsAcross30Frames} steady-state layout reads with ResizeObserver vs ${fallbackReadsAcross30Frames} without`);
 }
 
 console.log('render performance, 30 Hz cadence, calibration and dirty-gating tests passed');
