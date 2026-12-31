@@ -4424,7 +4424,7 @@
     },
     {
       "path": "modules/zig-scheduler/backend.zig",
-      "sha256": "e0e2e2bd8340c1d88be552ddfa09e02de5bdd4711b5d46296375abfbc57acd4c"
+      "sha256": "ae9eb074d059562b455decc95c0b404c48a632b032cd980c018fa13e340a0075"
     },
     {
       "path": "modules/zig-scheduler/binaural.zig",
