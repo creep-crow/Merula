@@ -850,7 +850,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/hptf/l1_personal.rs",
-      "sha256": "c186472b5bcb1767eb4d98933ab5cc34024d80187a30449df880bbb95ebffba8"
+      "sha256": "257829beace9eb4cd8444dd569ee12b2a462963f67cdf1107b9797cf783b89ec"
     },
     {
       "path": "modules/binaural-renderer/src/hrtf.rs",

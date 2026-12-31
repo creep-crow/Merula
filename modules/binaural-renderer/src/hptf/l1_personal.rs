@@ -267,7 +267,6 @@ fn target(grid: &[f32], rows: &[Vec<f32>], options: PersonalL1Options) -> Vec<f3
         .zip(&sigmas)
         .map(|(mean, sigma)| mean + k * sigma)
         .collect();
-    let log2_grid: Vec<f64> = grid.iter().map(|&f| f64::from(f).log2()).collect();
     let mut prefix_envelopes = Vec::with_capacity(grid.len() + 1);
     prefix_envelopes.push(0.0_f64);
     let mut acc = 0.0_f64;
@@ -276,16 +275,18 @@ fn target(grid: &[f32], rows: &[Vec<f32>], options: PersonalL1Options) -> Vec<f3
         prefix_envelopes.push(acc);
     }
 
-    const HALF_OCTAVE_RADIUS: f64 = 0.25;
+    const HALF_OCTAVE_RADIUS: f32 = 0.25;
     let mut left = 0usize;
     let mut right = 0usize;
     let mut output = Vec::with_capacity(grid.len());
-    for i in 0..grid.len() {
-        let center = log2_grid[i];
-        while left < grid.len() && center - log2_grid[left] > HALF_OCTAVE_RADIUS {
+    for (i, &center_hz) in grid.iter().enumerate() {
+        while left < i && (grid[left] / center_hz).log2().abs() > HALF_OCTAVE_RADIUS {
             left += 1;
         }
-        while right < grid.len() && log2_grid[right] - center <= HALF_OCTAVE_RADIUS {
+        if right < i {
+            right = i;
+        }
+        while right < grid.len() && (grid[right] / center_hz).log2().abs() <= HALF_OCTAVE_RADIUS {
             right += 1;
         }
         // A one-half octave moving average is the specified smooth E_1/2.
@@ -499,16 +500,15 @@ mod tests {
         (0..grid.len())
             .map(|i| {
                 let envelope = envelopes[i];
-                let center = f64::from(grid[i]).log2();
-                let mut smooth_sum = 0.0_f64;
-                let mut smooth_n = 0.0_f64;
+                let mut smooth_sum: f32 = 0.0;
+                let mut smooth_n: f32 = 0.0;
                 for (j, &f) in grid.iter().enumerate() {
-                    if (f64::from(f).log2() - center).abs() <= 0.25 {
-                        smooth_sum += f64::from(envelopes[j]);
+                    if (f / grid[i]).log2().abs() <= 0.25 {
+                        smooth_sum += envelopes[j];
                         smooth_n += 1.0;
                     }
                 }
-                let smooth = (smooth_sum / smooth_n.max(1.0)) as f32;
+                let smooth = smooth_sum / smooth_n.max(1.0);
                 let eps = (envelope - smooth).abs() + options.sigma_weight * sigmas[i];
                 let signal = 10f32.powf(envelope / 20.0);
                 let regularization = 10f32.powf(eps / 20.0) - 1.0;
@@ -577,6 +577,93 @@ mod tests {
                 "{label} max_diff={max_diff} exceeded 1e-5 dB"
             );
         }
+    }
+
+    #[test]
+    fn target_preserves_f32_half_octave_boundary_semantics() {
+        // Specific boundary pair where f32 `(f / center).log2().abs() <= 0.25`
+        // includes `f`, whereas f64 `(f.log2() - center.log2()).abs() <= 0.25`
+        // would exclude `f`.
+        let center = 31.422_476_f32;
+        let boundary_hi = 37.367_832_f32;
+        assert!((boundary_hi / center).log2().abs() <= 0.25);
+        assert!((f64::from(boundary_hi).log2() - f64::from(center).log2()).abs() > 0.25);
+
+        let options = PersonalL1Options::default();
+
+        // 1. Minimal grid containing the exact pair with strongly contrasting
+        //    envelopes so any inclusion/exclusion mismatch causes a large shift.
+        let pair_grid = vec![20.0, center, boundary_hi, 1_000.0, 20_000.0];
+        let pair_rows: Vec<Vec<f32>> = (0..5)
+            .map(|seat| {
+                let offset = (seat as f32 - 2.0) * 0.25;
+                vec![
+                    0.0 + offset,
+                    0.0 + offset,
+                    12.0 + offset,
+                    0.0 + offset,
+                    0.0 + offset,
+                ]
+            })
+            .collect();
+        let expected_pair = naive_target_reference(&pair_grid, &pair_rows, options);
+        let actual_pair = target(&pair_grid, &pair_rows, options);
+        let max_pair_diff = actual_pair
+            .iter()
+            .zip(&expected_pair)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_pair_diff <= 1e-5,
+            "boundary pair max_diff={max_pair_diff} exceeded 1e-5 dB"
+        );
+
+        // 2. Dense cluster of ULP neighbors straddling both lower (-0.25 oct)
+        //    and upper (+0.25 oct) thresholds across multiple centers.
+        let mut threshold_grid = vec![20.0_f32, center, boundary_hi, 1_000.0, 20_000.0];
+        let ratio_hi = 2.0_f64.powf(0.25);
+        let ratio_lo = 2.0_f64.powf(-0.25);
+        for &c in &[center, 125.0_f32, 1_000.0_f32, 6_324.555_f32] {
+            threshold_grid.push(c);
+            for raw in [
+                (f64::from(c) * ratio_lo) as f32,
+                (f64::from(c) * ratio_hi) as f32,
+            ] {
+                let bits = raw.to_bits();
+                for delta in -2i32..=2 {
+                    let neighbor = f32::from_bits(bits.wrapping_add_signed(delta));
+                    if neighbor.is_finite() && neighbor > 0.0 {
+                        threshold_grid.push(neighbor);
+                    }
+                }
+            }
+        }
+        threshold_grid.sort_by(f32::total_cmp);
+        threshold_grid.dedup();
+
+        let threshold_rows: Vec<Vec<f32>> = (0..5)
+            .map(|seat| {
+                let seat_delta = (seat as f32 - 2.0) * 0.3;
+                threshold_grid
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, _)| if idx % 2 == 0 { -6.0 } else { 9.0 } + seat_delta)
+                    .collect()
+            })
+            .collect();
+
+        let expected = naive_target_reference(&threshold_grid, &threshold_rows, options);
+        let actual = target(&threshold_grid, &threshold_rows, options);
+        assert_eq!(actual.len(), expected.len());
+        let max_diff = actual
+            .iter()
+            .zip(&expected)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_diff <= 1e-5,
+            "threshold ULP grid max_diff={max_diff} exceeded 1e-5 dB"
+        );
     }
 
     #[test]
