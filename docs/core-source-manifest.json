@@ -741,8 +741,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/bin/merula_binaural_inspect.rs",
-      "sha256": "dca21647a416cecda00b6f1fea69408aa8b4ef295f138667b16a038b790f7908",
-      "bytes": 54254
+      "sha256": "39e7798c584ad6541e93b9fbece83d21355eedf8cec33bda18ae35fa74cb7516"
     },
     {
       "path": "modules/binaural-renderer/src/brir.rs",
@@ -766,7 +765,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/brir_profile/wav.rs",
-      "sha256": "b2d1c2256e234a59c792120811a257ba0472b146c137c5ad80a7b47e0a00c5c6"
+      "sha256": "c1c5d1d43fc4461969a967c340d3a9900127ed5eb8d1b73dd2c1ef4c8dc543b9"
     },
     {
       "path": "modules/binaural-renderer/src/calibration.rs",
@@ -858,7 +857,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/lib.rs",
-      "sha256": "90e0ed9baffc6aa732f680a41ef50a1266e687fca98d6d95d570a3cb9a9d958b"
+      "sha256": "68a7550b58bbc81da2feae6c138c1463562e24878f98d7fd05b1a269973ab442"
     },
     {
       "path": "modules/binaural-renderer/src/mesh.rs",
@@ -958,7 +957,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/sofa_library.rs",
-      "sha256": "b830f808b004d7fcdade44209494e09329741e9ae26abac8aabeb08aabc9886e"
+      "sha256": "630243fc21ab0478758e72db9f3c46534bb4d4c8d3950ce87166a672de41f211"
     },
     {
       "path": "modules/binaural-renderer/src/solver.rs",
@@ -975,6 +974,10 @@
     {
       "path": "modules/binaural-renderer/src/upsample.rs",
       "sha256": "408fa3c1b252cac3a90b9b304dc0cac025548d13413a18f116a73e779b355aab"
+    },
+    {
+      "path": "modules/binaural-renderer/src/wav.rs",
+      "sha256": "6dcf4e150183c8a8ca20aef6dc48042f37a8cbd28d230d273f11bc86014a5a4f"
     },
     {
       "path": "modules/binaural-renderer/tests/data/MREN-IRE.sofa",
@@ -4017,7 +4020,7 @@
     },
     {
       "path": "modules/visualization-frontend/configuration.js",
-      "sha256": "7280bcc876a85997ecae2023af8a54c6a0856b1b936b2ab5be4cdc5548c539e0"
+      "sha256": "73103661fdbb7c3a28551319e5347d7530b9c7d97ab7fd26ae7dbe6ce7406869"
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -4029,8 +4032,8 @@
     },
     {
       "path": "modules/visualization-frontend/ear-selection-wizard.js",
-      "sha256": "e0aa4f4669e68f1fcc43dc8f41e0a8d1d03969fe7d9e796a162156417e5b1faf",
-      "bytes": 26209
+      "sha256": "c04fc888acf7cbacfa94201d58d896195e6bcdd99e52e6764c2a9f06d75a9f18",
+      "bytes": 27094
     },
     {
       "path": "modules/visualization-frontend/ear-selection.js",
@@ -4223,11 +4226,11 @@
     },
     {
       "path": "modules/visualization-frontend/test-configuration-page.js",
-      "sha256": "73e9b0797139f3eb19248e5934a53f3a6d69b848ee5d7343b8d7858753431468"
+      "sha256": "f92ccdf744bf88be7538b2c3e31be9989a40060904a12e2884cfc313c4d1a4d9"
     },
     {
       "path": "modules/visualization-frontend/test-configuration.js",
-      "sha256": "e7ede2d53fe974e8a6a2c61eaf164c2b216ba5762f38d2a2487745f89e5989af"
+      "sha256": "24d85f964b1a67082a193f9c710f90fb086bc9aa2ac5a58fe87d25ec7ce923e1"
     },
     {
       "path": "modules/visualization-frontend/test-contrast.js",
@@ -4239,8 +4242,8 @@
     },
     {
       "path": "modules/visualization-frontend/test-ear-selection.js",
-      "sha256": "c8bc56054b0c7cda8dfeb2227bcdbbbb8032cbd7056af45b3f5354667b92450f",
-      "bytes": 45039
+      "sha256": "ed8fdef81f94b0921e40a2a0f5355427b421ed50d9a80d96038bfea95b3cb4f0",
+      "bytes": 68070
     },
     {
       "path": "modules/visualization-frontend/test-eq-probe.js",
@@ -4300,7 +4303,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-sofa-library.js",
-      "sha256": "3d43a14f070aafda413155702880bfc6e74310111c8de80d8da33bc415f69eef"
+      "sha256": "d246016a643698b47bce5ae0797b3214fd35f1fc749540f76a0d1ddf6aeff7dc"
     },
     {
       "path": "modules/visualization-frontend/test-spatial-pattern.js",
@@ -4384,7 +4387,7 @@
     },
     {
       "path": "modules/zig-scheduler/Download-SofaCatalog.ps1",
-      "sha256": "bc1d4abd9ad68d039925717a6bb7b67bd65fe2ca78b5579ae47c5368bbd343cb"
+      "sha256": "d8762ca9ba35cb59d500fb41f97693c643e4df0af64c7e9723307e778ae0bc2b"
     },
     {
       "path": "modules/zig-scheduler/README.md",
@@ -4739,6 +4742,10 @@
       "sha256": "8c091081b0a2b1d19579e450b4609d1e9622694faa296e5313aba1084b69990b"
     },
     {
+      "path": "tools/Test-DownloadSofaCatalog.ps1",
+      "sha256": "841af21fb6fc67c79b0ca565d10dfaa82b16f1ec84505d89fbdc5586a90c9b0a"
+    },
+    {
       "path": "tools/Test-ResolveLlvmBin.ps1",
       "sha256": "dff7b003d16cce482da7186ddd77976eeed50948ac615263b4233031fcd2a1c1"
     },
@@ -4804,15 +4811,15 @@
     },
     {
       "path": "tools/capture-profile/pdb_symbols.py",
-      "sha256": "5b3b9e3db6d56d46767607355462c28528f50491c4a9a3b68b9878ebb3fc49cf"
+      "sha256": "f6458fe932ca6ff519b3234dcca9308c39d20e35cc8a77fe63967f1725bd2b80"
     },
     {
       "path": "tools/capture-profile/resolve.py",
-      "sha256": "4d8c617b44bea47e872610dab587c946c861f25b15ae7c29beaa99226046c35d"
+      "sha256": "3586110bacfe7a99c56ba53f18dadb4440ce620944fb3f266bc4d39d9f6216d3"
     },
     {
       "path": "tools/capture-profile/resolve_pcm.py",
-      "sha256": "8a078448bed50666436b3a7298c83929ef8797a13b53275973cdd3eb52c2574b"
+      "sha256": "a46bd1f439db0aa45650409e08fda12db7152d78d6588e3854c2a08747943b46"
     },
     {
       "path": "tools/capture-profile/test_extract.py",
@@ -4821,6 +4828,12 @@
     {
       "path": "tools/capture-profile/test_fingerprint.py",
       "sha256": "3e18984e1e16de956dd9aa1514ef07cc533f610e1dba22758067c7edfe5fb0e1"
+    },
+    {
+      "path": "tools/capture-profile/test_pe_helpers.py",
+      "sha256": "9e2787acec81af83b4da8bf1085429717a4a5afd0be6f0bef29af746e6d48b4b",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "tools/capture-profile/test_resolve.py",
@@ -5079,5 +5092,5 @@
       "sha256": "9bbc0a87a7c53e20d46a73bdaf2c6c7e62da208569e5fecb134e813c71bdafba"
     }
   ],
-  "file_count": 1267
+  "file_count": 1270
 }
