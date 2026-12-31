@@ -66,7 +66,9 @@ fn resolveWindowsPathForAtomicWrite(raw_path: []const u8) ![]u8 {
 }
 
 fn writeAtomicUnderRoot(verified_root: ?[]const u8, path: []const u8, bytes: []const u8, comptime durable: bool) !void {
-    if (builtin.os.tag != .windows) return error.UnsupportedPlatform;
+    if (builtin.os.tag != .windows) {
+        return module_guard.writeAtomicFileConfinedPosix(a, verified_root, path, bytes, durable);
+    }
 
     const abs_path = try resolveWindowsPathForAtomicWrite(path);
     defer a.free(abs_path);

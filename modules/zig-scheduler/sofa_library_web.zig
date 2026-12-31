@@ -847,6 +847,41 @@ const PipeCollector = struct {
     }
 };
 
+const WindowsWaitOutcome = enum {
+    exited,
+    timed_out,
+    failed,
+};
+
+fn classifyWindowsWaitResult(wait_res: u32) WindowsWaitOutcome {
+    const wait_object_0: u32 = 0x00000000;
+    const wait_timeout: u32 = 0x00000102;
+    return switch (wait_res) {
+        wait_object_0 => .exited,
+        wait_timeout => .timed_out,
+        else => .failed,
+    };
+}
+
+fn reapWindowsChildAfterAbnormalWait(child: *std.process.Child, handle_terminated: bool) void {
+    if (handle_terminated) {
+        _ = child.wait() catch {};
+        return;
+    }
+    // Avoid calling child.wait() (WaitForSingleObjectEx(..., INFINITE)) when
+    // WaitForSingleObject failed or bounded termination did not observe WAIT_OBJECT_0.
+    _ = u.c.CloseHandle(@ptrCast(child.id));
+    _ = u.c.CloseHandle(@ptrCast(child.thread_handle));
+    if (child.stdout) |*file| {
+        file.close();
+        child.stdout = null;
+    }
+    if (child.stderr) |*file| {
+        file.close();
+        child.stderr = null;
+    }
+}
+
 fn runChildBounded(
     allocator: std.mem.Allocator,
     argv: []const []const u8,
@@ -881,22 +916,39 @@ fn runChildBounded(
     };
 
     var timed_out = false;
+    var wait_failed = false;
+    var handle_terminated = false;
     if (builtin.os.tag == .windows) {
         const wait_res = u.c.WaitForSingleObject(@ptrCast(child.id), timeout_ms);
-        if (wait_res == u.c.WAIT_TIMEOUT) {
-            timed_out = true;
-            _ = u.c.TerminateProcess(@ptrCast(child.id), 1);
+        switch (classifyWindowsWaitResult(wait_res)) {
+            .exited => {
+                handle_terminated = true;
+            },
+            .timed_out => {
+                timed_out = true;
+                _ = u.c.TerminateProcess(@ptrCast(child.id), 1);
+                handle_terminated = u.c.WaitForSingleObject(@ptrCast(child.id), 5_000) == u.c.WAIT_OBJECT_0;
+            },
+            .failed => {
+                wait_failed = true;
+                _ = u.c.TerminateProcess(@ptrCast(child.id), 1);
+                handle_terminated = u.c.WaitForSingleObject(@ptrCast(child.id), 5_000) == u.c.WAIT_OBJECT_0;
+            },
         }
     }
 
     stdout_thread.join();
     stderr_thread.join();
 
-    if (timed_out) {
-        _ = child.wait() catch {};
+    if (timed_out or wait_failed) {
+        if (builtin.os.tag == .windows) {
+            reapWindowsChildAfterAbnormalWait(&child, handle_terminated);
+        } else {
+            _ = child.kill() catch {};
+        }
         if (stdout_collector.output.len != 0) allocator.free(stdout_collector.output);
         if (stderr_collector.output.len != 0) allocator.free(stderr_collector.output);
-        return error.ChildTimedOut;
+        return if (timed_out) error.ChildTimedOut else error.ChildWaitFailed;
     }
 
     const term = child.wait() catch |err| {
@@ -988,25 +1040,7 @@ fn resolveCompileFrPath(ctx: RequestContext, raw: []const u8) ![]u8 {
     defer u.a.free(under);
     const home = std.fs.path.resolve(u.a, &.{ctx.home}) catch return error.InvalidPath;
     defer u.a.free(home);
-    if (builtin.os.tag == .windows) {
-        return module_guard.resolveConfinedFileNoReparse(u.a, home, under) catch return error.InvalidPath;
-    } else {
-        if (!pathIsUnder(under, home) or under.len == home.len) return error.InvalidPath;
-        var cursor: []const u8 = under;
-        while (cursor.len > 1) {
-            const st = std.posix.fstatat(std.posix.AT.FDCWD, cursor, std.posix.AT.SYMLINK_NOFOLLOW) catch return error.InvalidPath;
-            if (std.posix.S.ISLNK(st.mode)) return error.InvalidPath;
-            cursor = std.fs.path.dirname(cursor) orelse break;
-        }
-        const real_home = std.fs.cwd().realpathAlloc(u.a, home) catch return error.InvalidPath;
-        defer u.a.free(real_home);
-        const real_file = std.fs.cwd().realpathAlloc(u.a, under) catch return error.InvalidPath;
-        errdefer u.a.free(real_file);
-        if (!pathIsUnder(real_file, real_home) or real_file.len == real_home.len) return error.InvalidPath;
-        const final_st = std.posix.fstatat(std.posix.AT.FDCWD, real_file, std.posix.AT.SYMLINK_NOFOLLOW) catch return error.InvalidPath;
-        if (std.posix.S.ISLNK(final_st.mode) or !std.posix.S.ISREG(final_st.mode)) return error.InvalidPath;
-        return real_file;
-    }
+    return module_guard.resolveConfinedFileNoReparse(u.a, home, under) catch return error.InvalidPath;
 }
 
 fn sanitizeCompileFrRequest(ctx: RequestContext, request_document: *std.json.Parsed(u.Value)) ![]u8 {
@@ -2328,4 +2362,11 @@ test "compileFr request sanitizer rejects non-object JSON roots with InvalidRequ
         defer doc.deinit();
         try std.testing.expectError(error.InvalidRequest, sanitizeCompileFrRequest(ctx, &doc));
     }
+}
+
+test "classifyWindowsWaitResult distinguishes exited, timed out, and WAIT_FAILED anomalies" {
+    try std.testing.expectEqual(WindowsWaitOutcome.exited, classifyWindowsWaitResult(0x00000000));
+    try std.testing.expectEqual(WindowsWaitOutcome.timed_out, classifyWindowsWaitResult(0x00000102));
+    try std.testing.expectEqual(WindowsWaitOutcome.failed, classifyWindowsWaitResult(0xFFFFFFFF));
+    try std.testing.expectEqual(WindowsWaitOutcome.failed, classifyWindowsWaitResult(0x00000080));
 }
