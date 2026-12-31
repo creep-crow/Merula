@@ -2,9 +2,9 @@
 """Control only. Rust borrows shared slots and calls the unchanged renderer ABI."""
 
 import ctypes as C
-import importlib.util
 import json
 import pathlib
+import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 
@@ -24,11 +24,12 @@ class Receiver:
     ):
         if pipeline.handle is None:
             raise ValueError("Prewarm native pipeline before starting receiver")
-        spec = importlib.util.spec_from_file_location(
-            "receiver_transport", ROOT / "tools/endpoint-probe/Native-Send.py"
-        )
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+        probe_dir = str(pathlib.Path(__file__).resolve().parent)
+        if probe_dir not in sys.path:
+            sys.path.insert(0, probe_dir)
+        import probe_harness
+
+        module = probe_harness.load_sibling("receiver_transport", "Native-Send.py")
         self.transport = module.Receiver(target_pid, dll_path=send_dll_path)
         self.config = self.transport.config
         self.dll_path = self.transport.dll_path
