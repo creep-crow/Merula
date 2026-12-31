@@ -1,4 +1,5 @@
 /** Browser-side SOFA library client. It does not touch source files. */
+import {formatSofaEntryRole, formatSofaEntryStatus} from './i18n-mappers.js';
 const asJson = async response => {
   const body = await response?.json?.().catch?.(() => null);
   if (!response?.ok) {
@@ -50,11 +51,20 @@ export function isLibraryEntryAccepted(row) {
   return rawRole !== 'rejected' && !row?.duplicate && !row?.error;
 }
 
-export function libraryEntryStatusLabel(row) {
+export function libraryEntryRoleLabel(row, locale) {
+  return formatSofaEntryRole(normalizeLibraryEntryRole(row), locale);
+}
+
+export function libraryEntryStatus(row) {
   if (row?.status) return String(row.status);
   if (row?.duplicate) return 'duplicate';
   if (isLibraryEntryAccepted(row)) return 'accepted';
-  return row?.reason ? `rejected (${row.reason})` : 'rejected';
+  return 'rejected';
+}
+
+export function libraryEntryStatusLabel(row, locale) {
+  const status = libraryEntryStatus(row);
+  return formatSofaEntryStatus(status, status === 'rejected' ? row?.reason : null, locale);
 }
 
 export class SofaLibraryClient {

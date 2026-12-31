@@ -1,5 +1,12 @@
-﻿import SofaLibraryClient, {isLibraryEntryAccepted, libraryEntryStatusLabel, normalizeLibraryEntryRole} from './sofa-library.js';
+import SofaLibraryClient, {
+  isLibraryEntryAccepted,
+  libraryEntryRoleLabel,
+  libraryEntryStatus,
+  libraryEntryStatusLabel,
+  normalizeLibraryEntryRole,
+} from './sofa-library.js';
 import {t} from './i18n.js';
+import {formatSofaCatalogError, formatSofaCatalogPack} from './i18n-mappers.js';
 
 const append = (parent, ...children) => parent?.append?.(...children);
 const el = (tag, text = '', attrs = {}) => {
@@ -123,6 +130,7 @@ export class SofaLibraryPanel {
         const packId = ids[i];
         const pack = this.catalogPacks.find(item => item.id === packId);
         const packName = pack?.name ?? packId;
+        const displayPackName = pack ? formatSofaCatalogPack(pack).name : packId;
         const packDest = cleanRoot ? `${cleanRoot}/${packId}` : '';
         const started = await this.client.startCatalogDownload({packId, destination: packDest, name: packName, autoScan, acknowledgeLicense: true});
         this.activeDownloadId = started?.downloadId ?? null;
@@ -137,7 +145,7 @@ export class SofaLibraryPanel {
               this.downloadStatusText = t('config.sofaLibrary.catalogProgress', {
                 index: i + 1,
                 totalPacks: ids.length,
-                name: packName,
+                name: displayPackName,
                 phase,
                 completed: this.downloadProgressValue,
                 total: this.downloadProgressMax,
@@ -156,7 +164,8 @@ export class SofaLibraryPanel {
           this.downloadStatusText = t('config.sofaLibrary.catalogPhase.cancelled');
           break;
         } else if (status === 'failed' || status === 'error') {
-          throw new Error(finalState?.error || 'CatalogDownloadFailed');
+          const code = finalState?.error || 'CatalogDownloadFailed';
+          throw Object.assign(new Error(code), {code});
         }
       }
       if (!this.downloadCancelRequested && completedPacks > 0) {
@@ -167,7 +176,7 @@ export class SofaLibraryPanel {
       return outcomes;
     } catch (error) {
       this.downloadStatusTone = 'error';
-      this.downloadStatusText = error?.message || 'CatalogDownloadFailed';
+      this.downloadStatusText = formatSofaCatalogError(error);
       this.render();
       throw error;
     } finally {
@@ -234,7 +243,7 @@ export class SofaLibraryPanel {
       try { await this.refresh(true); } finally { refresh.disabled = false; }
     });
     append(this.container, heading, form);
-    if (this.error) append(this.container, el('p', t('config.sofaLibrary.loadFailed', {error: this.error.message ?? ''}), {className: 'sofa-library-error'}));
+    if (this.error) append(this.container, el('p', t('config.sofaLibrary.loadFailed', {error: formatSofaCatalogError(this.error)}), {className: 'sofa-library-error'}));
     if (typeof this.client?.catalog === 'function' || this.catalogPacks.length > 0) {
       const disclosure = el('details', '', {className: 'sofa-catalog-disclosure', dataset: {'sofaCatalog': 'true'}});
       if (disclosure && this.catalogOpen) disclosure.open = true;
@@ -243,10 +252,11 @@ export class SofaLibraryPanel {
       const hintEl = el('p', t('config.sofaLibrary.catalogHint'), {className: 'sofa-catalog-hint'});
       append(disclosure, summaryEl, hintEl);
       if (this.catalogError) {
-        append(disclosure, el('p', t('config.sofaLibrary.catalogUnavailable', {error: this.catalogError.message ?? ''}), {className: 'sofa-library-error'}));
+        append(disclosure, el('p', t('config.sofaLibrary.catalogUnavailable', {error: formatSofaCatalogError(this.catalogError)}), {className: 'sofa-library-error'}));
       } else {
         const packList = el('div', '', {className: 'sofa-catalog-list'});
         for (const pack of this.catalogPacks) {
+          const localizedPack = formatSofaCatalogPack(pack);
           const row = el('div', '', {className: 'sofa-catalog-row', dataset: {'catalogPackId': pack.id}});
           const label = el('label', '', {className: 'sofa-catalog-choice'});
           const box = el('input', '', {type: 'checkbox', dataset: {'sofaCatalogPack': pack.id}});
@@ -258,18 +268,18 @@ export class SofaLibraryPanel {
               else this.selectedPackIds.delete(pack.id);
             });
           }
-          const titleText = el('span', pack.name, {className: 'sofa-catalog-name'});
+          const titleText = el('span', localizedPack.name, {className: 'sofa-catalog-name'});
           append(label, box, titleText);
           const khz = Number(pack.sampleRateHz || 48000) / 1000;
           const metaParts = [
-            t('config.sofaLibrary.catalogMeta', {subjects: pack.subjectCount ?? 0, khz, mb: pack.approxSizeMb ?? 0, region: pack.region ?? ''}),
+            t('config.sofaLibrary.catalogMeta', {subjects: pack.subjectCount ?? 0, khz, mb: pack.approxSizeMb ?? 0, region: localizedPack.region}),
             pack.recommendedForChinese ? t('config.sofaLibrary.catalogRecommended') : '',
             pack.commercialSafe ? t('config.sofaLibrary.catalogCommercialOk') : t('config.sofaLibrary.catalogNonCommercial'),
             pack.installed ? t('config.sofaLibrary.catalogInstalled', {count: pack.installedFiles ?? 0}) : '',
           ].filter(Boolean);
           const meta = el('p', metaParts.join(' · '), {className: 'sofa-catalog-meta'});
           const licLine = el('p', '', {className: 'sofa-catalog-license'});
-          const licText = el('span', t('config.sofaLibrary.catalogLicense', {license: pack.license ?? ''}));
+          const licText = el('span', t('config.sofaLibrary.catalogLicense', {license: localizedPack.license}));
           append(licLine, licText);
           if (pack.sourceUrl) {
             const link = el('a', t('config.sofaLibrary.catalogSource'), {href: pack.sourceUrl, target: '_blank', rel: 'noopener noreferrer', className: 'sofa-catalog-link'});
@@ -330,8 +340,14 @@ export class SofaLibraryPanel {
       const entries = Array.isArray(library.results) ? library.results : [];
       const heads = entries.filter(item => role(item) === 'head');
       const rooms = entries.filter(item => role(item) === 'room');
-      const row = el('section', '', {className: 'sofa-library-row', dataset: {'libraryId': library.id}});
-      const title = el('h4', `${library.name ?? library.id} · ${library.revision ?? ''}`);
+      const row = el('section', '', {
+        className: 'sofa-library-row',
+        dataset: {
+          libraryId: library.id,
+          ...(library.revision != null ? {libraryRevision: String(library.revision)} : {}),
+        },
+      });
+      const title = el('h4', String(library.name ?? library.id ?? ''));
       const summary = el('p', t('config.sofaLibrary.summary', {headAccepted: heads.filter(accepted).length, headRejected: heads.length - heads.filter(accepted).length, roomAccepted: rooms.filter(accepted).length, roomRejected: rooms.length - rooms.filter(accepted).length}));
       const controls = el('div', '', {className: 'sofa-library-controls'});
       const toggle = el('button', library.enabled === false ? t('config.sofaLibrary.enable') : t('config.sofaLibrary.disable'), {type: 'button', dataset: {'sofaLibraryAction': 'toggle'}});
@@ -348,7 +364,9 @@ export class SofaLibraryPanel {
       append(row, title, summary, controls);
       const entryList = el('ul', '', {className: 'sofa-library-entries'});
       for (const entry of entries) {
-        const item = el('li', `${entry.path ?? ''} · ${role(entry)} · ${libraryEntryStatusLabel(entry)}`);
+        const item = el('li', `${entry.path ?? ''} · ${libraryEntryRoleLabel(entry)} · ${libraryEntryStatusLabel(entry)}`, {
+          dataset: {role: role(entry), status: libraryEntryStatus(entry)},
+        });
         if (accepted(entry)) {
           const use = el('button', t('config.sofaLibrary.useProfile'), {type: 'button', dataset: {'sofaLibraryAction': 'use'}});
           use?.addEventListener?.('click', () => this.setProfile(entry));

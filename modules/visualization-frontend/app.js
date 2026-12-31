@@ -20,7 +20,8 @@ import {isVoiceCategory,visualLayer,voiceArcVisible,voiceArcRadius,voiceArcSegme
 import {createVoiceOverlay} from './voice-labels.js';
 import {listenerLines,listenerFaces,listenerConeFaces,listenerCore} from './assets/toilet-wire.js';
 import {ListenerFollow,DirectPoseState,listenerBoundsCenter,listenerTransform} from './listener-follow.js';
-import {renderBinaspectView,formatCalibration} from './binaspect-view.js';
+import {renderBinaspectView} from './binaspect-view.js';
+import {formatBinaspectCalibration,formatBinaspectIngressState,formatBinaspectPoseStatus} from './i18n-mappers.js';
 import {prepareListenerOccluders,coveredListenerLine} from './listener-occlusion.js';
 import {createViewProjector,namedView,dragView,keyboardOrbitView,keyboardZoomView} from './view-camera.js';
 import {scenarios,scenarioObjects,metricScenario} from './navigation-scenarios.js';
@@ -317,7 +318,7 @@ function accept(m,{validated=false}={}){
     if(view){
       const summary=renderBinaspectView(view,{...m,...cachedBinaspectMeta});
       const preview=$('binaspectPreview');
-      if(preview) preview.textContent=summary?.directPose?.status??'';
+      if(preview) preview.textContent=summary?.directPose?.status?formatBinaspectPoseStatus(summary.directPose.status):'';
     }
     return;
   }
@@ -1971,9 +1972,8 @@ function binauralDiagnostics(metrics,settings,tracking,pathStatus=null){
   const missing=t('common.unavailable');
   // Tracker input can be visible before the renderer has consumed a block.
   const tracker=trackerRows(tracking);
-  const waitingCalibration=formatCalibration(settings?.headphoneCalibration ?? pathStatus?.headphoneCalibration)
-    ?? pathStatus?.calibrationSource
-    ?? settings?.calibrationSource
+  const waitingCalibration=formatBinaspectCalibration(settings?.headphoneCalibration ?? pathStatus?.headphoneCalibration)
+    ?? formatBinaspectCalibration(pathStatus?.calibrationSource ?? settings?.calibrationSource)
     ?? null;
   if(!metrics)return [[t('config.binaural.title'),t('common.waitingSample')],...(waitingCalibration?[[t('app.binaspect.calibration'),waitingCalibration]]:[]),...tracker,[t('app.signal.poseAge'),missing]];
   const count=n=>Number.isSafeInteger(n)&&n>=0?String(n):'–';
@@ -1982,9 +1982,8 @@ function binauralDiagnostics(metrics,settings,tracking,pathStatus=null){
   const decoder=settings?.decoder==='bimagls'?'BiMagLS':settings?.decoder==='magls-pc'?'MagLS-PC':missing;
   const profile=settings?.profile==='sadie-h7'?t('config.binaural.sadie'):settings?.profile==='user-sofa'?t('config.binaural.userSofa'):missing;
   const calibration=settings?.headphoneCalibration ?? pathStatus?.headphoneCalibration;
-  const calibrationLabel=formatCalibration(calibration)
-    ?? pathStatus?.calibrationSource
-    ?? settings?.calibrationSource
+  const calibrationLabel=formatBinaspectCalibration(calibration)
+    ?? formatBinaspectCalibration(pathStatus?.calibrationSource ?? settings?.calibrationSource)
     ?? null;
   // A zero pose timestamp is the ABI sentinel for no head pose. ILD and IC
   // are raw block readings and can both legitimately be zero.
@@ -2003,8 +2002,8 @@ function binauralDiagnostics(metrics,settings,tracking,pathStatus=null){
     [t('app.signal.interauralCorrelation'),Number.isFinite(ic)&&Math.abs(ic)<=1?displayNumber(ic,3):missing],
     ...(directPose ? [[t('app.binaspect.directPose'), directPose.stale ? t('app.signal.tracker.stale') : directPose.valid === false ? t('common.notReceived') : t('app.signal.tracker.live'), directPose.stale ? 'warn' : '']]:[]),
     ...(Number.isSafeInteger(directPose?.ageUs) ? [[t('app.signal.poseAge'), `${directPose.ageUs} µs`]] : []),
-    ...(pathStatus?.hoaInput == null ? [] : [[t('app.binaspect.hoaInput'), pathStatus.hoaInput.state ?? String(pathStatus.hoaInput)]]),
-    ...(pathStatus?.iamfIngress == null ? [] : [[t('app.binaspect.iamfIngress'), pathStatus.iamfIngress.state ?? String(pathStatus.iamfIngress)]]),
+    ...(pathStatus?.hoaInput == null ? [] : [[t('app.binaspect.hoaInput'), formatBinaspectIngressState(pathStatus.hoaInput)]]),
+    ...(pathStatus?.iamfIngress == null ? [] : [[t('app.binaspect.iamfIngress'), formatBinaspectIngressState(pathStatus.iamfIngress)]]),
   ];
 }
 function watchSignalPath(http, generation) {
@@ -2028,7 +2027,7 @@ function watchSignalPath(http, generation) {
         if (binaspect) {
           const summary = renderBinaspectView($('binaspectView'), {...binaspect,...cachedBinaspectMeta});
           const preview = $('binaspectPreview');
-          if (preview) preview.textContent = summary?.directPose?.status ?? '';
+          if (preview) preview.textContent = summary?.directPose?.status ? formatBinaspectPoseStatus(summary.directPose.status) : '';
         }
       }
       const wasapi = status?.outputBackend === 'wasapi';

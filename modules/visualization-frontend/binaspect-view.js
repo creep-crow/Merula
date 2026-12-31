@@ -1,6 +1,13 @@
 // Binaspect Observatory view helpers. Rendering uses a fixed, small DOM so
 // telemetry polling updates values in place without replacing live regions.
 import {t} from './i18n.js';
+import {
+  formatBinaspectCalibration,
+  formatBinaspectHistogramCaption,
+  formatBinaspectIngressState,
+  formatBinaspectPoseStatus,
+  formatBinaspectTap,
+} from './i18n-mappers.js';
 
 const finite = value => Number.isFinite(value);
 const missing = () => t('common.unavailable');
@@ -120,25 +127,44 @@ export function renderBinaspectView(container, sample, {document: doc = globalTh
     rowLabels().forEach(label => addRow(rows, label));
     container.append(rows);
     for (const name of ['ITD_hist', 'ILR_hist', 'ITD_spect_diff']) {
+      const caption = formatBinaspectHistogramCaption(name);
       const figure = doc.createElement('figure');
       figure.className = 'binaspect-histogram';
       figure.dataset.metric = name;
-      figure.setAttribute('aria-label', name);
+      figure.setAttribute('aria-label', caption);
       const label = doc.createElement('figcaption');
-      label.textContent = name;
+      label.textContent = caption;
       const bars = doc.createElement('div');
       bars.className = 'binaspect-bars';
       for (let index = 0; index < 40; index++) bars.append(doc.createElement('i'));
       figure.append(label, bars);
       container.append(figure);
     }
+  } else {
+    const figures = container.querySelectorAll?.('.binaspect-histogram') ?? [];
+    for (const figure of figures) {
+      const metric = figure.dataset?.metric;
+      if (!metric) continue;
+      const caption = formatBinaspectHistogramCaption(metric);
+      figure.setAttribute?.('aria-label', caption);
+      const label = figure.querySelector?.('figcaption');
+      if (label) label.textContent = caption;
+    }
   }
-  const hoa = summary.hoaInput && typeof summary.hoaInput === 'object' ? summary.hoaInput.state ?? missing() : summary.hoaInput;
+  const tapLabel = formatBinaspectTap(summary.tap);
+  const calibrationLabel = formatBinaspectCalibration(sample?.calibration)
+    ?? formatBinaspectCalibration(sample?.headphoneCalibration)
+    ?? formatBinaspectCalibration(sample?.calibrationSource)
+    ?? formatBinaspectCalibration(summary.calibration)
+    ?? missing();
+  const poseLabel = formatBinaspectPoseStatus(summary.directPose.status);
+  const hoaLabel = formatBinaspectIngressState(summary.hoaInput);
+  const iamfLabel = formatBinaspectIngressState(summary.iamfIngress);
   const values = [
-    String(summary.tap), String(summary.calibration), String(summary.gate), summary.directPose.status,
+    tapLabel, calibrationLabel, String(summary.gate), poseLabel,
     signed(summary.peakWidthUs, 1, ' µs'), signed(summary.interauralCorrelationLow, 3),
     signed(summary.interauralCorrelationHigh, 3), signed(summary.spectralEntropy, 3),
-    String(hoa), summary.iamfIngress?.state ?? missing(),
+    hoaLabel, iamfLabel,
   ];
   const rowValues = container.querySelectorAll?.('.binaspect-row b') ?? [];
   values.forEach((value, index) => { if (rowValues[index]) rowValues[index].textContent = value; });

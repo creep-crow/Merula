@@ -1,6 +1,7 @@
 import {EAR_DIRECTION_OPTIONS, EarSelection, candidateKey, normalizeCandidate} from './ear-selection.js';
 import SofaLibraryClient from './sofa-library.js';
 import {t} from './i18n.js';
+import {formatEarDirection} from './i18n-mappers.js';
 
 const append = (parent, ...children) => parent?.append?.(...children);
 const make = (tag, text = '', attrs = {}) => {
@@ -232,8 +233,12 @@ export class EarSelectionWizard {
     for (const round of reveal?.rounds ?? []) {
       const answer = round.answer;
       const chosen = round.options?.find(option => option.clusterId === answer?.selectedClusterId);
-      const target = round.target?.region || (round.target ? `${round.target.azimuthDeg}° / ${round.target.elevationDeg}°` : t('config.earWizard.notApplicable'));
-      const perceived = answer?.perceivedDirection?.region || t('config.earWizard.notApplicable');
+      const target = round.target?.region
+        ? formatEarDirection(round.target.region)
+        : (round.target ? `${round.target.azimuthDeg}° / ${round.target.elevationDeg}°` : t('config.earWizard.notApplicable'));
+      const perceived = answer?.perceivedDirection?.region
+        ? formatEarDirection(answer.perceivedDirection.region)
+        : t('config.earWizard.notApplicable');
       const row = make('tr');
       if (row) {
         for (const value of [String(round.index + 1), t(`config.earWizard.phase.${round.phase}`), target, perceived, chosen?.slot ?? t('config.earWizard.notApplicable')]) append(row, make('td', value));
