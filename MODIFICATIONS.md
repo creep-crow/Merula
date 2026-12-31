@@ -148,7 +148,6 @@ The list covers files still present in this Merula revision. New files and remov
 - `modules/fsa-integration/native/README.md`
 - `modules/fsa-integration/native/assets/README.en.md`
 - `modules/fsa-integration/native/assets/README.md`
-- `modules/fsa-integration/native/build.ps1`
 - `modules/fsa-integration/native/films_tv.h`
 - `modules/fsa-integration/native/final_spatial_audio.c`
 - `modules/fsa-integration/native/final_spatial_audio.manifest`
