@@ -16,9 +16,9 @@ These commands build the standalone backend. Using it for playback requires a ho
 
 ## Source and device clocks
 
-The binaural host passes the selected rate to `nsp_wasapi_open_v3`. Exclusive mode requests 44,100, 48,000 or 96,000 Hz. A shared request of zero follows the Windows stereo float mix at any of the three rates. The scheduler maps the legacy shared setting of 48,000 to zero. A shared request of 44,100 or 96,000 requires a matching mix. The earlier entry points retain their original format limits.
+The binaural host passes the selected rate to `nsp_wasapi_open_v3`. Exclusive mode requests 44,100, 48,000, 88,200, 96,000, 176,400 or 192,000 Hz. A shared request of zero follows the Windows stereo float mix at any of those six rates. The scheduler maps the legacy shared setting of 48,000 to zero. Any explicit non-zero shared request requires a matching mix. The earlier entry points retain their original format limits.
 
-Read `receivedFrames` as source frames and `writtenFrames` as submitted device frames. Compare elapsed times using the rate for each segment and account for clock tracking. At zero drift, 480 source frames correspond to 441, 480 or 960 device frames. After a reopen, wait for a fresh endpoint reading. A request or a previously observed rate cannot establish the current hardware format.
+Read `receivedFrames` as source frames and `writtenFrames` as submitted device frames. Compare elapsed times using the rate for each segment and account for clock tracking. At zero drift, 480 source frames correspond to 441, 480, 882, 960, 1,764 or 1,920 device frames. After a reopen, wait for a fresh endpoint reading. A request or a previously observed rate cannot establish the current hardware format.
 
 The Observatory signal path at `/v1/routes/native-route/signal-path` reports `rendererDelayFrames` and `resamplerLookaheadSourceFrames` in 48 kHz source frames. `rendererDelayMs` and `resamplerLookaheadMs` use the same source clock. `deviceBufferMs` converts `deviceBufferFrames` using the current device rate. Zero is a valid value. A missing measurement is `null`. The renderer reference and the resampler lookahead exclude the output limiter and do not establish end-to-end latency.
 
