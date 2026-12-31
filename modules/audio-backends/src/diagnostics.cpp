@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified by the Merula project, 2026-12-31. See MODIFICATIONS.md.
 #include "diagnostics.h"
 #include "diagnostic_file.h"
 #include "json_text.h"
@@ -86,8 +87,7 @@ struct Diagnostics::Impl {
     std::filesystem::path directory;
     std::array<std::unique_ptr<DiagnosticRing>,5> rings;
     std::atomic<bool> stopping{false},failed{false},raw{false};
-    std::atomic<unsigned> mark{0};
-    std::thread writer;std::atomic<bool> success{false};bool autoMarked{},manualMarked{};std::string error;
+    std::thread writer;std::atomic<bool> success{false};std::string error;
     std::uint64_t startNs{Diagnostics::NowNs()};
     void Write(){
         SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);
@@ -97,7 +97,7 @@ struct Diagnostics::Impl {
             RollingDiagnosticFile ordinary(directory,"ordinary",4,16*MiB);
             RollingDiagnosticFile* files[]{&capture,&render,&asio,&events,&ordinary};
             std::vector<std::uint8_t> record;record.reserve(10*MiB);
-            unsigned incident=0,window=0,pendingMark=0;std::uint64_t freezeAt=0,lastFlush=0,lastSpace=0,lastOverview=0;
+            std::uint64_t lastFlush=0,lastSpace=0,lastOverview=0;
             auto ticks=[](FILETIME t){return (static_cast<std::uint64_t>(t.dwHighDateTime)<<32)|t.dwLowDateTime;};
             while(true){
                 bool activity=false;
@@ -113,19 +113,7 @@ struct Diagnostics::Impl {
                     }
                     else if(raw.load(std::memory_order_relaxed))files[i]->Write(reinterpret_cast<const char*>(record.data()),record.size());
                 }
-                const auto now=Diagnostics::NowNs();pendingMark|=mark.exchange(0);
-                if(freezeAt && (now>=freezeAt||stopping)){
-                    for(unsigned i: {0U,1U,2U,4U})files[i]->EndIncident();freezeAt=0;
-                }
-                if(pendingMark&&raw){
-                    ++incident;
-                    if(!freezeAt){window=incident;for(unsigned i: {0U,1U,2U,4U})files[i]->BeginIncident("incident-"+std::to_string(window));}
-                    std::ofstream info(directory/("incident-"+std::to_string(incident)+".json"));
-                    info<<"{\"qpcNs\":"<<now<<",\"manual\":"<<((pendingMark&2)?"true":"false")<<",\"automatic\":"<<((pendingMark&1)?"true":"false")
-                        <<",\"postSeconds\":"<<DiagnosticPostSeconds<<",\"captureWindow\":"<<window<<"}";
-                    if(!info)throw std::runtime_error("Cannot write incident marker");
-                    pendingMark=0;freezeAt=now+static_cast<std::uint64_t>(DiagnosticPostSeconds)*1000000000ULL;
-                }
+                const auto now=Diagnostics::NowNs();
                 if(now-lastFlush>=1000000000ULL){
                     FILETIME created{},exit{},kernel{},user{},idle{},systemKernel{},systemUser{};
                     GetProcessTimes(GetCurrentProcess(),&created,&exit,&kernel,&user);GetSystemTimes(&idle,&systemKernel,&systemUser);
@@ -145,7 +133,6 @@ struct Diagnostics::Impl {
                 if(stopping&&!activity)break;
                 if(!activity)Sleep(4);
             }
-            if(freezeAt)for(unsigned i: {0U,1U,2U,4U})files[i]->EndIncident();
             for(auto* f:files)f->Close();
             overview.Close();
         }catch(const std::exception& e){error=e.what();failed=true;raw=false;}
@@ -185,13 +172,11 @@ Diagnostics::Diagnostics(const std::filesystem::path& logs,const std::filesystem
 }
 Diagnostics::~Diagnostics(){Finish(false);}
 const std::filesystem::path& Diagnostics::Directory()const{static const std::filesystem::path empty;return impl_?impl_->directory:empty;}
-bool Diagnostics::Enabled()const noexcept{return impl_!=nullptr;}
 bool Diagnostics::AudioEnabled()const noexcept{return impl_&&impl_->raw.load(std::memory_order_relaxed)&&!impl_->failed.load(std::memory_order_relaxed);}
 void Diagnostics::Record(Stream s,std::uint32_t kind,std::uint64_t stamp,std::span<const DiagnosticPart> parts)noexcept{
     if(impl_&&!impl_->failed.load(std::memory_order_relaxed)&&(s==Events||AudioEnabled()))impl_->rings[s]->TryWrite(kind,stamp,parts);
 }
 void Diagnostics::Event(const std::string& json){if(!impl_)return;const auto time=NowNs();const std::string line="{\"qpcNs\":"+std::to_string(time)+",\"data\":"+json+"}\n";const DiagnosticPart p{line.data(),line.size()};Record(Events,4,time,{&p,1});}
-void Diagnostics::Mark(bool manual){if(!impl_)return;auto& done=manual?impl_->manualMarked:impl_->autoMarked;if(done){Event("{\"event\":\"incident_limit\",\"manual\":"+std::string(manual?"true":"false")+"}");return;}done=true;impl_->mark.fetch_or(manual?2:1);Event("{\"event\":\"incident_requested\",\"manual\":"+std::string(manual?"true":"false")+"}");}
 std::uint64_t Diagnostics::Dropped()const noexcept{std::uint64_t n=0;if(impl_)for(const auto& r:impl_->rings)n+=r->dropped.load();return n;}
 bool Diagnostics::Failed()const noexcept{return impl_&&impl_->failed.load();}
 void Diagnostics::Finish(bool success){if(impl_&&impl_->writer.joinable()){impl_->success=success;impl_->stopping=true;impl_->writer.join();}}
