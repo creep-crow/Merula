@@ -1,4 +1,4 @@
-export const append = (parent, ...children) => parent?.append?.(...children);
+export const append = (parent, ...children) => parent?.append?.(...children.filter(child => child !== null && child !== undefined));
 
 export const createElement = (tag, text = '', attrs = {}) => {
   const node = globalThis.document?.createElement?.(tag);

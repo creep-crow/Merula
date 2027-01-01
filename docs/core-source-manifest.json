@@ -4067,7 +4067,7 @@
     },
     {
       "path": "modules/visualization-frontend/configuration.js",
-      "sha256": "d2301829b35e1b2ee17100d2ccaba6b70c5db621e62b5efc18444d20ca2ef4c2"
+      "sha256": "e52e914148163b97b14a61818b74247dce3c79916a4baa6c3e1582ca154be259"
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -4079,11 +4079,11 @@
     },
     {
       "path": "modules/visualization-frontend/dom-helpers.js",
-      "sha256": "2d26afd3edcefa2988de7abcfa16ecdf223539f769b8ce3a2833be4c73e08d75"
+      "sha256": "adc5258f0afa33b660fbf591608d946d2041b42955cf398d2c346d23ead29f38"
     },
     {
       "path": "modules/visualization-frontend/ear-selection-wizard.js",
-      "sha256": "4d79be9e2d7c9fbfcf134b86afadfd0b269ae89454807d17be9beb0136e6f656"
+      "sha256": "82eb47e881c37d5ab023f17047066ff44e92ee463035e1bb59d5c6389dda695d"
     },
     {
       "path": "modules/visualization-frontend/ear-selection.js",
@@ -4115,7 +4115,7 @@
     },
     {
       "path": "modules/visualization-frontend/i18n-messages.js",
-      "sha256": "86f4acb5de7927e683b905a963fbcfe0327401cc360e893be722ece50a3ca0ca"
+      "sha256": "2c1c6a66ab176923e2c1a5cbf478a90ae0f2c25e2bbd069b11c0bc4ddff2037f"
     },
     {
       "path": "modules/visualization-frontend/i18n.js",
@@ -4275,7 +4275,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-configuration-page.js",
-      "sha256": "3911fbef01b6f426ab5c05ce8b904bd976184135780d1d7a4c063de0621d3c5e"
+      "sha256": "f0c81df4dfafbbe931b79e20e2580ce4efb52ef3af4b1a114ef1fe569d6e0b4e"
     },
     {
       "path": "modules/visualization-frontend/test-configuration.js",
@@ -4291,7 +4291,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-ear-selection.js",
-      "sha256": "cb37d959c0eebf58480c448f2eecf2558a486866c80f3c033ee61fd951af7a31"
+      "sha256": "bae532e3f2be25bd836ec449ebee720d55e24b57a59990f2690a6ecc8f05f303"
     },
     {
       "path": "modules/visualization-frontend/test-eq-probe.js",
@@ -4483,7 +4483,7 @@
     },
     {
       "path": "modules/zig-scheduler/backend.zig",
-      "sha256": "ae9eb074d059562b455decc95c0b404c48a632b032cd980c018fa13e340a0075"
+      "sha256": "5eba19623429e0a8095094ee3d3ba2407b5fa4db3e98f1ed85fb54f30d6bc25b"
     },
     {
       "path": "modules/zig-scheduler/binaural.zig",

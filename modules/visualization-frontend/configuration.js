@@ -4009,6 +4009,7 @@ function mountBinauralLibraryPanel(container,{includeWizard=false}={}){
    working.binaural.sofaFile=sofaPath;
    applyHeadProfilePath(sofaPath);
    markDirty();
+   message(t('config.earWizard.staged'),false);
   };
   const popupMarkup=()=>{
    const pageCss=['style.css','shell.css','configuration.css','sofa-wizard.css'].map(file=>new URL(file,document.baseURI).href);

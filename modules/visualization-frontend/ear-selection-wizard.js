@@ -70,6 +70,7 @@ export class EarSelectionWizard {
     this.previewNoticeTone = 'info';
     this.playError = '';
     this.playBusy = null;
+    this.applyPromise = null;
     this.serverCandidatesAttempted = Boolean(candidatesFromServer);
     this.mounted = false;
     this.view = 'setup';
@@ -151,6 +152,7 @@ export class EarSelectionWizard {
     this.eventWindow = null;
     this.mounted = false;
     this.playBusy = null;
+    this.applyPromise = null;
     this.previewGeneration += 1;
     this.#clearAuditionState({clearCache: true});
     try { void this.audioContext?.close?.()?.catch?.(() => {}); } catch { /* ignore audio context close errors */ }
@@ -185,6 +187,7 @@ export class EarSelectionWizard {
   }
   async start(rounds = 7, auditionMode = 'wav', lockHptf = false, seed = null) {
     const generation = ++this.previewGeneration;
+    this.applyPromise = null;
     this.#clearAuditionState({clearCache: true});
     const wasMounted = this.mounted;
     const isStale = () => generation !== this.previewGeneration || (wasMounted && !this.mounted);
@@ -404,6 +407,7 @@ export class EarSelectionWizard {
   }
   async cancel({keepalive = false} = {}) {
     this.previewGeneration += 1;
+    this.applyPromise = null;
     this.#clearAuditionState({clearCache: true});
     this.playBusy = null;
     const previewId = (this.livePreview || this.previewPending) ? this.previewId : null;
@@ -424,15 +428,33 @@ export class EarSelectionWizard {
     }
     return baseline;
   }
-  apply() {
-    const winner = this.selection?.winner;
-    if (this.selection?.decision === 'select-candidate' && winner) this.onApply(winner);
-    this.#clearAuditionState({clearCache: true});
-    this.livePreview = false;
-    this.previewId = null;
-    this.view = 'setup';
-    this.unmount();
-    return winner;
+  async apply() {
+    if (this.applyPromise) return this.applyPromise;
+    const run = async () => {
+      const generation = ++this.previewGeneration;
+      const wasMounted = this.mounted;
+      this.#clearAuditionState({clearCache: true});
+      this.playBusy = null;
+      const previewId = (this.livePreview || this.previewPending) ? this.previewId : null;
+      this.livePreview = false;
+      this.previewPending = false;
+      this.previewId = null;
+      const winner = this.selection?.winner;
+      const canApply = this.selection?.decision === 'select-candidate' && Boolean(winner);
+      this.view = 'setup';
+      if (previewId) await this.#restorePreview(previewId, {keepalive: true});
+      if (generation !== this.previewGeneration || (wasMounted && !this.mounted)) return null;
+      if (canApply) this.onApply(winner);
+      this.unmount();
+      return winner;
+    };
+    const promise = run();
+    this.applyPromise = promise;
+    try {
+      return await promise;
+    } finally {
+      if (this.applyPromise === promise) this.applyPromise = null;
+    }
   }
   renderNotice() {
     if (!this.previewNotice) return;
@@ -584,7 +606,12 @@ export class EarSelectionWizard {
         apply.disabled = !canApply;
         if (!canApply) apply.setAttribute?.('aria-disabled', 'true');
       }
-      apply?.addEventListener?.('click', () => { if (canApply) this.apply(); });
+      apply?.addEventListener?.('click', () => {
+        if (!canApply || apply.disabled) return;
+        apply.disabled = true;
+        apply.setAttribute?.('aria-busy', 'true');
+        void this.apply();
+      });
       const keep = make('button', t('config.earWizard.keep'), {
         type: 'button',
         className: canApply ? 'ear-wizard-action-secondary' : 'ear-wizard-action-primary',
