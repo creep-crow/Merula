@@ -136,17 +136,19 @@ export class StageOverlay {
 
   measure(scene) {
     this.widths.clear();
+    this.sceneWidth = scene.clientWidth;
+    this.sceneHeight = scene.clientHeight;
     this.top = this.header?.offsetHeight ? this.header.offsetTop + this.header.offsetHeight + 6 : 0;
     this.lowerInset = 0;
     for (const bar of [this.footer, this.offline]) {
-      if (bar?.offsetHeight) this.lowerInset = Math.max(this.lowerInset, scene.clientHeight - bar.offsetTop + 6);
+      if (bar?.offsetHeight) this.lowerInset = Math.max(this.lowerInset, this.sceneHeight - bar.offsetTop + 6);
     }
     // On desktop these strips use only the corners. A narrow stage needs
     // their full row clear of the height speakers and selection marker.
     this.hud = this.notices.filter(n => n.offsetHeight > 0).map(n => ({
       x: n.offsetLeft - 4, y: n.offsetTop - 4, w: n.offsetWidth + 8, h: n.offsetHeight + 8,
     }));
-    if (scene.clientWidth <= 610) {
+    if (this.sceneWidth <= 610) {
       for (const rect of this.hud) this.top = Math.max(this.top, rect.y + rect.h + 4);
     }
   }
