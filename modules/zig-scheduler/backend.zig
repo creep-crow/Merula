@@ -1207,6 +1207,32 @@ const TrackingStatus = struct {
     recenteredUs: ?u64,
 };
 
+const observation_max_age_ms: u32 = 1500;
+
+const OutputMetrics = struct {
+    spatialAudio: ?SpatialAudio = null,
+    rendererDelayFrames: ?u32 = null,
+    rendererDelayMs: ?f64 = null,
+    resamplerLookaheadSourceFrames: ?u32 = null,
+    resamplerLookaheadMs: ?f64 = null,
+    deviceSampleRate: ?f64 = null,
+    deviceRateMismatch: ?bool = null,
+    deviceBufferFrames: ?u32 = null,
+    deviceBufferMs: ?f64 = null,
+
+    fn applyTo(self: OutputMetrics, obs: *OutputObservation) void {
+        obs.spatialAudio = self.spatialAudio;
+        obs.rendererDelayFrames = self.rendererDelayFrames;
+        obs.rendererDelayMs = self.rendererDelayMs;
+        obs.resamplerLookaheadSourceFrames = self.resamplerLookaheadSourceFrames;
+        obs.resamplerLookaheadMs = self.resamplerLookaheadMs;
+        obs.deviceSampleRate = self.deviceSampleRate;
+        obs.deviceRateMismatch = self.deviceRateMismatch;
+        obs.deviceBufferFrames = self.deviceBufferFrames;
+        obs.deviceBufferMs = self.deviceBufferMs;
+    }
+};
+
 const OutputObservation = struct {
     headTrackingStatus: ?TrackingStatus = null,
     spatialAudio: ?SpatialAudio = null,
@@ -1280,26 +1306,27 @@ const OutputObservationTarget = struct {
         };
     }
 
-    fn read(self: OutputObservationTarget) OutputObservation {
-        var obs = OutputObservation{};
-        if (self.tracking_source) |source| {
-            obs.headTrackingStatus = Session.readTrackingStatus(self.output_directory, source);
-        }
-        if (self.output_backend == .none) return obs;
+    fn outputFileName(self: OutputObservationTarget) ?[]const u8 {
+        return switch (self.output_backend) {
+            .none => null,
+            .wasapi => "wasapi-output.json",
+            .asio => "asio-output.json",
+        };
+    }
+
+    fn parseOutputMetrics(self: OutputObservationTarget, v: u.Value) OutputMetrics {
+        var metrics = OutputMetrics{};
+        if (self.output_backend == .none) return metrics;
         const wasapi = self.output_backend == .wasapi;
         const backend_name: []const u8 = if (wasapi) "wasapi" else "asio";
-        const file_name: []const u8 = if (wasapi) "wasapi-output.json" else "asio-output.json";
-        var report = Session.readObservationFile(self.output_directory, file_name, 1500) orelse return obs;
-        defer report.deinit();
-        const v = report.value;
-        const backend = u.string(u.field(v, "outputBackend")) catch return obs;
-        const state = u.string(u.field(v, "state")) catch return obs;
+        const backend = u.string(u.field(v, "outputBackend")) catch return metrics;
+        const state = u.string(u.field(v, "state")) catch return metrics;
         if (!std.mem.eql(u8, backend, backend_name) or
             Session.rate(u.field(v, "configuredDeviceSampleRate")) != self.sample_rate or
             Session.rate(u.field(v, "sourceSampleRate")) != output_stream.source_rate or
-            u.field(v, "failure") != .null) return obs;
+            u.field(v, "failure") != .null) return metrics;
         if (wasapi) {
-            if (!std.mem.eql(u8, state, "running")) return obs;
+            if (!std.mem.eql(u8, state, "running")) return metrics;
             const cfg = Playback{
                 .outputBackend = backend_name,
                 .renderer = if (self.binaural_enabled) "binaural" else "roar",
@@ -1309,27 +1336,245 @@ const OutputObservationTarget = struct {
                 } else null,
                 .sampleRate = self.sample_rate,
             };
-            obs.spatialAudio = SpatialAudio.fromReport(v, &cfg);
+            metrics.spatialAudio = SpatialAudio.fromReport(v, &cfg);
         } else if (!std.mem.eql(u8, state, "waiting") and !std.mem.eql(u8, state, "playing") and
-            !std.mem.eql(u8, state, "rebuffering") and !std.mem.eql(u8, state, "draining")) return obs;
+            !std.mem.eql(u8, state, "rebuffering") and !std.mem.eql(u8, state, "draining")) return metrics;
         // Both delays use the source clock. A driver reset invalidates the
         // SRC observation, but the host can still report the renderer delay.
         if (Session.frameCount(u.field(v, "rendererDelayFrames"))) |delay| {
-            obs.rendererDelayFrames = delay;
-            obs.rendererDelayMs = output_stream.sourceSeconds(delay) * 1000;
+            metrics.rendererDelayFrames = delay;
+            metrics.rendererDelayMs = output_stream.sourceSeconds(delay) * 1000;
         }
-        const actual = Session.rate(u.field(v, "deviceSampleRate")) orelse return obs;
+        const actual = Session.rate(u.field(v, "deviceSampleRate")) orelse return metrics;
         if (Session.frameCount(u.field(v, "resamplerLookaheadSourceFrames"))) |lookahead| {
-            obs.resamplerLookaheadSourceFrames = lookahead;
-            obs.resamplerLookaheadMs = output_stream.sourceSeconds(lookahead) * 1000;
+            metrics.resamplerLookaheadSourceFrames = lookahead;
+            metrics.resamplerLookaheadMs = output_stream.sourceSeconds(lookahead) * 1000;
         }
         const frames = Session.frameCount(u.field(v, "deviceBufferFrames")) orelse 0;
         const clock = output_stream.DeviceClock.read(self.requested_device_sample_rate, actual, frames, true);
-        obs.deviceSampleRate = clock.rate;
-        obs.deviceRateMismatch = clock.mismatch;
-        obs.deviceBufferFrames = clock.buffer_frames;
-        obs.deviceBufferMs = clock.buffer_ms;
+        metrics.deviceSampleRate = clock.rate;
+        metrics.deviceRateMismatch = clock.mismatch;
+        metrics.deviceBufferFrames = clock.buffer_frames;
+        metrics.deviceBufferMs = clock.buffer_ms;
+        return metrics;
+    }
+
+    fn read(self: OutputObservationTarget) OutputObservation {
+        var obs = OutputObservation{};
+        if (self.tracking_source) |source| {
+            obs.headTrackingStatus = Session.readTrackingStatus(self.output_directory, source);
+        }
+        const file_name = self.outputFileName() orelse return obs;
+        var report = Session.readObservationFile(self.output_directory, file_name, observation_max_age_ms) orelse return obs;
+        defer report.deinit();
+        self.parseOutputMetrics(report.value).applyTo(&obs);
         return obs;
+    }
+};
+
+const OutputObservationCache = struct {
+    mutex: std.Thread.Mutex = .{},
+    output_directory: ?[]u8 = null,
+
+    tracking_path: ?[]u8 = null,
+    tracking_source: ?@import("binaural.zig").Tracker = null,
+    tracking_cache: u.FilePollCache = .{},
+    tracking_value: ?TrackingStatus = null,
+    tracking_parses: usize = 0,
+
+    output_path: ?[]u8 = null,
+    output_backend: OutputObservationTarget.OutputBackendKind = .none,
+    binaural_enabled: bool = false,
+    sample_rate: f64 = 0,
+    requested_device_sample_rate: ?f64 = null,
+    wasapi_endpoint_id: ?[]u8 = null,
+    wasapi_mode: ?[]u8 = null,
+    output_cache: u.FilePollCache = .{},
+    output_value: OutputMetrics = .{},
+    output_parses: usize = 0,
+
+    fn eqlOptionalSlice(first: ?[]const u8, second: ?[]const u8) bool {
+        if (first == null and second == null) return true;
+        if (first == null or second == null) return false;
+        return std.mem.eql(u8, first.?, second.?);
+    }
+
+    fn eqlOptionalF64(first: ?f64, second: ?f64) bool {
+        if (first == null and second == null) return true;
+        if (first == null or second == null) return false;
+        return first.? == second.?;
+    }
+
+    fn isFreshStamp(stamp: u.FileStamp, now_ns: i128) bool {
+        const age = now_ns - stamp.mtime;
+        return age >= 0 and age <= @as(i128, observation_max_age_ms) * std.time.ns_per_ms;
+    }
+
+    fn clearTrackingLocked(self: *OutputObservationCache) void {
+        if (self.tracking_path) |p| a.free(p);
+        self.tracking_path = null;
+        self.tracking_source = null;
+        self.tracking_cache.reset();
+        self.tracking_value = null;
+    }
+
+    fn clearOutputLocked(self: *OutputObservationCache) void {
+        if (self.output_path) |p| a.free(p);
+        self.output_path = null;
+        self.output_backend = .none;
+        self.binaural_enabled = false;
+        self.sample_rate = 0;
+        self.requested_device_sample_rate = null;
+        if (self.wasapi_endpoint_id) |id| a.free(id);
+        self.wasapi_endpoint_id = null;
+        if (self.wasapi_mode) |mode| a.free(mode);
+        self.wasapi_mode = null;
+        self.output_cache.reset();
+        self.output_value = .{};
+    }
+
+    fn clearLocked(self: *OutputObservationCache) void {
+        if (self.output_directory) |dir| a.free(dir);
+        self.output_directory = null;
+        self.clearTrackingLocked();
+        self.clearOutputLocked();
+    }
+
+    fn clear(self: *OutputObservationCache) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.clearLocked();
+    }
+
+    fn deinit(self: *OutputObservationCache) void {
+        self.clear();
+    }
+
+    fn readTrackingLocked(self: *OutputObservationCache, target: OutputObservationTarget, now_ms: u64, now_ns: i128) ?TrackingStatus {
+        const source = target.tracking_source orelse {
+            self.clearTrackingLocked();
+            return null;
+        };
+        const path = u.join(&.{ target.output_directory, "observed", "telemetry-routing.json" }) catch {
+            self.clearTrackingLocked();
+            return null;
+        };
+        defer a.free(path);
+        const key_matches = self.tracking_source == source and
+            eqlOptionalSlice(self.tracking_path, path);
+        if (!key_matches) {
+            self.clearTrackingLocked();
+            self.tracking_path = a.dupe(u8, path) catch return null;
+            self.tracking_source = source;
+        }
+        switch (self.tracking_cache.check(path, now_ms)) {
+            .missing => {
+                self.tracking_value = null;
+                return null;
+            },
+            .unchanged => {
+                const stamp = self.tracking_cache.last_stamp orelse {
+                    self.tracking_value = null;
+                    return null;
+                };
+                if (!isFreshStamp(stamp, now_ns)) {
+                    self.tracking_value = null;
+                    return null;
+                }
+                return self.tracking_value;
+            },
+            .changed => |stamp| {
+                self.tracking_value = null;
+                var report = Session.readObservationFileAt(target.output_directory, "telemetry-routing.json", observation_max_age_ms, now_ns) orelse return null;
+                defer report.deinit();
+                self.tracking_parses += 1;
+                self.tracking_value = Session.parseTrackingStatus(report.value, source);
+                self.tracking_cache.commit(stamp, now_ms);
+                return self.tracking_value;
+            },
+        }
+    }
+
+    fn readOutputLocked(self: *OutputObservationCache, target: OutputObservationTarget, now_ms: u64, now_ns: i128) OutputMetrics {
+        const file_name = target.outputFileName() orelse {
+            self.clearOutputLocked();
+            return .{};
+        };
+        const path = u.join(&.{ target.output_directory, "observed", file_name }) catch {
+            self.clearOutputLocked();
+            return .{};
+        };
+        defer a.free(path);
+        const key_matches = self.output_backend == target.output_backend and
+            self.binaural_enabled == target.binaural_enabled and
+            self.sample_rate == target.sample_rate and
+            eqlOptionalF64(self.requested_device_sample_rate, target.requested_device_sample_rate) and
+            eqlOptionalSlice(self.wasapi_endpoint_id, target.wasapi_endpoint_id) and
+            eqlOptionalSlice(self.wasapi_mode, target.wasapi_mode) and
+            eqlOptionalSlice(self.output_path, path);
+        if (!key_matches) {
+            self.clearOutputLocked();
+            self.output_path = a.dupe(u8, path) catch return .{};
+            if (target.wasapi_endpoint_id) |endpoint_id| {
+                self.wasapi_endpoint_id = a.dupe(u8, endpoint_id) catch {
+                    self.clearOutputLocked();
+                    return .{};
+                };
+            }
+            if (target.wasapi_mode) |mode| {
+                self.wasapi_mode = a.dupe(u8, mode) catch {
+                    self.clearOutputLocked();
+                    return .{};
+                };
+            }
+            self.output_backend = target.output_backend;
+            self.binaural_enabled = target.binaural_enabled;
+            self.sample_rate = target.sample_rate;
+            self.requested_device_sample_rate = target.requested_device_sample_rate;
+        }
+        switch (self.output_cache.check(path, now_ms)) {
+            .missing => {
+                self.output_value = .{};
+                return .{};
+            },
+            .unchanged => {
+                const stamp = self.output_cache.last_stamp orelse {
+                    self.output_value = .{};
+                    return .{};
+                };
+                if (!isFreshStamp(stamp, now_ns)) {
+                    self.output_value = .{};
+                    return .{};
+                }
+                return self.output_value;
+            },
+            .changed => |stamp| {
+                self.output_value = .{};
+                var report = Session.readObservationFileAt(target.output_directory, file_name, observation_max_age_ms, now_ns) orelse return .{};
+                defer report.deinit();
+                self.output_parses += 1;
+                self.output_value = target.parseOutputMetrics(report.value);
+                self.output_cache.commit(stamp, now_ms);
+                return self.output_value;
+            },
+        }
+    }
+
+    fn readWithClocks(self: *OutputObservationCache, target: OutputObservationTarget, now_ms: u64, now_ns: i128) OutputObservation {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (!eqlOptionalSlice(self.output_directory, target.output_directory)) {
+            self.clearLocked();
+            self.output_directory = a.dupe(u8, target.output_directory) catch return .{};
+        }
+        var obs = OutputObservation{};
+        obs.headTrackingStatus = self.readTrackingLocked(target, now_ms, now_ns);
+        self.readOutputLocked(target, now_ms, now_ns).applyTo(&obs);
+        return obs;
+    }
+
+    fn read(self: *OutputObservationCache, target: OutputObservationTarget) OutputObservation {
+        return self.readWithClocks(target, c.GetTickCount64(), std.time.nanoTimestamp());
     }
 };
 
@@ -1363,7 +1608,7 @@ const Session = struct {
     resamplerLookaheadSourceFrames: ?u32 = null,
     resamplerLookaheadMs: ?f64 = null,
 
-    fn readObservationFile(output_directory: []const u8, name: []const u8, max_age_ms: u32) ?std.json.Parsed(u.Value) {
+    fn readObservationFileAt(output_directory: []const u8, name: []const u8, max_age_ms: u32, now_ns: i128) ?std.json.Parsed(u.Value) {
         const path = u.join(&.{ output_directory, "observed", name }) catch return null;
         defer a.free(path);
         const report_handle = module_guard.openFileNoReparse(
@@ -1379,11 +1624,15 @@ const Session = struct {
         const file = std.fs.File{ .handle = report_handle };
         defer file.close();
         const stat = file.stat() catch return null;
-        const age = std.time.nanoTimestamp() - stat.mtime;
+        const age = now_ns - stat.mtime;
         if (stat.kind != .file or stat.size > 32768 or age < 0 or age > @as(i128, max_age_ms) * std.time.ns_per_ms) return null;
         const bytes = file.readToEndAlloc(a, 32768) catch return null;
         defer a.free(bytes);
         return u.parse(bytes) catch null;
+    }
+
+    fn readObservationFile(output_directory: []const u8, name: []const u8, max_age_ms: u32) ?std.json.Parsed(u.Value) {
+        return readObservationFileAt(output_directory, name, max_age_ms, std.time.nanoTimestamp());
     }
 
     fn observation(self: Session, name: []const u8, max_age_ms: u32) ?std.json.Parsed(u.Value) {
@@ -1396,10 +1645,8 @@ const Session = struct {
         return hp.headTracking.source;
     }
 
-    fn readTrackingStatus(output_directory: []const u8, expected_source: @import("binaural.zig").Tracker) ?TrackingStatus {
-        var report = readObservationFile(output_directory, "telemetry-routing.json", 1500) orelse return null;
-        defer report.deinit();
-        const tracking = u.field(report.value, "headTracking");
+    fn parseTrackingStatus(report_value: u.Value, expected_source: @import("binaural.zig").Tracker) ?TrackingStatus {
+        const tracking = u.field(report_value, "headTracking");
         const source = u.string(u.field(tracking, "source")) catch return null;
         if (!std.mem.eql(u8, source, @tagName(expected_source))) return null;
         const fresh = u.field(tracking, "fresh");
@@ -1408,7 +1655,7 @@ const Session = struct {
             .fresh = fresh.bool,
             .fault = null,
             .faultDetail = null,
-            .recenteredUs = u.number(u.field(report.value, "recenteredUs")) catch null,
+            .recenteredUs = u.number(u.field(report_value, "recenteredUs")) catch null,
         };
         if (result.recenteredUs) |revision| if (revision > tracker.requestTimeUs()) return null;
         const fault = u.field(tracking, "fault");
@@ -1425,6 +1672,12 @@ const Session = struct {
             }
         }
         return result;
+    }
+
+    fn readTrackingStatus(output_directory: []const u8, expected_source: @import("binaural.zig").Tracker) ?TrackingStatus {
+        var report = readObservationFile(output_directory, "telemetry-routing.json", observation_max_age_ms) orelse return null;
+        defer report.deinit();
+        return parseTrackingStatus(report.value, expected_source);
     }
 
     fn trackingStatus(self: Session) ?TrackingStatus {
@@ -2131,6 +2384,7 @@ pub const Controller = struct {
     hook_proof_completed_generation: u64 = 0,
     hook_proof_observer: *const fn (HookProofInput, ?*anyopaque) HookObservation = defaultObserveStatusProof,
     hook_proof_observer_ctx: ?*anyopaque = null,
+    output_observation_cache: OutputObservationCache = .{},
     output_observation_reader: *const fn (OutputObservationTarget, ?*anyopaque) OutputObservation = defaultReadOutputObservation,
     output_observation_reader_ctx: ?*anyopaque = null,
     const TelemetryTarget = struct {
@@ -2166,6 +2420,21 @@ pub const Controller = struct {
         status_code: u16,
         should_exit: bool,
     };
+    pub fn deinit(self: *Controller) void {
+        self.clearPendingReloads();
+        self.clearBinauralPreview();
+        self.resetTestSignalStatusCache();
+        self.output_observation_cache.deinit();
+        if (self.playback_owner) |*parsed| {
+            parsed.deinit();
+            self.playback_owner = null;
+        }
+        if (self.ready_event) |event| {
+            _ = c.CloseHandle(event);
+            self.ready_event = null;
+        }
+        self.clearFaultLocked();
+    }
     fn resetTestSignalStatusCache(self: *Controller) void {
         self.test_signal_status_cache.reset();
         if (self.test_signal_status_dir) |dir| {
@@ -2224,6 +2493,7 @@ pub const Controller = struct {
         self.hook_proof_generation +%= 1;
         self.input_health = null;
         self.telemetry_live.store(false, .release);
+        self.output_observation_cache.clear();
         self.hook_proof_valid = false;
         self.hook_proof_wake_mutex.lock();
         self.hook_proof_latest_generation = self.hook_proof_generation;
@@ -2681,6 +2951,7 @@ pub const Controller = struct {
         }
         if (!std.mem.eql(u8, self.state, "running")) {
             self.telemetry_live.store(false, .release);
+            self.output_observation_cache.clear();
         }
         const expired_preview_id: ?[]u8 = if (self.binaural_preview) |preview|
             if (c.GetTickCount64() >= preview.expires_tick_ms) a.dupe(u8, preview.preview_id) catch null else null
@@ -3387,12 +3658,16 @@ pub const Controller = struct {
         if (maybe_target) |target| {
             const reader = self.output_observation_reader;
             const reader_ctx = self.output_observation_reader_ctx;
+            const use_cache = reader == defaultReadOutputObservation and reader_ctx == null;
             obs_generation = target.generation;
             obs_session_id = target.session_id;
             obs_tracking_source = target.tracking_source;
             self.mutex.unlock();
             locked.* = false;
-            const observed = reader(target, reader_ctx);
+            const observed = if (use_cache)
+                self.output_observation_cache.read(target)
+            else
+                reader(target, reader_ctx);
             self.mutex.lock();
             locked.* = true;
             maybe_obs = observed;
@@ -3594,6 +3869,7 @@ pub const Controller = struct {
             self.state = next.state;
             self.clearFaultLocked();
             self.resetTestSignalStatusCache();
+            self.output_observation_cache.clear();
             self.session = next;
             active_revision = null;
             if (self.playback_owner) |*prior| prior.deinit();
@@ -4359,13 +4635,7 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
     const python = try module_guard.resolvePythonArg(a, u.option(args, "--python"));
     defer a.free(python);
     var controller = try Controller.init(root, home, python, server.listen_address.getPort(), try std.fmt.parseInt(u16, u.option(args, "--telemetry-port") orelse "8866", 10));
-    defer controller.clearPendingReloads();
-    defer controller.clearBinauralPreview();
-    defer controller.resetTestSignalStatusCache();
-    defer if (controller.playback_owner) |*parsed| parsed.deinit();
-    defer if (controller.ready_event) |event| {
-        _ = c.CloseHandle(event);
-    };
+    defer controller.deinit();
     var nonce: [32]u8 = undefined;
     std.crypto.random.bytes(&nonce);
     const token = try u.fmt("{s}", .{std.fmt.fmtSliceHexLower(&nonce)});
@@ -6352,7 +6622,7 @@ test "status paths invoke tickLocked once and discard stale off-lock observation
             },
         },
     };
-    defer controller.resetTestSignalStatusCache();
+    defer controller.deinit();
 
     // 1. Verify single tickLocked execution across status(), command("status"), and executeRequest("status").
     var empty = try u.parse("{}");
@@ -6450,4 +6720,403 @@ test "status paths invoke tickLocked once and discard stale off-lock observation
         try std.testing.expect(u.field(session, "headTrackingStatus") == .null);
         try std.testing.expect(u.field(session, "rendererDelayFrames") == .null);
     }
+}
+
+test "OutputObservationCache caches unchanged files, invalidates on key or file changes, and expires stale files" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const home = try temp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    const output1 = try u.join(&.{ home, "sessions", "obs-cache-1" });
+    defer a.free(output1);
+    const output2 = try u.join(&.{ home, "sessions", "obs-cache-2" });
+    defer a.free(output2);
+
+    const tracking_path1 = try u.join(&.{ output1, "observed", "telemetry-routing.json" });
+    defer a.free(tracking_path1);
+    const wasapi_path1 = try u.join(&.{ output1, "observed", "wasapi-output.json" });
+    defer a.free(wasapi_path1);
+    const asio_path1 = try u.join(&.{ output1, "observed", "asio-output.json" });
+    defer a.free(asio_path1);
+    const tracking_path2 = try u.join(&.{ output2, "observed", "telemetry-routing.json" });
+    defer a.free(tracking_path2);
+    const wasapi_path2 = try u.join(&.{ output2, "observed", "wasapi-output.json" });
+    defer a.free(wasapi_path2);
+
+    var cache = OutputObservationCache{};
+    defer cache.deinit();
+
+    var target = OutputObservationTarget{
+        .generation = 1,
+        .session_id = @constCast("obs-cache-1"),
+        .output_directory = output1,
+        .tracking_source = .opentrack,
+        .output_backend = .wasapi,
+        .binaural_enabled = true,
+        .sample_rate = 48000,
+        .requested_device_sample_rate = 48000,
+        .wasapi_endpoint_id = @constCast("fixture-ep"),
+        .wasapi_mode = @constCast("shared"),
+    };
+
+    // 1. Missing files perform zero parses and return null/empty fields.
+    const base_ns = std.time.nanoTimestamp();
+    for (0..5) |i| {
+        const missing_obs = cache.readWithClocks(target, 1000 + i * 100, base_ns);
+        try std.testing.expect(missing_obs.headTrackingStatus == null);
+        try std.testing.expect(missing_obs.spatialAudio == null);
+        try std.testing.expect(missing_obs.deviceSampleRate == null);
+    }
+    try std.testing.expectEqual(@as(usize, 0), cache.tracking_parses);
+    try std.testing.expectEqual(@as(usize, 0), cache.output_parses);
+
+    // 2. Write observation files and verify repeated polls within default_recheck_interval_ms
+    // parse each file exactly once while matching uncached OutputObservationTarget.read().
+    try u.writeJson(tracking_path1, .{
+        .headTracking = .{
+            .source = "opentrack",
+            .fresh = true,
+            .fault = @as(?[]const u8, null),
+            .faultDetail = @as(?[]const u8, null),
+            .ageUs = @as(u64, 2500),
+        },
+    });
+    try u.writeJson(wasapi_path1, .{
+        .outputBackend = "wasapi",
+        .state = "running",
+        .endpointId = "fixture-ep",
+        .mode = "shared",
+        .spatialAudio = SpatialAudio{ .format = .WindowsSonic, .doubleSpatialization = true },
+        .configuredDeviceSampleRate = @as(u32, 48000),
+        .failure = @as(?[]const u8, null),
+        .sourceSampleRate = @as(u32, 48000),
+        .deviceSampleRate = @as(u32, 96000),
+        .deviceBufferFrames = @as(u32, 480),
+        .rendererDelayFrames = @as(u32, 48),
+        .resamplerLookaheadSourceFrames = @as(u32, 144),
+    });
+
+    const uncached = target.read();
+    const fresh_ns = std.time.nanoTimestamp();
+    for (0..10) |i| {
+        const cached = cache.readWithClocks(target, 10_000 + i * 90, fresh_ns);
+        try std.testing.expectEqualDeep(uncached, cached);
+    }
+    try std.testing.expectEqual(@as(usize, 1), cache.tracking_parses);
+    try std.testing.expectEqual(@as(usize, 1), cache.output_parses);
+
+    // 3. Stale expiration past 1500 ms on an unchanged file returns null/empty without re-parsing.
+    const tracking_mtime = cache.tracking_cache.last_stamp.?.mtime;
+    const output_mtime = cache.output_cache.last_stamp.?.mtime;
+    const stale_ns = @max(tracking_mtime, output_mtime) + @as(i128, observation_max_age_ms + 1) * std.time.ns_per_ms;
+    const stale_obs = cache.readWithClocks(target, 10_200, stale_ns);
+    try std.testing.expect(stale_obs.headTrackingStatus == null);
+    try std.testing.expect(stale_obs.spatialAudio == null);
+    try std.testing.expect(stale_obs.deviceSampleRate == null);
+    try std.testing.expect(stale_obs.rendererDelayFrames == null);
+    try std.testing.expectEqual(@as(usize, 1), cache.tracking_parses);
+    try std.testing.expectEqual(@as(usize, 1), cache.output_parses);
+
+    // Negative age (clock before file mtime) also rejects cached observation without re-parsing.
+    const neg_ns = @min(tracking_mtime, output_mtime) - std.time.ns_per_ms;
+    const neg_obs = cache.readWithClocks(target, 10_250, neg_ns);
+    try std.testing.expect(neg_obs.headTrackingStatus == null);
+    try std.testing.expect(neg_obs.deviceSampleRate == null);
+    try std.testing.expectEqual(@as(usize, 1), cache.tracking_parses);
+    try std.testing.expectEqual(@as(usize, 1), cache.output_parses);
+
+    // 4. Periodic re-parse after default_recheck_interval_ms (1000 ms) restores fresh cached values.
+    const rechecked = cache.readWithClocks(target, 10_000 + u.FilePollCache.default_recheck_interval_ms, fresh_ns);
+    try std.testing.expectEqualDeep(uncached, rechecked);
+    try std.testing.expectEqual(@as(usize, 2), cache.tracking_parses);
+    try std.testing.expectEqual(@as(usize, 2), cache.output_parses);
+
+    // 5. Modifying observation files triggers immediate re-parse even within the recheck interval.
+    try u.writeJson(tracking_path1, .{
+        .headTracking = .{
+            .source = "opentrack",
+            .fresh = false,
+            .fault = "stale",
+            .faultDetail = @as(?[]const u8, null),
+        },
+    });
+    try u.writeJson(wasapi_path1, .{
+        .outputBackend = "wasapi",
+        .state = "running",
+        .endpointId = "fixture-ep",
+        .mode = "shared",
+        .spatialAudio = SpatialAudio{ .format = .DolbyAtmosForHeadphones, .doubleSpatialization = true },
+        .configuredDeviceSampleRate = @as(u32, 48000),
+        .failure = @as(?[]const u8, null),
+        .sourceSampleRate = @as(u32, 48000),
+        .deviceSampleRate = @as(u32, 48000),
+        .deviceBufferFrames = @as(u32, 240),
+        .rendererDelayFrames = @as(u32, 64),
+        .resamplerLookaheadSourceFrames = @as(u32, 0),
+    });
+    const mod_ns = std.time.nanoTimestamp();
+    const modified = cache.readWithClocks(target, 11_050, mod_ns);
+    try std.testing.expectEqual(@as(usize, 3), cache.tracking_parses);
+    try std.testing.expectEqual(@as(usize, 3), cache.output_parses);
+    try std.testing.expect(modified.headTrackingStatus != null);
+    try std.testing.expect(!modified.headTrackingStatus.?.fresh);
+    try std.testing.expectEqual(@as(f64, 48000), modified.deviceSampleRate.?);
+    try std.testing.expectEqual(SpatialAudio.Format.DolbyAtmosForHeadphones, modified.spatialAudio.?.format);
+
+    // 6. Target key changes invalidate only the affected slot.
+    // 6a. Changing binaural_enabled invalidates output slot only (tracking stays cached).
+    var key_target = target;
+    key_target.binaural_enabled = false;
+    const no_binaural = cache.readWithClocks(key_target, 11_100, mod_ns);
+    try std.testing.expectEqual(@as(usize, 3), cache.tracking_parses);
+    try std.testing.expectEqual(@as(usize, 4), cache.output_parses);
+    try std.testing.expect(no_binaural.spatialAudio == null);
+    try std.testing.expectEqual(@as(f64, 48000), no_binaural.deviceSampleRate.?);
+
+    // 6b. Changing requested_device_sample_rate invalidates output slot only.
+    key_target.binaural_enabled = true;
+    key_target.requested_device_sample_rate = 96000;
+    const mismatch_obs = cache.readWithClocks(key_target, 11_120, mod_ns);
+    try std.testing.expectEqual(@as(usize, 3), cache.tracking_parses);
+    try std.testing.expectEqual(@as(usize, 5), cache.output_parses);
+    try std.testing.expectEqual(true, mismatch_obs.deviceRateMismatch.?);
+
+    // 6c. Changing wasapi_endpoint_id and wasapi_mode each invalidate output slot.
+    key_target.requested_device_sample_rate = 48000;
+    key_target.wasapi_endpoint_id = @constCast("other-ep");
+    const other_ep = cache.readWithClocks(key_target, 11_140, mod_ns);
+    try std.testing.expectEqual(@as(usize, 3), cache.tracking_parses);
+    try std.testing.expectEqual(@as(usize, 6), cache.output_parses);
+    try std.testing.expect(other_ep.spatialAudio == null);
+
+    key_target.wasapi_endpoint_id = @constCast("fixture-ep");
+    key_target.wasapi_mode = @constCast("exclusive");
+    const exclusive_obs = cache.readWithClocks(key_target, 11_160, mod_ns);
+    try std.testing.expectEqual(@as(usize, 3), cache.tracking_parses);
+    try std.testing.expectEqual(@as(usize, 7), cache.output_parses);
+    try std.testing.expect(exclusive_obs.spatialAudio == null);
+
+    // 6d. Changing sample_rate invalidates output slot.
+    key_target.wasapi_mode = @constCast("shared");
+    key_target.sample_rate = 96000;
+    const wrong_rate = cache.readWithClocks(key_target, 11_180, mod_ns);
+    try std.testing.expectEqual(@as(usize, 3), cache.tracking_parses);
+    try std.testing.expectEqual(@as(usize, 8), cache.output_parses);
+    try std.testing.expect(wrong_rate.deviceSampleRate == null);
+
+    // 6e. Switching output_backend from WASAPI to ASIO invalidates output slot and reads asio-output.json.
+    try u.writeJson(asio_path1, .{
+        .outputBackend = "asio",
+        .state = "playing",
+        .configuredDeviceSampleRate = @as(u32, 48000),
+        .failure = @as(?[]const u8, null),
+        .sourceSampleRate = @as(u32, 48000),
+        .deviceSampleRate = @as(u32, 48000),
+        .deviceBufferFrames = @as(u32, 128),
+        .rendererDelayFrames = @as(u32, 32),
+        .resamplerLookaheadSourceFrames = @as(u32, 0),
+    });
+    key_target.sample_rate = 48000;
+    key_target.output_backend = .asio;
+    key_target.wasapi_endpoint_id = null;
+    key_target.wasapi_mode = null;
+    const asio_ns = std.time.nanoTimestamp();
+    const asio_obs = cache.readWithClocks(key_target, 11_200, asio_ns);
+    try std.testing.expectEqual(@as(usize, 3), cache.tracking_parses);
+    try std.testing.expectEqual(@as(usize, 9), cache.output_parses);
+    try std.testing.expect(asio_obs.spatialAudio == null);
+    try std.testing.expectEqual(@as(u32, 128), asio_obs.deviceBufferFrames.?);
+    try std.testing.expectEqual(@as(u32, 32), asio_obs.rendererDelayFrames.?);
+
+    // 6f. Changing tracking_source invalidates tracking slot only (output stays cached).
+    key_target.tracking_source = .midi;
+    const midi_obs = cache.readWithClocks(key_target, 11_220, asio_ns);
+    try std.testing.expectEqual(@as(usize, 4), cache.tracking_parses);
+    try std.testing.expectEqual(@as(usize, 9), cache.output_parses);
+    try std.testing.expect(midi_obs.headTrackingStatus == null);
+    try std.testing.expectEqual(@as(u32, 128), midi_obs.deviceBufferFrames.?);
+
+    // 6g. Changing output_directory invalidates both slots.
+    try u.writeJson(tracking_path2, .{
+        .headTracking = .{
+            .source = "opentrack",
+            .fresh = true,
+            .fault = @as(?[]const u8, null),
+            .faultDetail = @as(?[]const u8, null),
+            .ageUs = @as(u64, 1000),
+        },
+    });
+    try u.writeJson(wasapi_path2, .{
+        .outputBackend = "wasapi",
+        .state = "running",
+        .endpointId = "fixture-ep",
+        .mode = "shared",
+        .spatialAudio = SpatialAudio{ .format = .off, .doubleSpatialization = false },
+        .configuredDeviceSampleRate = @as(u32, 48000),
+        .failure = @as(?[]const u8, null),
+        .sourceSampleRate = @as(u32, 48000),
+        .deviceSampleRate = @as(u32, 48000),
+        .deviceBufferFrames = @as(u32, 480),
+    });
+    var dir2_target = target;
+    dir2_target.output_directory = output2;
+    const dir2_ns = std.time.nanoTimestamp();
+    const dir2_obs = cache.readWithClocks(dir2_target, 11_240, dir2_ns);
+    try std.testing.expectEqual(@as(usize, 5), cache.tracking_parses);
+    try std.testing.expectEqual(@as(usize, 10), cache.output_parses);
+    try std.testing.expect(dir2_obs.headTrackingStatus != null and dir2_obs.headTrackingStatus.?.fresh);
+    try std.testing.expectEqual(SpatialAudio.Format.off, dir2_obs.spatialAudio.?.format);
+
+    // 7. Deleting a previously cached file clears its cached value immediately.
+    u.remove(tracking_path2);
+    u.remove(wasapi_path2);
+    const deleted_obs = cache.readWithClocks(dir2_target, 11_260, dir2_ns);
+    try std.testing.expect(deleted_obs.headTrackingStatus == null);
+    try std.testing.expect(deleted_obs.spatialAudio == null);
+    try std.testing.expect(deleted_obs.deviceSampleRate == null);
+    try std.testing.expectEqual(@as(usize, 5), cache.tracking_parses);
+    try std.testing.expectEqual(@as(usize, 10), cache.output_parses);
+}
+
+test "Controller.status caches observation files across repeated and concurrent polls and clears on stop" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const home = try temp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    const output = try u.join(&.{ home, "sessions", "ctrl-obs-cache" });
+    defer a.free(output);
+    const wasapi_path = try u.join(&.{ output, "observed", "wasapi-output.json" });
+    defer a.free(wasapi_path);
+    const tracking_path = try u.join(&.{ output, "observed", "telemetry-routing.json" });
+    defer a.free(tracking_path);
+
+    try u.writeJson(wasapi_path, .{
+        .outputBackend = "wasapi",
+        .state = "running",
+        .endpointId = "fixture-ep",
+        .mode = "shared",
+        .spatialAudio = SpatialAudio{ .format = .WindowsSonic, .doubleSpatialization = true },
+        .configuredDeviceSampleRate = @as(u32, 48000),
+        .failure = @as(?[]const u8, null),
+        .sourceSampleRate = @as(u32, 48000),
+        .deviceSampleRate = @as(u32, 96000),
+        .deviceBufferFrames = @as(u32, 480),
+        .rendererDelayFrames = @as(u32, 48),
+        .resamplerLookaheadSourceFrames = @as(u32, 144),
+    });
+    try u.writeJson(tracking_path, .{
+        .headTracking = .{
+            .source = "opentrack",
+            .fresh = true,
+            .fault = @as(?[]const u8, null),
+            .faultDetail = @as(?[]const u8, null),
+            .ageUs = @as(u64, 3000),
+        },
+    });
+
+    var controller = Controller{
+        .root = home,
+        .home = home,
+        .python = "unused",
+        .port = 0,
+        .telemetryPort = 0,
+        .state = "running",
+        .session = .{
+            .id = "ctrl-obs-cache",
+            .outputDirectory = output,
+            .config = .{},
+            .ownerPid = 123,
+            .endpoint = "fixture-ep",
+            .playback = .{
+                .outputBackend = "wasapi",
+                .renderer = "binaural",
+                .sampleRate = 48000,
+                .wasapi = .{ .endpointId = "fixture-ep", .mode = "shared" },
+                .binaural = .{ .headTracking = .{ .enabled = true, .source = .opentrack } },
+            },
+        },
+    };
+    defer controller.deinit();
+
+    // 1. Repeated sequential polls within 1000 ms reduce parses from 10 to 1 per file.
+    for (0..10) |_| {
+        const reply = try controller.status();
+        defer a.free(reply);
+        var parsed = try u.parse(reply);
+        defer parsed.deinit();
+        const session = u.field(parsed.value, "session");
+        try std.testing.expectEqual(@as(f64, 96000), try u.float(u.field(session, "deviceSampleRate")));
+        try std.testing.expectEqual(@as(u64, 48), try u.number(u.field(session, "rendererDelayFrames")));
+        const spatial = u.field(session, "spatialAudio");
+        try std.testing.expectEqualStrings("WindowsSonic", try u.string(u.field(spatial, "format")));
+        const tracking = u.field(session, "headTrackingStatus");
+        try std.testing.expect(u.yes(u.field(tracking, "fresh")));
+    }
+    try std.testing.expectEqual(@as(usize, 1), controller.output_observation_cache.tracking_parses);
+    try std.testing.expectEqual(@as(usize, 1), controller.output_observation_cache.output_parses);
+
+    // 2. Concurrent Controller.status reads from multiple threads reuse the cache safely.
+    const PollWorker = struct {
+        controller: *Controller,
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            for (0..8) |_| {
+                const reply = self.controller.status() catch |err| {
+                    self.err = err;
+                    return;
+                };
+                defer a.free(reply);
+                var parsed = u.parse(reply) catch |err| {
+                    self.err = err;
+                    return;
+                };
+                defer parsed.deinit();
+                const session = u.field(parsed.value, "session");
+                const rate = u.float(u.field(session, "deviceSampleRate")) catch |err| {
+                    self.err = err;
+                    return;
+                };
+                if (rate != 96000) {
+                    self.err = error.UnexpectedSampleRate;
+                    return;
+                }
+                const tracking = u.field(session, "headTrackingStatus");
+                if (!u.yes(u.field(tracking, "fresh"))) {
+                    self.err = error.UnexpectedTrackingStatus;
+                    return;
+                }
+            }
+        }
+    };
+
+    var workers: [4]PollWorker = .{
+        .{ .controller = &controller },
+        .{ .controller = &controller },
+        .{ .controller = &controller },
+        .{ .controller = &controller },
+    };
+    var threads: [4]std.Thread = undefined;
+    for (&workers, 0..) |*worker, i| {
+        threads[i] = try std.Thread.spawn(.{}, PollWorker.run, .{worker});
+    }
+    for (&threads) |thread| thread.join();
+    for (&workers) |worker| try std.testing.expect(worker.err == null);
+    try std.testing.expect(controller.output_observation_cache.tracking_parses <= 2);
+    try std.testing.expect(controller.output_observation_cache.output_parses <= 2);
+
+    // 3. Stopping the session clears the cache so restarting on the same directory re-parses.
+    const parses_before_stop_tracking = controller.output_observation_cache.tracking_parses;
+    const parses_before_stop_output = controller.output_observation_cache.output_parses;
+    controller.state = "stopped";
+    try controller.tick();
+    try std.testing.expect(controller.output_observation_cache.output_directory == null);
+    try std.testing.expect(controller.output_observation_cache.tracking_path == null);
+    try std.testing.expect(controller.output_observation_cache.output_path == null);
+
+    controller.state = "running";
+    const after_restart = try controller.status();
+    defer a.free(after_restart);
+    try std.testing.expectEqual(parses_before_stop_tracking + 1, controller.output_observation_cache.tracking_parses);
+    try std.testing.expectEqual(parses_before_stop_output + 1, controller.output_observation_cache.output_parses);
 }

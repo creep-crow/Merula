@@ -4483,7 +4483,7 @@
     },
     {
       "path": "modules/zig-scheduler/backend.zig",
-      "sha256": "5eba19623429e0a8095094ee3d3ba2407b5fa4db3e98f1ed85fb54f30d6bc25b"
+      "sha256": "1d23aede81413d5b04e85e80faddad95bba9a3c6dd1eb50c73ccaedb17e4c977"
     },
     {
       "path": "modules/zig-scheduler/binaural.zig",
