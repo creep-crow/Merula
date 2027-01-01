@@ -7,7 +7,7 @@
 use super::{
     CalibrationCurve, CalibrationError, CalibrationOptions, CompensationState, FrequencyResponse,
     Hptf5128Import, Hptf5128Input, Rig, RigConversionTable, T7Report, apply_l0_guardrails,
-    calibrate_5128, verify_t7_fir,
+    calibrate_5128,
 };
 use crate::json::{JsonLimits, JsonValue, json_object_field, json_quote, parse_json_with_limits};
 use crate::profile_file::{
@@ -1164,9 +1164,11 @@ fn curve_for_input(
             ));
         }
     };
-    // Re-anchor at 1 kHz after L0 smoothing and slope limiting so the downstream
-    // T7 1 kHz anchor gate matches preamp_db even on curves with steep midband steps.
+    // Re-anchor at 1 kHz after L0 smoothing and slope limiting, then re-verify
+    // boost limits, slope limits, and the 1 kHz anchor so pre-shelf boost never
+    // exceeds max_boost_db even on curves with steep midband steps.
     normalize_at_anchor(&mut curve.gain_db, &curve.frequencies_hz)?;
+    super::enforce_post_anchor_guardrails(&curve.frequencies_hz, &mut curve.gain_db, &options);
     Ok((curve, source, reference, warnings))
 }
 
@@ -1704,72 +1706,25 @@ pub fn compile_hptf_fr_with_allowed_root(
             "combined correction curve contains a non-finite value",
         ));
     }
-    let peak_db = combined_left
-        .iter()
-        .chain(combined_right.as_ref().into_iter().flatten())
-        .copied()
-        .fold(f32::NEG_INFINITY, f32::max);
-    let mut preamp_db = if peak_db > 0.0 { -(peak_db + 0.2) } else { 0.0 };
-    let final_left = combined_left
-        .iter()
-        .map(|value| value + preamp_db)
-        .collect::<Vec<_>>();
-    let final_right = combined_right.as_ref().map(|values| {
-        values
-            .iter()
-            .map(|value| value + preamp_db)
-            .collect::<Vec<_>>()
-    });
-    let make_fir = |curve: &CalibrationCurve, values: Vec<f32>, target_1khz_db: f32| {
-        let curve = CalibrationCurve {
-            frequencies_hz: curve.frequencies_hz.clone(),
-            gain_db: values,
-            reference_residual_db: None,
-        };
-        let fir = curve.minimum_phase_fir(request.taps).ok_or_else(|| {
-            FrCompileError::new(
-                "InvalidOptions",
-                "minimum-phase FIR synthesis rejected the curve",
-            )
+    let mut channel_curves: Vec<(&[f32], &[f32])> =
+        vec![(&left_curve.frequencies_hz, &combined_left)];
+    if let (Some(curve), Some(values)) = (&right_curve, &combined_right) {
+        channel_curves.push((&curve.frequencies_hz, values));
+    }
+    let finalized =
+        super::finalize_minimum_phase_firs(&channel_curves, request.taps).map_err(|error| {
+            let code = match error {
+                super::FirFinalizeError::NonFinite => "NonFinite",
+                super::FirFinalizeError::EmptyInput | super::FirFinalizeError::SynthesisFailed => {
+                    "InvalidOptions"
+                }
+                super::FirFinalizeError::T7GateFailed => "T7GateFailed",
+            };
+            FrCompileError::new(code, error.to_string())
         })?;
-        let report = verify_t7_fir(&fir, target_1khz_db);
-        Ok::<_, FrCompileError>((fir, report))
-    };
-    let (left_fir, left_report) = make_fir(&left_curve, final_left, preamp_db)?;
-    let (mut channels, mut reports) =
-        if let (Some(curve), Some(values)) = (&right_curve, final_right) {
-            let (right_fir, right_report) = make_fir(curve, values, preamp_db)?;
-            (vec![left_fir, right_fir], vec![left_report, right_report])
-        } else {
-            (vec![left_fir], vec![left_report])
-        };
-    // Guard against minor windowing overshoot (> 0 dB) on cut-only or near-unity
-    // curves by trimming all channels with the same linear scalar so stereo L/R
-    // balance, minimum-phase onset, and 1 kHz anchor alignment stay exact.
-    let realized_peak_db = reports
-        .iter()
-        .map(|report| report.max_gain_db)
-        .fold(f32::NEG_INFINITY, f32::max);
-    if realized_peak_db > 0.0 && realized_peak_db.is_finite() {
-        let trim_db = realized_peak_db + 0.05;
-        let scale = 10f32.powf(-trim_db / 20.0);
-        preamp_db -= trim_db;
-        for channel in &mut channels {
-            for sample in channel {
-                *sample *= scale;
-            }
-        }
-        reports = channels
-            .iter()
-            .map(|fir| verify_t7_fir(fir, preamp_db))
-            .collect();
-    }
-    if reports.iter().any(|report| !report.passed) {
-        return Err(FrCompileError::new(
-            "T7GateFailed",
-            "minimum-phase FIR failed the T7 pre-onset, gain, anchor, or phase gate",
-        ));
-    }
+    let preamp_db = finalized.preamp_db;
+    let channels = finalized.channels;
+    let reports = finalized.reports;
     let bytes = wav_bytes(&channels)?;
     let digest = sha256_hex(&bytes);
     let model_stem = request
