@@ -221,7 +221,7 @@ void TestStereoEof(nsp_asio_config config) {
                 Expect(ReadStats(h).device_sample_rate == rate && current->buffers[0].channelNum == 7 &&
                        current->buffers[1].channelNum == 3, "Incorrect stereo rate or physical mapping");
                 current->Tick();
-                const uint32_t lookahead = rate == 44100 ? 156u : rate == 48000 && !sync ? 0u : 143u;
+                const uint32_t lookahead = rate == 44100 ? 156u : rate == 48000 ? 0u : 143u;
                 Expect(CheckDeviceProgress(h, 0, 0) == lookahead, "Incorrect initial sinc lookahead");
                 // Route channel 1 (DC) to port 7, channel 0 (last-frame impulse) to port 3.
                 uint64_t submitted = 0;
@@ -1214,7 +1214,14 @@ int main(){
                     Expect(nsp_asio_open(&cfg, &ch) == NSP_ASIO_OK && ch, "Matrix C API open failed");
                     Expect(nsp_asio_start(ch) == NSP_ASIO_OK, "Matrix C API start failed");
                 }
-                std::uint64_t sincRadius() const { return 144; }
+                std::uint64_t sincRadius() const {
+                    uint64_t written = 0;
+                    double seconds = 0.0;
+                    uint32_t lookahead = 0;
+                    Expect(nsp_asio_get_device_frames(ch, &written, &seconds, &lookahead) == NSP_ASIO_OK,
+                           "Matrix C API get_device_frames failed");
+                    return lookahead;
+                }
                 void submitTo(std::uint64_t targetEnd) {
                     if (targetEnd <= submitted) return;
                     while (submitted < targetEnd) {
@@ -1254,7 +1261,13 @@ int main(){
                 }
                 void injectPartialFault(double sourceBeforeFault, double nominalStep, const asio_test::ClockTicker& tick) {
                     const long half = bufFrames / 2;
-                    submitTo(static_cast<std::uint64_t>(std::ceil(sourceBeforeFault + static_cast<double>(half) * nominalStep + 143.0)));
+                    uint64_t written = 0;
+                    double seconds = 0.0;
+                    uint32_t lookahead = 0;
+                    Expect(nsp_asio_get_device_frames(ch, &written, &seconds, &lookahead) == NSP_ASIO_OK,
+                           "Matrix C API get_device_frames failed");
+                    submitTo(static_cast<std::uint64_t>(
+                        std::ceil(sourceBeforeFault + static_cast<double>(half) * nominalStep + static_cast<double>(lookahead))));
                     service("Matrix C API partial service failed");
                     tick();
                     const auto st = stats();
