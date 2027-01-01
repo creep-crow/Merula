@@ -34,14 +34,35 @@ struct Policy { const PolicyVtbl *v; };
 static const GUID policy_class = {0x870af99c,0x171d,0x4f9e,{0xaf,0x0d,0xe6,0x3d,0xf4,0x0c,0x2b,0xc9}};
 static const GUID policy_iid = {0xf8679f50,0x850a,0x41cf,{0x9c,0x72,0x43,0x0f,0x29,0x02,0x90,0xc8}};
 
-static HRESULT device_open(const wchar_t *id, IMMDevice **out) {
-    IMMDeviceEnumerator *e = NULL;
-    HRESULT hr = CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_INPROC_SERVER,
-                                  &IID_IMMDeviceEnumerator, (void**)&e);
-    if (FAILED(hr)) return hr;
+static int com_enumerator_disconnected(HRESULT hr) {
+    return hr == RPC_E_DISCONNECTED ||
+           hr == RPC_E_SERVER_DIED ||
+           hr == RPC_E_SERVER_DIED_DNE ||
+           hr == CO_E_OBJNOTCONNECTED ||
+           hr == AUDCLNT_E_SERVICE_NOT_RUNNING ||
+           hr == HRESULT_FROM_WIN32(RPC_S_SERVER_UNAVAILABLE) ||
+           hr == HRESULT_FROM_WIN32(RPC_S_CALL_FAILED);
+}
+static IMMDeviceEnumerator **al_worker_enumerator = NULL;
+static DWORD al_worker_tid = 0;
+#ifdef SPATIAL_POLICY_NO_MAIN
+static void al_set_worker_enumerator(IMMDeviceEnumerator **slot) {
+    al_worker_enumerator = slot;
+    al_worker_tid = slot ? GetCurrentThreadId() : 0;
+}
+#endif
+static HRESULT device_open_with(IMMDeviceEnumerator *enumerator, const wchar_t *id, IMMDevice **out) {
+    IMMDeviceEnumerator *e = enumerator;
+    HRESULT hr = S_OK;
+    *out = NULL;
+    if (!e) {
+        hr = CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_INPROC_SERVER,
+                              &IID_IMMDeviceEnumerator, (void**)&e);
+        if (FAILED(hr)) return hr;
+    }
     hr = id ? IMMDeviceEnumerator_GetDevice(e, id, out)
             : IMMDeviceEnumerator_GetDefaultAudioEndpoint(e, eRender, eConsole, out);
-    IMMDeviceEnumerator_Release(e);
+    if (!enumerator) IMMDeviceEnumerator_Release(e);
     if (SUCCEEDED(hr)) {
         IMMEndpoint *ep = NULL;
         EDataFlow flow;
@@ -57,6 +78,30 @@ static HRESULT device_open(const wchar_t *id, IMMDevice **out) {
         if (FAILED(hr)) { IMMDevice_Release(*out); *out = NULL; }
     }
     return hr;
+}
+static HRESULT device_open_cached(IMMDeviceEnumerator **slot, const wchar_t *id, IMMDevice **out) {
+    if (!slot) return device_open_with(NULL, id, out);
+    if (!*slot) {
+        HRESULT hr = CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_INPROC_SERVER,
+                                      &IID_IMMDeviceEnumerator, (void**)slot);
+        if (FAILED(hr)) return hr;
+    }
+    HRESULT hr = device_open_with(*slot, id, out);
+    if (FAILED(hr) && com_enumerator_disconnected(hr)) {
+        IMMDeviceEnumerator_Release(*slot);
+        *slot = NULL;
+        HRESULT recreate = CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_INPROC_SERVER,
+                                            &IID_IMMDeviceEnumerator, (void**)slot);
+        if (FAILED(recreate)) return recreate;
+        hr = device_open_with(*slot, id, out);
+    }
+    return hr;
+}
+static HRESULT device_open(const wchar_t *id, IMMDevice **out) {
+    if (al_worker_enumerator && GetCurrentThreadId() == al_worker_tid) {
+        return device_open_cached(al_worker_enumerator, id, out);
+    }
+    return device_open_with(NULL, id, out);
 }
 HRESULT al_open_audio_host(const wchar_t *endpoint, void **out) {
     IMMDevice *device = NULL;
@@ -178,17 +223,45 @@ HRESULT al_plan(const AL_Snapshot *before, uint32_t mask, AL_Snapshot *out) {
     relayout(out->mix,&out->mix_size,mask);
     return S_OK;
 }
+static HRESULT al_client_format_supported(IAudioClient *a, const AL_Snapshot *s) {
+    HRESULT hr = IAudioClient_IsFormatSupported(a, AUDCLNT_SHAREMODE_EXCLUSIVE, (WAVEFORMATEX*)s->device, NULL);
+    /* Shared-mode checks describe the current engine configuration, not the
+       new system configuration. Disabled exclusive access is inconclusive. */
+    if (hr == AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED) hr = S_FALSE;
+    return hr;
+}
+#ifdef SPATIAL_POLICY_NO_MAIN
+static unsigned al_supported_batch(const AL_Snapshot *list, unsigned count) {
+    unsigned flags = 0;
+    const wchar_t *shared_endpoint = NULL;
+    IMMDevice *d = NULL;
+    IAudioClient *a = NULL;
+    int shared_failed = 0;
+    for (unsigned i = 0; i < count; i++) {
+        if (!al_valid(&list[i])) continue;
+        if (!shared_endpoint) {
+            shared_endpoint = list[i].endpoint;
+            HRESULT hr = device_open(shared_endpoint, &d);
+            if (SUCCEEDED(hr)) hr = IMMDevice_Activate(d, &IID_IAudioClient, CLSCTX_INPROC_SERVER, NULL, (void**)&a);
+            if (FAILED(hr)) shared_failed = 1;
+        }
+        if (!wcscmp(list[i].endpoint, shared_endpoint)) {
+            if (!shared_failed && SUCCEEDED(al_client_format_supported(a, &list[i]))) flags |= 1u << i;
+        } else if (SUCCEEDED(al_supported(&list[i]))) {
+            flags |= 1u << i;
+        }
+    }
+    if (a) IAudioClient_Release(a);
+    if (d) IMMDevice_Release(d);
+    return flags;
+}
+#endif
 HRESULT al_supported(const AL_Snapshot *s) {
     IMMDevice *d = NULL; IAudioClient *a = NULL;
     if (!al_valid(s)) return E_INVALIDARG;
-    HRESULT hr = device_open(s->endpoint,&d); if (FAILED(hr)) return hr;
-    hr = IMMDevice_Activate(d,&IID_IAudioClient,CLSCTX_INPROC_SERVER,NULL,(void**)&a);
-    if (SUCCEEDED(hr)) {
-        hr = IAudioClient_IsFormatSupported(a,AUDCLNT_SHAREMODE_EXCLUSIVE,(WAVEFORMATEX*)s->device,NULL);
-        /* Shared-mode checks describe the current engine configuration, not the
-           new system configuration. Disabled exclusive access is inconclusive. */
-        if (hr == AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED) hr = S_FALSE;
-    }
+    HRESULT hr = device_open(s->endpoint, &d); if (FAILED(hr)) return hr;
+    hr = IMMDevice_Activate(d, &IID_IAudioClient, CLSCTX_INPROC_SERVER, NULL, (void**)&a);
+    if (SUCCEEDED(hr)) hr = al_client_format_supported(a, s);
     if (a) IAudioClient_Release(a);
     IMMDevice_Release(d);
     return hr;

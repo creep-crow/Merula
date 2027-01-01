@@ -601,8 +601,10 @@ static int actual_equal(const AL_Snapshot *a,const SpatialSettings *s,const AL_S
     /* al_capture clears unused bytes; only stable selection fields are compared. */
     return !memcmp(a,b,sizeof(*a)) && s->words[0]==t->words[0] && !memcmp(&s->words[3],&t->words[3],16);
 }
-static void check_capabilities(SpatialPolicy *p) {
-    unsigned spatial=pipeline_query_capabilities(p,profiles[0].endpoint);
+static void check_capabilities_with_mask(SpatialPolicy *p,int have_live_mask,unsigned live_mask) {
+    unsigned spatial=have_live_mask
+        ?pipeline_query_capabilities_mask(p,profiles[0].endpoint,live_mask)
+        :pipeline_query_capabilities(p,profiles[0].endpoint);
     AcquireSRWLockExclusive(&state_lock);wcscpy(edid_state_endpoint,profiles[0].endpoint);ReleaseSRWLockExclusive(&state_lock);
     LONG edid_state=(LONG)fsa_edid_state(spatial,fsa_edid_endpoint_eligible(profiles[0].endpoint),InterlockedCompareExchange(&edid_busy,0,0));
     LONG edid_before=InterlockedExchange(&edid_menu_state,edid_state);
@@ -612,10 +614,32 @@ static void check_capabilities(SpatialPolicy *p) {
     int front=pipeline_index();int front_available=front>=0 && (spatial&(1u<<pipeline_modes[front]));
     /* An explicitly requested initializer keeps the start action selectable.
        prepare still requires a live tag before any support-precheck bypass. */
-    if(nsp_configured() && (front_available || pipeline_live(profiles[0].endpoint,front) || pipeline_initialization_requested(front)))flags|=1u<<MODE_NSP;
+    if(nsp_configured() && (front_available || pipeline_initialization_requested(front)))flags|=1u<<MODE_NSP;
     if(InterlockedCompareExchange(&route_lock_index,0,0)>=0 && !route_lock_bound())flags&=~(1u<<MODE_NSP);
     LONG before=InterlockedExchange(&available_modes,(LONG)flags);
     if((unsigned)before!=flags){wchar_t message[80];swprintf(message,80,L"Available mode mask: 0x%02x",flags);log_line(message,S_OK);PostMessageW(window,WM_STATUS,0,0);}
+}
+static void check_capabilities(SpatialPolicy *p) {
+    check_capabilities_with_mask(p,0,0);
+}
+typedef struct {
+    ULONGLONG pipeline_due;
+    ULONGLONG capability_due;
+    unsigned last_pipeline_mask;
+    int have_pipeline_mask;
+    int pipeline_first;
+} FSA_SweepState;
+static int fsa_sweep_pipeline_step(FSA_SweepState *st,ULONGLONG now,LONG pipeline_action,unsigned live_mask,int ensured) {
+    int need_capabilities=pipeline_action!=0 || ensured || !st->have_pipeline_mask || live_mask!=st->last_pipeline_mask;
+    st->last_pipeline_mask=live_mask;
+    st->have_pipeline_mask=1;
+    st->pipeline_first=0;
+    st->pipeline_due=now+8000;
+    if(need_capabilities)st->capability_due=now+30000;
+    return need_capabilities;
+}
+static int fsa_sweep_capability_due(const FSA_SweepState *st,ULONGLONG now) {
+    return now>=st->capability_due;
 }
 static HRESULT capture_intent(SpatialPolicy *p) {
     AL_Snapshot actual;SpatialSettings settings;int mode;
@@ -696,11 +720,16 @@ static DWORD fsa_edid_wait_step(HANDLE stop_handle,HANDLE wake_handle,HANDLE pro
 static unsigned __stdcall worker(void *unused) {
     (void)unused; HRESULT hr=CoInitializeEx(NULL,COINIT_MULTITHREADED);
     if(FAILED(hr)) { InterlockedExchange(&nsp_starting,0);publish(-1,UI(TXT_COM_FAILED)); return exit_only_worker(); }
+    IMMDeviceEnumerator *enumerator=NULL;
+    hr=CoCreateInstance(&CLSID_MMDeviceEnumerator,NULL,CLSCTX_INPROC_SERVER,&IID_IMMDeviceEnumerator,(void**)&enumerator);
+    if(FAILED(hr))log_line(L"Device enumerator unavailable at startup",hr);
+    al_set_worker_enumerator(&enumerator);
     SpatialPolicy *p=NULL;
     hr=CoCreateInstance(&spatial_policy_class,NULL,CLSCTX_ALL,&spatial_policy_iid,(void**)&p);
     if(FAILED(hr))log_line(L"Spatial interface unavailable; PCM only",hr);
     int first=0;
     int profiles_ready=initialize_profiles(&first);
+    FSA_SweepState sweep={0,GetTickCount64()+30000,0,0,1};
     if(!profiles_ready) {
         InterlockedExchange(&nsp_starting,0);
         InterlockedExchange(&available_modes,0);
@@ -709,19 +738,22 @@ static unsigned __stdcall worker(void *unused) {
         if(!quiet_start)PostMessageW(window,WM_NOTICE,10,0);
     } else {
         InterlockedExchange(&profile_degraded,0);
-        route_lock_load();check_capabilities(p);
+        route_lock_load();
+        unsigned initial_mask=pipeline_live_mask(profiles[0].endpoint);
+        check_capabilities_with_mask(p,1,initial_mask);
+        sweep.last_pipeline_mask=initial_mask;
+        sweep.have_pipeline_mask=1;
+        sweep.capability_due=GetTickCount64()+30000;
     }
     capture_profile_refresh_state();
     if(profiles_ready && !quiet_start && !web_command_requested && !nsp_playback_exists(ini))
         PostMessageW(window,WM_WEB_COMMAND,FSA_WEB_ROUTE_CONFIG,0);
     AL_Snapshot baseline={0};SpatialSettings baseline_spatial={0};int have_baseline=0;
-    ULONGLONG capability_due=GetTickCount64()+30000;
     Debounce d={-1,0}; int cached=-1,verified=-1; ULONGLONG audit=0,retry=0; int failed_target=-1;
     LONG generation=-1;
     int nsp_locked=0,nsp_fault=0,nsp_announced=0,nsp_fault_notified=0;ULONGLONG nsp_due=0,route_due=0;
     int previous_spatial=NSP_SPATIAL_MISSING;
     NSP_SpatialFormat previous_spatial_format=NSP_SPATIAL_FMT_NONE;
-    ULONGLONG pipeline_due=0;int pipeline_first=1;
     HANDLE events[]={stop,wake};
     while(WaitForSingleObject(stop,0)!=WAIT_OBJECT_0) {
         films_tv_tick();
@@ -732,7 +764,7 @@ static unsigned __stdcall worker(void *unused) {
             GetExitCodeProcess(edid_process,&result);CloseHandle(edid_process);edid_process=NULL;
             if(p)p->v->release(p);p=NULL;
             CoCreateInstance(&spatial_policy_class,NULL,CLSCTX_ALL,&spatial_policy_iid,(void**)&p);
-            InterlockedExchange(&edid_busy,0);check_capabilities(p);audit=0;capability_due=0;
+            InterlockedExchange(&edid_busy,0);check_capabilities(p);audit=0;sweep.capability_due=GetTickCount64()+30000;sweep.have_pipeline_mask=0;
             int verified=result==0 && (InterlockedCompareExchange(&edid_menu_state,0,0)&FSA_EDID_SUPPORTED);
             log_line(L"Manual EDID initialization and verification",verified?S_OK:E_FAIL);
             if(!InterlockedCompareExchange(&exit_requested,0,0))PostMessageW(window,WM_NOTICE,verified?4:5,0);
@@ -769,6 +801,8 @@ static unsigned __stdcall worker(void *unused) {
             InterlockedExchange(&profile_reset_requested,0);
             if(exit_ready()){
                 if(capture_profile_process){CloseHandle(capture_profile_process);capture_profile_process=NULL;}
+                al_set_worker_enumerator(NULL);
+                if(enumerator)IMMDeviceEnumerator_Release(enumerator);
                 if(p)p->v->release(p);CoUninitialize();
                 InterlockedExchange(&exit_verified,1);PostMessageW(window,WM_EXIT_READY,0,0);return 0;
             }
@@ -783,8 +817,8 @@ static unsigned __stdcall worker(void *unused) {
                     profiles_ready=1;
                     InterlockedExchange(&profile_degraded,0);
                     route_lock_load();check_capabilities(p);
-                    capability_due=GetTickCount64()+30000;
-                    pipeline_first=1;pipeline_due=0;
+                    sweep.capability_due=GetTickCount64()+30000;
+                    sweep.pipeline_first=1;sweep.pipeline_due=0;sweep.have_pipeline_mask=0;
                     publish(-1,UI(TXT_PROFILE_RESET_OK));
                     PostMessageW(window,WM_STATUS,0,0);
                 } else {
@@ -816,8 +850,8 @@ static unsigned __stdcall worker(void *unused) {
                     publish(-1,UI(TXT_INIT_FAILED));WaitForMultipleObjects(2,events,FALSE,1000);continue;
                 }
                 log_line(L"Merula active endpoint snapshots synchronized",S_OK);
-                check_capabilities(p);capability_due=GetTickCount64()+30000;
-                pipeline_first=1;pipeline_due=0;
+                check_capabilities(p);sweep.capability_due=GetTickCount64()+30000;
+                sweep.pipeline_first=1;sweep.pipeline_due=0;sweep.have_pipeline_mask=0;
                 InterlockedExchange(&pipeline_requested,3);
             }
         }
@@ -844,18 +878,32 @@ static unsigned __stdcall worker(void *unused) {
             PostMessageW(window,WM_STATUS,0,0);
         }
         LONG pipeline_action=InterlockedExchange(&pipeline_requested,0);
-        if(pipeline_action==2 || pipeline_action==3){log_line(L"Pipeline enumeration recovery",pipeline_command(L"recover"));pipeline_due=GetTickCount64()+8000;}
-        if(pipeline_action==1 || pipeline_action==3 || GetTickCount64()>=pipeline_due){
+        int ran_capabilities=0;
+        if(pipeline_action==2 || pipeline_action==3){log_line(L"Pipeline enumeration recovery",pipeline_command(L"recover"));sweep.pipeline_due=GetTickCount64()+8000;}
+        if(pipeline_action==1 || pipeline_action==3 || GetTickCount64()>=sweep.pipeline_due){
             int persist=GetPrivateProfileIntW(L"NSP",L"PersistEnumerationHook",0,ini)!=0;
             int hp=GetPrivateProfileIntW(L"NSP",L"HookHeadphones",0,ini)!=0,sp=GetPrivateProfileIntW(L"NSP",L"HookSpeakers",0,ini)!=0;
+            unsigned live_mask=pipeline_live_mask(profiles[0].endpoint);
+            int ensured=0;
             /* FSA keeps the independent resident online. Never use config alone
                as proof of a live hook or as a reason to bypass endpoint identity. */
-            if((persist || pipeline_action==3 || pipeline_first) && ((hp && !pipeline_live(profiles[0].endpoint,1)) || (sp && !pipeline_live(profiles[0].endpoint,2))))
+            if((persist || pipeline_action==3 || sweep.pipeline_first) && ((hp && !(live_mask&(1u<<1))) || (sp && !(live_mask&(1u<<2))))){
                 log_line(L"Pipeline enumeration ensure",pipeline_command(L"ensure"));
-            pipeline_first=0;check_capabilities(p);
-            pipeline_due=GetTickCount64()+8000;
+                live_mask=pipeline_live_mask(profiles[0].endpoint);
+                ensured=1;
+            }
+            if(fsa_sweep_pipeline_step(&sweep,GetTickCount64(),pipeline_action,live_mask,ensured)){
+                check_capabilities_with_mask(p,1,live_mask);
+                ran_capabilities=1;
+            }
         }
-        if(pipeline_action)check_capabilities(p);
+        if(pipeline_action && !ran_capabilities){
+            unsigned live_mask=pipeline_live_mask(profiles[0].endpoint);
+            check_capabilities_with_mask(p,1,live_mask);
+            sweep.last_pipeline_mask=live_mask;
+            sweep.have_pipeline_mask=1;
+            sweep.capability_due=GetTickCount64()+30000;
+        }
         LONG latest=InterlockedCompareExchange(&control_generation,0,0);
         if(latest!=generation) { generation=latest; d.pending=-1; audit=0; }
         if(InterlockedExchange(&capture_requested,0)) {
@@ -990,9 +1038,9 @@ static unsigned __stdcall worker(void *unused) {
                 }
                 baseline=actual;baseline_spatial=settings;have_baseline=1;verified=matches_profile(cached,&actual,&settings)?cached:-1;
             } else {cached=-1;verified=-1;have_baseline=0;}
-            if(now>=capability_due){
-                check_capabilities(p);
-                capability_due=now+30000;
+            if(fsa_sweep_capability_due(&sweep,now)){
+                check_capabilities_with_mask(p,sweep.have_pipeline_mask && now<sweep.pipeline_due,sweep.last_pipeline_mask);
+                sweep.capability_due=now+30000;
             }
             if(SUCCEEDED(hr)) InterlockedExchange(&worker_read_ok,1);
             publish(cached,FAILED(hr)?UI(TXT_UNAVAILABLE):UI(TXT_READY)); audit=now+10000;
@@ -1034,6 +1082,8 @@ static unsigned __stdcall worker(void *unused) {
         if(WaitForMultipleObjects(2,events,FALSE,delay)==WAIT_OBJECT_0) break;
     }
     if(capture_profile_process){CloseHandle(capture_profile_process);capture_profile_process=NULL;}
+    al_set_worker_enumerator(NULL);
+    if(enumerator)IMMDeviceEnumerator_Release(enumerator);
     if(p)p->v->release(p); CoUninitialize(); return 0;
 }
 static NOTIFYICONDATAW tray;

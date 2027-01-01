@@ -845,7 +845,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/hptf.rs",
-      "sha256": "cdde86f29c4d7a7f5bd71c093ec32e81dd121f7c437ba2afecf2754a69d9a956"
+      "sha256": "7bdd82f389e9eaca40baa73f4036e9b6dd0d658548f938eeaea07a0c3c35b42a"
     },
     {
       "path": "modules/binaural-renderer/src/hptf/fr_compile.rs",
@@ -853,7 +853,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/hptf/l1_personal.rs",
-      "sha256": "490bfb20a88985f0a964d5efb1f8f83aeb38e36cac19848ecc68d6bec37c947a"
+      "sha256": "257829beace9eb4cd8444dd569ee12b2a462963f67cdf1107b9797cf783b89ec"
     },
     {
       "path": "modules/binaural-renderer/src/hrtf.rs",
@@ -1149,7 +1149,7 @@
     },
     {
       "path": "modules/binaural-renderer/tests/phase3_calibration.rs",
-      "sha256": "68f8c9d2265e3ec9da44dff0019214c0f069ca91d9e678bc95d36339bfd8bc54"
+      "sha256": "1ad0366d180457f2bc8db760aa71b2bd17296643e54d3cdedc592e156bf54401"
     },
     {
       "path": "modules/binaural-renderer/tests/phase3_sofa_library.rs",
@@ -1690,7 +1690,7 @@
     },
     {
       "path": "modules/fsa-integration/Build-Integration.ps1",
-      "sha256": "13e4c54ae881e432ccd8eaa51a8ca6441bc4532f91e3b141fe43563666a0249c"
+      "sha256": "06f53a4c745b1d03c90871ed99538777ce1b2ae40f32227d287a6ff971b15bd4"
     },
     {
       "path": "modules/fsa-integration/Configure-Scheduler.ps1",
@@ -1750,7 +1750,7 @@
     },
     {
       "path": "modules/fsa-integration/native/audio_layout.c",
-      "sha256": "3ec04eb96599dfa63357557732f20a40e1ed93a2ead960d112b594df5660bfc7"
+      "sha256": "e122e7316673048b28fb709e3b4a35d3617103c19b9984beaec1777e08126e0a"
     },
     {
       "path": "modules/fsa-integration/native/audio_layout.h",
@@ -1774,7 +1774,7 @@
     },
     {
       "path": "modules/fsa-integration/native/final_spatial_audio.c",
-      "sha256": "730216f04b8c2d63e849c9aa93df4d151cb48dd06bb04ddb4f87a8f39a1a0eda"
+      "sha256": "55d4aee805d96c774efb38f7413a168dbce695a019807b1c298cb6adb088b160"
     },
     {
       "path": "modules/fsa-integration/native/final_spatial_audio.manifest",
@@ -1874,7 +1874,7 @@
     },
     {
       "path": "modules/fsa-integration/native/pipeline_init.h",
-      "sha256": "5c7c08d135450be7c0c94e399bb3727befc293f3ed958bdf08a4b5301d7eebef"
+      "sha256": "9a2f8ddae82cd256417b495dd4af58b65a94cc8616a122d3d3112cb0f0d5aed5"
     },
     {
       "path": "modules/fsa-integration/native/playback_location_test.c",
@@ -1885,8 +1885,12 @@
       "sha256": "cef1c12d69a5ce3e9ca2bb5fb93105adef27500c9e3e647fcb065a164454d4f8"
     },
     {
+      "path": "modules/fsa-integration/native/probe_budget_test.c",
+      "sha256": "fa9bf466cf5e376f2ca52c074b181b384ea4c542eda388158fadf066752dbb43"
+    },
+    {
       "path": "modules/fsa-integration/native/profile_store.h",
-      "sha256": "eb870b6297c013fea2437b67d8c9cc0fa5b888b0b71094054d62e66dbd549096"
+      "sha256": "a97a268e468fbc762b05d1ac204e875bf146d3575217214ed1482f2eddd22022"
     },
     {
       "path": "modules/fsa-integration/native/profile_test.c",
@@ -2781,6 +2785,10 @@
       "sha256": "e5c7cf979ff0993131a977578c8807ee52d584e9c2d418d91cd6cd567c23fc32"
     },
     {
+      "path": "modules/lsac-capture/lsac_capture/capture_runner.py",
+      "sha256": "8420cb8ba13ba696db9ae990c61350563051a6f45658e11d1c8ca38872bb6c50"
+    },
+    {
       "path": "modules/lsac-capture/lsac_capture/core.py",
       "sha256": "1a3e3bd9180a8177901cc442e4dda23f303a61ca27438870d08249a93b00f3af"
     },
@@ -2846,7 +2854,7 @@
     },
     {
       "path": "modules/lsac-capture/lsac_capture/rig_capture.py",
-      "sha256": "b93ca358fc1ea994e4a2805eed09e9b4427e72e5ccb9e0c96519ded464a55450"
+      "sha256": "c2b462a1d5709a7af9f084d7540c7709800f2cce3f1909bc969b16bb2facdb7c"
     },
     {
       "path": "modules/lsac-capture/lsac_capture/rig_session.py",
@@ -2910,7 +2918,7 @@
     },
     {
       "path": "modules/lsac-capture/lsac_capture/tap_capture.py",
-      "sha256": "9e1dbb38f8aff531d82fba9169b12ca2498bc3ed4e2826a11ee6c2aac0338d70"
+      "sha256": "e1b545a1f9d7b816c586b917700046a3ae278915fd51e82131a3856f3d22fdd2"
     },
     {
       "path": "modules/lsac-capture/lsac_capture/tap_groups.py",
@@ -2963,6 +2971,10 @@
     {
       "path": "modules/lsac-capture/tests/test_calibration.py",
       "sha256": "f54440cea84b7defc7d6596a6024d1e2ac33fbd22943fe718fbfb9c887451af1"
+    },
+    {
+      "path": "modules/lsac-capture/tests/test_capture_runner.py",
+      "sha256": "316c95aaadab8e8093888e752d715e268d2a018832c844d052388d93a4969186"
     },
     {
       "path": "modules/lsac-capture/tests/test_core.py",
@@ -5092,5 +5104,5 @@
       "sha256": "9bbc0a87a7c53e20d46a73bdaf2c6c7e62da208569e5fecb134e813c71bdafba"
     }
   ],
-  "file_count": 1266
+  "file_count": 1270
 }
