@@ -621,3 +621,75 @@ test "room dimensions enforce native per-axis and volume domain" {
     const max_boundary = Settings{ .roomDimsM = .{ 10, 5, 5 } };
     try testing.expect(max_boundary.validationIssue(true) == null);
 }
+
+test "shared binaural validation parity fixtures match binaural.zig and playback.schema.json" {
+    const testing = std.testing;
+    const fixtures_json = @embedFile("binaural_validation_parity_fixtures.json");
+    var fixtures = try std.json.parseFromSlice(std.json.Value, testing.allocator, fixtures_json, .{});
+    defer fixtures.deinit();
+
+    const cases = fixtures.value.object.get("cases").?.array.items;
+    try testing.expect(cases.len > 0);
+    for (cases) |item| {
+        const obj = item.object;
+        const valid = obj.get("valid").?.bool;
+        const expected_field: ?[]const u8 = if (obj.get("expectedField")) |v| (if (v == .string) v.string else null) else null;
+        const cfg = obj.get("config").?.object;
+
+        var actual_field: ?[]const u8 = null;
+        if (cfg.get("binaural")) |binaural_val| {
+            if (binaural_val != .null) {
+                if (Settings.jsonIssue(binaural_val)) |issue| {
+                    actual_field = issue.field;
+                } else {
+                    var parsed_settings = try std.json.parseFromValue(Settings, testing.allocator, binaural_val, .{});
+                    defer parsed_settings.deinit();
+                    if (parsed_settings.value.validationIssue(true)) |issue| {
+                        actual_field = issue.field;
+                    }
+                }
+            }
+        }
+        if (actual_field == null) {
+            if (cfg.get("outputProcessing")) |processing_val| {
+                if (processing_val == .object) {
+                    if (processing_val.object.get("headphoneCalibration")) |cal_val| {
+                        if (HeadphoneCalibration.jsonIssue(cal_val)) |issue| {
+                            actual_field = issue.field;
+                        } else {
+                            var parsed_cal = try std.json.parseFromValue(HeadphoneCalibration, testing.allocator, cal_val, .{});
+                            defer parsed_cal.deinit();
+                            if (parsed_cal.value.validationIssue()) |issue| {
+                                actual_field = issue.field;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (valid) {
+            try testing.expect(actual_field == null);
+        } else {
+            try testing.expect(actual_field != null);
+            try testing.expectEqualStrings(expected_field.?, actual_field.?);
+        }
+    }
+
+    const schema_json = @embedFile("playback.schema.json");
+    var schema = try std.json.parseFromSlice(std.json.Value, testing.allocator, schema_json, .{});
+    defer schema.deinit();
+    const defs = schema.value.object.get("$defs").?.object;
+    const cal_props = defs.get("headphoneCalibration").?.object.get("properties").?.object;
+    try testing.expectEqualStrings("#/$defs/localProfilePath", cal_props.get("firFile").?.object.get("$ref").?.string);
+    const ref_schema = cal_props.get("reference").?.object;
+    try testing.expectEqual(@as(i64, 1), ref_schema.get("minLength").?.integer);
+    try testing.expectEqual(@as(i64, 128), ref_schema.get("maxLength").?.integer);
+
+    const binaural_schema = schema.value.object.get("properties").?.object.get("binaural").?.object;
+    const jit_rule = binaural_schema.get("allOf").?.array.items[0].object;
+    try testing.expectEqualStrings("jit", jit_rule.get("if").?.object.get("properties").?.object.get("lowLatencyMode").?.object.get("const").?.string);
+    try testing.expect(jit_rule.get("then").?.object.get("properties").?.object.get("headTracking").?.object.get("properties").?.object.get("enabled").?.object.get("const").?.bool);
+    const sofa_lib = binaural_schema.get("properties").?.object.get("sofaLibrary").?.object;
+    try testing.expectEqual(@as(i64, 256), sofa_lib.get("maxItems").?.integer);
+}

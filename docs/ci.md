@@ -35,9 +35,10 @@ workflows can reuse the same Linux lint and cross-platform test gate:
   `biome.json`, `tools/Check-MarkdownEncoding.py`, `js-syntax-check` via
   `node --check` on first-party `.js`/`.mjs` files, and
   `tools/ci/Verify-Candidate.py`).
-- `cross-platform-tests`: runs the five zero-dependency cross-platform suites
-  (`python -m unittest discover` for `modules/croksor`, `tools/edid-probe`, and
-  `modules/visualization-contract`; `NPM_CONFIG_UPDATE_NOTIFIER=false npm run
+- `cross-platform-tests`: runs the six zero-dependency cross-platform suites
+  (`python -m unittest discover` for `modules/croksor`, `tools/edid-probe`,
+  `modules/visualization-contract`, and
+  `tools/capture-profile/test_pe_helpers.py`; `NPM_CONFIG_UPDATE_NOTIFIER=false npm run
   test:offline` in `modules/visualization-frontend`, including `test-contrast.js`
   and `test-spatial-pattern.js` (which skips its optional replay fixture when
   absent) and excluding `test-navigation-fixture.js`; and
@@ -173,6 +174,7 @@ validation into six standalone jobs while preserving a single
   `python -m pip install --require-hashes --only-binary=:all: --no-deps -r tools/ci/requirements-windows-schema.txt`
   for the playback fixtures tested by the scheduler, runs the `Core` helper
   regression tests (`tools/Test-ResolveLlvmBin.ps1`,
+  `tools/Test-DownloadSofaCatalog.ps1`,
   `tools/ci/Test-PrepareWindows.ps1`, and
   `tools/ci/Test-InstallLayoutStage.ps1`), runs the full
   Croksor unit and integration test suite once with `--features aoip-output`
@@ -238,8 +240,9 @@ validation into six standalone jobs while preserving a single
   `source-and-contracts` remain intact.
 
 Because `.github/workflows/lint.yml` (`cross-platform-tests`) already gates the
-five cross-platform Python and Node suites (`modules/croksor`,
+six cross-platform Python and Node suites (`modules/croksor`,
 `tools/edid-probe`, `modules/visualization-contract`,
+`tools/capture-profile/test_pe_helpers.py`,
 `modules/visualization-frontend` via `npm run test:offline`, and
 `modules/browser-identity` via `atomic-file.test.mjs`,
 `media-internals-cache.test.mjs`, and `worker-agent.test.mjs`), `.github/workflows/windows-build.yml`
@@ -247,7 +250,7 @@ passes `-SkipCrossPlatform` to `tools/ci/Test-Candidate.ps1` and omits
 `actions/setup-node`. Core still runs the release-DLL tests for headphones,
 PCM ingress and the LIRA pipeline. Linux skips these device-free contracts. Omitting `-SkipCrossPlatform` (the default for local runs
 and `.github/workflows/windows-release.yml`) continues to execute all suites
-including those five cross-platform suites.
+including those six cross-platform suites.
 
 To refresh any of the three `tools/ci/requirements-*.txt` lockfiles when
 upgrading a pinned Python tool, regenerate the affected file with

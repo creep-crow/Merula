@@ -375,68 +375,10 @@ static int nsp_playback_json_output_ready(const char *json,size_t len) {
     }
     return 0;
 }
-static int nsp_parse_hook_status_ini(const char *text,int *code_out,uint64_t *checked_out,char *request_id_out,size_t request_id_cap) {
-    if(!text || !code_out || !checked_out || !request_id_out || request_id_cap<2)return 0;
-    int in_nsp=0,have_code=0,have_checked=0,have_req=0;
-    const char *p=text;
-    if((unsigned char)p[0]==0xEF && (unsigned char)p[1]==0xBB && (unsigned char)p[2]==0xBF)p+=3;
-    while(*p){
-        const char *line_end=p;
-        while(*line_end && *line_end!='\r' && *line_end!='\n')line_end++;
-        const char *s=p;
-        const char *e=line_end;
-        while(s<e && (*s==' ' || *s=='\t'))s++;
-        while(e>s && (e[-1]==' ' || e[-1]=='\t'))e--;
-        if(s<e && *s=='[' && e[-1]==']'){
-            in_nsp=nsp_ascii_ieql(s+1,(size_t)((e-1)-(s+1)),"NSP");
-        } else if(in_nsp && s<e && *s!=';' && *s!='#'){
-            const char *eq=(const char *)memchr(s,'=',(size_t)(e-s));
-            if(eq && eq>s){
-                const char *k_end=eq;
-                while(k_end>s && (k_end[-1]==' ' || k_end[-1]=='\t'))k_end--;
-                const char *v=eq+1;
-                while(v<e && (*v==' ' || *v=='\t'))v++;
-                size_t klen=(size_t)(k_end-s);
-                size_t vlen=(size_t)(e-v);
-                if(nsp_ascii_ieql(s,klen,"Code") && vlen>0){
-                    uint64_t val=0;
-                    int ok=1;
-                    for(size_t i=0;i<vlen;i++){
-                        if(v[i]<'0' || v[i]>'9'){ok=0;break;}
-                        val=val*10ULL+(uint64_t)(v[i]-'0');
-                        if(val>255ULL){ok=0;break;}
-                    }
-                    if(!ok)return 0;
-                    *code_out=(int)val;
-                    have_code=1;
-                } else if(nsp_ascii_ieql(s,klen,"CheckedAt") && vlen>0){
-                    uint64_t val=0;
-                    int ok=1;
-                    for(size_t i=0;i<vlen;i++){
-                        if(v[i]<'0' || v[i]>'9'){ok=0;break;}
-                        uint64_t digit=(uint64_t)(v[i]-'0');
-                        if(val>(UINT64_MAX-digit)/10ULL){ok=0;break;}
-                        val=val*10ULL+digit;
-                    }
-                    if(!ok)return 0;
-                    *checked_out=val;
-                    have_checked=1;
-                } else if(nsp_ascii_ieql(s,klen,"RequestId") && vlen>0 && vlen<request_id_cap){
-                    memcpy(request_id_out,v,vlen);
-                    request_id_out[vlen]=0;
-                    have_req=1;
-                }
-            }
-        }
-        p=line_end;
-        while(*p=='\r' || *p=='\n')p++;
-    }
-    return have_code && have_checked && have_req;
-}
-static int nsp_read_fault_field(const char *text,const char *key,char *out,size_t cap) {
-    if(!out || cap<2)return 0;
-    out[0]=0;
-    if(!text)return 0;
+typedef int (*nsp_ini_entry_fn)(const char *key,size_t klen,const char *val,size_t vlen,void *ctx);
+/* Callback return values: 0 = continue, >0 = stop early, <0 = error. */
+static int nsp_scan_nsp_ini(const char *text,nsp_ini_entry_fn cb,void *ctx) {
+    if(!text || !cb)return 0;
     int in_nsp=0;
     const char *p=text;
     if((unsigned char)p[0]==0xEF && (unsigned char)p[1]==0xBB && (unsigned char)p[2]==0xBF)p+=3;
@@ -456,25 +398,91 @@ static int nsp_read_fault_field(const char *text,const char *key,char *out,size_
                 while(k_end>s && (k_end[-1]==' ' || k_end[-1]=='\t'))k_end--;
                 const char *v=eq+1;
                 while(v<e && (*v==' ' || *v=='\t'))v++;
-                size_t klen=(size_t)(k_end-s);
-                size_t vlen=(size_t)(e-v);
-                if(nsp_ascii_ieql(s,klen,key)){
-                    if(vlen==0 || vlen>=cap)return 0;
-                    memcpy(out,v,vlen);
-                    out[vlen]=0;
-                    return 1;
-                }
+                int rc=cb(s,(size_t)(k_end-s),v,(size_t)(e-v),ctx);
+                if(rc<0)return 0;
+                if(rc>0)return 1;
             }
         }
         p=line_end;
         while(*p=='\r' || *p=='\n')p++;
     }
+    return 1;
+}
+struct nsp_hook_status_ini_ctx {
+    int *code_out;
+    uint64_t *checked_out;
+    char *request_id_out;
+    size_t request_id_cap;
+    int have_code;
+    int have_checked;
+    int have_req;
+};
+static int nsp_parse_hook_status_ini_entry(const char *key,size_t klen,const char *val,size_t vlen,void *raw_ctx) {
+    struct nsp_hook_status_ini_ctx *ctx=(struct nsp_hook_status_ini_ctx *)raw_ctx;
+    if(nsp_ascii_ieql(key,klen,"Code") && vlen>0){
+        uint64_t num=0;
+        for(size_t i=0;i<vlen;i++){
+            if(val[i]<'0' || val[i]>'9')return -1;
+            num=num*10ULL+(uint64_t)(val[i]-'0');
+            if(num>255ULL)return -1;
+        }
+        *ctx->code_out=(int)num;
+        ctx->have_code=1;
+    } else if(nsp_ascii_ieql(key,klen,"CheckedAt") && vlen>0){
+        uint64_t num=0;
+        for(size_t i=0;i<vlen;i++){
+            if(val[i]<'0' || val[i]>'9')return -1;
+            uint64_t digit=(uint64_t)(val[i]-'0');
+            if(num>(UINT64_MAX-digit)/10ULL)return -1;
+            num=num*10ULL+digit;
+        }
+        *ctx->checked_out=num;
+        ctx->have_checked=1;
+    } else if(nsp_ascii_ieql(key,klen,"RequestId") && vlen>0 && vlen<ctx->request_id_cap){
+        memcpy(ctx->request_id_out,val,vlen);
+        ctx->request_id_out[vlen]=0;
+        ctx->have_req=1;
+    }
     return 0;
 }
-static int nsp_parse_hook_status_ini_fault_category(const char *text,char *out,size_t cap) {
-    if(!nsp_read_fault_field(text,"FaultCategory",out,cap))return 0;
+static int nsp_parse_hook_status_ini(const char *text,int *code_out,uint64_t *checked_out,char *request_id_out,size_t request_id_cap) {
+    if(!text || !code_out || !checked_out || !request_id_out || request_id_cap<2)return 0;
+    struct nsp_hook_status_ini_ctx ctx={code_out,checked_out,request_id_out,request_id_cap,0,0,0};
+    if(!nsp_scan_nsp_ini(text,nsp_parse_hook_status_ini_entry,&ctx))return 0;
+    return ctx.have_code && ctx.have_checked && ctx.have_req;
+}
+struct nsp_fault_ini_ctx {
+    char *out;
+    size_t cap;
     char code[64];
-    if(nsp_read_fault_field(text,"FaultCode",code,sizeof(code)))nsp_filter_fault_message(out,cap,code);
+    int have_cat;
+    int seen_code;
+    int have_code;
+};
+static int nsp_parse_fault_ini_entry(const char *key,size_t klen,const char *val,size_t vlen,void *raw_ctx) {
+    struct nsp_fault_ini_ctx *ctx=(struct nsp_fault_ini_ctx *)raw_ctx;
+    if(!ctx->have_cat && nsp_ascii_ieql(key,klen,"FaultCategory")){
+        if(vlen==0 || vlen>=ctx->cap)return -1;
+        memcpy(ctx->out,val,vlen);
+        ctx->out[vlen]=0;
+        ctx->have_cat=1;
+    } else if(!ctx->seen_code && nsp_ascii_ieql(key,klen,"FaultCode")){
+        ctx->seen_code=1;
+        if(vlen>0 && vlen<sizeof(ctx->code)){
+            memcpy(ctx->code,val,vlen);
+            ctx->code[vlen]=0;
+            ctx->have_code=1;
+        }
+    }
+    return (ctx->have_cat && ctx->seen_code)?1:0;
+}
+static int nsp_parse_hook_status_ini_fault_category(const char *text,char *out,size_t cap) {
+    if(!out || cap<2)return 0;
+    out[0]=0;
+    if(!text)return 0;
+    struct nsp_fault_ini_ctx ctx={out,cap,{0},0,0,0};
+    if(!nsp_scan_nsp_ini(text,nsp_parse_fault_ini_entry,&ctx) || !ctx.have_cat)return 0;
+    if(ctx.have_code)nsp_filter_fault_message(out,cap,ctx.code);
     return 1;
 }
 static int nsp_resolve_status(int locked,int has_pending,int marker_exists,int (*http_fn)(void),int (*process_fn)(const wchar_t *)) {
