@@ -412,6 +412,20 @@ class SchedulerTests(unittest.TestCase):
                 },
                 "InvalidBinauralConfig",
             )
+            parity_fixtures = json.loads(
+                Path(__file__)
+                .with_name("binaural_validation_parity_fixtures.json")
+                .read_text(encoding="utf-8")
+            )["cases"]
+            for fixture_case in parity_fixtures:
+                schema_failures = [
+                    e.message for e in validator.iter_errors(fixture_case["config"])
+                ]
+                self.assertEqual(
+                    bool(schema_failures),
+                    not fixture_case["valid"],
+                    (fixture_case["name"], schema_failures),
+                )
             for sample_rate in (44100, 48000, 88200, 96000, 176400, 192000):
                 check({**asio, "sampleRate": sample_rate})
             check(
