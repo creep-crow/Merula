@@ -4437,7 +4437,7 @@
     },
     {
       "path": "modules/zig-scheduler/aoip_resident.zig",
-      "sha256": "bc2e6d854bc1392f99be486dc76911b0b745978addbd73e64631813ed394a3e0"
+      "sha256": "d668ab9983519bfeb43a4f2bf5423d629d7046bb685a13e5eb0b1df897f44ca5"
     },
     {
       "path": "modules/zig-scheduler/asio_control.zig",
@@ -4457,7 +4457,7 @@
     },
     {
       "path": "modules/zig-scheduler/common.zig",
-      "sha256": "40cfae62046409c841aad2ef3dcb3a040805fd447cfd7bf3cf61bcd29ff6c5a4"
+      "sha256": "8c28bcc589e4ce5a79a1e6e30e1cb4db5592f27256da744bb64eb9deac0b5645"
     },
     {
       "path": "modules/zig-scheduler/config_document.zig",
@@ -4537,7 +4537,7 @@
     },
     {
       "path": "modules/zig-scheduler/native.zig",
-      "sha256": "e965d73278e14811dcfde8dd34466b4dd9a25794df9906465070162cc98dc34f"
+      "sha256": "84ca455b75f2c20fad0b3532cd6423340ea3cb7353ecf705bf03331290ee9b5c"
     },
     {
       "path": "modules/zig-scheduler/native_library.zig",
@@ -4601,7 +4601,7 @@
     },
     {
       "path": "modules/zig-scheduler/pcm_window_identity.zig",
-      "sha256": "bd54ade0baea09e10a84fbdca5c1a84a5a809a9022dcd6683fb1f07a741c8834"
+      "sha256": "575ee35b66a9a09d4d2af72a651a9fba09d05c9837eb0ae61fa32b0efb867ee9"
     },
     {
       "path": "modules/zig-scheduler/phase2_native_tests.zig",
