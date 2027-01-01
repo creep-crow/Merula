@@ -12,11 +12,12 @@ import math
 from pathlib import Path
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
 
 from .calibration import B_SERIAL, checked_pose
 from .core import rotate
 from .field_viewer import render_geometry
+from .local_http import LoopbackHTTPRequestHandler
 from .rig_session import EventTail, atomic_json
 from .trajectory_coverage import TrajectoryCoverage
 
@@ -662,27 +663,9 @@ def serve(observer, port, closed_idle_seconds=60):
     worker.start()
     html = Path(__file__).with_name("coverage.html").read_bytes()
 
-    class Handler(BaseHTTPRequestHandler):
-        def local_host(self):
-            hosts = self.headers.get_all("Host") or []
-            if len(hosts) != 1:
-                return None
-            host = hosts[0].strip().lower()
-            if host not in (
-                "127.0.0.1:" + str(self.server.server_port),
-                "localhost:" + str(self.server.server_port),
-            ):
-                return None
-            return host
-
+    class Handler(LoopbackHTTPRequestHandler):
         def do_POST(self):
-            host = self.local_host()
-            origins = self.headers.get_all("Origin") or []
-            if (
-                host is None
-                or len(origins) != 1
-                or origins[0].strip().lower() != "http://" + host
-            ):
+            if not self.valid_local_origin():
                 self.send_error(403)
                 return
             if self.path not in ("/scan/start", "/scan/stop"):
@@ -694,40 +677,26 @@ def serve(observer, port, closed_idle_seconds=60):
                     if self.path.endswith("start")
                     else observer.request_stop()
                 )
-                body = json.dumps(result).encode()
-                status = 200
+                payload, status = result, 200
             except Exception as exc:
-                body = json.dumps(dict(error=str(exc))).encode()
-                status = 409
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+                payload, status = dict(error=str(exc)), 409
+            self.send_json(status, payload, content_type="application/json")
 
         def do_GET(self):
             if not self.local_host():
                 self.send_error(403)
                 return
             if self.path == "/state.json":
-                body = json.dumps(observer.snapshot(), allow_nan=False).encode()
-                content_type = "application/json"
+                self.send_json(
+                    200,
+                    observer.snapshot(),
+                    content_type="application/json",
+                    allow_nan=False,
+                )
             elif self.path in ("/", "/index.html"):
-                body, content_type = html, "text/html; charset=utf-8"
+                self.send_bytes(200, html, "text/html; charset=utf-8")
             else:
                 self.send_error(404)
-                return
-            self.send_response(200)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, *args):
-            pass
 
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
 

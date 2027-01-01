@@ -194,6 +194,9 @@ struct AsioRenderer::Impl {
     std::size_t recentResetCount = 0;
     std::chrono::steady_clock::time_point lastCallback = std::chrono::steady_clock::now();
     std::uint64_t previousRendered = 0;
+#ifdef SPATIAL_AUDIO_ASIO_TESTING
+    std::uint64_t fillCount = 0;
+#endif
     // ASIO callbacks have no context argument. Exactly one driver per process.
     static inline std::atomic<Impl*> instance{nullptr};
 
@@ -495,30 +498,29 @@ struct AsioRenderer::Impl {
         SetEvent(wake.Get());
     }
     static constexpr double kNominalDeadbandPpm = 0.001;
-    static constexpr double kLowLatencyUnityDeadbandPpm = 0.5;
+    static constexpr double kUnityDeadbandPpm = 0.5;
     unsigned SoftwarePeriods() const noexcept {
         if (config.lowLatencyJit && std::abs(rate - 48000.0) <= 0.1) return std::max(2U, minimumPeriods);
         return std::max(clockSync ? 3U : 2U, minimumPeriods);
     }
-    bool IsLowLatencyUnityBypass() const noexcept {
-        return config.lowLatencyJit &&
-            std::abs(rate - 48000.0) <= 0.1 &&
+    bool IsUnityBypass() const noexcept {
+        return std::abs(rate - 48000.0) <= 0.1 &&
             PhaseStep() == kSourceStep &&
             phaseError == 0.0 &&
             std::floor(SourceFrame()) == SourceFrame();
     }
     bool UsesSinc() const {
-        if (IsLowLatencyUnityBypass()) return false;
+        if (IsUnityBypass()) return false;
         return clockSync || std::abs(rate - 48000.0) > 0.1 || std::floor(SourceFrame()) != SourceFrame();
     }
     double PhaseStep() const noexcept {
         // A nominal device clock rounded to nanoseconds can produce a tiny
-        // nonzero servo reading. In 48 kHz low-latency JIT mode, use a 0.5 ppm
-        // deadband (matching WASAPI) so sub-0.5 ppm timing noise keeps
-        // zero-lookahead unity bypass active while preserving sinc history.
+        // nonzero servo reading. At 48 kHz, use a 0.5 ppm deadband (matching
+        // WASAPI) so sub-0.5 ppm timing noise keeps zero-lookahead unity
+        // bypass active while preserving sinc history.
         const double deadbandPpm =
-            (config.lowLatencyJit && std::abs(rate - 48000.0) <= 0.1)
-                ? kLowLatencyUnityDeadbandPpm
+            std::abs(rate - 48000.0) <= 0.1
+                ? kUnityDeadbandPpm
                 : kNominalDeadbandPpm;
         const double ratio = clockSync && std::abs(clockServo.Ppm()) >= deadbandPpm ? clockServo.Ratio() : 1.;
         return kPhaseRate / rate * ratio;
@@ -527,6 +529,9 @@ struct AsioRenderer::Impl {
         return 48000.0 / deviceRate * (clockSync ? 1.002 : 1.0);
     }
     void Fill(const InterleavedPcmQueue& queue) {
+#ifdef SPATIAL_AUDIO_ASIO_TESTING
+        ++fillCount;
+#endif
         if (queue.Channels() != config.sourceChannels)
             throw std::invalid_argument("ASIO PCM queue channel count mismatch");
         const auto& route = config;
@@ -571,13 +576,14 @@ struct AsioRenderer::Impl {
             std::min(producerPositions.size(), static_cast<std::size_t>(ring->Free())));
         if (maxBatch == 0) return;
         const bool finishing = inputComplete.load(std::memory_order_relaxed);
-        const bool alwaysSinc = (!config.lowLatencyJit && clockSync) || std::abs(rate - 48000.0) > 0.1;
+        const bool alwaysSinc = std::abs(rate - 48000.0) > 0.1;
         const double sincRadius = static_cast<double>(HighQualitySincSession::Lookahead(step));
         const double queueEnd = static_cast<double>(queue.EndFrame());
         const double queueEndPhase = queueEnd * kSourceStep;
         const auto validBegin = static_cast<std::int64_t>(queue.BaseFrame());
         const auto validEnd = static_cast<std::int64_t>(queue.EndFrame());
         const std::size_t outChannels = route.sourceChannelIndices.size();
+        const bool partialRouting = outChannels < queue.Channels();
         double phase = sourcePhase;
         double error = phaseError;
         const bool exactUnityStep = !alwaysSinc && phaseStep == kSourceStep && error == 0.0;
@@ -588,18 +594,31 @@ struct AsioRenderer::Impl {
                 const double cursor = phase / kSourceStep;
                 if (cursor >= queueEnd) break;
                 if (!finishing && cursor + sincRadius >= queueEnd) break;
-                resampler.SampleRing(
-                    cursor,
-                    step,
-                    queue.Channels(),
-                    queue.RingData(),
-                    queue.RingCapacity(),
-                    validBegin,
-                    validEnd,
-                    {sincFrame.data(), queue.Channels()});
                 float* dst = producerBatch.data() + produced * outChannels;
-                for (std::size_t c = 0; c < outChannels; ++c) {
-                    dst[c] = sincFrame[route.sourceChannelIndices[c]];
+                if (partialRouting) {
+                    resampler.SampleRing(
+                        cursor,
+                        step,
+                        queue.Channels(),
+                        queue.RingData(),
+                        queue.RingCapacity(),
+                        validBegin,
+                        validEnd,
+                        route.sourceChannelIndices,
+                        {dst, outChannels});
+                } else {
+                    resampler.SampleRing(
+                        cursor,
+                        step,
+                        queue.Channels(),
+                        queue.RingData(),
+                        queue.RingCapacity(),
+                        validBegin,
+                        validEnd,
+                        {sincFrame.data(), queue.Channels()});
+                    for (std::size_t c = 0; c < outChannels; ++c) {
+                        dst[c] = sincFrame[route.sourceChannelIndices[c]];
+                    }
                 }
                 // Compensate the fractional step under clock drift. At EOF the last
                 // partial device frame ends at the submitted source boundary.
@@ -644,17 +663,30 @@ struct AsioRenderer::Impl {
                 if (useSinc && !finishing && cursor + sincRadius >= queueEnd) break;
                 float* dst = producerBatch.data() + produced * outChannels;
                 if (useSinc) {
-                    resampler.SampleRing(
-                        cursor,
-                        step,
-                        queue.Channels(),
-                        queue.RingData(),
-                        queue.RingCapacity(),
-                        validBegin,
-                        validEnd,
-                        {sincFrame.data(), queue.Channels()});
-                    for (std::size_t c = 0; c < outChannels; ++c) {
-                        dst[c] = sincFrame[route.sourceChannelIndices[c]];
+                    if (partialRouting) {
+                        resampler.SampleRing(
+                            cursor,
+                            step,
+                            queue.Channels(),
+                            queue.RingData(),
+                            queue.RingCapacity(),
+                            validBegin,
+                            validEnd,
+                            route.sourceChannelIndices,
+                            {dst, outChannels});
+                    } else {
+                        resampler.SampleRing(
+                            cursor,
+                            step,
+                            queue.Channels(),
+                            queue.RingData(),
+                            queue.RingCapacity(),
+                            validBegin,
+                            validEnd,
+                            {sincFrame.data(), queue.Channels()});
+                        for (std::size_t c = 0; c < outChannels; ++c) {
+                            dst[c] = sincFrame[route.sourceChannelIndices[c]];
+                        }
                     }
                 } else if (cursor >= 0.0) {
                     const auto frameIdx = static_cast<std::uint64_t>(cursor);
@@ -789,7 +821,7 @@ void AsioRenderer::Service(const InterleavedPcmQueue& queue, bool count, DWORD t
         ? MsgWaitForMultipleObjectsEx(captureWake ? 2 : 1, events, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
         : WaitForMultipleObjects(captureWake ? 2 : 1, events, FALSE, 0);
     if (result == WAIT_FAILED) throw std::runtime_error("ASIO callback wait failed");
-    if(p.feeding)p.Fill(queue);
+    if (p.feeding && result != WAIT_TIMEOUT) p.Fill(queue);
     const auto rendered = p.rendered.load();
     if (rendered != p.previousRendered) { p.previousRendered = rendered; p.lastCallback = std::chrono::steady_clock::now(); }
     if (std::chrono::steady_clock::now() - p.lastCallback > std::chrono::seconds(3))
@@ -808,7 +840,7 @@ void AsioRenderer::DiscardConsumed(InterleavedPcmQueue& queue) const {
 std::uint64_t AsioRenderer::BufferedFrames(const InterleavedPcmQueue& queue) const {return queue.FramesAvailable(impl_->ConsumedFrame());}
 std::uint64_t AsioRenderer::MinimumFramesAvailable(const InterleavedPcmQueue& queue) const { return queue.FramesAvailable(impl_->SourceFrame()); }
 std::uint32_t AsioRenderer::MaximumBufferFrames() const {
-    const bool unityBypass = impl_->IsLowLatencyUnityBypass();
+    const bool unityBypass = impl_->IsUnityBypass();
     const double maxStep = unityBypass ? 1.0 : impl_->MaximumResampleStep(impl_->rate);
     const std::uint32_t lookahead = impl_->UsesSinc() ? HighQualitySinc::Radius(maxStep) + 2 : 0;
     const auto reserve = static_cast<std::uint32_t>(
@@ -891,6 +923,19 @@ void AsioRenderer::Stop() {
     p.active.store(false, std::memory_order_release);
     if (p.driver) Check(p.driver->api->stop(), "stop");
 }
+AsioScalarStats AsioRenderer::ScalarStats() const noexcept {
+    const auto& p = *impl_;
+    AsioScalarStats stats{};
+    stats.callbacks = p.callbackCount.load();
+    stats.starvationFrames = p.starved.load();
+    stats.bufferFrames = static_cast<std::uint32_t>(p.bufferFrames);
+    stats.sampleRate = p.rate;
+    stats.sourceFrame = p.SourceFrame();
+    return stats;
+}
+#ifdef SPATIAL_AUDIO_ASIO_TESTING
+std::uint64_t AsioRenderer::TestFillCount() const noexcept { return impl_->fillCount; }
+#endif
 std::vector<EndpointRenderStats> AsioRenderer::Stats() const {
     const auto& p = *impl_;
     EndpointRenderStats stats;

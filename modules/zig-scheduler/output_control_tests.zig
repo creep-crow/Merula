@@ -14,6 +14,7 @@ const Context = struct {
     fail_stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     fail_close: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     block_stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    wake_calls: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     fail_start: bool = false,
     fn check(self: *Context) !void {
         const id = std.Thread.getCurrentId();
@@ -50,6 +51,9 @@ const Fake = struct {
         try self.context.check();
         if (self.context.fail_close.load(.acquire)) return error.DriverClose;
         self.context.closes += 1;
+    }
+    pub fn signalWake(self: *Fake) void {
+        _ = self.context.wake_calls.fetchAdd(1, .acq_rel);
     }
     pub fn errorDetail(_: *Fake, failure: anyerror) []const u8 {
         return switch (failure) {
@@ -363,6 +367,7 @@ const FakeAsio = struct {
     service_failure: i32 = 0,
     service_calls: usize = 0,
     wait_calls: usize = 0,
+    wake_calls: usize = 0,
     last_wait_ms: u32 = 0,
     drained: bool = false,
     finish_calls: u32 = 0,
@@ -388,6 +393,12 @@ const FakeAsio = struct {
         self.wait_calls += 1;
         self.last_wait_ms = timeout_ms;
         return self.service_failure;
+    }
+
+    fn signalWake(handle: AsioHandle) callconv(.C) i32 {
+        const self = fromHandle(handle);
+        self.wake_calls += 1;
+        return 0;
     }
 
     fn stats(handle: AsioHandle, out: AsioStatsPtr) callconv(.C) i32 {
@@ -454,6 +465,7 @@ const FakeAsio = struct {
     fn initBackend(self: *FakeAsio, stream: *asio.Stream) !asio.Backend {
         return .{
             .handle = @ptrCast(self),
+            .wake_handle = @ptrCast(self),
             .error_fn = lastError,
             .submit_fn = submit,
             .prime_fn = prime,
@@ -477,25 +489,69 @@ test "ASIO event wait is bounded, uses one wait per live pump and stops at EOF" 
     try expect(!backend.usesCallbackWait());
     try backend.pump();
     try expect(fake.service_calls == 1 and fake.wait_calls == 0);
+    // Idle tick with zero leases and no finish_fn only calls stats_fn once.
+    try expectEqual(@as(usize, 1), fake.stats_calls);
     backend.service_wait_fn = FakeAsio.serviceWait;
     backend.stream = null;
     try expect(!backend.usesCallbackWait());
     try backend.pump();
     backend.stream = stream;
     try expect(backend.usesCallbackWait());
+    // Older wait-capable DLLs without nsp_asio_signal_wake keep the 1 ms fallback.
     try backend.pump();
     try expect(fake.service_calls == 1 and fake.wait_calls == 1 and fake.last_wait_ms == 1);
+    // DLLs exporting nsp_asio_signal_wake use the 50 ms event wait.
+    backend.signal_wake_fn = FakeAsio.signalWake;
+    try backend.pump();
+    try expect(fake.service_calls == 1 and fake.wait_calls == 2 and fake.last_wait_ms == 50);
     // Refill on a held device is nonblocking, even on a wait-capable DLL.
     fake.starvation_frames = 256;
     try backend.pump();
-    try expect(fake.wait_calls == 2 and fake.service_calls == 2);
+    try expect(fake.wait_calls == 3 and fake.service_calls == 2);
     try expect(!fake.held and fake.hold_calls == 2 and backend.state == .playing);
     stream.finish();
     fake.drained = true;
     try backend.pump();
     try expect(!backend.usesCallbackWait() and backend.state == .done);
     try backend.pump();
-    try expect(fake.wait_calls == 3 and fake.service_calls == 2);
+    try expect(fake.wait_calls == 4 and fake.service_calls == 2);
+}
+
+test "Stream pushLease/finish and Worker submit/setGeneration/requestExit trigger wake callbacks without deadlock" {
+    const stream = try asio.Stream.create(std.testing.allocator);
+    defer stream.destroy();
+    try stream.configure(.{ .channels = 2 });
+    const WakeRecorder = struct {
+        stream: *asio.Stream,
+        calls: usize = 0,
+        fn onWake(ctx: ?*anyopaque) void {
+            const rec: *@This() = @ptrCast(@alignCast(ctx.?));
+            // Re-acquiring Stream.mutex via snapshot() proves Stream.mutex was
+            // released before invoking the wake callback (no self-deadlock).
+            _ = rec.stream.snapshot();
+            rec.calls += 1;
+        }
+    };
+    var recorder = WakeRecorder{ .stream = stream };
+    stream.setWakeCallback(WakeRecorder.onWake, &recorder);
+    var leases = StereoLeases{};
+    try leases.push(stream, 0, 480, false);
+    try expectEqual(@as(usize, 1), recorder.calls);
+    stream.finish();
+    try expectEqual(@as(usize, 2), recorder.calls);
+    stream.setWakeCallback(null, null);
+
+    var context = Context{};
+    const worker = try Worker.create(std.testing.allocator, .{ .context = &context });
+    _ = try worker.submit(1, .open, .{}, null);
+    try expect((try result(worker)).outcome == .ok);
+    const after_submit = context.wake_calls.load(.acquire);
+    try expect(after_submit >= 1);
+    try worker.setGeneration(2);
+    const after_gen = context.wake_calls.load(.acquire);
+    try expect(after_gen > after_submit);
+    try finish(worker);
+    try expect(context.wake_calls.load(.acquire) > after_gen);
 }
 
 test "ASIO auto prebuffer reserves native minimum plus one source block" {
