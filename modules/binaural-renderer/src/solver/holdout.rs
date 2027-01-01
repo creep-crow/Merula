@@ -47,7 +47,7 @@ fn condition_bound(p: &Projection) -> f64 {
     let mut high = 0_f64;
     for i in 0..n {
         let mut row = vec![0.; n];
-        for node in &p.nodes {
+        for node in p.nodes {
             for (a, b) in row.iter_mut().zip(node.y) {
                 *a += node.weight * node.y[i] * b;
             }
@@ -69,10 +69,10 @@ fn evaluate(profile: &Profile, degree: u8, order: u8, cut: bool) -> f64 {
     let condition = condition_bound(&p);
     assert!(condition < 100.);
     let mut planner = RealFftPlanner::new();
-    let field = Field::sample(&p, PREPARED_RADIUS, Some(profile), true, &mut planner).unwrap();
+    let mut field = Field::sample(&p, PREPARED_RADIUS, Some(profile), true, &mut planner).unwrap();
     let bank = solve(
         &p,
-        field,
+        &mut field,
         crossover(order, f64::from(PREPARED_RADIUS), true),
         true,
         REFERENCE_DELAY - BILATERAL_BASE,
