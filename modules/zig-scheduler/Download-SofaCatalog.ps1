@@ -18,6 +18,7 @@ param(
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 [Net.ServicePointManager]::DefaultConnectionLimit = [Math]::Max([Net.ServicePointManager]::DefaultConnectionLimit, 16)
+Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 if (-not ('Merula.CatalogConfinedWriter' -as [type])) {
@@ -52,6 +53,7 @@ namespace Merula {
     }
 
     public static class CatalogConfinedWriter {
+        private const uint GENERIC_READ = 0x80000000;
         private const uint GENERIC_WRITE = 0x40000000;
         private const uint FILE_LIST_DIRECTORY = 0x0001;
         private const uint FILE_READ_ATTRIBUTES = 0x0080;
@@ -396,7 +398,74 @@ namespace Merula {
             WriteAllBytesConfined(canonicalDir, fileName, bytes);
         }
 
-        private static void VerifyExistingRegularFileConfined(string canonicalDir, string fileName) {
+        public static bool ExistsNoFollow(string canonicalDir, string fileName) {
+            ValidateSingleFileName(fileName);
+            string fullPath = Path.Combine(canonicalDir, fileName);
+            uint attrs = GetFileAttributesW(fullPath);
+            if (attrs != INVALID_FILE_ATTRIBUTES) {
+                return true;
+            }
+            int err = Marshal.GetLastWin32Error();
+            if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+                return false;
+            }
+            throw new IOException("Unable to inspect file attributes (" + err + "): " + fullPath);
+        }
+
+        public static FileStream OpenConfinedReadStream(string canonicalDir, string fileName) {
+            ValidateSingleFileName(fileName);
+            string fullPath = Path.Combine(canonicalDir, fileName);
+            IntPtr h = CreateFileW(
+                fullPath,
+                GENERIC_READ,
+                FILE_SHARE_READ,
+                IntPtr.Zero,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                IntPtr.Zero);
+            if (h == INVALID_HANDLE_VALUE) {
+                throw new IOException("Failed to open confined read target (" + Marshal.GetLastWin32Error() + "): " + fullPath);
+            }
+            try {
+                BY_HANDLE_FILE_INFORMATION info;
+                if (!GetFileInformationByHandle(h, out info)) throw new IOException("GetFileInformationByHandle failed: " + fullPath);
+                if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) throw new IOException("Reparse point file rejected: " + fullPath);
+                if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) throw new IOException("Directory target rejected: " + fullPath);
+                if (info.nNumberOfLinks > 1) throw new IOException("Hard-linked file rejected: " + fullPath);
+
+                string finalPath = FinalPathFromHandle(h);
+                if (!IsStrictlyWithinRoot(canonicalDir, finalPath)) {
+                    throw new IOException("Read target escaped confined directory: " + finalPath);
+                }
+                string finalParent = Path.GetDirectoryName(finalPath);
+                if (!string.Equals(finalParent, canonicalDir, StringComparison.OrdinalIgnoreCase)) {
+                    throw new IOException("Read target parent mismatch: " + finalPath);
+                }
+
+                SafeFileHandle safe = new SafeFileHandle(h, true);
+                return new FileStream(safe, FileAccess.Read);
+            } catch {
+                CloseHandle(h);
+                throw;
+            }
+        }
+
+        public static long InspectConfinedHdf5File(string canonicalDir, string fileName) {
+            using (FileStream fs = OpenConfinedReadStream(canonicalDir, fileName)) {
+                long len = fs.Length;
+                if (len < 1024) return -1;
+                byte[] buf = new byte[8];
+                int read = fs.Read(buf, 0, 8);
+                if (read != 8) return -1;
+                if (buf[0] != 0x89 || buf[1] != 0x48 || buf[2] != 0x44 || buf[3] != 0x46 ||
+                    buf[4] != 0x0D || buf[5] != 0x0A || buf[6] != 0x1A || buf[7] != 0x0A) {
+                    return -1;
+                }
+                return len;
+            }
+        }
+
+        public static long GetConfinedFileLength(string canonicalDir, string fileName) {
             ValidateSingleFileName(fileName);
             string fullPath = Path.Combine(canonicalDir, fileName);
             IntPtr h = CreateFileW(
@@ -405,7 +474,7 @@ namespace Merula {
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 IntPtr.Zero,
                 OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
                 IntPtr.Zero);
             if (h == INVALID_HANDLE_VALUE) throw new IOException("Failed to verify confined file: " + fullPath);
             try {
@@ -420,9 +489,14 @@ namespace Merula {
                 if (!string.Equals(finalParent, canonicalDir, StringComparison.OrdinalIgnoreCase)) {
                     throw new IOException("File parent mismatch: " + finalPath);
                 }
+                return (((long)info.nFileSizeHigh) << 32) | (long)info.nFileSizeLow;
             } finally {
                 CloseHandle(h);
             }
+        }
+
+        public static void VerifyExistingRegularFileConfined(string canonicalDir, string fileName) {
+            GetConfinedFileLength(canonicalDir, fileName);
         }
 
         public static void CommitPartFileConfined(string canonicalDir, string partFileName, string targetFileName) {
@@ -543,25 +617,6 @@ function Write-MetricsJson {
     }
 }
 
-function Test-Hdf5File {
-    param([string]$Path)
-    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
-    $info = Get-Item -LiteralPath $Path
-    if ($info.Length -lt 1024) { return $false }
-    $stream = [System.IO.File]::OpenRead($Path)
-    try {
-        $buf = New-Object byte[] 8
-        $read = $stream.Read($buf, 0, 8)
-        if ($read -ne 8) { return $false }
-        for ($i = 0; $i -lt 8; $i++) {
-            if ($buf[$i] -ne $Hdf5Magic[$i]) { return $false }
-        }
-        return $true
-    } finally {
-        $stream.Dispose()
-    }
-}
-
 function Test-Hdf5Bytes {
     param([byte[]]$Bytes)
     if (-not $Bytes -or $Bytes.Length -lt 1024) { return $false }
@@ -584,11 +639,17 @@ function Invoke-DownloadFile {
     $safeName = [Merula.CatalogConfinedWriter]::ValidateSingleFileName($FileName)
     $PinnedDir.VerifyStillConfined($AllowedRootPath)
     $targetPath = Join-Path $TargetDir $safeName
-    if ($VerifyHdf5 -and (Test-Hdf5File -Path $targetPath)) {
-        return (Get-Item -LiteralPath $targetPath).Length
+    if ([Merula.CatalogConfinedWriter]::ExistsNoFollow($TargetDir, $safeName)) {
+        if ($VerifyHdf5) {
+            $existingLen = [Merula.CatalogConfinedWriter]::InspectConfinedHdf5File($TargetDir, $safeName)
+            if ($existingLen -ge 1024) {
+                return $existingLen
+            }
+        } else {
+            [Merula.CatalogConfinedWriter]::VerifyExistingRegularFileConfined($TargetDir, $safeName)
+        }
     }
     $partName = "$safeName.part"
-    $partPath = Join-Path $TargetDir $partName
     [Merula.CatalogConfinedWriter]::DeleteFileConfined($TargetDir, $partName)
     $lastError = $null
     $cancelWatch = [System.Diagnostics.Stopwatch]::StartNew()
@@ -642,12 +703,12 @@ function Invoke-DownloadFile {
                 $resp.Dispose()
             }
             if ($SharedState -and $SharedState.Cancelled) { throw 'CANCELLED' }
-            if ($VerifyHdf5 -and -not (Test-Hdf5File -Path $partPath)) {
+            if ($VerifyHdf5 -and ([Merula.CatalogConfinedWriter]::InspectConfinedHdf5File($TargetDir, $partName) -lt 1024)) {
                 throw "Downloaded file failed HDF5 header verification: $targetPath"
             }
             $PinnedDir.VerifyStillConfined($AllowedRootPath)
             [Merula.CatalogConfinedWriter]::CommitPartFileConfined($TargetDir, $partName, $safeName)
-            return (Get-Item -LiteralPath $targetPath).Length
+            return [Merula.CatalogConfinedWriter]::GetConfinedFileLength($TargetDir, $safeName)
         } catch {
             try { [Merula.CatalogConfinedWriter]::DeleteFileConfined($TargetDir, $partName) } catch {}
             if ($_.Exception.Message -eq 'CANCELLED' -or ($SharedState -and $SharedState.Cancelled)) {
@@ -748,7 +809,6 @@ function Invoke-ParallelDownloads {
     })
 
     $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
-    $iss.Commands.Add((New-Object System.Management.Automation.Runspaces.SessionStateFunctionEntry('Test-Hdf5File', ${function:Test-Hdf5File}.ToString())))
     $iss.Commands.Add((New-Object System.Management.Automation.Runspaces.SessionStateFunctionEntry('Test-Hdf5Bytes', ${function:Test-Hdf5Bytes}.ToString())))
     $iss.Commands.Add((New-Object System.Management.Automation.Runspaces.SessionStateFunctionEntry('Invoke-DownloadFile', ${function:Invoke-DownloadFile}.ToString())))
     $iss.Variables.Add((New-Object System.Management.Automation.Runspaces.SessionStateVariableEntry('Hdf5Magic', $Hdf5Magic, '')))
@@ -765,14 +825,17 @@ function Invoke-ParallelDownloads {
                 return @{ Ok = $false; Cancelled = $true; Error = 'CANCELLED'; Bytes = [long]0; File = $Item.DisplayName }
             }
             if ($Item.Kind -eq 'sadie2-zip') {
+                Add-Type -AssemblyName System.IO.Compression
                 Add-Type -AssemblyName System.IO.Compression.FileSystem
-                $zipPath = Join-Path $Item.Destination $Item.ZipName
                 $extractedBytes = [long]0
                 try {
                     [void](Invoke-DownloadFile -Url $Item.Url -FileName $Item.ZipName -VerifyHdf5 $false -SharedState $SharedState -TargetDir $Item.Destination -PinnedDir $SharedState.PinnedDest -AllowedRootPath $SharedState.CanonicalAllowedRoot)
                     if ($SharedState.Cancelled) { throw 'CANCELLED' }
-                    $zip = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+                    $SharedState.PinnedDest.VerifyStillConfined($SharedState.CanonicalAllowedRoot)
+                    $zipStream = [Merula.CatalogConfinedWriter]::OpenConfinedReadStream($Item.Destination, $Item.ZipName)
+                    $zip = $null
                     try {
+                        $zip = New-Object System.IO.Compression.ZipArchive($zipStream, [System.IO.Compression.ZipArchiveMode]::Read, $false)
                         $entries = @($zip.Entries | Where-Object { $_.Name.ToLowerInvariant().EndsWith('.sofa') -and $_.Name.ToLowerInvariant().Contains('48k') })
                         if ($entries.Count -eq 0) {
                             $entries = @($zip.Entries | Where-Object { $_.Name.ToLowerInvariant().EndsWith('.sofa') })
@@ -796,7 +859,7 @@ function Invoke-ParallelDownloads {
                         }
                         if ($extracted -eq 0) { throw "No valid 48 kHz SOFA file found in $($Item.ZipName)" }
                     } finally {
-                        $zip.Dispose()
+                        if ($zip) { $zip.Dispose() } else { $zipStream.Dispose() }
                     }
                 } finally {
                     try { [Merula.CatalogConfinedWriter]::DeleteFileConfined($Item.Destination, $Item.ZipName) } catch {}
@@ -996,11 +1059,21 @@ try {
         $workItems = New-Object System.Collections.Generic.List[object]
         foreach ($subj in $subjects) {
             if (Test-Cancelled) { throw 'CANCELLED' }
-            $existing = Get-ChildItem -LiteralPath $Destination -Filter "${subj}_*48K*.sofa" -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($existing -and (Test-Hdf5File -Path $existing.FullName)) {
-                $downloadedBytes += $existing.Length
+            $script:PinnedDest.VerifyStillConfined($script:CanonicalAllowedRoot)
+            $existingMatches = @(Get-ChildItem -LiteralPath $Destination -Filter "${subj}_*48K*.sofa" -ErrorAction SilentlyContinue)
+            $validExisting = $null
+            $validExistingLength = [long]0
+            foreach ($cand in $existingMatches) {
+                $candLen = [Merula.CatalogConfinedWriter]::InspectConfinedHdf5File($Destination, $cand.Name)
+                if ($candLen -ge 1024 -and $null -eq $validExisting) {
+                    $validExisting = $cand
+                    $validExistingLength = $candLen
+                }
+            }
+            if ($null -ne $validExisting) {
+                $downloadedBytes += $validExistingLength
                 $done++
-                Write-StatusJson -Status 'downloading' -Completed $done -Total $total -CurrentFile $existing.Name -DownloadedBytes $downloadedBytes
+                Write-StatusJson -Status 'downloading' -Completed $done -Total $total -CurrentFile $validExisting.Name -DownloadedBytes $downloadedBytes
                 continue
             }
             $zipName = "_${subj}_HRIR_SOFA.zip"
@@ -1034,22 +1107,35 @@ try {
         $downloadedBytes = Invoke-ParallelDownloads -WorkItems $workItems.ToArray() -Total $ids.Count -InitialCompleted 0 -InitialDownloadedBytes $downloadedBytes
     } elseif ($PackId -eq 'hutubs-measured-44k') {
         $hutubsOrigin = if ($NormalizedBaseUrl) { $NormalizedBaseUrl } else { 'https://depositonce.tu-berlin.de' }
-        $existingCount = @(Get-ChildItem -LiteralPath $Destination -Filter '*_HRIRs_measured.sofa' -ErrorAction SilentlyContinue).Count
+        $script:PinnedDest.VerifyStillConfined($script:CanonicalAllowedRoot)
+        $existingMatches = @(Get-ChildItem -LiteralPath $Destination -Filter '*_HRIRs_measured.sofa' -ErrorAction SilentlyContinue)
+        $existingCount = 0
+        $existingBytes = [long]0
+        foreach ($cand in $existingMatches) {
+            $candLen = [Merula.CatalogConfinedWriter]::InspectConfinedHdf5File($Destination, $cand.Name)
+            if ($candLen -ge 1024) {
+                $existingCount++
+                $existingBytes += $candLen
+            }
+        }
         if ($existingCount -ge 90) {
-            $downloadedBytes = (Get-ChildItem -LiteralPath $Destination -Filter '*_HRIRs_measured.sofa' | Measure-Object -Property Length -Sum).Sum
-            Write-StatusJson -Status 'downloaded' -Completed $existingCount -Total $existingCount -CurrentFile 'HUTUBS measured HRIRs' -DownloadedBytes $downloadedBytes -Force
+            $script:PinnedDest.VerifyStillConfined($script:CanonicalAllowedRoot)
+            $allSofaFiles = @(Get-ChildItem -LiteralPath $Destination -Filter '*.sofa' -ErrorAction SilentlyContinue)
+            foreach ($sofaFile in $allSofaFiles) {
+                [Merula.CatalogConfinedWriter]::VerifyExistingRegularFileConfined($Destination, $sofaFile.Name)
+            }
+            Write-StatusJson -Status 'downloaded' -Completed $existingCount -Total $existingCount -CurrentFile 'HUTUBS measured HRIRs' -DownloadedBytes $existingBytes -Force
             Write-MetricsJson -ExitCode 0
             exit 0
         }
         $zipName = '_HUTUBS_HRIRs.zip'
-        $zipPath = Join-Path $Destination $zipName
         Write-StatusJson -Status 'downloading' -Completed 0 -Total 96 -CurrentFile 'HRIRs.zip' -DownloadedBytes 0
         $primaryUrl = "$hutubsOrigin/bitstreams/9f8b8874-c567-43fa-9085-eac010599a66/download"
         $fallbackUrl = "$hutubsOrigin/server/api/core/bitstreams/9f8b8874-c567-43fa-9085-eac010599a66/content"
         try {
             [void](Invoke-DownloadFile -Url $primaryUrl -FileName $zipName -VerifyHdf5 $false)
             $testSig = New-Object byte[] 2
-            $fs = [System.IO.File]::OpenRead($zipPath)
+            $fs = [Merula.CatalogConfinedWriter]::OpenConfinedReadStream($Destination, $zipName)
             try { [void]$fs.Read($testSig, 0, 2) } finally { $fs.Dispose() }
             if ($testSig[0] -ne 0x50 -or $testSig[1] -ne 0x4B) { throw 'Primary URL did not return a ZIP archive' }
         } catch {
@@ -1058,8 +1144,11 @@ try {
         }
         try {
             Write-StatusJson -Status 'extracting' -Completed 0 -Total 96 -CurrentFile 'HRIRs.zip' -DownloadedBytes 0 -Force
-            $zip = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+            $script:PinnedDest.VerifyStillConfined($script:CanonicalAllowedRoot)
+            $zipStream = [Merula.CatalogConfinedWriter]::OpenConfinedReadStream($Destination, $zipName)
+            $zip = $null
             try {
+                $zip = New-Object System.IO.Compression.ZipArchive($zipStream, [System.IO.Compression.ZipArchiveMode]::Read, $false)
                 $entries = @($zip.Entries | Where-Object { $_.Name -like '*_HRIRs_measured.sofa' })
                 if ($entries.Count -eq 0) {
                     $entries = @($zip.Entries | Where-Object { $_.Name.ToLowerInvariant().EndsWith('.sofa') })
@@ -1085,7 +1174,7 @@ try {
                 }
                 if ($done -eq 0) { throw 'No valid measured SOFA files extracted from HUTUBS HRIRs.zip' }
             } finally {
-                $zip.Dispose()
+                if ($zip) { $zip.Dispose() } else { $zipStream.Dispose() }
             }
         } finally {
             try { [Merula.CatalogConfinedWriter]::DeleteFileConfined($Destination, $zipName) } catch {}
@@ -1094,6 +1183,9 @@ try {
 
     $script:PinnedDest.VerifyStillConfined($script:CanonicalAllowedRoot)
     $sofaFiles = @(Get-ChildItem -LiteralPath $Destination -Filter '*.sofa' -ErrorAction SilentlyContinue)
+    foreach ($sofaFile in $sofaFiles) {
+        [Merula.CatalogConfinedWriter]::VerifyExistingRegularFileConfined($Destination, $sofaFile.Name)
+    }
     Write-StatusJson -Status 'downloaded' -Completed $sofaFiles.Count -Total $sofaFiles.Count -CurrentFile '' -DownloadedBytes $downloadedBytes -Force
     $exitCode = 0
 } catch {

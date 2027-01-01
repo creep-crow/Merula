@@ -4435,7 +4435,7 @@
     },
     {
       "path": "modules/zig-scheduler/Download-SofaCatalog.ps1",
-      "sha256": "9804e3623b1689a72f7bfc0087eff41b076d2640e69e3785262ef04bc889d8a3"
+      "sha256": "0c79c8df475a9c92c8ed8e4a864d41a648ca2033a79244e22762c957c8db8981"
     },
     {
       "path": "modules/zig-scheduler/README.md",
@@ -4799,7 +4799,7 @@
     },
     {
       "path": "tools/Test-DownloadSofaCatalog.ps1",
-      "sha256": "841af21fb6fc67c79b0ca565d10dfaa82b16f1ec84505d89fbdc5586a90c9b0a"
+      "sha256": "82831cff1964d5bff19c35cfeb7b3c0e09f04d9a95afd4d90fd3f6e675b297cf"
     },
     {
       "path": "tools/Test-InvokePcmProfileCodegen.ps1",

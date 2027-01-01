@@ -268,6 +268,7 @@ function Start-DownloaderProcess {
         [string]$CancelFile,
         [string]$BaseUrl,
         [string]$MetricsFile,
+        [string]$AllowedRoot = '',
         [int]$MaxConcurrency = 6,
         [int]$RetryBaseDelayMs = 40
     )
@@ -290,6 +291,10 @@ function Start-DownloaderProcess {
     if ($CancelFile -ne '') {
         $argList.Add('-CancelFile')
         $argList.Add($CancelFile)
+    }
+    if ($AllowedRoot -ne '') {
+        $argList.Add('-AllowedRoot')
+        $argList.Add($AllowedRoot)
     }
     $argList.Add('-MaxConcurrency')
     $argList.Add([string]$MaxConcurrency)
@@ -329,11 +334,12 @@ function Invoke-DownloaderSync {
         [string]$CancelFile,
         [string]$BaseUrl,
         [string]$MetricsFile,
+        [string]$AllowedRoot = '',
         [int]$MaxConcurrency = 6,
         [int]$RetryBaseDelayMs = 40
     )
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $proc = Start-DownloaderProcess -PackId $PackId -Destination $Destination -StatusFile $StatusFile -CancelFile $CancelFile -BaseUrl $BaseUrl -MetricsFile $MetricsFile -MaxConcurrency $MaxConcurrency -RetryBaseDelayMs $RetryBaseDelayMs
+    $proc = Start-DownloaderProcess -PackId $PackId -Destination $Destination -StatusFile $StatusFile -CancelFile $CancelFile -BaseUrl $BaseUrl -MetricsFile $MetricsFile -AllowedRoot $AllowedRoot -MaxConcurrency $MaxConcurrency -RetryBaseDelayMs $RetryBaseDelayMs
     $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
     $stderrTask = $proc.StandardError.ReadToEndAsync()
     $proc.WaitForExit()
@@ -522,6 +528,144 @@ try {
     Assert-True (@(Get-ChildItem -LiteralPath $cancelDir -Filter '*.part').Count -eq 0) 'Cancellation should delete all .part files'
     Assert-True (@(Get-ChildItem -LiteralPath $cancelDir -Filter '_H*_HRIR_SOFA.zip').Count -eq 0) 'Cancellation should delete all _H*_HRIR_SOFA.zip files'
     Write-Output ("Cancellation test passed in {0}ms (exitCode={1}, status={2})" -f $cancelWatch.ElapsedMilliseconds, $cancelExitCode, $cancelStatusJson.status)
+
+    # 7. Confinement regression tests: skip-existing and count branches must reject symlinks/reparse points and hard links
+    $server.DelayMs = 0
+    $server.ClearFailures()
+    $confinedHome = Join-Path $tempRoot 'confined-home'
+    $outsideDir = Join-Path $tempRoot 'outside-home'
+    New-Item -ItemType Directory -Force -Path $confinedHome | Out-Null
+    New-Item -ItemType Directory -Force -Path $outsideDir | Out-Null
+    $outsideSofa = Join-Path $outsideDir 'outside_secret.sofa'
+    [System.IO.File]::WriteAllBytes($outsideSofa, (New-SyntheticHdf5Bytes -Tag 'OUTSIDE_SECRET'))
+
+    $newReparseEscape = {
+        param([string]$LinkPath, [string]$TargetFile, [string]$TargetDir)
+        try {
+            $null = New-Item -ItemType SymbolicLink -Path $LinkPath -Value $TargetFile -Force -ErrorAction Stop
+            return 'file-symlink'
+        } catch {
+            $null = New-Item -ItemType Junction -Path $LinkPath -Value $TargetDir -Force -ErrorAction Stop
+            return 'dir-junction'
+        }
+    }
+    $removeTestLink = {
+        param([string]$LinkPath, [string]$Kind)
+        try {
+            if ($Kind -eq 'dir-junction') {
+                [System.IO.Directory]::Delete($LinkPath, $false)
+            } else {
+                [System.IO.File]::Delete($LinkPath)
+            }
+        } catch {}
+    }
+
+    # 7a. Invoke-DownloadFile skip-existing (RIEC) rejects hard link and reparse point
+    $riecEscDir = Join-Path $confinedHome 'riec-escape'
+    New-Item -ItemType Directory -Force -Path $riecEscDir | Out-Null
+    $riecEscTarget = Join-Path $riecEscDir 'RIEC_hrir_subject_001.sofa'
+    $riecEscStatus = Join-Path $confinedHome 'riec-escape.status.json'
+    $riecEscMetrics = Join-Path $confinedHome 'riec-escape.metrics.json'
+
+    $null = New-Item -ItemType HardLink -Path $riecEscTarget -Value $outsideSofa -Force
+    try {
+        $server.ResetStats()
+        $riecHlRes = Invoke-DownloaderSync -PackId 'riec-east-asian-human-48k' -Destination $riecEscDir -StatusFile $riecEscStatus -CancelFile '' -BaseUrl $baseUrl -MetricsFile $riecEscMetrics -AllowedRoot $confinedHome -MaxConcurrency 1 -RetryBaseDelayMs 10
+        Assert-True ($riecHlRes.ExitCode -eq 1) "RIEC hard-link skip-existing should fail with exit 1, got $($riecHlRes.ExitCode)"
+        Assert-True ($riecHlRes.Status.status -eq 'failed') "RIEC hard-link status should be 'failed', got '$($riecHlRes.Status.status)'"
+        Assert-True ([string]$riecHlRes.Status.error -match 'Hard-linked file rejected') "RIEC hard-link error should mention hard-link rejection, got '$($riecHlRes.Status.error)'"
+        Assert-True ($server.TotalRequests -eq 0) "RIEC hard-link rejection should abort before downloading, got $($server.TotalRequests) requests"
+    } finally {
+        & $removeTestLink $riecEscTarget 'hard-link'
+    }
+
+    $riecReparseKind = & $newReparseEscape $riecEscTarget $outsideSofa $outsideDir
+    try {
+        $server.ResetStats()
+        $riecSymRes = Invoke-DownloaderSync -PackId 'riec-east-asian-human-48k' -Destination $riecEscDir -StatusFile $riecEscStatus -CancelFile '' -BaseUrl $baseUrl -MetricsFile $riecEscMetrics -AllowedRoot $confinedHome -MaxConcurrency 1 -RetryBaseDelayMs 10
+        Assert-True ($riecSymRes.ExitCode -eq 1) "RIEC $riecReparseKind skip-existing should fail with exit 1, got $($riecSymRes.ExitCode)"
+        Assert-True ($riecSymRes.Status.status -eq 'failed') "RIEC $riecReparseKind status should be 'failed', got '$($riecSymRes.Status.status)'"
+        Assert-True ([string]$riecSymRes.Status.error -match 'Reparse point') "RIEC $riecReparseKind error should mention reparse point rejection, got '$($riecSymRes.Status.error)'"
+        Assert-True ($server.TotalRequests -eq 0) "RIEC $riecReparseKind rejection should abort before downloading, got $($server.TotalRequests) requests"
+    } finally {
+        & $removeTestLink $riecEscTarget $riecReparseKind
+    }
+
+    # 7b. SADIE II existing-subject skip branch rejects hard link and reparse point without early-skipping
+    $sadieEscDir = Join-Path $confinedHome 'sadie-escape'
+    New-Item -ItemType Directory -Force -Path $sadieEscDir | Out-Null
+    $sadieEscTarget = Join-Path $sadieEscDir 'H3_48K_24bit_256tap_FIR_SOFA.sofa'
+    $sadieEscStatus = Join-Path $confinedHome 'sadie-escape.status.json'
+    $sadieEscMetrics = Join-Path $confinedHome 'sadie-escape.metrics.json'
+
+    $null = New-Item -ItemType HardLink -Path $sadieEscTarget -Value $outsideSofa -Force
+    try {
+        $server.ResetStats()
+        $sadieHlRes = Invoke-DownloaderSync -PackId 'sadie2-v2-2-human-48k' -Destination $sadieEscDir -StatusFile $sadieEscStatus -CancelFile '' -BaseUrl $baseUrl -MetricsFile $sadieEscMetrics -AllowedRoot $confinedHome -MaxConcurrency 2 -RetryBaseDelayMs 10
+        Assert-True ($sadieHlRes.ExitCode -eq 1) "SADIE II hard-link skip-existing should fail with exit 1, got $($sadieHlRes.ExitCode)"
+        Assert-True ($sadieHlRes.Status.status -eq 'failed') "SADIE II hard-link status should be 'failed', got '$($sadieHlRes.Status.status)'"
+        Assert-True ([string]$sadieHlRes.Status.error -match 'Hard-linked file rejected') "SADIE II hard-link error should mention hard-link rejection, got '$($sadieHlRes.Status.error)'"
+        Assert-True ($server.TotalRequests -eq 0) "SADIE II hard-link rejection should abort before downloading, got $($server.TotalRequests) requests"
+    } finally {
+        & $removeTestLink $sadieEscTarget 'hard-link'
+    }
+
+    $sadieReparseKind = & $newReparseEscape $sadieEscTarget $outsideSofa $outsideDir
+    try {
+        $server.ResetStats()
+        $sadieSymRes = Invoke-DownloaderSync -PackId 'sadie2-v2-2-human-48k' -Destination $sadieEscDir -StatusFile $sadieEscStatus -CancelFile '' -BaseUrl $baseUrl -MetricsFile $sadieEscMetrics -AllowedRoot $confinedHome -MaxConcurrency 2 -RetryBaseDelayMs 10
+        Assert-True ($sadieSymRes.ExitCode -eq 1) "SADIE II $sadieReparseKind skip-existing should fail with exit 1, got $($sadieSymRes.ExitCode)"
+        Assert-True ($sadieSymRes.Status.status -eq 'failed') "SADIE II $sadieReparseKind status should be 'failed', got '$($sadieSymRes.Status.status)'"
+        Assert-True ([string]$sadieSymRes.Status.error -match 'Reparse point') "SADIE II $sadieReparseKind error should mention reparse point rejection, got '$($sadieSymRes.Status.error)'"
+        Assert-True ($server.TotalRequests -eq 0) "SADIE II $sadieReparseKind rejection should abort before downloading, got $($server.TotalRequests) requests"
+    } finally {
+        & $removeTestLink $sadieEscTarget $sadieReparseKind
+    }
+
+    # 7c. HUTUBS existingCount accepts 90 confined regular files and rejects hard link / reparse point
+    $hutubsEscDir = Join-Path $confinedHome 'hutubs-escape'
+    New-Item -ItemType Directory -Force -Path $hutubsEscDir | Out-Null
+    $hutubsEscStatus = Join-Path $confinedHome 'hutubs-escape.status.json'
+    $hutubsEscMetrics = Join-Path $confinedHome 'hutubs-escape.metrics.json'
+    for ($i = 1; $i -le 90; $i++) {
+        $hName = 'pp{0:D2}_HRIRs_measured.sofa' -f $i
+        [System.IO.File]::WriteAllBytes((Join-Path $hutubsEscDir $hName), (New-SyntheticHdf5Bytes -Tag $hName))
+    }
+
+    $server.ResetStats()
+    $hutubsOkRes = Invoke-DownloaderSync -PackId 'hutubs-measured-44k' -Destination $hutubsEscDir -StatusFile $hutubsEscStatus -CancelFile '' -BaseUrl $baseUrl -MetricsFile $hutubsEscMetrics -AllowedRoot $confinedHome -MaxConcurrency 2 -RetryBaseDelayMs 10
+    Assert-True ($hutubsOkRes.ExitCode -eq 0) "HUTUBS valid confined existingCount should exit 0, got $($hutubsOkRes.ExitCode): $($hutubsOkRes.Stderr)"
+    Assert-True ($hutubsOkRes.Status.status -eq 'downloaded') "HUTUBS valid existingCount status should be 'downloaded', got '$($hutubsOkRes.Status.status)'"
+    Assert-True ($hutubsOkRes.Status.completed -eq 90) "HUTUBS valid existingCount expected 90 completed, got $($hutubsOkRes.Status.completed)"
+    Assert-True ($server.TotalRequests -eq 0) "HUTUBS valid existingCount should not hit server, got $($server.TotalRequests) requests"
+
+    $hutubsLastTarget = Join-Path $hutubsEscDir 'pp90_HRIRs_measured.sofa'
+    [System.IO.File]::Delete($hutubsLastTarget)
+    $null = New-Item -ItemType HardLink -Path $hutubsLastTarget -Value $outsideSofa -Force
+    try {
+        $server.ResetStats()
+        $hutubsHlRes = Invoke-DownloaderSync -PackId 'hutubs-measured-44k' -Destination $hutubsEscDir -StatusFile $hutubsEscStatus -CancelFile '' -BaseUrl $baseUrl -MetricsFile $hutubsEscMetrics -AllowedRoot $confinedHome -MaxConcurrency 2 -RetryBaseDelayMs 10
+        Assert-True ($hutubsHlRes.ExitCode -eq 1) "HUTUBS hard-link existingCount should fail with exit 1, got $($hutubsHlRes.ExitCode)"
+        Assert-True ($hutubsHlRes.Status.status -eq 'failed') "HUTUBS hard-link status should be 'failed', got '$($hutubsHlRes.Status.status)'"
+        Assert-True ([string]$hutubsHlRes.Status.error -match 'Hard-linked file rejected') "HUTUBS hard-link error should mention hard-link rejection, got '$($hutubsHlRes.Status.error)'"
+        Assert-True ($server.TotalRequests -eq 0) "HUTUBS hard-link rejection should abort before downloading, got $($server.TotalRequests) requests"
+    } finally {
+        & $removeTestLink $hutubsLastTarget 'hard-link'
+    }
+
+    $hutubsReparseKind = & $newReparseEscape $hutubsLastTarget $outsideSofa $outsideDir
+    try {
+        $server.ResetStats()
+        $hutubsSymRes = Invoke-DownloaderSync -PackId 'hutubs-measured-44k' -Destination $hutubsEscDir -StatusFile $hutubsEscStatus -CancelFile '' -BaseUrl $baseUrl -MetricsFile $hutubsEscMetrics -AllowedRoot $confinedHome -MaxConcurrency 2 -RetryBaseDelayMs 10
+        Assert-True ($hutubsSymRes.ExitCode -eq 1) "HUTUBS $hutubsReparseKind existingCount should fail with exit 1, got $($hutubsSymRes.ExitCode)"
+        Assert-True ($hutubsSymRes.Status.status -eq 'failed') "HUTUBS $hutubsReparseKind status should be 'failed', got '$($hutubsSymRes.Status.status)'"
+        Assert-True ([string]$hutubsSymRes.Status.error -match 'Reparse point') "HUTUBS $hutubsReparseKind error should mention reparse point rejection, got '$($hutubsSymRes.Status.error)'"
+        Assert-True ($server.TotalRequests -eq 0) "HUTUBS $hutubsReparseKind rejection should abort before downloading, got $($server.TotalRequests) requests"
+    } finally {
+        & $removeTestLink $hutubsLastTarget $hutubsReparseKind
+    }
+
+    Write-Output 'Confinement skip-existing/count regression tests passed (RIEC, SADIE II, HUTUBS).'
 
     Write-Output 'Download-SofaCatalog.ps1 benchmark and regression tests passed.'
 } finally {
