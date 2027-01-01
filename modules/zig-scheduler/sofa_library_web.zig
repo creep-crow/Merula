@@ -10,13 +10,42 @@ const config_file = @import("config_file.zig");
 const backend = @import("backend.zig");
 const validate_binaural = @import("validate_binaural.zig");
 const module_guard = @import("module_guard.zig");
-const c = u.c;
 
 const child_timeout_ms: u32 = 30_000;
-const child_reap_timeout_ms: c.DWORD = 5_000;
-const scan_timeout_ms: c.DWORD = 120_000;
+const scan_timeout_ms: u32 = 120_000;
+const terminate_reap_timeout_ms: u32 = 2_000;
+const max_scan_workers: u32 = 2;
+const max_sync_subprocesses: usize = 2;
+const max_scan_states: usize = 16;
 
-fn inspectTimeoutMs(command: []const u8) c.DWORD {
+const win_wait_object_0: u32 = 0x0000_0000;
+const win_wait_object_1: u32 = win_wait_object_0 + 1;
+const win_wait_abandoned: u32 = 0x0000_0080;
+const win_wait_timeout: u32 = 0x0000_0102;
+const win_wait_failed: u32 = 0xFFFF_FFFF;
+const win_wait_slice_ms: u32 = 25;
+
+const ChildWaitOutcome = enum {
+    exited,
+    cancelled,
+    timed_out,
+    wait_failed,
+};
+
+fn classifyWindowsWaitResult(wait_res: u32) ChildWaitOutcome {
+    return switch (wait_res) {
+        win_wait_object_0 => .exited,
+        win_wait_timeout => .timed_out,
+        else => .wait_failed,
+    };
+}
+
+fn classifyWindowsMultiWaitResult(wait_res: u32, has_cancel_event: bool) ChildWaitOutcome {
+    if (has_cancel_event and wait_res == win_wait_object_1) return .cancelled;
+    return classifyWindowsWaitResult(wait_res);
+}
+
+fn inspectTimeoutMs(command: []const u8) u32 {
     if (std.mem.eql(u8, command, "inspect-sofa") or std.mem.eql(u8, command, "build-candidates")) {
         return scan_timeout_ms;
     }
@@ -31,11 +60,41 @@ pub const RequestContext = struct {
     allow_runtime_fallback: bool = false,
 };
 
+const SubprocessLimiter = struct {
+    mutex: std.Thread.Mutex = .{},
+    active: usize = 0,
+    max_concurrent: usize = max_sync_subprocesses,
+
+    fn tryAcquire(self: *SubprocessLimiter) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.active >= self.max_concurrent) return false;
+        self.active += 1;
+        return true;
+    }
+
+    fn release(self: *SubprocessLimiter) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.active > 0) self.active -= 1;
+    }
+
+    fn currentActive(self: *SubprocessLimiter) usize {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.active;
+    }
+};
+
 const ScanState = struct {
     id: u64,
     status: []const u8,
     results: []const u8,
     summary: []const u8,
+    library_id: ?[]const u8 = null,
+    library_revision: ?u64 = null,
+    changed: bool = false,
+    error_code: ?[]const u8 = null,
     owned: bool = true,
 
     fn deinit(self: *ScanState) void {
@@ -43,11 +102,49 @@ const ScanState = struct {
             u.a.free(self.status);
             u.a.free(self.results);
             u.a.free(self.summary);
+            if (self.library_id) |lib_id| u.a.free(lib_id);
+            if (self.error_code) |err_code| u.a.free(err_code);
         }
         self.* = undefined;
     }
 };
+
+const ActiveChild = struct {
+    id: std.process.Child.Id,
+    job: if (builtin.os.tag == .windows) ?u.c.HANDLE else void = if (builtin.os.tag == .windows) null else {},
+    cancel_event: if (builtin.os.tag == .windows) ?u.c.HANDLE else void = if (builtin.os.tag == .windows) null else {},
+};
+
+const ScanRecord = struct {
+    id: u64,
+    status: []u8,
+    results: []u8,
+    summary: []u8,
+    library_id: ?[]u8 = null,
+    library_revision: ?u64 = null,
+    changed: bool = false,
+    error_code: ?[]u8 = null,
+    cancel_requested: bool = false,
+    committing: bool = false,
+    active_child: ?ActiveChild = null,
+    created_seq: u64 = 0,
+
+    fn deinit(self: *ScanRecord) void {
+        u.a.free(self.status);
+        u.a.free(self.results);
+        u.a.free(self.summary);
+        if (self.library_id) |lib_id| u.a.free(lib_id);
+        if (self.error_code) |err_code| u.a.free(err_code);
+        self.* = undefined;
+    }
+
+    fn isRunning(self: *const ScanRecord) bool {
+        return std.mem.eql(u8, self.status, "running");
+    }
+};
+
 var scan_counter = std.atomic.Value(u64).init(0);
+var scan_seq_counter = std.atomic.Value(u64).init(0);
 var download_counter = std.atomic.Value(u64).init(0);
 var compile_request_counter = std.atomic.Value(u64).init(0);
 
@@ -236,7 +333,7 @@ const CatalogDownloadJob = struct {
             .@"error" = err_msg,
         }) catch return;
         defer u.a.free(payload);
-        u.write(self.status_path, payload) catch {};
+        writeUnlockedAtomic(self.status_path, payload) catch {};
     }
 
     fn run(self: *CatalogDownloadJob) void {
@@ -326,41 +423,103 @@ const CatalogDownloadJob = struct {
             .root = self.root,
             .backend_runtime_dir = self.backend_runtime_dir,
         };
-        const inspected = inspect(req_ctx, "inspect-sofa", scan_body) catch |err| switch (err) {
+        const ndjson_stdout = runInspectSubprocess(req_ctx, "inspect-sofa", scan_body, null) catch |err| switch (err) {
             error.BinauralInspectTimeout => {
                 self.writeStatus("failed", file_count, file_count, "", downloaded_bytes, null, "BinauralInspectTimeout");
                 return;
             },
             else => null,
         };
-        if (inspected) |metadata| {
-            defer u.a.free(metadata);
-            _ = upsertLibrary(self.libraries_path, metadata) catch {
+        if (ndjson_stdout) |stdout| {
+            defer u.a.free(stdout);
+            var inspected = parseInspectedLibrary(stdout, scan_body, null) catch {
+                self.writeStatus("failed", file_count, file_count, "", downloaded_bytes, null, "BinauralInspectFailed");
+                return;
+            } orelse {
+                self.writeStatus("failed", file_count, file_count, "", downloaded_bytes, null, "BinauralInspectFailed");
+                return;
+            };
+            defer inspected.deinit();
+            _ = upsertLibrary(self.libraries_path, &inspected.library_value) catch {
                 self.writeStatus("failed", file_count, file_count, "", downloaded_bytes, null, "LibrarySaveFailed");
                 return;
             };
-            var lib_id: ?[]const u8 = self.library_name;
-            if (u.parse(metadata)) |parsed_const| {
-                var parsed = parsed_const;
-                defer parsed.deinit();
-                if (u.string(u.field(parsed.value, "id"))) |found_id| {
-                    lib_id = found_id;
-                    self.writeStatus("complete", file_count, file_count, "", downloaded_bytes, lib_id, null);
-                    return;
-                } else |_| {}
-            } else |_| {}
+            const lib_id: ?[]const u8 = if (inspected.id.len != 0) inspected.id else self.library_name;
             self.writeStatus("complete", file_count, file_count, "", downloaded_bytes, lib_id, null);
         } else {
             self.writeStatus("failed", file_count, file_count, "", downloaded_bytes, null, "BinauralInspectFailed");
         }
     }
 };
-var scan_states: [16]?ScanState = [_]?ScanState{null} ** 16;
+var scan_states: [max_scan_states]?ScanRecord = [_]?ScanRecord{null} ** max_scan_states;
 var scan_mutex: std.Thread.Mutex = .{};
+var scan_commit_cond: std.Thread.Condition = .{};
+var posix_write_mutex: std.Thread.Mutex = .{};
+var sync_subprocess_limiter: SubprocessLimiter = .{};
+var scan_pool_mutex: std.Thread.Mutex = .{};
+var scan_pool: std.Thread.Pool = undefined;
+var scan_pool_initialized: bool = false;
 var audition_inflight = std.atomic.Value(usize).init(0);
+
+fn ensureScanPool() !*std.Thread.Pool {
+    scan_pool_mutex.lock();
+    defer scan_pool_mutex.unlock();
+    if (!scan_pool_initialized) {
+        try scan_pool.init(.{ .allocator = u.a, .n_jobs = max_scan_workers });
+        scan_pool_initialized = true;
+    }
+    return &scan_pool;
+}
+
+/// Cancels any active background SOFA scans and cleanly drains the dedicated
+/// scan worker pool. Safe to call even if no scan was ever started.
+pub fn shutdown() void {
+    {
+        scan_mutex.lock();
+        defer scan_mutex.unlock();
+        for (&scan_states) |*slot| {
+            if (slot.*) |*record| {
+                if (record.isRunning() and !record.committing) {
+                    record.cancel_requested = true;
+                    if (u.a.dupe(u8, "cancelled")) |cancelled_status| {
+                        u.a.free(record.status);
+                        record.status = cancelled_status;
+                    } else |_| {}
+                    if (record.active_child) |child_id| {
+                        terminateChildProcess(child_id);
+                    }
+                }
+            }
+        }
+    }
+    scan_pool_mutex.lock();
+    defer scan_pool_mutex.unlock();
+    if (scan_pool_initialized) {
+        scan_pool.deinit();
+        scan_pool_initialized = false;
+    }
+}
 
 fn jsonPath(ctx: RequestContext, name: []const u8) ![]u8 {
     return u.join(&.{ ctx.home, name });
+}
+
+fn sendRawResponse(stream: std.net.Stream, code: u16, content_type: []const u8, bytes: []const u8) !void {
+    if (builtin.os.tag == .windows) {
+        try backend.sendResponse(stream, code, content_type, bytes);
+    } else {
+        const headers = try u.fmt(
+            "HTTP/1.1 {d} Result\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n",
+            .{ code, content_type, bytes.len },
+        );
+        defer u.a.free(headers);
+        try stream.writer().writeAll(headers);
+        try stream.writer().writeAll(bytes);
+    }
+}
+
+fn sendRawJson(stream: std.net.Stream, code: u16, bytes: []const u8) !void {
+    try sendRawResponse(stream, code, "application/json; charset=utf-8", bytes);
 }
 
 fn pathIsUnder(path: []const u8, base: []const u8) bool {
@@ -427,11 +586,15 @@ fn pathUnderHome(ctx: RequestContext, raw: []const u8, allow_managed_sofa: bool)
     if (!in_home and !in_root and managed_root == null) return error.InvalidPath;
     if (std.fs.cwd().statFile(resolved)) |stat| {
         if (stat.kind == .file) {
-            const base = if (in_home) home else if (in_root) root else managed_root.?;
-            const verified = module_guard.resolveConfinedFileNoReparse(u.a, base, resolved) catch return error.InvalidPath;
+            if (builtin.os.tag == .windows) {
+                const base = if (in_home) home else if (in_root) root else managed_root.?;
+                const verified = module_guard.resolveConfinedFileNoReparse(u.a, base, resolved) catch return error.InvalidPath;
+                if (managed_root) |owned| u.a.free(owned);
+                u.a.free(resolved);
+                return verified;
+            }
             if (managed_root) |owned| u.a.free(owned);
-            u.a.free(resolved);
-            return verified;
+            return resolved;
         }
     } else |_| {}
     if (managed_root) |owned| u.a.free(owned);
@@ -471,7 +634,7 @@ fn containsPii(value: u.Value) bool {
 fn send(stream: std.net.Stream, code: u16, value: anytype) !void {
     const bytes = try u.json(value);
     defer u.a.free(bytes);
-    try backend.sendResponse(stream, code, "application/json; charset=utf-8", bytes);
+    try sendRawJson(stream, code, bytes);
 }
 
 fn parseJsonObject(body: []const u8) !std.json.Parsed(u.Value) {
@@ -542,7 +705,7 @@ fn dispatchInspect(
     body: []const u8,
     options: InspectDispatchOptions,
 ) !?[]u8 {
-    const result = inspect(ctx, command, body) catch |err| {
+    const result = runInspectSubprocess(ctx, command, body, null) catch |err| {
         try sendInspectFailure(stream, err, options);
         return null;
     };
@@ -562,10 +725,10 @@ const FinalizedScan = struct {
 };
 
 fn persistAndRememberScan(libraries_path: []const u8, scan_id: u64, metadata: []const u8) !FinalizedScan {
-    const revision = try upsertLibrary(libraries_path, metadata);
     var parsed = try u.parse(metadata);
     errdefer parsed.deinit();
     if (parsed.value != .object) return error.InvalidLibraryPatch;
+    const revision = try upsertLibrary(libraries_path, &parsed.value);
     const results = try u.json(u.field(parsed.value, "results"));
     defer u.a.free(results);
     const summary = try u.json(u.field(parsed.value, "summary"));
@@ -573,39 +736,6 @@ fn persistAndRememberScan(libraries_path: []const u8, scan_id: u64, metadata: []
     try rememberScan(scan_id, "complete", results, summary);
     try parsed.value.object.put("revision", .{ .integer = @intCast(revision) });
     return .{ .revision = revision, .parsed = parsed };
-}
-
-fn finalizeScanResponse(
-    stream: std.net.Stream,
-    libraries_path: []const u8,
-    scan_id: u64,
-    metadata: []const u8,
-    include_changed: bool,
-) !void {
-    var finalized = try persistAndRememberScan(libraries_path, scan_id, metadata);
-    defer finalized.deinit();
-    const results = u.field(finalized.parsed.value, "results");
-    const summary = u.field(finalized.parsed.value, "summary");
-    if (include_changed) {
-        try send(stream, 200, .{
-            .scanId = scan_id,
-            .status = "complete",
-            .revision = finalized.revision,
-            .library = finalized.parsed.value,
-            .changed = true,
-            .results = results,
-            .summary = summary,
-        });
-    } else {
-        try send(stream, 200, .{
-            .scanId = scan_id,
-            .status = "complete",
-            .revision = finalized.revision,
-            .results = results,
-            .summary = summary,
-            .library = finalized.parsed.value,
-        });
-    }
 }
 
 fn readOrEmpty(path: []const u8, field_name: []const u8) ![]u8 {
@@ -616,10 +746,65 @@ fn readOrEmpty(path: []const u8, field_name: []const u8) ![]u8 {
     return bytes;
 }
 
+fn writeAtomicPosix(path: []const u8, bytes: []const u8) !void {
+    if (std.fs.path.dirname(path)) |parent| {
+        try std.fs.cwd().makePath(parent);
+    }
+    var nonce: [8]u8 = undefined;
+    std.crypto.random.bytes(&nonce);
+    const tmp = try u.fmt("{s}.{s}.tmp", .{ path, std.fmt.fmtSliceHexLower(&nonce) });
+    defer u.a.free(tmp);
+    const file = try std.fs.cwd().createFile(tmp, .{});
+    {
+        errdefer file.close();
+        try file.writeAll(bytes);
+    }
+    file.close();
+    errdefer std.fs.cwd().deleteFile(tmp) catch {};
+    try std.fs.cwd().rename(tmp, path);
+}
+
+const FileWriteGuard = if (builtin.os.tag == .windows) struct {
+    lock: config_file.WriteLock,
+
+    fn acquire(path: []const u8) !@This() {
+        return .{ .lock = try config_file.WriteLock.acquire(path) };
+    }
+
+    fn release(self: *@This()) void {
+        self.lock.release();
+    }
+} else struct {
+    fn acquire(_: []const u8) !@This() {
+        posix_write_mutex.lock();
+        return .{};
+    }
+
+    fn release(_: *@This()) void {
+        posix_write_mutex.unlock();
+    }
+};
+
+fn writeUnlockedAtomic(path: []const u8, bytes: []const u8) !void {
+    if (builtin.os.tag == .windows) {
+        try u.write(path, bytes);
+    } else {
+        try writeAtomicPosix(path, bytes);
+    }
+}
+
 fn writeLocked(path: []const u8, bytes: []const u8) !void {
-    var lock = try config_file.WriteLock.acquire(path);
-    defer lock.release();
-    try u.write(path, bytes);
+    var guard = try FileWriteGuard.acquire(path);
+    defer guard.release();
+    try writeUnlockedAtomic(path, bytes);
+}
+
+fn writeTempRequestFile(path: []const u8, bytes: []const u8) !void {
+    if (builtin.os.tag == .windows) {
+        try u.writeAtomicNoSync(path, bytes);
+    } else {
+        try writeAtomicPosix(path, bytes);
+    }
 }
 
 fn writeJsonLocked(path: []const u8, value: anytype) !void {
@@ -634,8 +819,57 @@ fn scanId() u64 {
     return now * 1000 + serial % 1000;
 }
 
+fn findScanSlotLocked(id: u64) ?usize {
+    for (scan_states, 0..) |entry, idx| {
+        if (entry) |state| {
+            if (state.id == id) return idx;
+        }
+    }
+    return null;
+}
+
+fn allocateScanSlotLocked() ?usize {
+    for (scan_states, 0..) |entry, idx| {
+        if (entry == null) return idx;
+    }
+    var oldest_idx: ?usize = null;
+    var oldest_seq: u64 = std.math.maxInt(u64);
+    for (scan_states, 0..) |entry, idx| {
+        if (entry) |state| {
+            if (!state.isRunning() and state.created_seq < oldest_seq) {
+                oldest_seq = state.created_seq;
+                oldest_idx = idx;
+            }
+        }
+    }
+    return oldest_idx;
+}
+
+fn registerRunningScan(id: u64, rescan_library_id: ?[]const u8) !void {
+    const owned_status = try u.a.dupe(u8, "running");
+    errdefer u.a.free(owned_status);
+    const owned_results = try u.a.dupe(u8, "[]");
+    errdefer u.a.free(owned_results);
+    const owned_summary = try u.a.dupe(u8, "{}");
+    errdefer u.a.free(owned_summary);
+    const owned_lib_id: ?[]u8 = if (rescan_library_id) |lib_id| try u.a.dupe(u8, lib_id) else null;
+    errdefer if (owned_lib_id) |lib_id| u.a.free(lib_id);
+
+    scan_mutex.lock();
+    defer scan_mutex.unlock();
+    const slot = allocateScanSlotLocked() orelse return error.ScanQueueFull;
+    if (scan_states[slot]) |*old| old.deinit();
+    scan_states[slot] = .{
+        .id = id,
+        .status = owned_status,
+        .results = owned_results,
+        .summary = owned_summary,
+        .library_id = owned_lib_id,
+        .created_seq = scan_seq_counter.fetchAdd(1, .monotonic) + 1,
+    };
+}
+
 fn rememberScan(id: u64, status: []const u8, results: []const u8, summary: []const u8) !void {
-    const slot = @as(usize, @intCast(id % scan_states.len));
     const owned_status = try u.a.dupe(u8, status);
     errdefer u.a.free(owned_status);
     const owned_results = try u.a.dupe(u8, results);
@@ -644,27 +878,386 @@ fn rememberScan(id: u64, status: []const u8, results: []const u8, summary: []con
     errdefer u.a.free(owned_summary);
     scan_mutex.lock();
     defer scan_mutex.unlock();
+    const slot = findScanSlotLocked(id) orelse allocateScanSlotLocked() orelse @as(usize, @intCast(id % scan_states.len));
     if (scan_states[slot]) |*old| old.deinit();
-    scan_states[slot] = .{ .id = id, .status = owned_status, .results = owned_results, .summary = owned_summary };
+    scan_states[slot] = .{
+        .id = id,
+        .status = owned_status,
+        .results = owned_results,
+        .summary = owned_summary,
+        .created_seq = scan_seq_counter.fetchAdd(1, .monotonic) + 1,
+    };
+}
+
+fn beginScanCommit(id: u64) bool {
+    scan_mutex.lock();
+    defer scan_mutex.unlock();
+    const slot = findScanSlotLocked(id) orelse return false;
+    const record = &scan_states[slot].?;
+    if (record.cancel_requested or !record.isRunning()) return false;
+    record.committing = true;
+    return true;
+}
+
+fn completeScan(
+    id: u64,
+    results: []const u8,
+    summary: []const u8,
+    library_id: ?[]const u8,
+    library_revision: u64,
+    changed: bool,
+) !void {
+    const owned_status = try u.a.dupe(u8, "complete");
+    errdefer u.a.free(owned_status);
+    const owned_results = try u.a.dupe(u8, results);
+    errdefer u.a.free(owned_results);
+    const owned_summary = try u.a.dupe(u8, summary);
+    errdefer u.a.free(owned_summary);
+    const owned_lib_id: ?[]u8 = if (library_id) |lib_id| try u.a.dupe(u8, lib_id) else null;
+    errdefer if (owned_lib_id) |lib_id| u.a.free(lib_id);
+
+    var notify_commit = false;
+    defer if (notify_commit) scan_commit_cond.broadcast();
+
+    scan_mutex.lock();
+    defer scan_mutex.unlock();
+    const slot = findScanSlotLocked(id) orelse {
+        u.a.free(owned_status);
+        u.a.free(owned_results);
+        u.a.free(owned_summary);
+        if (owned_lib_id) |lib_id| u.a.free(lib_id);
+        return;
+    };
+    const record = &scan_states[slot].?;
+    if (record.committing) {
+        record.committing = false;
+        notify_commit = true;
+    }
+    if (record.cancel_requested) {
+        u.a.free(owned_status);
+        u.a.free(owned_results);
+        u.a.free(owned_summary);
+        if (owned_lib_id) |lib_id| u.a.free(lib_id);
+        return;
+    }
+    u.a.free(record.status);
+    u.a.free(record.results);
+    u.a.free(record.summary);
+    if (record.library_id) |old_id| u.a.free(old_id);
+    if (record.error_code) |old_err| u.a.free(old_err);
+    record.status = owned_status;
+    record.results = owned_results;
+    record.summary = owned_summary;
+    record.library_id = owned_lib_id;
+    record.library_revision = library_revision;
+    record.changed = changed;
+    record.error_code = null;
+}
+
+fn failScan(id: u64, error_code: []const u8) void {
+    const owned_status = u.a.dupe(u8, "failed") catch null;
+    const owned_error = if (owned_status != null) u.a.dupe(u8, error_code) catch null else null;
+    var notify_commit = false;
+    defer if (notify_commit) scan_commit_cond.broadcast();
+
+    scan_mutex.lock();
+    defer scan_mutex.unlock();
+    const slot = findScanSlotLocked(id) orelse {
+        if (owned_status) |s| u.a.free(s);
+        if (owned_error) |e| u.a.free(e);
+        return;
+    };
+    const record = &scan_states[slot].?;
+    if (record.committing) {
+        record.committing = false;
+        notify_commit = true;
+    }
+    if (record.cancel_requested or owned_status == null or owned_error == null) {
+        if (owned_status) |s| u.a.free(s);
+        if (owned_error) |e| u.a.free(e);
+        return;
+    }
+    u.a.free(record.status);
+    if (record.error_code) |old_err| u.a.free(old_err);
+    record.status = owned_status.?;
+    record.error_code = owned_error.?;
+}
+
+fn isScanCancelled(id: u64) bool {
+    scan_mutex.lock();
+    defer scan_mutex.unlock();
+    const slot = findScanSlotLocked(id) orelse return true;
+    return scan_states[slot].?.cancel_requested;
+}
+
+fn createKillOnCloseJob(child_id: std.process.Child.Id) if (builtin.os.tag == .windows) ?u.c.HANDLE else void {
+    if (builtin.os.tag != .windows) return {};
+    if (builtin.is_test and test_disable_windows_job) return null;
+    const job = u.c.CreateJobObjectW(null, null) orelse return null;
+    var info = std.mem.zeroes(u.c.JOBOBJECT_EXTENDED_LIMIT_INFORMATION);
+    info.BasicLimitInformation.LimitFlags = u.c.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (u.c.SetInformationJobObject(
+        job,
+        u.c.JobObjectExtendedLimitInformation,
+        &info,
+        @sizeOf(u.c.JOBOBJECT_EXTENDED_LIMIT_INFORMATION),
+    ) == 0) {
+        _ = u.c.CloseHandle(job);
+        return null;
+    }
+    if (u.c.AssignProcessToJobObject(job, @ptrCast(child_id)) == 0) {
+        _ = u.c.CloseHandle(job);
+        return null;
+    }
+    return job;
+}
+
+fn closeWindowsJob(job_ptr: *if (builtin.os.tag == .windows) ?u.c.HANDLE else void) void {
+    if (builtin.os.tag != .windows) return;
+    if (job_ptr.*) |job| {
+        _ = u.c.TerminateJobObject(job, 1);
+        _ = u.c.CloseHandle(job);
+        job_ptr.* = null;
+    }
+}
+
+fn posixSetPgid(pid: std.posix.pid_t, pgid: std.posix.pid_t) void {
+    if (builtin.os.tag == .linux) {
+        _ = std.os.linux.syscall2(.setpgid, @bitCast(@as(isize, pid)), @bitCast(@as(isize, pgid)));
+    } else if (builtin.os.tag != .windows and builtin.link_libc) {
+        const c_pgid = struct {
+            extern "c" fn setpgid(p: std.posix.pid_t, g: std.posix.pid_t) c_int;
+        };
+        _ = c_pgid.setpgid(pid, pgid);
+    }
+}
+
+fn setPosixFdNonBlocking(fd: std.posix.fd_t) void {
+    if (builtin.os.tag == .windows) return;
+    const flags = std.posix.fcntl(fd, std.posix.F.GETFL, 0) catch return;
+    var o_flags: std.posix.O = @bitCast(@as(u32, @truncate(flags)));
+    o_flags.NONBLOCK = true;
+    const updated: u32 = @bitCast(o_flags);
+    _ = std.posix.fcntl(fd, std.posix.F.SETFL, @as(usize, updated)) catch {};
+}
+
+fn spawnPosixInNewProcessGroup(
+    allocator: std.mem.Allocator,
+    argv: []const []const u8,
+    child: *std.process.Child,
+) !void {
+    if (builtin.os.tag == .windows) unreachable;
+    if (argv.len == 0) return error.InvalidArgv;
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const argv_buf = try arena.allocSentinel(?[*:0]const u8, argv.len, null);
+    for (argv, 0..) |arg, i| {
+        argv_buf[i] = (try arena.dupeZ(u8, arg)).ptr;
+    }
+
+    const envp: [*:null]const ?[*:0]const u8 = blk: {
+        if (builtin.link_libc) {
+            break :blk (try std.process.createEnvironFromExisting(arena, std.c.environ, .{})).ptr;
+        } else {
+            break :blk (try std.process.createEnvironFromExisting(arena, @ptrCast(std.os.environ.ptr), .{})).ptr;
+        }
+    };
+
+    const stdout_pipe = try std.posix.pipe2(.{ .CLOEXEC = true });
+    errdefer {
+        std.posix.close(stdout_pipe[0]);
+        std.posix.close(stdout_pipe[1]);
+    }
+    const stderr_pipe = try std.posix.pipe2(.{ .CLOEXEC = true });
+    errdefer {
+        std.posix.close(stderr_pipe[0]);
+        std.posix.close(stderr_pipe[1]);
+    }
+    const exec_pipe = try std.posix.pipe2(.{ .CLOEXEC = true });
+    errdefer {
+        std.posix.close(exec_pipe[0]);
+        std.posix.close(exec_pipe[1]);
+    }
+    const dev_null_fd = try std.posix.openZ("/dev/null", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    errdefer std.posix.close(dev_null_fd);
+
+    const pid_result = try std.posix.fork();
+    if (pid_result == 0) {
+        // Put the child into its own process group (pgid == child pid) before exec
+        // so killing -pgid terminates shell-wrapped grandchildren as well.
+        posixSetPgid(0, 0);
+        std.posix.dup2(dev_null_fd, std.posix.STDIN_FILENO) catch {
+            _ = std.posix.write(exec_pipe[1], "1") catch {};
+            std.posix.exit(127);
+        };
+        std.posix.dup2(stdout_pipe[1], std.posix.STDOUT_FILENO) catch {
+            _ = std.posix.write(exec_pipe[1], "1") catch {};
+            std.posix.exit(127);
+        };
+        std.posix.dup2(stderr_pipe[1], std.posix.STDERR_FILENO) catch {
+            _ = std.posix.write(exec_pipe[1], "1") catch {};
+            std.posix.exit(127);
+        };
+        std.posix.close(stdout_pipe[0]);
+        std.posix.close(stderr_pipe[0]);
+        std.posix.close(exec_pipe[0]);
+
+        const exec_err = std.posix.execvpeZ_expandArg0(.no_expand, argv_buf.ptr[0].?, argv_buf.ptr, envp);
+        const marker = [_]u8{@max(@as(u8, @truncate(@intFromError(exec_err))), 1)};
+        _ = std.posix.write(exec_pipe[1], &marker) catch {};
+        std.posix.exit(127);
+    }
+
+    const pid: std.posix.pid_t = @intCast(pid_result);
+    // Race-free POSIX pattern: also setpgid from parent so the process group exists
+    // immediately even if the child has not executed its setpgid yet.
+    posixSetPgid(pid, pid);
+
+    std.posix.close(dev_null_fd);
+    std.posix.close(stdout_pipe[1]);
+    std.posix.close(stderr_pipe[1]);
+    std.posix.close(exec_pipe[1]);
+
+    var exec_err_byte: [1]u8 = undefined;
+    const n = std.posix.read(exec_pipe[0], &exec_err_byte) catch 1;
+    std.posix.close(exec_pipe[0]);
+    if (n != 0) {
+        std.posix.close(stdout_pipe[0]);
+        std.posix.close(stderr_pipe[0]);
+        _ = std.posix.waitpid(pid, 0);
+        return error.ChildSpawnFailed;
+    }
+
+    child.id = pid;
+    child.stdin = null;
+    setPosixFdNonBlocking(stdout_pipe[0]);
+    setPosixFdNonBlocking(stderr_pipe[0]);
+    child.stdout = .{ .handle = stdout_pipe[0] };
+    child.stderr = .{ .handle = stderr_pipe[0] };
+    child.err_pipe = null;
+}
+
+fn terminatePosixProcessGroup(active: ActiveChild) void {
+    if (builtin.os.tag == .windows) return;
+    if (active.id > 1) {
+        std.posix.kill(-active.id, std.posix.SIG.KILL) catch {};
+    }
+}
+
+fn terminateChildProcess(active: ActiveChild) void {
+    if (builtin.os.tag == .windows) {
+        if (active.cancel_event) |ev| {
+            _ = u.c.SetEvent(ev);
+        }
+        if (active.job) |job| {
+            _ = u.c.TerminateJobObject(job, 1);
+        }
+        _ = u.c.TerminateProcess(@ptrCast(active.id), 1);
+    } else {
+        terminatePosixProcessGroup(active);
+        if (active.id > 0) {
+            std.posix.kill(active.id, std.posix.SIG.KILL) catch {};
+        }
+    }
+}
+
+fn cancelScan(id_text: []const u8) !?[]u8 {
+    const id = std.fmt.parseInt(u64, id_text, 10) catch return null;
+    scan_mutex.lock();
+    defer scan_mutex.unlock();
+    while (true) {
+        const slot = findScanSlotLocked(id) orelse return null;
+        const record = &scan_states[slot].?;
+        if (record.committing) {
+            // Wait for the in-flight upsertLibrary commit to settle so cancel
+            // never reports "cancelled" for a scan that already wrote library state.
+            scan_commit_cond.wait(&scan_mutex);
+            continue;
+        }
+        if (record.isRunning()) {
+            const cancelled_status = try u.a.dupe(u8, "cancelled");
+            record.cancel_requested = true;
+            u.a.free(record.status);
+            record.status = cancelled_status;
+            if (record.active_child) |child_id| {
+                terminateChildProcess(child_id);
+            }
+        }
+        return try u.a.dupe(u8, record.status);
+    }
 }
 
 fn knownScan(id_text: []const u8) !?ScanState {
     const id = std.fmt.parseInt(u64, id_text, 10) catch return null;
     scan_mutex.lock();
     defer scan_mutex.unlock();
-    for (scan_states) |entry| {
-        if (entry) |state| {
-            if (state.id == id) {
-                const status = try u.a.dupe(u8, state.status);
-                errdefer u.a.free(status);
-                const results = try u.a.dupe(u8, state.results);
-                errdefer u.a.free(results);
-                const summary = try u.a.dupe(u8, state.summary);
-                return .{ .id = state.id, .status = status, .results = results, .summary = summary };
-            }
-        }
+    const slot = findScanSlotLocked(id) orelse return null;
+    const state = scan_states[slot].?;
+    const status = try u.a.dupe(u8, state.status);
+    errdefer u.a.free(status);
+    const results = try u.a.dupe(u8, state.results);
+    errdefer u.a.free(results);
+    const summary = try u.a.dupe(u8, state.summary);
+    errdefer u.a.free(summary);
+    const library_id: ?[]const u8 = if (state.library_id) |lib_id| try u.a.dupe(u8, lib_id) else null;
+    errdefer if (library_id) |lib_id| u.a.free(lib_id);
+    const error_code: ?[]const u8 = if (state.error_code) |err_code| try u.a.dupe(u8, err_code) else null;
+    return .{
+        .id = state.id,
+        .status = status,
+        .results = results,
+        .summary = summary,
+        .library_id = library_id,
+        .library_revision = state.library_revision,
+        .changed = state.changed,
+        .error_code = error_code,
+    };
+}
+
+fn serializeScanState(state: *const ScanState) ![]u8 {
+    var out = std.ArrayList(u8).init(u.a);
+    errdefer out.deinit();
+    const status_json = try u.json(state.status);
+    defer u.a.free(status_json);
+    try out.writer().print("{{\"scanId\":{d},\"status\":{s},\"results\":{s},\"summary\":{s}", .{
+        state.id,
+        status_json,
+        state.results,
+        state.summary,
+    });
+    if (state.library_revision) |rev| {
+        try out.writer().print(",\"revision\":{d}", .{rev});
     }
-    return null;
+    if (state.library_revision != null or state.library_id != null) {
+        try out.appendSlice(",\"library\":{");
+        var wrote_field = false;
+        if (state.library_id) |lib_id| {
+            const lib_id_json = try u.json(lib_id);
+            defer u.a.free(lib_id_json);
+            try out.appendSlice("\"id\":");
+            try out.appendSlice(lib_id_json);
+            wrote_field = true;
+        }
+        if (state.library_revision) |rev| {
+            if (wrote_field) try out.append(',');
+            try out.writer().print("\"revision\":{d}", .{rev});
+        }
+        try out.append('}');
+    }
+    if (state.changed) {
+        try out.appendSlice(",\"changed\":true");
+    }
+    if (state.error_code) |err_code| {
+        const err_json = try u.json(err_code);
+        defer u.a.free(err_json);
+        try out.appendSlice(",\"error\":");
+        try out.appendSlice(err_json);
+    }
+    try out.append('}');
+    return try out.toOwnedSlice();
 }
 
 fn decodePathComponent(encoded: []const u8) ![]u8 {
@@ -701,8 +1294,8 @@ fn libraryExists(path: []const u8, id: []const u8) bool {
 /// The top-level manifest `revision` is the sole optimistic-lock token for
 /// library mutations; all library entries keep their `revision` aligned with it.
 fn removeLibrary(path: []const u8, id: []const u8, expected_revision: ?u64) !u64 {
-    var lock = try config_file.WriteLock.acquire(path);
-    defer lock.release();
+    var guard = try FileWriteGuard.acquire(path);
+    defer guard.release();
     const bytes = try u.read(path);
     defer u.a.free(bytes);
     var document = try u.parse(bytes);
@@ -722,13 +1315,13 @@ fn removeLibrary(path: []const u8, id: []const u8, expected_revision: ?u64) !u64
     }
     const output = try u.json(.{ .revision = revision, .libraries = kept.items });
     defer u.a.free(output);
-    try u.write(path, output);
+    try writeUnlockedAtomic(path, output);
     return revision;
 }
 
 fn patchLibrary(path: []const u8, id: []const u8, body: []const u8) !u64 {
-    var lock = try config_file.WriteLock.acquire(path);
-    defer lock.release();
+    var guard = try FileWriteGuard.acquire(path);
+    defer guard.release();
     const bytes = try u.read(path);
     defer u.a.free(bytes);
     var document = try u.parse(bytes);
@@ -764,170 +1357,20 @@ fn patchLibrary(path: []const u8, id: []const u8, body: []const u8) !u64 {
     try document.value.object.put("revision", .{ .integer = @intCast(revision) });
     const output = try u.json(document.value);
     defer u.a.free(output);
-    try u.write(path, output);
+    try writeUnlockedAtomic(path, output);
     return revision;
 }
 
+var test_inspect_executable_override: ?[]const u8 = null;
+var test_wait_result_override: ?u32 = null;
+var test_fail_stderr_thread_spawn: bool = false;
+var test_disable_windows_job: bool = false;
+
 fn inspectExecutable(ctx: RequestContext) ![]u8 {
-    return validate_binaural.resolveInspectExecutable(null, ctx.root);
-}
-
-fn runInspectWithTimeout(argv: []const []const u8, timeout_ms: c.DWORD) !std.process.Child.RunResult {
-    var child = std.process.Child.init(argv, u.a);
-    child.stdin_behavior = .Ignore;
-    child.stdout_behavior = .Pipe;
-    child.stderr_behavior = .Pipe;
-    try child.spawn();
-    const PipeReader = struct {
-        file: std.fs.File,
-        max_bytes: usize,
-        stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-        finished: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-        bytes: ?[]u8 = null,
-        failed: bool = false,
-
-        fn run(self: *@This()) void {
-            defer self.finished.store(true, .release);
-            var list = std.ArrayList(u8).init(u.a);
-            defer list.deinit();
-            var scratch: [4096]u8 = undefined;
-            while (true) {
-                if (self.stop.load(.acquire)) {
-                    self.failed = true;
-                    return;
-                }
-                const n = readPipeChunk(self.file, &scratch, &self.stop) catch {
-                    self.failed = true;
-                    return;
-                };
-                if (n == 0) break;
-                if (list.items.len + n > self.max_bytes) {
-                    self.failed = true;
-                    return;
-                }
-                list.appendSlice(scratch[0..n]) catch {
-                    self.failed = true;
-                    return;
-                };
-            }
-            self.bytes = list.toOwnedSlice() catch {
-                self.failed = true;
-                return;
-            };
-        }
-    };
-
-    const job_handle = attachWindowsChildToJobObject(@ptrCast(child.id));
-    var stdout_reader = PipeReader{ .file = child.stdout orelse {
-        var cleanup_ctx = WindowsChildCleanupContext{
-            .child = &child,
-            .job_handle = job_handle,
-        };
-        cleanup_ctx.terminateAndReapBounded();
-        return error.BinauralInspectFailed;
-    }, .max_bytes = 4 * 1024 * 1024 };
-    var stderr_reader = PipeReader{ .file = child.stderr orelse {
-        var cleanup_ctx = WindowsChildCleanupContext{
-            .child = &child,
-            .job_handle = job_handle,
-        };
-        cleanup_ctx.terminateAndReapBounded();
-        return error.BinauralInspectFailed;
-    }, .max_bytes = 1024 * 1024 };
-    var wait_ctx = WindowsChildCleanupContext{
-        .child = &child,
-        .job_handle = job_handle,
-        .stdout_stop = &stdout_reader.stop,
-        .stderr_stop = &stderr_reader.stop,
-        .stdout_done = &stdout_reader.finished,
-        .stderr_done = &stderr_reader.finished,
-    };
-    defer wait_ctx.closeJob();
-    const InspectSpawnContext = struct {
-        wait_ctx: *WindowsChildCleanupContext,
-        stdout_reader: *PipeReader,
-        stderr_reader: *PipeReader,
-
-        fn spawnStdout(self: *@This()) anyerror!void {
-            self.wait_ctx.stdout_thread = try std.Thread.spawn(.{}, PipeReader.run, .{self.stdout_reader});
-        }
-
-        fn spawnStderr(self: *@This()) anyerror!void {
-            self.wait_ctx.stderr_thread = try std.Thread.spawn(.{}, PipeReader.run, .{self.stderr_reader});
-        }
-
-        fn terminate(self: *@This()) bool {
-            return self.wait_ctx.terminate();
-        }
-
-        fn closePipes(self: *@This()) void {
-            self.wait_ctx.closePipes();
-        }
-
-        fn joinPipes(self: *@This()) void {
-            self.wait_ctx.joinPipes();
-        }
-
-        fn boundedWaitReap(self: *@This(), timeout: c.DWORD) c.DWORD {
-            return self.wait_ctx.boundedWaitReap(timeout);
-        }
-
-        fn closeProcessHandles(self: *@This()) void {
-            self.wait_ctx.closeProcessHandles();
-        }
-    };
-    var spawn_ctx = InspectSpawnContext{
-        .wait_ctx = &wait_ctx,
-        .stdout_reader = &stdout_reader,
-        .stderr_reader = &stderr_reader,
-    };
-    spawnBoundedPipeReaders(
-        &spawn_ctx,
-        InspectSpawnContext.spawnStdout,
-        InspectSpawnContext.spawnStderr,
-        InspectSpawnContext.terminate,
-        InspectSpawnContext.closePipes,
-        InspectSpawnContext.joinPipes,
-        InspectSpawnContext.boundedWaitReap,
-        InspectSpawnContext.closeProcessHandles,
-    ) catch {
-        if (stdout_reader.bytes) |bytes| u.a.free(bytes);
-        return error.BinauralInspectFailed;
-    };
-    const wait_start_ms = monotonicNowMs();
-    const wait_result = c.WaitForSingleObject(@ptrCast(child.id), timeout_ms);
-    const remaining_pipe_timeout_ms = remainingTimeoutMs(wait_start_ms, timeout_ms);
-    awaitWindowsChildOutcome(
-        wait_result,
-        remaining_pipe_timeout_ms,
-        &wait_ctx,
-        WindowsChildCleanupContext.pipesFinished,
-        WindowsChildCleanupContext.nowMs,
-        WindowsChildCleanupContext.sleepMs,
-        WindowsChildCleanupContext.terminate,
-        WindowsChildCleanupContext.closePipes,
-        WindowsChildCleanupContext.joinPipes,
-        WindowsChildCleanupContext.boundedWaitReap,
-        WindowsChildCleanupContext.closeProcessHandles,
-    ) catch |err| {
-        if (stdout_reader.bytes) |bytes| u.a.free(bytes);
-        if (stderr_reader.bytes) |bytes| u.a.free(bytes);
-        return switch (err) {
-            error.ChildTimedOut => error.BinauralInspectTimeout,
-            error.ChildWaitFailed => error.BinauralInspectFailed,
-        };
-    };
-    const term = child.wait() catch {
-        if (stdout_reader.bytes) |bytes| u.a.free(bytes);
-        if (stderr_reader.bytes) |bytes| u.a.free(bytes);
-        return error.BinauralInspectFailed;
-    };
-    if (stdout_reader.failed or stderr_reader.failed or stdout_reader.bytes == null or stderr_reader.bytes == null) {
-        if (stdout_reader.bytes) |bytes| u.a.free(bytes);
-        if (stderr_reader.bytes) |bytes| u.a.free(bytes);
-        return error.BinauralInspectFailed;
+    if (test_inspect_executable_override) |override| {
+        return u.a.dupe(u8, override);
     }
-    return .{ .term = term, .stdout = stdout_reader.bytes.?, .stderr = stderr_reader.bytes.? };
+    return validate_binaural.resolveInspectExecutable(null, ctx.root);
 }
 
 const CompileResponseClass = enum {
@@ -957,53 +1400,177 @@ const BoundedChildResult = struct {
     term: std.process.Child.Term,
 };
 
-fn readPipeChunk(file: std.fs.File, buf: []u8, stop: *const std.atomic.Value(bool)) !usize {
-    if (builtin.os.tag == .windows) {
-        var amt_read: c.DWORD = 0;
-        const want: c.DWORD = @intCast(@min(buf.len, std.math.maxInt(c.DWORD)));
-        if (u.c.ReadFile(@ptrCast(file.handle), buf.ptr, want, &amt_read, null) == 0) {
-            return switch (u.c.GetLastError()) {
-                c.ERROR_BROKEN_PIPE, c.ERROR_HANDLE_EOF => 0,
-                else => error.PipeReadAborted,
-            };
-        }
-        return @intCast(amt_read);
-    }
-    while (true) {
-        if (stop.load(.acquire)) return error.PipeReadAborted;
-        var fds = [_]std.posix.pollfd{.{
-            .fd = file.handle,
-            .events = std.posix.POLL.IN,
-            .revents = 0,
-        }};
-        const ready = std.posix.poll(&fds, 50) catch return error.PipeReadAborted;
-        if (ready == 0) continue;
-        if ((fds[0].revents & std.posix.POLL.NVAL) != 0) return error.PipeReadAborted;
-        if (stop.load(.acquire)) return error.PipeReadAborted;
-        return file.read(buf);
-    }
-}
-
 const PipeCollector = struct {
     file: std.fs.File,
     allocator: std.mem.Allocator,
     max_bytes: usize,
+    deadline_ns: ?i128 = null,
     stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    finished: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    timed_out: bool = false,
     output: []u8 = &.{},
     failed: bool = false,
 
-    fn run(self: *PipeCollector) void {
-        defer self.finished.store(true, .release);
-        var list = std.ArrayList(u8).init(self.allocator);
-        defer list.deinit();
+    fn runWindows(self: *PipeCollector, list: *std.ArrayList(u8)) void {
+        if (builtin.os.tag != .windows) unreachable;
+        const io_event = u.c.CreateEventW(null, 1, 0, null) orelse {
+            self.failed = true;
+            return;
+        };
+        defer _ = u.c.CloseHandle(io_event);
+
         var scratch: [4096]u8 = undefined;
         while (true) {
-            if (self.stop.load(.acquire)) {
+            if (self.stop.load(.acquire)) break;
+            if (self.deadline_ns) |dl| {
+                if (std.time.nanoTimestamp() >= dl) {
+                    self.timed_out = true;
+                    break;
+                }
+            }
+
+            _ = u.c.ResetEvent(io_event);
+            var overlapped = std.mem.zeroes(u.c.OVERLAPPED);
+            overlapped.hEvent = io_event;
+            var bytes_read: u.c.DWORD = 0;
+
+            const ok = u.c.ReadFile(
+                @ptrCast(self.file.handle),
+                &scratch,
+                @intCast(scratch.len),
+                &bytes_read,
+                &overlapped,
+            );
+            if (ok != 0) {
+                if (bytes_read == 0) break;
+                const n: usize = @intCast(bytes_read);
+                if (list.items.len < self.max_bytes) {
+                    const take = @min(n, self.max_bytes - list.items.len);
+                    list.appendSlice(scratch[0..take]) catch {
+                        self.failed = true;
+                        return;
+                    };
+                }
+                continue;
+            }
+
+            const err_code = u.c.GetLastError();
+            if (err_code == u.c.ERROR_BROKEN_PIPE or err_code == u.c.ERROR_HANDLE_EOF) break;
+            if (err_code == u.c.ERROR_OPERATION_ABORTED) {
+                if (self.stop.load(.acquire)) break;
                 self.failed = true;
                 return;
             }
-            const n = readPipeChunk(self.file, &scratch, &self.stop) catch {
+            if (err_code != u.c.ERROR_IO_PENDING) {
+                if (self.stop.load(.acquire)) break;
+                self.failed = true;
+                return;
+            }
+
+            var pending_done = false;
+            var cancel_and_break = false;
+            while (true) {
+                if (self.stop.load(.acquire)) {
+                    cancel_and_break = true;
+                    break;
+                }
+                var wait_ms: u32 = 20;
+                if (self.deadline_ns) |dl| {
+                    const now_ns = std.time.nanoTimestamp();
+                    if (now_ns >= dl) {
+                        self.timed_out = true;
+                        cancel_and_break = true;
+                        break;
+                    }
+                    const remaining_ms = @divTrunc(dl - now_ns, std.time.ns_per_ms);
+                    wait_ms = @intCast(@min(@as(i128, 20), @max(@as(i128, 1), remaining_ms)));
+                }
+                const wait_res = u.c.WaitForSingleObject(io_event, wait_ms);
+                if (wait_res == u.c.WAIT_OBJECT_0) {
+                    pending_done = true;
+                    break;
+                }
+                if (wait_res == u.c.WAIT_TIMEOUT) continue;
+
+                _ = u.c.CancelIoEx(@ptrCast(self.file.handle), &overlapped);
+                var discarded: u.c.DWORD = 0;
+                _ = u.c.GetOverlappedResult(@ptrCast(self.file.handle), &overlapped, &discarded, 1);
+                self.failed = true;
+                return;
+            }
+
+            if (cancel_and_break) {
+                _ = u.c.CancelIoEx(@ptrCast(self.file.handle), &overlapped);
+                var discarded: u.c.DWORD = 0;
+                _ = u.c.GetOverlappedResult(@ptrCast(self.file.handle), &overlapped, &discarded, 1);
+                break;
+            }
+
+            if (pending_done) {
+                bytes_read = 0;
+                if (u.c.GetOverlappedResult(@ptrCast(self.file.handle), &overlapped, &bytes_read, 0) == 0) {
+                    const ov_err = u.c.GetLastError();
+                    if (ov_err == u.c.ERROR_BROKEN_PIPE or ov_err == u.c.ERROR_HANDLE_EOF) break;
+                    if (ov_err == u.c.ERROR_OPERATION_ABORTED and self.stop.load(.acquire)) break;
+                    self.failed = true;
+                    return;
+                }
+                if (bytes_read == 0) break;
+                const n: usize = @intCast(bytes_read);
+                if (list.items.len < self.max_bytes) {
+                    const take = @min(n, self.max_bytes - list.items.len);
+                    list.appendSlice(scratch[0..take]) catch {
+                        self.failed = true;
+                        return;
+                    };
+                }
+            }
+        }
+    }
+
+    fn run(self: *PipeCollector) void {
+        defer self.done.store(true, .release);
+        var list = std.ArrayList(u8).init(self.allocator);
+        defer list.deinit();
+        if (builtin.os.tag == .windows) {
+            self.runWindows(&list);
+            if (self.failed) return;
+            self.output = list.toOwnedSlice() catch {
+                self.failed = true;
+                return;
+            };
+            return;
+        }
+        var scratch: [4096]u8 = undefined;
+        while (true) {
+            if (self.stop.load(.acquire)) break;
+            var poll_timeout_ms: i32 = 20;
+            if (self.deadline_ns) |dl| {
+                const now_ns = std.time.nanoTimestamp();
+                if (now_ns >= dl) {
+                    self.timed_out = true;
+                    break;
+                }
+                const remaining_ms = @divTrunc(dl - now_ns, std.time.ns_per_ms);
+                poll_timeout_ms = @intCast(@min(@as(i128, 20), @max(@as(i128, 1), remaining_ms)));
+            }
+            var fds = [_]std.posix.pollfd{.{
+                .fd = self.file.handle,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }};
+            const ready = std.posix.poll(&fds, poll_timeout_ms) catch {
+                if (self.stop.load(.acquire)) break;
+                self.failed = true;
+                return;
+            };
+            if (ready == 0) continue;
+            const n = self.file.read(&scratch) catch |err| {
+                if (err == error.WouldBlock) {
+                    if (self.stop.load(.acquire)) break;
+                    continue;
+                }
+                if (self.stop.load(.acquire)) break;
                 self.failed = true;
                 return;
             };
@@ -1023,583 +1590,150 @@ const PipeCollector = struct {
     }
 };
 
-const WindowsChildWaitAction = enum {
-    exited,
-    timed_out,
-    wait_failed,
-};
-
-fn classifyWindowsChildWait(wait_res: c.DWORD) WindowsChildWaitAction {
-    if (wait_res == c.WAIT_OBJECT_0) return .exited;
-    if (wait_res == c.WAIT_TIMEOUT) return .timed_out;
-    return .wait_failed;
+fn cancelWindowsPipeCollector(collector: *PipeCollector, file: std.fs.File) void {
+    if (builtin.os.tag != .windows) return;
+    while (!collector.done.load(.acquire)) {
+        _ = u.c.CancelIoEx(@ptrCast(file.handle), null);
+        if (collector.done.load(.acquire)) break;
+        std.time.sleep(5 * std.time.ns_per_ms);
+    }
 }
 
-fn runBoundedTerminateAndReap(
-    ctx: anytype,
-    comptime terminate_fn: fn (@TypeOf(ctx)) bool,
-    comptime close_pipes_fn: fn (@TypeOf(ctx)) void,
-    comptime join_pipes_fn: fn (@TypeOf(ctx)) void,
-    comptime bounded_wait_reap_fn: fn (@TypeOf(ctx), c.DWORD) c.DWORD,
-    comptime close_process_handles_fn: fn (@TypeOf(ctx)) void,
+fn cancelWindowsPipeCollectors(
+    stdout_collector: *PipeCollector,
+    stderr_collector: *PipeCollector,
+    stdout_file: std.fs.File,
+    stderr_file: std.fs.File,
 ) void {
-    const terminated = terminate_fn(ctx);
-    close_pipes_fn(ctx);
-    join_pipes_fn(ctx);
-    if (terminated) {
-        _ = bounded_wait_reap_fn(ctx, child_reap_timeout_ms);
-    }
-    close_process_handles_fn(ctx);
-}
-
-fn spawnBoundedPipeReaders(
-    ctx: anytype,
-    comptime spawn_stdout_fn: fn (@TypeOf(ctx)) anyerror!void,
-    comptime spawn_stderr_fn: fn (@TypeOf(ctx)) anyerror!void,
-    comptime terminate_fn: fn (@TypeOf(ctx)) bool,
-    comptime close_pipes_fn: fn (@TypeOf(ctx)) void,
-    comptime join_pipes_fn: fn (@TypeOf(ctx)) void,
-    comptime bounded_wait_reap_fn: fn (@TypeOf(ctx), c.DWORD) c.DWORD,
-    comptime close_process_handles_fn: fn (@TypeOf(ctx)) void,
-) anyerror!void {
-    spawn_stdout_fn(ctx) catch |err| {
-        runBoundedTerminateAndReap(
-            ctx,
-            terminate_fn,
-            close_pipes_fn,
-            join_pipes_fn,
-            bounded_wait_reap_fn,
-            close_process_handles_fn,
-        );
-        return err;
-    };
-    spawn_stderr_fn(ctx) catch |err| {
-        runBoundedTerminateAndReap(
-            ctx,
-            terminate_fn,
-            close_pipes_fn,
-            join_pipes_fn,
-            bounded_wait_reap_fn,
-            close_process_handles_fn,
-        );
-        return err;
-    };
-}
-
-fn remainingTimeoutMs(start_ms: i64, timeout_ms: u32) u32 {
-    const elapsed_ms = monotonicNowMs() - start_ms;
-    const timeout_i64: i64 = @intCast(timeout_ms);
-    if (elapsed_ms <= 0) return timeout_ms;
-    if (elapsed_ms >= timeout_i64) return 0;
-    return @intCast(timeout_i64 - elapsed_ms);
-}
-
-fn attachWindowsChildToJobObject(process_handle: c.HANDLE) ?c.HANDLE {
-    if (builtin.os.tag != .windows) return null;
-    const job = u.c.CreateJobObjectW(null, null) orelse return null;
-    var info = std.mem.zeroes(u.c.JOBOBJECT_EXTENDED_LIMIT_INFORMATION);
-    info.BasicLimitInformation.LimitFlags = u.c.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    if (u.c.SetInformationJobObject(
-        job,
-        u.c.JobObjectExtendedLimitInformation,
-        &info,
-        @sizeOf(u.c.JOBOBJECT_EXTENDED_LIMIT_INFORMATION),
-    ) == 0) {
-        _ = u.c.CloseHandle(job);
-        return null;
-    }
-    if (u.c.AssignProcessToJobObject(job, process_handle) == 0) {
-        _ = u.c.CloseHandle(job);
-        return null;
-    }
-    return job;
-}
-
-fn awaitWindowsChildOutcome(
-    wait_res: c.DWORD,
-    remaining_pipe_timeout_ms: u32,
-    ctx: anytype,
-    comptime pipes_finished_fn: fn (@TypeOf(ctx)) bool,
-    comptime now_ms_fn: fn (@TypeOf(ctx)) i64,
-    comptime sleep_ms_fn: fn (@TypeOf(ctx), u32) void,
-    comptime terminate_fn: fn (@TypeOf(ctx)) bool,
-    comptime close_pipes_fn: fn (@TypeOf(ctx)) void,
-    comptime join_pipes_fn: fn (@TypeOf(ctx)) void,
-    comptime bounded_wait_reap_fn: fn (@TypeOf(ctx), c.DWORD) c.DWORD,
-    comptime close_process_handles_fn: fn (@TypeOf(ctx)) void,
-) error{ ChildTimedOut, ChildWaitFailed }!void {
-    switch (classifyWindowsChildWait(wait_res)) {
-        .exited => {
-            if (pipes_finished_fn(ctx)) {
-                join_pipes_fn(ctx);
-                return;
-            }
-            const start_ms = now_ms_fn(ctx);
-            const timeout_i64: i64 = @intCast(remaining_pipe_timeout_ms);
-            while (true) {
-                const elapsed_ms = now_ms_fn(ctx) - start_ms;
-                if (elapsed_ms >= timeout_i64) {
-                    runBoundedTerminateAndReap(
-                        ctx,
-                        terminate_fn,
-                        close_pipes_fn,
-                        join_pipes_fn,
-                        bounded_wait_reap_fn,
-                        close_process_handles_fn,
-                    );
-                    return error.ChildTimedOut;
-                }
-                const remaining_ms: u32 = @intCast(timeout_i64 - elapsed_ms);
-                sleep_ms_fn(ctx, @min(posix_child_poll_interval_ms, remaining_ms));
-                if (pipes_finished_fn(ctx)) {
-                    join_pipes_fn(ctx);
-                    return;
-                }
-            }
-        },
-        .timed_out => {
-            runBoundedTerminateAndReap(
-                ctx,
-                terminate_fn,
-                close_pipes_fn,
-                join_pipes_fn,
-                bounded_wait_reap_fn,
-                close_process_handles_fn,
-            );
-            return error.ChildTimedOut;
-        },
-        .wait_failed => {
-            runBoundedTerminateAndReap(
-                ctx,
-                terminate_fn,
-                close_pipes_fn,
-                join_pipes_fn,
-                bounded_wait_reap_fn,
-                close_process_handles_fn,
-            );
-            return error.ChildWaitFailed;
-        },
-    }
-}
-
-const WindowsChildCleanupContext = struct {
-    child: *std.process.Child,
-    job_handle: ?c.HANDLE = null,
-    stdout_stop: ?*std.atomic.Value(bool) = null,
-    stderr_stop: ?*std.atomic.Value(bool) = null,
-    stdout_done: ?*const std.atomic.Value(bool) = null,
-    stderr_done: ?*const std.atomic.Value(bool) = null,
-    stdout_thread: ?std.Thread = null,
-    stderr_thread: ?std.Thread = null,
-
-    fn pipesFinished(self: *@This()) bool {
-        const stdout_ok = if (self.stdout_thread != null)
-            if (self.stdout_done) |done| done.load(.acquire) else true
-        else
-            true;
-        const stderr_ok = if (self.stderr_thread != null)
-            if (self.stderr_done) |done| done.load(.acquire) else true
-        else
-            true;
-        return stdout_ok and stderr_ok;
-    }
-
-    fn nowMs(_: *@This()) i64 {
-        return monotonicNowMs();
-    }
-
-    fn sleepMs(_: *@This(), ms: u32) void {
-        std.time.sleep(@as(u64, ms) * std.time.ns_per_ms);
-    }
-
-    fn terminate(self: *@This()) bool {
-        var job_terminated = false;
-        if (self.job_handle) |job| {
-            job_terminated = u.c.TerminateJobObject(job, 1) != 0;
-        }
-        const proc_terminated = u.c.TerminateProcess(@ptrCast(self.child.id), 1) != 0;
-        return job_terminated or proc_terminated;
-    }
-
-    fn closeJob(self: *@This()) void {
-        if (self.job_handle) |job| {
-            _ = u.c.CloseHandle(job);
-            self.job_handle = null;
-        }
-    }
-
-    fn closePipes(self: *@This()) void {
-        if (self.stdout_stop) |stop| stop.store(true, .release);
-        if (self.stderr_stop) |stop| stop.store(true, .release);
-        if (self.child.stdout) |*stdout_file| {
+    if (builtin.os.tag != .windows) return;
+    while (!stdout_collector.done.load(.acquire) or !stderr_collector.done.load(.acquire)) {
+        if (!stdout_collector.done.load(.acquire)) {
             _ = u.c.CancelIoEx(@ptrCast(stdout_file.handle), null);
-            stdout_file.close();
-            self.child.stdout = null;
         }
-        if (self.child.stderr) |*stderr_file| {
+        if (!stderr_collector.done.load(.acquire)) {
             _ = u.c.CancelIoEx(@ptrCast(stderr_file.handle), null);
-            stderr_file.close();
-            self.child.stderr = null;
         }
-        if (self.child.stdin) |*stdin_file| {
-            stdin_file.close();
-            self.child.stdin = null;
-        }
+        if (stdout_collector.done.load(.acquire) and stderr_collector.done.load(.acquire)) break;
+        std.time.sleep(5 * std.time.ns_per_ms);
     }
-
-    fn joinPipes(self: *@This()) void {
-        if (self.stdout_thread) |thread| {
-            thread.join();
-            self.stdout_thread = null;
-        }
-        if (self.stderr_thread) |thread| {
-            thread.join();
-            self.stderr_thread = null;
-        }
-    }
-
-    fn boundedWaitReap(self: *@This(), timeout_ms: c.DWORD) c.DWORD {
-        return u.c.WaitForSingleObject(@ptrCast(self.child.id), timeout_ms);
-    }
-
-    fn closeProcessHandles(self: *@This()) void {
-        self.closeJob();
-        _ = u.c.CloseHandle(@ptrCast(self.child.id));
-        _ = u.c.CloseHandle(@ptrCast(self.child.thread_handle));
-        self.child.id = undefined;
-        self.child.thread_handle = undefined;
-    }
-
-    fn terminateAndReapBounded(self: *@This()) void {
-        runBoundedTerminateAndReap(
-            self,
-            terminate,
-            closePipes,
-            joinPipes,
-            boundedWaitReap,
-            closeProcessHandles,
-        );
-    }
-};
-
-const posix_child_poll_interval_ms: u32 = 10;
-
-const PosixChildPollResult = union(enum) {
-    running,
-    exited: std.process.Child.Term,
-    wait_failed,
-};
-
-fn monotonicNowMs() i64 {
-    if (builtin.os.tag == .windows) {
-        return @intCast(u.c.GetTickCount64());
-    }
-    if (std.time.Instant.now()) |instant| {
-        return @as(i64, @intCast(instant.timestamp.tv_sec)) * 1000 +
-            @divTrunc(@as(i64, @intCast(instant.timestamp.tv_nsec)), std.time.ns_per_ms);
-    } else |_| {}
-    return std.time.milliTimestamp();
 }
 
-fn posixStatusToTerm(status: u32) std.process.Child.Term {
+fn attachScanChild(scan_id: u64, active: ActiveChild) bool {
+    scan_mutex.lock();
+    defer scan_mutex.unlock();
+    const slot = findScanSlotLocked(scan_id) orelse return false;
+    const record = &scan_states[slot].?;
+    if (record.cancel_requested) return false;
+    record.active_child = active;
+    return true;
+}
+
+fn clearScanChildAndCheckCancelled(scan_id: u64) bool {
+    scan_mutex.lock();
+    defer scan_mutex.unlock();
+    const slot = findScanSlotLocked(scan_id) orelse return true;
+    const record = &scan_states[slot].?;
+    record.active_child = null;
+    return record.cancel_requested;
+}
+
+fn statusToPosixTerm(status: u32) std.process.Child.Term {
     if (builtin.os.tag == .windows) unreachable;
-    return if (std.posix.W.IFEXITED(status))
-        .{ .Exited = std.posix.W.EXITSTATUS(status) }
-    else if (std.posix.W.IFSIGNALED(status))
-        .{ .Signal = std.posix.W.TERMSIG(status) }
-    else if (std.posix.W.IFSTOPPED(status))
-        .{ .Stopped = std.posix.W.STOPSIG(status) }
-    else
-        .{ .Unknown = status };
+    if (std.posix.W.IFEXITED(status)) return .{ .Exited = std.posix.W.EXITSTATUS(status) };
+    if (std.posix.W.IFSIGNALED(status)) return .{ .Signal = std.posix.W.TERMSIG(status) };
+    if (std.posix.W.IFSTOPPED(status)) return .{ .Stopped = std.posix.W.STOPSIG(status) };
+    return .{ .Unknown = status };
 }
 
-fn posixPollChildNoHang(pid: std.posix.pid_t) PosixChildPollResult {
-    if (builtin.os.tag == .windows) unreachable;
-    var status: if (builtin.link_libc) c_int else u32 = 0;
-    while (true) {
-        const rc = std.posix.system.waitpid(pid, &status, @intCast(std.posix.W.NOHANG));
-        switch (std.posix.errno(rc)) {
-            .SUCCESS => {
-                if (rc == 0) return .running;
-                return .{ .exited = posixStatusToTerm(@bitCast(status)) };
-            },
-            .INTR => continue,
-            else => return .wait_failed,
-        }
+fn closeChildStreams(child: *std.process.Child) void {
+    if (child.stdin) |*stdin_file| {
+        stdin_file.close();
+        child.stdin = null;
+    }
+    if (child.stdout) |*stdout_file| {
+        stdout_file.close();
+        child.stdout = null;
+    }
+    if (child.stderr) |*stderr_file| {
+        stderr_file.close();
+        child.stderr = null;
     }
 }
 
-fn posixSetPgid(pid: std.posix.pid_t, pgid: std.posix.pid_t) void {
-    if (builtin.os.tag == .windows) unreachable;
-    if (builtin.link_libc) {
-        const extern_c = struct {
-            extern "c" fn setpgid(p: std.posix.pid_t, g: std.posix.pid_t) c_int;
-        };
-        _ = extern_c.setpgid(pid, pgid);
-    } else if (builtin.os.tag == .linux) {
-        _ = std.os.linux.syscall2(.setpgid, @bitCast(@as(isize, pid)), @bitCast(@as(isize, pgid)));
-    }
-}
-
-fn spawnPosixChildInNewProcessGroup(
-    allocator: std.mem.Allocator,
-    argv: []const []const u8,
-) !std.process.Child {
-    if (builtin.os.tag == .windows) unreachable;
-    if (argv.len == 0) return error.InvalidArgument;
-
-    const stdout_pipe = try std.posix.pipe2(.{ .CLOEXEC = true });
-    var stdout_read_open = true;
-    var stdout_write_open = true;
-    errdefer {
-        if (stdout_read_open) std.posix.close(stdout_pipe[0]);
-        if (stdout_write_open) std.posix.close(stdout_pipe[1]);
-    }
-
-    const stderr_pipe = try std.posix.pipe2(.{ .CLOEXEC = true });
-    var stderr_read_open = true;
-    var stderr_write_open = true;
-    errdefer {
-        if (stderr_read_open) std.posix.close(stderr_pipe[0]);
-        if (stderr_write_open) std.posix.close(stderr_pipe[1]);
-    }
-
-    const err_pipe = try std.posix.pipe2(.{ .CLOEXEC = true });
-    var err_read_open = true;
-    var err_write_open = true;
-    errdefer {
-        if (err_read_open) std.posix.close(err_pipe[0]);
-        if (err_write_open) std.posix.close(err_pipe[1]);
-    }
-
-    const dev_null_fd = try std.posix.openZ("/dev/null", .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
-    defer std.posix.close(dev_null_fd);
-
-    var arena_allocator = std.heap.ArenaAllocator.init(allocator);
-    defer arena_allocator.deinit();
-    const arena = arena_allocator.allocator();
-    const argv_buf = try arena.allocSentinel(?[*:0]const u8, argv.len, null);
-    for (argv, 0..) |arg, i| {
-        argv_buf[i] = (try arena.dupeZ(u8, arg)).ptr;
-    }
-    const envp: [*:null]const ?[*:0]const u8 = if (builtin.link_libc)
-        std.c.environ
-    else
-        @ptrCast(std.os.environ.ptr);
-
-    const pid = try std.posix.fork();
-    if (pid == 0) {
-        posixSetPgid(0, 0);
-        std.posix.dup2(dev_null_fd, std.posix.STDIN_FILENO) catch std.posix.exit(127);
-        std.posix.dup2(stdout_pipe[1], std.posix.STDOUT_FILENO) catch std.posix.exit(127);
-        std.posix.dup2(stderr_pipe[1], std.posix.STDERR_FILENO) catch std.posix.exit(127);
-        switch (std.posix.execvpeZ(argv_buf.ptr[0].?, argv_buf.ptr, envp)) {
-            else => {},
-        }
-        _ = std.posix.write(err_pipe[1], &.{1}) catch {};
-        std.posix.exit(127);
-    }
-
-    posixSetPgid(pid, pid);
-    std.posix.close(stdout_pipe[1]);
-    stdout_write_open = false;
-    std.posix.close(stderr_pipe[1]);
-    stderr_write_open = false;
-    std.posix.close(err_pipe[1]);
-    err_write_open = false;
-
-    var exec_err_byte: [1]u8 = undefined;
-    const err_n = std.posix.read(err_pipe[0], &exec_err_byte) catch 1;
-    std.posix.close(err_pipe[0]);
-    err_read_open = false;
-    if (err_n != 0) {
-        _ = std.posix.waitpid(pid, 0);
-        return error.FileNotFound;
-    }
-
-    stdout_read_open = false;
-    stderr_read_open = false;
-    var child = std.process.Child.init(argv, allocator);
-    child.stdin_behavior = .Ignore;
-    child.stdout_behavior = .Pipe;
-    child.stderr_behavior = .Pipe;
-    child.id = pid;
-    child.stdin = null;
-    child.stdout = .{ .handle = stdout_pipe[0] };
-    child.stderr = .{ .handle = stderr_pipe[0] };
-    child.term = null;
-    child.err_pipe = null;
-    return child;
-}
-
-fn awaitPosixChildOutcome(
-    timeout_ms: u32,
-    ctx: anytype,
-    comptime poll_fn: fn (@TypeOf(ctx)) PosixChildPollResult,
-    comptime pipes_finished_fn: fn (@TypeOf(ctx)) bool,
-    comptime now_ms_fn: fn (@TypeOf(ctx)) i64,
-    comptime sleep_ms_fn: fn (@TypeOf(ctx), u32) void,
-    comptime terminate_fn: fn (@TypeOf(ctx)) bool,
-    comptime close_pipes_fn: fn (@TypeOf(ctx)) void,
-    comptime join_pipes_fn: fn (@TypeOf(ctx)) void,
-    comptime bounded_wait_reap_fn: fn (@TypeOf(ctx), c.DWORD) c.DWORD,
-    comptime close_process_handles_fn: fn (@TypeOf(ctx)) void,
-) error{ ChildTimedOut, ChildWaitFailed }!std.process.Child.Term {
-    const start_ms = now_ms_fn(ctx);
-    const timeout_i64: i64 = @intCast(timeout_ms);
-    var exited_term: ?std.process.Child.Term = null;
-    while (true) {
-        if (exited_term) |term| {
-            if (pipes_finished_fn(ctx)) {
-                join_pipes_fn(ctx);
-                return term;
-            }
+fn closePosixChildHandles(child: *std.process.Child) void {
+    if (builtin.os.tag == .windows) return;
+    closeChildStreams(child);
+    if (child.err_pipe) |err_pipe| {
+        if (builtin.os.tag == .linux) {
+            std.posix.close(err_pipe[0]);
         } else {
-            switch (poll_fn(ctx)) {
-                .exited => |term| {
-                    exited_term = term;
-                    if (pipes_finished_fn(ctx)) {
-                        join_pipes_fn(ctx);
-                        return term;
-                    }
-                },
-                .wait_failed => {
-                    runBoundedTerminateAndReap(
-                        ctx,
-                        terminate_fn,
-                        close_pipes_fn,
-                        join_pipes_fn,
-                        bounded_wait_reap_fn,
-                        close_process_handles_fn,
-                    );
-                    return error.ChildWaitFailed;
-                },
-                .running => {},
-            }
+            std.posix.close(err_pipe[0]);
+            std.posix.close(err_pipe[1]);
         }
-        const elapsed_ms = now_ms_fn(ctx) - start_ms;
-        if (elapsed_ms >= timeout_i64) {
-            runBoundedTerminateAndReap(
-                ctx,
-                terminate_fn,
-                close_pipes_fn,
-                join_pipes_fn,
-                bounded_wait_reap_fn,
-                close_process_handles_fn,
-            );
-            return error.ChildTimedOut;
-        }
-        const remaining_ms: u32 = @intCast(timeout_i64 - elapsed_ms);
-        sleep_ms_fn(ctx, @min(posix_child_poll_interval_ms, remaining_ms));
+        child.err_pipe = null;
     }
 }
 
-fn PosixChildCleanupContext(comptime ChildType: type, comptime ThreadType: type) type {
-    return struct {
-        child: *ChildType,
-        process_group_leader: bool = false,
-        stdout_stop: ?*std.atomic.Value(bool) = null,
-        stderr_stop: ?*std.atomic.Value(bool) = null,
-        stdout_done: ?*const std.atomic.Value(bool) = null,
-        stderr_done: ?*const std.atomic.Value(bool) = null,
-        stdout_thread: ?ThreadType = null,
-        stderr_thread: ?ThreadType = null,
+fn reapWindowsChildBounded(child: *std.process.Child, active: ActiveChild, reap_timeout_ms: u32) void {
+    if (builtin.os.tag != .windows) return;
+    terminateChildProcess(active);
+    _ = u.c.WaitForSingleObject(@ptrCast(child.id), reap_timeout_ms);
+    _ = u.c.CloseHandle(@ptrCast(child.id));
+    _ = u.c.CloseHandle(@ptrCast(child.thread_handle));
+    closeChildStreams(child);
+    child.id = undefined;
+    child.thread_handle = undefined;
+}
 
-        fn pollNoHang(self: *@This()) PosixChildPollResult {
-            if (ChildType == std.process.Child) {
-                if (builtin.os.tag == .windows) unreachable;
-                return posixPollChildNoHang(self.child.id);
-            }
-            return self.child.pollNoHang();
+fn finishWindowsChildSignaled(child: *std.process.Child) std.process.Child.Term {
+    if (builtin.os.tag != .windows) unreachable;
+    var exit_code: u.c.DWORD = 0;
+    const term: std.process.Child.Term = if (u.c.GetExitCodeProcess(@ptrCast(child.id), &exit_code) == 0)
+        .{ .Unknown = 0 }
+    else
+        .{ .Exited = @as(u8, @truncate(exit_code)) };
+    _ = u.c.CloseHandle(@ptrCast(child.id));
+    _ = u.c.CloseHandle(@ptrCast(child.thread_handle));
+    closeChildStreams(child);
+    child.id = undefined;
+    child.thread_handle = undefined;
+    return term;
+}
+
+fn reapPosixProcessBounded(child: *std.process.Child, active: ActiveChild, already_reaped: bool, reap_timeout_ms: u32) void {
+    if (builtin.os.tag == .windows) return;
+    if (!already_reaped) {
+        terminateChildProcess(active);
+        const deadline_ns: i128 = std.time.nanoTimestamp() + @as(i128, reap_timeout_ms) * std.time.ns_per_ms;
+        while (true) {
+            const res = std.posix.waitpid(child.id, std.posix.W.NOHANG);
+            if (res.pid == child.id) break;
+            const now_ns = std.time.nanoTimestamp();
+            if (now_ns >= deadline_ns) break;
+            const remaining_ns = deadline_ns - now_ns;
+            const sleep_ns: u64 = @intCast(@min(remaining_ns, 5 * std.time.ns_per_ms));
+            if (sleep_ns > 0) std.time.sleep(sleep_ns);
         }
+    } else {
+        // Direct child was already reaped, but same-process-group grandchildren
+        // may still be running and holding inherited pipes open.
+        terminatePosixProcessGroup(active);
+    }
+    child.id = undefined;
+}
 
-        fn pipesFinished(self: *@This()) bool {
-            const stdout_ok = if (self.stdout_thread != null)
-                if (self.stdout_done) |done| done.load(.acquire) else true
-            else
-                true;
-            const stderr_ok = if (self.stderr_thread != null)
-                if (self.stderr_done) |done| done.load(.acquire) else true
-            else
-                true;
-            return stdout_ok and stderr_ok;
-        }
+fn reapPosixChildBounded(child: *std.process.Child, active: ActiveChild, already_reaped: bool, reap_timeout_ms: u32) void {
+    if (builtin.os.tag == .windows) return;
+    reapPosixProcessBounded(child, active, already_reaped, reap_timeout_ms);
+    closePosixChildHandles(child);
+}
 
-        fn nowMs(_: *@This()) i64 {
-            return monotonicNowMs();
-        }
-
-        fn sleepMs(_: *@This(), ms: u32) void {
-            std.time.sleep(@as(u64, ms) * std.time.ns_per_ms);
-        }
-
-        fn terminate(self: *@This()) bool {
-            if (ChildType == std.process.Child) {
-                if (builtin.os.tag == .windows) unreachable;
-                if (self.process_group_leader and self.child.id > 0) {
-                    std.posix.kill(-self.child.id, std.posix.SIG.KILL) catch {};
-                }
-                std.posix.kill(self.child.id, std.posix.SIG.KILL) catch {};
-            } else {
-                self.child.killSigkill();
-            }
-            return true;
-        }
-
-        fn closePipes(self: *@This()) void {
-            if (self.stdout_stop) |stop| stop.store(true, .release);
-            if (self.stderr_stop) |stop| stop.store(true, .release);
-            if (self.child.stdout) |*stdout_file| {
-                stdout_file.close();
-                self.child.stdout = null;
-            }
-            if (self.child.stderr) |*stderr_file| {
-                stderr_file.close();
-                self.child.stderr = null;
-            }
-            if (self.child.stdin) |*stdin_file| {
-                stdin_file.close();
-                self.child.stdin = null;
-            }
-        }
-
-        fn joinPipes(self: *@This()) void {
-            if (self.stdout_thread) |*thread| {
-                thread.join();
-                self.stdout_thread = null;
-            }
-            if (self.stderr_thread) |*thread| {
-                thread.join();
-                self.stderr_thread = null;
-            }
-        }
-
-        fn boundedWaitReap(self: *@This(), timeout_ms: c.DWORD) c.DWORD {
-            if (ChildType == std.process.Child) {
-                if (builtin.os.tag == .windows) unreachable;
-                const start_ms = monotonicNowMs();
-                const timeout_i64: i64 = @intCast(timeout_ms);
-                while (true) {
-                    switch (posixPollChildNoHang(self.child.id)) {
-                        .exited => |term| {
-                            self.child.term = term;
-                            return c.WAIT_OBJECT_0;
-                        },
-                        .wait_failed => return c.WAIT_FAILED,
-                        .running => {},
-                    }
-                    const elapsed_ms = monotonicNowMs() - start_ms;
-                    if (elapsed_ms >= timeout_i64) return c.WAIT_TIMEOUT;
-                    const remaining_ms: u32 = @intCast(timeout_i64 - elapsed_ms);
-                    std.time.sleep(@as(u64, @min(posix_child_poll_interval_ms, remaining_ms)) * std.time.ns_per_ms);
-                }
-            }
-            _ = self.child.wait() catch {};
-            return c.WAIT_OBJECT_0;
-        }
-
-        fn closeProcessHandles(_: *@This()) void {}
-    };
+fn reapChildBounded(child: *std.process.Child, active: ActiveChild, posix_already_reaped: bool) void {
+    if (builtin.os.tag == .windows) {
+        reapWindowsChildBounded(child, active, terminate_reap_timeout_ms);
+    } else {
+        reapPosixChildBounded(child, active, posix_already_reaped, terminate_reap_timeout_ms);
+    }
 }
 
 fn runChildBounded(
@@ -1608,193 +1742,329 @@ fn runChildBounded(
     max_output_bytes: usize,
     timeout_ms: u32,
 ) !BoundedChildResult {
-    var child = if (builtin.os.tag == .windows) blk: {
-        var c_child = std.process.Child.init(argv, allocator);
-        c_child.stdin_behavior = .Ignore;
-        c_child.stdout_behavior = .Pipe;
-        c_child.stderr_behavior = .Pipe;
-        try c_child.spawn();
-        break :blk c_child;
-    } else try spawnPosixChildInNewProcessGroup(allocator, argv);
+    return runChildBoundedWithCancel(allocator, argv, max_output_bytes, timeout_ms, null);
+}
+
+fn runChildBoundedWithCancel(
+    allocator: std.mem.Allocator,
+    argv: []const []const u8,
+    max_output_bytes: usize,
+    timeout_ms: u32,
+    cancel_scan_id: ?u64,
+) !BoundedChildResult {
+    if (cancel_scan_id) |scan_id_val| {
+        if (isScanCancelled(scan_id_val)) return error.ChildCancelled;
+    }
+
+    var child = std.process.Child.init(argv, allocator);
+    child.stdin_behavior = .Ignore;
+    child.stdout_behavior = .Pipe;
+    child.stderr_behavior = .Pipe;
+    if (builtin.os.tag == .windows) {
+        try child.spawn();
+    } else {
+        try spawnPosixInNewProcessGroup(allocator, argv, &child);
+    }
+    var child_job = createKillOnCloseJob(child.id);
+    defer if (builtin.os.tag == .windows) {
+        if (child_job) |job| _ = u.c.CloseHandle(job);
+    };
+    const cancel_event: if (builtin.os.tag == .windows) ?u.c.HANDLE else void = if (builtin.os.tag == .windows)
+        (if (cancel_scan_id != null) u.c.CreateEventW(null, 1, 0, null) else null)
+    else {};
+    defer if (builtin.os.tag == .windows) {
+        if (cancel_event) |ev| _ = u.c.CloseHandle(ev);
+    };
+    const active_child = ActiveChild{ .id = child.id, .job = child_job, .cancel_event = cancel_event };
+
+    if (cancel_scan_id) |scan_id_val| {
+        if (!attachScanChild(scan_id_val, active_child)) {
+            reapChildBounded(&child, active_child, false);
+            return error.ChildCancelled;
+        }
+    }
+
+    const deadline_ns: i128 = std.time.nanoTimestamp() + @as(i128, timeout_ms) * std.time.ns_per_ms;
 
     var stdout_collector = PipeCollector{
         .file = child.stdout.?,
         .allocator = allocator,
         .max_bytes = max_output_bytes,
+        .deadline_ns = deadline_ns,
     };
     var stderr_collector = PipeCollector{
         .file = child.stderr.?,
         .allocator = allocator,
         .max_bytes = max_output_bytes,
+        .deadline_ns = deadline_ns,
     };
-    if (builtin.os.tag == .windows) {
-        var wait_ctx = WindowsChildCleanupContext{
-            .child = &child,
-            .job_handle = attachWindowsChildToJobObject(@ptrCast(child.id)),
-            .stdout_stop = &stdout_collector.stop,
-            .stderr_stop = &stderr_collector.stop,
-            .stdout_done = &stdout_collector.finished,
-            .stderr_done = &stderr_collector.finished,
-        };
-        defer wait_ctx.closeJob();
-        const BoundedSpawnContext = struct {
-            wait_ctx: *WindowsChildCleanupContext,
-            stdout_collector: *PipeCollector,
-            stderr_collector: *PipeCollector,
-
-            fn spawnStdout(self: *@This()) anyerror!void {
-                self.wait_ctx.stdout_thread = try std.Thread.spawn(.{}, PipeCollector.run, .{self.stdout_collector});
-            }
-
-            fn spawnStderr(self: *@This()) anyerror!void {
-                self.wait_ctx.stderr_thread = try std.Thread.spawn(.{}, PipeCollector.run, .{self.stderr_collector});
-            }
-
-            fn terminate(self: *@This()) bool {
-                return self.wait_ctx.terminate();
-            }
-
-            fn closePipes(self: *@This()) void {
-                self.wait_ctx.closePipes();
-            }
-
-            fn joinPipes(self: *@This()) void {
-                self.wait_ctx.joinPipes();
-            }
-
-            fn boundedWaitReap(self: *@This(), timeout: c.DWORD) c.DWORD {
-                return self.wait_ctx.boundedWaitReap(timeout);
-            }
-
-            fn closeProcessHandles(self: *@This()) void {
-                self.wait_ctx.closeProcessHandles();
-            }
-        };
-        var spawn_ctx = BoundedSpawnContext{
-            .wait_ctx = &wait_ctx,
-            .stdout_collector = &stdout_collector,
-            .stderr_collector = &stderr_collector,
-        };
-        spawnBoundedPipeReaders(
-            &spawn_ctx,
-            BoundedSpawnContext.spawnStdout,
-            BoundedSpawnContext.spawnStderr,
-            BoundedSpawnContext.terminate,
-            BoundedSpawnContext.closePipes,
-            BoundedSpawnContext.joinPipes,
-            BoundedSpawnContext.boundedWaitReap,
-            BoundedSpawnContext.closeProcessHandles,
-        ) catch |err| {
-            if (stdout_collector.output.len != 0) allocator.free(stdout_collector.output);
-            return err;
-        };
-        const wait_start_ms = monotonicNowMs();
-        const wait_res = u.c.WaitForSingleObject(@ptrCast(child.id), timeout_ms);
-        const remaining_pipe_timeout_ms = remainingTimeoutMs(wait_start_ms, timeout_ms);
-        awaitWindowsChildOutcome(
-            wait_res,
-            remaining_pipe_timeout_ms,
-            &wait_ctx,
-            WindowsChildCleanupContext.pipesFinished,
-            WindowsChildCleanupContext.nowMs,
-            WindowsChildCleanupContext.sleepMs,
-            WindowsChildCleanupContext.terminate,
-            WindowsChildCleanupContext.closePipes,
-            WindowsChildCleanupContext.joinPipes,
-            WindowsChildCleanupContext.boundedWaitReap,
-            WindowsChildCleanupContext.closeProcessHandles,
-        ) catch |err| {
-            if (stdout_collector.output.len != 0) allocator.free(stdout_collector.output);
-            if (stderr_collector.output.len != 0) allocator.free(stderr_collector.output);
-            return err;
-        };
-    } else {
-        const PosixCleanup = PosixChildCleanupContext(std.process.Child, std.Thread);
-        var wait_ctx = PosixCleanup{
-            .child = &child,
-            .process_group_leader = true,
-            .stdout_stop = &stdout_collector.stop,
-            .stderr_stop = &stderr_collector.stop,
-            .stdout_done = &stdout_collector.finished,
-            .stderr_done = &stderr_collector.finished,
-        };
-        const PosixSpawnContext = struct {
-            wait_ctx: *PosixCleanup,
-            stdout_collector: *PipeCollector,
-            stderr_collector: *PipeCollector,
-
-            fn spawnStdout(self: *@This()) anyerror!void {
-                self.wait_ctx.stdout_thread = try std.Thread.spawn(.{}, PipeCollector.run, .{self.stdout_collector});
-            }
-
-            fn spawnStderr(self: *@This()) anyerror!void {
-                self.wait_ctx.stderr_thread = try std.Thread.spawn(.{}, PipeCollector.run, .{self.stderr_collector});
-            }
-
-            fn terminate(self: *@This()) bool {
-                return self.wait_ctx.terminate();
-            }
-
-            fn closePipes(self: *@This()) void {
-                self.wait_ctx.closePipes();
-            }
-
-            fn joinPipes(self: *@This()) void {
-                self.wait_ctx.joinPipes();
-            }
-
-            fn boundedWaitReap(self: *@This(), timeout: c.DWORD) c.DWORD {
-                return self.wait_ctx.boundedWaitReap(timeout);
-            }
-
-            fn closeProcessHandles(self: *@This()) void {
-                self.wait_ctx.closeProcessHandles();
-            }
-        };
-        var posix_ctx = PosixSpawnContext{
-            .wait_ctx = &wait_ctx,
-            .stdout_collector = &stdout_collector,
-            .stderr_collector = &stderr_collector,
-        };
-        spawnBoundedPipeReaders(
-            &posix_ctx,
-            PosixSpawnContext.spawnStdout,
-            PosixSpawnContext.spawnStderr,
-            PosixSpawnContext.terminate,
-            PosixSpawnContext.closePipes,
-            PosixSpawnContext.joinPipes,
-            PosixSpawnContext.boundedWaitReap,
-            PosixSpawnContext.closeProcessHandles,
-        ) catch |err| {
-            if (stdout_collector.output.len != 0) allocator.free(stdout_collector.output);
-            if (stderr_collector.output.len != 0) allocator.free(stderr_collector.output);
-            return err;
-        };
-        const term = awaitPosixChildOutcome(
-            timeout_ms,
-            &wait_ctx,
-            PosixCleanup.pollNoHang,
-            PosixCleanup.pipesFinished,
-            PosixCleanup.nowMs,
-            PosixCleanup.sleepMs,
-            PosixCleanup.terminate,
-            PosixCleanup.closePipes,
-            PosixCleanup.joinPipes,
-            PosixCleanup.boundedWaitReap,
-            PosixCleanup.closeProcessHandles,
-        ) catch |err| {
-            if (stdout_collector.output.len != 0) allocator.free(stdout_collector.output);
-            if (stderr_collector.output.len != 0) allocator.free(stderr_collector.output);
-            return err;
-        };
-        child.term = term;
-    }
-
-    const term = child.wait() catch |err| {
-        if (stdout_collector.output.len != 0) allocator.free(stdout_collector.output);
-        if (stderr_collector.output.len != 0) allocator.free(stderr_collector.output);
+    const stdout_thread = std.Thread.spawn(.{}, PipeCollector.run, .{&stdout_collector}) catch |err| {
+        if (cancel_scan_id) |scan_id_val| _ = clearScanChildAndCheckCancelled(scan_id_val);
+        reapChildBounded(&child, active_child, false);
         return err;
     };
+    const stderr_thread = (if (builtin.is_test and test_fail_stderr_thread_spawn)
+        @as(std.Thread.SpawnError!std.Thread, error.SystemResources)
+    else
+        std.Thread.spawn(.{}, PipeCollector.run, .{&stderr_collector})) catch |err| {
+        if (cancel_scan_id) |scan_id_val| _ = clearScanChildAndCheckCancelled(scan_id_val);
+        stdout_collector.stop.store(true, .release);
+        if (builtin.os.tag == .windows) {
+            closeWindowsJob(&child_job);
+            _ = u.c.TerminateProcess(@ptrCast(child.id), 1);
+            cancelWindowsPipeCollector(&stdout_collector, child.stdout.?);
+            stdout_thread.join();
+            reapChildBounded(&child, .{ .id = child.id, .job = child_job }, false);
+        } else {
+            // Terminate the full POSIX process group and reap the child before
+            // joining pipe readers so grandchildren cannot hold pipe write ends open.
+            reapPosixProcessBounded(&child, active_child, false, terminate_reap_timeout_ms);
+            stdout_thread.join();
+            closePosixChildHandles(&child);
+        }
+        if (stdout_collector.output.len != 0) allocator.free(stdout_collector.output);
+        return err;
+    };
+
+    var timed_out = false;
+    var cancelled = false;
+    var wait_failed = false;
+    var posix_reaped_term: ?std.process.Child.Term = null;
+
+    if (builtin.os.tag == .windows) {
+        var wait_outcome: ChildWaitOutcome = .timed_out;
+        if (builtin.is_test and test_wait_result_override != null) {
+            wait_outcome = classifyWindowsMultiWaitResult(test_wait_result_override.?, cancel_event != null);
+        } else {
+            while (true) {
+                if (cancel_scan_id) |scan_id_val| {
+                    if (isScanCancelled(scan_id_val)) {
+                        wait_outcome = .cancelled;
+                        break;
+                    }
+                }
+                const now_ns = std.time.nanoTimestamp();
+                if (now_ns >= deadline_ns) {
+                    wait_outcome = .timed_out;
+                    break;
+                }
+                const rem_ns = deadline_ns - now_ns;
+                const rem_ms_i128 = @divTrunc(rem_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms);
+                const slice_ms: u32 = @intCast(@min(@max(rem_ms_i128, 1), @as(i128, win_wait_slice_ms)));
+                const wait_res: u32 = if (cancel_event) |ev| blk: {
+                    var handles = [_]u.c.HANDLE{ @ptrCast(child.id), ev };
+                    break :blk u.c.WaitForMultipleObjects(2, &handles, 0, slice_ms);
+                } else u.c.WaitForSingleObject(@ptrCast(child.id), slice_ms);
+                const slice_outcome = classifyWindowsMultiWaitResult(wait_res, cancel_event != null);
+                if (slice_outcome == .timed_out) continue;
+                wait_outcome = slice_outcome;
+                break;
+            }
+        }
+        if (cancel_scan_id) |scan_id_val| {
+            scan_mutex.lock();
+            defer scan_mutex.unlock();
+            if (findScanSlotLocked(scan_id_val)) |slot| {
+                const record = &scan_states[slot].?;
+                record.active_child = null;
+                cancelled = record.cancel_requested or wait_outcome == .cancelled;
+            } else {
+                cancelled = true;
+            }
+            if (!cancelled) {
+                switch (wait_outcome) {
+                    .exited => {},
+                    .cancelled => unreachable,
+                    .timed_out => {
+                        timed_out = true;
+                        terminateChildProcess(active_child);
+                    },
+                    .wait_failed => {
+                        wait_failed = true;
+                        terminateChildProcess(active_child);
+                    },
+                }
+            } else if (wait_outcome != .exited) {
+                terminateChildProcess(active_child);
+            }
+        } else {
+            switch (wait_outcome) {
+                .exited => {},
+                .cancelled => {
+                    cancelled = true;
+                    terminateChildProcess(active_child);
+                },
+                .timed_out => {
+                    timed_out = true;
+                    terminateChildProcess(active_child);
+                },
+                .wait_failed => {
+                    wait_failed = true;
+                    terminateChildProcess(active_child);
+                },
+            }
+        }
+    } else {
+        const forced_wait_outcome: ?ChildWaitOutcome = if (builtin.is_test and test_wait_result_override != null)
+            classifyWindowsWaitResult(test_wait_result_override.?)
+        else
+            null;
+        if (forced_wait_outcome == .wait_failed) {
+            if (cancel_scan_id) |scan_id_val| {
+                scan_mutex.lock();
+                if (findScanSlotLocked(scan_id_val)) |slot| {
+                    const record = &scan_states[slot].?;
+                    cancelled = record.cancel_requested;
+                    record.active_child = null;
+                } else {
+                    cancelled = true;
+                }
+                scan_mutex.unlock();
+            }
+            if (!cancelled) wait_failed = true;
+            terminateChildProcess(active_child);
+        } else {
+            while (true) {
+                if (cancel_scan_id) |scan_id_val| {
+                    scan_mutex.lock();
+                    const res = std.posix.waitpid(child.id, std.posix.W.NOHANG);
+                    if (res.pid == child.id) {
+                        if (findScanSlotLocked(scan_id_val)) |slot| {
+                            const record = &scan_states[slot].?;
+                            record.active_child = null;
+                            cancelled = record.cancel_requested;
+                        } else {
+                            cancelled = true;
+                        }
+                        scan_mutex.unlock();
+                        posix_reaped_term = statusToPosixTerm(res.status);
+                        break;
+                    }
+                    const now_ns = std.time.nanoTimestamp();
+                    if (now_ns >= deadline_ns) {
+                        if (findScanSlotLocked(scan_id_val)) |slot| {
+                            const record = &scan_states[slot].?;
+                            cancelled = record.cancel_requested;
+                            record.active_child = null;
+                        }
+                        if (!cancelled) timed_out = true;
+                        terminateChildProcess(active_child);
+                        scan_mutex.unlock();
+                        break;
+                    }
+                    scan_mutex.unlock();
+                    const remaining_ns = deadline_ns - now_ns;
+                    const sleep_ns: u64 = @intCast(@min(remaining_ns, 5 * std.time.ns_per_ms));
+                    if (sleep_ns > 0) std.time.sleep(sleep_ns);
+                } else {
+                    const res = std.posix.waitpid(child.id, std.posix.W.NOHANG);
+                    if (res.pid == child.id) {
+                        posix_reaped_term = statusToPosixTerm(res.status);
+                        break;
+                    }
+                    const now_ns = std.time.nanoTimestamp();
+                    if (now_ns >= deadline_ns) {
+                        timed_out = true;
+                        terminateChildProcess(active_child);
+                        break;
+                    }
+                    const remaining_ns = deadline_ns - now_ns;
+                    const sleep_ns: u64 = @intCast(@min(remaining_ns, 5 * std.time.ns_per_ms));
+                    if (sleep_ns > 0) std.time.sleep(sleep_ns);
+                }
+            }
+        }
+    }
+
+    if (timed_out or cancelled or wait_failed) {
+        stdout_collector.stop.store(true, .release);
+        stderr_collector.stop.store(true, .release);
+        if (builtin.os.tag == .windows) {
+            closeWindowsJob(&child_job);
+            _ = u.c.TerminateProcess(@ptrCast(child.id), 1);
+            cancelWindowsPipeCollectors(&stdout_collector, &stderr_collector, child.stdout.?, child.stderr.?);
+            stdout_thread.join();
+            stderr_thread.join();
+            reapChildBounded(&child, .{ .id = child.id, .job = child_job }, posix_reaped_term != null);
+        } else {
+            // Terminate the full POSIX process group and reap the child before
+            // joining pipe readers, then close POSIX pipe handles after join.
+            reapPosixProcessBounded(&child, active_child, posix_reaped_term != null, terminate_reap_timeout_ms);
+            stdout_thread.join();
+            stderr_thread.join();
+            closePosixChildHandles(&child);
+        }
+        if (stdout_collector.output.len != 0) allocator.free(stdout_collector.output);
+        if (stderr_collector.output.len != 0) allocator.free(stderr_collector.output);
+        if (cancelled) return error.ChildCancelled;
+        if (timed_out) return error.ChildTimedOut;
+        return error.ChildWaitFailed;
+    }
+
+    if (builtin.os.tag == .windows) {
+        // Direct child has exited; terminate and close its Job Object before
+        // draining/joining pipe readers so in-job grandchildren cannot hold
+        // inherited stdout/stderr pipe write handles open.
+        closeWindowsJob(&child_job);
+    }
+
+    // Direct child has exited, but a detached/out-of-job grandchild (or a
+    // Windows grandchild when Job Object assignment was unavailable) may still
+    // hold stdout/stderr pipe write ends open. Bound reader shutdown by
+    // deadline_ns and scan cancellation on all platforms.
+    while (!stdout_collector.done.load(.acquire) or !stderr_collector.done.load(.acquire)) {
+        if (cancel_scan_id) |scan_id_val| {
+            if (isScanCancelled(scan_id_val)) {
+                cancelled = true;
+                break;
+            }
+        }
+        const now_ns = std.time.nanoTimestamp();
+        if (now_ns >= deadline_ns) {
+            timed_out = true;
+            break;
+        }
+        const remaining_ns = deadline_ns - now_ns;
+        const sleep_ns: u64 = @intCast(@min(remaining_ns, 5 * std.time.ns_per_ms));
+        if (sleep_ns > 0) std.time.sleep(sleep_ns);
+    }
+    if (cancelled or timed_out) {
+        stdout_collector.stop.store(true, .release);
+        stderr_collector.stop.store(true, .release);
+        if (builtin.os.tag == .windows) {
+            cancelWindowsPipeCollectors(&stdout_collector, &stderr_collector, child.stdout.?, child.stderr.?);
+        } else if (posix_reaped_term != null) {
+            // Direct child has already been reaped, so terminate any remaining
+            // same-process-group grandchildren by -pgid before joining readers.
+            terminatePosixProcessGroup(active_child);
+        }
+    }
+
+    stdout_thread.join();
+    stderr_thread.join();
+
+    if (cancelled or timed_out or stdout_collector.timed_out or stderr_collector.timed_out) {
+        if (builtin.os.tag == .windows) {
+            _ = finishWindowsChildSignaled(&child);
+        } else {
+            if (posix_reaped_term != null) {
+                terminatePosixProcessGroup(active_child);
+            }
+            closePosixChildHandles(&child);
+        }
+        if (stdout_collector.output.len != 0) allocator.free(stdout_collector.output);
+        if (stderr_collector.output.len != 0) allocator.free(stderr_collector.output);
+        if (cancelled) return error.ChildCancelled;
+        return error.ChildTimedOut;
+    }
+
+    const term: std.process.Child.Term = if (builtin.os.tag == .windows)
+        finishWindowsChildSignaled(&child)
+    else blk: {
+        closePosixChildHandles(&child);
+        break :blk posix_reaped_term.?;
+    };
+
     if (stdout_collector.failed or stderr_collector.failed) {
         if (stdout_collector.output.len != 0) allocator.free(stdout_collector.output);
         if (stderr_collector.output.len != 0) allocator.free(stderr_collector.output);
@@ -1928,6 +2198,12 @@ fn compileFr(ctx: RequestContext, stream: std.net.Stream, method: []const u8, bo
     };
     defer request_document.deinit();
 
+    if (!sync_subprocess_limiter.tryAcquire()) {
+        try send(stream, 503, .{ .ok = false, .@"error" = "ServerBusy", .detail = "Calibration compiler concurrency limit reached" });
+        return;
+    }
+    defer sync_subprocess_limiter.release();
+
     const output_dir = try compileOutputDir(ctx);
     defer u.a.free(output_dir);
     std.fs.cwd().makePath(output_dir) catch |err| switch (err) {
@@ -1938,7 +2214,7 @@ fn compileFr(ctx: RequestContext, stream: std.net.Stream, method: []const u8, bo
     const req_path = try compileRequestPath(output_dir);
     defer u.a.free(req_path);
     defer std.fs.cwd().deleteFile(req_path) catch {};
-    try u.writeAtomicNoSync(req_path, body);
+    try writeTempRequestFile(req_path, body);
 
     const executable = inspectExecutable(ctx) catch {
         try send(stream, 502, .{ .ok = false, .@"error" = "CalibrationCompilerUnavailable", .detail = "Failed to execute calibration compiler" });
@@ -1981,8 +2257,8 @@ fn compileFr(ctx: RequestContext, stream: std.net.Stream, method: []const u8, bo
         else => classifyCompileResponse(null, trimmed),
     };
     switch (response_class) {
-        .success => try backend.sendResponse(stream, 200, "application/json; charset=utf-8", trimmed),
-        .rejected_json => try backend.sendResponse(stream, 400, "application/json; charset=utf-8", trimmed),
+        .success => try sendRawJson(stream, 200, trimmed),
+        .rejected_json => try sendRawJson(stream, 400, trimmed),
         .rejected_fallback => try send(stream, 400, .{ .ok = false, .@"error" = "CalibrationCompileFailed", .detail = "FR curve compilation rejected" }),
         .protocol_error => try send(stream, 502, .{ .ok = false, .@"error" = "CalibrationCompilerProtocolError", .detail = "Compiler returned unexpected payload" }),
         .unavailable => try send(stream, 502, .{ .ok = false, .@"error" = "CalibrationCompilerUnavailable", .detail = "Failed to execute calibration compiler" }),
@@ -2009,6 +2285,11 @@ fn compilePersonalL1(ctx: RequestContext, stream: std.net.Stream, method: []cons
             files_ptr.array.items[index] = .{ .string = try request.arena.allocator().dupe(u8, safe) };
         }
     };
+    if (!sync_subprocess_limiter.tryAcquire()) {
+        try send(stream, 503, .{ .ok = false, .@"error" = "ServerBusy", .detail = "Calibration compiler concurrency limit reached" });
+        return;
+    }
+    defer sync_subprocess_limiter.release();
     const output_dir = try jsonPath(ctx, "calibrations");
     defer u.a.free(output_dir);
     try std.fs.cwd().makePath(output_dir);
@@ -2020,7 +2301,7 @@ fn compilePersonalL1(ctx: RequestContext, stream: std.net.Stream, method: []cons
     defer u.a.free(request_path);
     const sanitized = try u.json(request.value);
     defer u.a.free(sanitized);
-    try u.write(request_path, sanitized);
+    try writeUnlockedAtomic(request_path, sanitized);
     defer u.remove(request_path);
     var keep_output = false;
     defer if (!keep_output) u.remove(output_path);
@@ -2068,9 +2349,9 @@ fn compilePersonalL1(ctx: RequestContext, stream: std.net.Stream, method: []cons
     switch (response_class) {
         .success => {
             keep_output = true;
-            try backend.sendResponse(stream, 200, "application/json; charset=utf-8", trimmed);
+            try sendRawJson(stream, 200, trimmed);
         },
-        .rejected_json => try backend.sendResponse(stream, 400, "application/json; charset=utf-8", trimmed),
+        .rejected_json => try sendRawJson(stream, 400, trimmed),
         .rejected_fallback => {
             const detail = extractPersonalL1ErrorDetail(trimmed);
             defer if (detail) |text| u.a.free(text);
@@ -2085,7 +2366,26 @@ fn compilePersonalL1(ctx: RequestContext, stream: std.net.Stream, method: []cons
     }
 }
 
-fn inspect(ctx: RequestContext, command: []const u8, body: []const u8) !?[]u8 {
+const InspectedLibrary = struct {
+    arena: std.heap.ArenaAllocator,
+    library_value: u.Value,
+    results_json: []u8,
+    summary_json: []u8,
+    id: []const u8,
+
+    fn deinit(self: *InspectedLibrary) void {
+        u.a.free(self.results_json);
+        u.a.free(self.summary_json);
+        self.arena.deinit();
+    }
+};
+
+fn runInspectSubprocess(
+    ctx: RequestContext,
+    command: []const u8,
+    body: []const u8,
+    cancel_scan_id: ?u64,
+) !?[]u8 {
     const executable = inspectExecutable(ctx) catch return null;
     defer u.a.free(executable);
     var argv = std.ArrayList([]const u8).init(u.a);
@@ -2181,12 +2481,12 @@ fn inspect(ctx: RequestContext, command: []const u8, body: []const u8) !?[]u8 {
             if (hasShellMetacharacters(arg)) return null;
         }
     }
-    const result = runInspectWithTimeout(argv.items, inspectTimeoutMs(command)) catch |err| switch (err) {
-        error.BinauralInspectTimeout => return error.BinauralInspectTimeout,
+    const result = runChildBoundedWithCancel(u.a, argv.items, 4 * 1024 * 1024, inspectTimeoutMs(command), cancel_scan_id) catch |err| switch (err) {
+        error.ChildCancelled => return error.ChildCancelled,
+        error.ChildTimedOut => return error.BinauralInspectTimeout,
         else => return null,
     };
-    defer u.a.free(result.stderr);
-
+    defer if (result.stderr.len != 0) u.a.free(result.stderr);
     const success = switch (result.term) {
         .Exited => |code| code == 0,
         else => false,
@@ -2195,153 +2495,266 @@ fn inspect(ctx: RequestContext, command: []const u8, body: []const u8) !?[]u8 {
         if (result.stdout.len != 0) u.a.free(result.stdout);
         return null;
     }
-    if (!std.mem.eql(u8, command, "inspect-sofa")) return result.stdout;
-    var entries = std.ArrayList([]u8).init(u.a);
-    defer for (entries.items) |entry| u.a.free(entry);
-    var summary: []const u8 = "{}";
-    var lines = std.mem.splitScalar(u8, result.stdout, '\n');
+    return result.stdout;
+}
+
+/// Parses each NDJSON line from `inspect-sofa` exactly once into an arena-owned
+/// structured `std.json.Value` object plus serialized `results`/`summary` JSON
+/// strings for scan status polling, avoiding double JSON parsing in `upsertLibrary`.
+fn parseInspectedLibrary(
+    ndjson_stdout: []const u8,
+    body: []const u8,
+    fallback_library_id: ?[]const u8,
+) !?InspectedLibrary {
+    var arena = std.heap.ArenaAllocator.init(u.a);
+    errdefer arena.deinit();
+    const alloc = arena.allocator();
+
+    var body_document: ?std.json.Parsed(u.Value) = null;
+    defer if (body_document) |*document| document.deinit();
+    if (body.len != 0) {
+        body_document = u.parse(body) catch null;
+    }
+
+    var entries_arr = std.json.Array.init(alloc);
+    var summary_val: u.Value = .{ .object = std.json.ObjectMap.init(alloc) };
+    var results_buf = std.ArrayList(u8).init(u.a);
+    errdefer results_buf.deinit();
+    try results_buf.append('[');
+    var summary_slice: []const u8 = "{}";
+    var entry_count: usize = 0;
+
+    var lines = std.mem.splitScalar(u8, ndjson_stdout, '\n');
     while (lines.next()) |line| {
         const trimmed = std.mem.trim(u8, line, " \r\t");
         if (trimmed.len == 0) continue;
-        var parsed = u.parse(trimmed) catch {
-            u.a.free(result.stdout);
+        const parsed_val = std.json.parseFromSliceLeaky(u.Value, alloc, trimmed, .{ .allocate = .alloc_always }) catch {
+            results_buf.deinit();
+            arena.deinit();
             return null;
         };
-        defer parsed.deinit();
-        const record = u.string(u.field(parsed.value, "type")) catch u.string(u.field(parsed.value, "record")) catch "";
+        const record = u.string(u.field(parsed_val, "type")) catch u.string(u.field(parsed_val, "record")) catch "";
         if (std.mem.eql(u8, record, "summary")) {
-            const next_summary = try u.a.dupe(u8, trimmed);
-            if (!std.mem.eql(u8, summary, "{}")) u.a.free(@constCast(summary));
-            summary = next_summary;
+            summary_val = parsed_val;
+            summary_slice = trimmed;
         } else {
-            try entries.append(try u.a.dupe(u8, trimmed));
+            try entries_arr.append(parsed_val);
+            if (entry_count != 0) try results_buf.append(',');
+            try results_buf.appendSlice(trimmed);
+            entry_count += 1;
         }
     }
-    defer if (!std.mem.eql(u8, summary, "{}")) u.a.free(@constCast(summary));
+    try results_buf.append(']');
+
     var generated_name: ?[]u8 = null;
+    defer if (generated_name) |name| u.a.free(name);
     var input_name: []const u8 = if (body_document) |*document|
-        u.string(u.field(document.value, "name")) catch u.string(u.field(document.value, "id")) catch ""
+        u.string(u.field(document.value, "name")) catch
+            u.string(u.field(document.value, "id")) catch ""
     else
         "";
     if (input_name.len == 0) {
-        const serial = scan_counter.fetchAdd(1, .monotonic) + 1;
-        generated_name = try std.fmt.allocPrint(u.a, "sofa-library-{d}", .{serial});
-        input_name = generated_name.?;
+        if (fallback_library_id) |lib_id| {
+            input_name = lib_id;
+        } else {
+            const serial = scan_counter.fetchAdd(1, .monotonic) + 1;
+            generated_name = try std.fmt.allocPrint(u.a, "sofa-library-{d}", .{serial});
+            input_name = generated_name.?;
+        }
     }
-    defer if (generated_name) |name| u.a.free(name);
-    const id_json = try u.json(input_name);
-    defer u.a.free(id_json);
-    const mode = if (body_document) |*document| u.string(u.field(document.value, "mode")) catch "files" else "files";
-    const mode_json = try u.json(mode);
-    defer u.a.free(mode_json);
-    const root = if (body_document) |*document| u.string(u.field(document.value, "root")) catch "" else "";
-    const root_json = try u.json(root);
-    defer u.a.free(root_json);
-    const now = std.time.milliTimestamp();
-    var output = std.ArrayList(u8).init(u.a);
-    errdefer output.deinit();
-    try output.appendSlice("{\"id\":");
-    try output.appendSlice(id_json);
-    try output.appendSlice(",\"name\":");
-    try output.appendSlice(id_json);
-    try output.appendSlice(",\"mode\":");
-    try output.appendSlice(mode_json);
-    try output.appendSlice(",\"root\":");
-    try output.appendSlice(root_json);
-    try output.appendSlice(",\"revision\":1,\"enabled\":true,\"inputs\":[");
+    const owned_id = try alloc.dupe(u8, fallback_library_id orelse input_name);
+    const owned_name = try alloc.dupe(u8, input_name);
+    const mode_str = if (body_document) |*document| u.string(u.field(document.value, "mode")) catch "files" else "files";
+    const owned_mode = try alloc.dupe(u8, mode_str);
+    const root_str = if (body_document) |*document| u.string(u.field(document.value, "root")) catch "" else "";
+    const owned_root = try alloc.dupe(u8, root_str);
+    const enabled = if (body_document) |*document|
+        (if (u.field(document.value, "enabled") == .bool) u.yes(u.field(document.value, "enabled")) else true)
+    else
+        true;
+
+    var inputs_arr = std.json.Array.init(alloc);
     if (body_document) |*document| {
         if (u.field(document.value, "inputs") == .array) {
-            for (u.field(document.value, "inputs").array.items, 0..) |input, index| {
-                if (index != 0) try output.append(',');
-                const encoded = try u.json(input);
-                defer u.a.free(encoded);
-                try output.appendSlice(encoded);
+            for (u.field(document.value, "inputs").array.items) |input| {
+                if (input == .string) {
+                    try inputs_arr.append(.{ .string = try alloc.dupe(u8, input.string) });
+                }
             }
         }
     }
-    try output.appendSlice("],\"results\":[");
-    for (entries.items, 0..) |entry, index| {
-        if (index != 0) try output.append(',');
-        try output.appendSlice(entry);
+
+    var lib_obj = std.json.ObjectMap.init(alloc);
+    try lib_obj.put("id", .{ .string = owned_id });
+    try lib_obj.put("name", .{ .string = owned_name });
+    try lib_obj.put("mode", .{ .string = owned_mode });
+    try lib_obj.put("root", .{ .string = owned_root });
+    try lib_obj.put("revision", .{ .integer = 1 });
+    try lib_obj.put("enabled", .{ .bool = enabled });
+    try lib_obj.put("inputs", .{ .array = inputs_arr });
+    if (body_document) |*document| {
+        if (u.string(u.field(document.value, "notes")) catch null) |notes_str| {
+            try lib_obj.put("notes", .{ .string = try alloc.dupe(u8, notes_str) });
+        }
     }
-    try output.appendSlice("],\"summary\":");
-    try output.appendSlice(summary);
-    try output.writer().print(",\"updatedAt\":{d}}}", .{now});
-    u.a.free(result.stdout);
-    return try output.toOwnedSlice();
+    try lib_obj.put("results", .{ .array = entries_arr });
+    try lib_obj.put("summary", summary_val);
+    try lib_obj.put("updatedAt", .{ .integer = std.time.milliTimestamp() });
+
+    const summary_json = try u.a.dupe(u8, summary_slice);
+    errdefer u.a.free(summary_json);
+    const results_json = try results_buf.toOwnedSlice();
+
+    return .{
+        .arena = arena,
+        .library_value = .{ .object = lib_obj },
+        .results_json = results_json,
+        .summary_json = summary_json,
+        .id = owned_id,
+    };
 }
 
-fn upsertLibrary(path: []const u8, metadata: []const u8) !u64 {
-    var lock = try config_file.WriteLock.acquire(path);
-    defer lock.release();
+fn upsertLibrary(path: []const u8, library_value: *u.Value) !u64 {
+    var guard = try FileWriteGuard.acquire(path);
+    defer guard.release();
     const bytes = try readOrEmpty(path, "libraries");
     defer u.a.free(bytes);
     var existing = try u.parse(bytes);
     defer existing.deinit();
-    var library = try u.parse(metadata);
-    defer library.deinit();
     const old_revision = u.number(u.field(existing.value, "revision")) catch 0;
     var libraries = std.ArrayList(u.Value).init(u.a);
     defer libraries.deinit();
     const old = u.field(existing.value, "libraries");
     if (old == .array) for (old.array.items) |entry| try libraries.append(entry);
-    const incoming_id = u.string(u.field(library.value, "id")) catch return error.InvalidLibraryPatch;
+    const incoming_id = u.string(u.field(library_value.*, "id")) catch return error.InvalidLibraryPatch;
     const revision = old_revision + 1;
-    if (library.value == .object) try library.value.object.put("revision", .{ .integer = @intCast(revision) });
+    if (library_value.* == .object) try library_value.object.put("revision", .{ .integer = @intCast(revision) });
     var replaced = false;
     for (libraries.items) |*entry| {
         if (std.mem.eql(u8, u.string(u.field(entry.*, "id")) catch "", incoming_id)) {
-            entry.* = library.value;
+            entry.* = library_value.*;
             replaced = true;
             break;
         }
     }
-    if (!replaced) try libraries.append(library.value);
+    if (!replaced) try libraries.append(library_value.*);
     for (libraries.items) |*entry| {
         if (entry.* == .object) try entry.*.object.put("revision", .{ .integer = @intCast(revision) });
     }
     const output = try u.json(.{ .revision = revision, .libraries = libraries.items });
     defer u.a.free(output);
-    try u.write(path, output);
+    try writeUnlockedAtomic(path, output);
     return revision;
 }
 
-fn normalizeScannedLibrary(metadata: []const u8, forced_id: ?[]const u8, existing_path: []const u8) ![]u8 {
-    var document = try u.parse(metadata);
-    defer document.deinit();
-    var copied_docs = std.ArrayList(std.json.Parsed(u.Value)).init(u.a);
-    defer {
-        for (copied_docs.items) |*owned| owned.deinit();
-        copied_docs.deinit();
+const AsyncScanJob = struct {
+    scan_id: u64,
+    home: []u8,
+    root: []u8,
+    body: []u8,
+    libraries_path: []u8,
+    rescan_library_id: ?[]u8,
+
+    fn deinit(self: *AsyncScanJob) void {
+        u.a.free(self.home);
+        u.a.free(self.root);
+        u.a.free(self.body);
+        u.a.free(self.libraries_path);
+        if (self.rescan_library_id) |lib_id| u.a.free(lib_id);
+        u.a.destroy(self);
     }
-    if (document.value != .object) return error.InvalidLibraryPatch;
-    if (forced_id) |id| try document.value.object.put("id", .{ .string = try document.arena.allocator().dupe(u8, id) });
-    if (document.value.object.get("inputs") == null) {
-        if (u.read(existing_path)) |bytes| {
-            defer u.a.free(bytes);
-            var old = u.parse(bytes) catch return try u.json(document.value);
-            defer old.deinit();
-            const id = u.string(u.field(document.value, "id")) catch "";
-            const old_libraries = u.field(old.value, "libraries");
-            if (old_libraries == .array) {
-                for (old_libraries.array.items) |entry| {
-                    if (std.mem.eql(u8, u.string(u.field(entry, "id")) catch "", id)) {
-                        for ([_][]const u8{ "inputs", "root", "mode", "name", "enabled", "notes" }) |field_name| {
-                            if (u.field(entry, field_name) != .null and u.field(document.value, field_name) == .null) {
-                                const encoded = try u.json(u.field(entry, field_name));
-                                defer u.a.free(encoded);
-                                const copied = try u.parse(encoded);
-                                try copied_docs.append(copied);
-                                try document.value.object.put(field_name, copied.value);
-                            }
-                        }
-                        break;
-                    }
-                }
-            }
-        } else |_| {}
-    }
-    return u.json(document.value);
+};
+
+fn runAsyncScanJob(job: *AsyncScanJob) void {
+    defer job.deinit();
+    if (isScanCancelled(job.scan_id)) return;
+
+    const ctx = RequestContext{ .home = job.home, .root = job.root };
+    const raw_stdout = runInspectSubprocess(ctx, "inspect-sofa", job.body, job.scan_id) catch |err| switch (err) {
+        error.ChildCancelled => return,
+        error.BinauralInspectTimeout => {
+            failScan(job.scan_id, "BinauralInspectTimeout");
+            return;
+        },
+        else => {
+            failScan(job.scan_id, "BinauralInspectFailed");
+            return;
+        },
+    } orelse {
+        failScan(job.scan_id, "BinauralInspectFailed");
+        return;
+    };
+    defer u.a.free(raw_stdout);
+
+    if (isScanCancelled(job.scan_id)) return;
+
+    var inspected = (parseInspectedLibrary(raw_stdout, job.body, job.rescan_library_id) catch {
+        failScan(job.scan_id, "BinauralInspectFailed");
+        return;
+    }) orelse {
+        failScan(job.scan_id, "BinauralInspectFailed");
+        return;
+    };
+    defer inspected.deinit();
+
+    // Atomically check cancellation and enter the non-cancellable commit phase
+    // before mutating sofa-libraries.json so cancelScan cannot race before or
+    // after upsertLibrary.
+    if (!beginScanCommit(job.scan_id)) return;
+
+    const revision = upsertLibrary(job.libraries_path, &inspected.library_value) catch {
+        failScan(job.scan_id, "LibraryWriteFailed");
+        return;
+    };
+
+    const reported_lib_id = job.rescan_library_id orelse inspected.id;
+    completeScan(
+        job.scan_id,
+        inspected.results_json,
+        inspected.summary_json,
+        reported_lib_id,
+        revision,
+        job.rescan_library_id != null,
+    ) catch {
+        failScan(job.scan_id, "ScanStateUpdateFailed");
+    };
+}
+
+fn enqueueAsyncScan(
+    ctx: RequestContext,
+    libraries_path: []const u8,
+    body: []const u8,
+    rescan_library_id: ?[]const u8,
+) !u64 {
+    const id = scanId();
+    try registerRunningScan(id, rescan_library_id);
+    errdefer failScan(id, "ScanDispatchFailed");
+
+    const job = try u.a.create(AsyncScanJob);
+    errdefer u.a.destroy(job);
+    const home_copy = try u.a.dupe(u8, ctx.home);
+    errdefer u.a.free(home_copy);
+    const root_copy = try u.a.dupe(u8, ctx.root);
+    errdefer u.a.free(root_copy);
+    const body_copy = try u.a.dupe(u8, body);
+    errdefer u.a.free(body_copy);
+    const libs_copy = try u.a.dupe(u8, libraries_path);
+    errdefer u.a.free(libs_copy);
+    const rescan_copy: ?[]u8 = if (rescan_library_id) |lib_id| try u.a.dupe(u8, lib_id) else null;
+    errdefer if (rescan_copy) |lib_id| u.a.free(lib_id);
+
+    job.* = .{
+        .scan_id = id,
+        .home = home_copy,
+        .root = root_copy,
+        .body = body_copy,
+        .libraries_path = libs_copy,
+        .rescan_library_id = rescan_copy,
+    };
+
+    const pool = try ensureScanPool();
+    try pool.spawn(runAsyncScanJob, .{job});
+    return id;
 }
 
 fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8, path: []const u8, body: []const u8) !bool {
@@ -2518,7 +2931,7 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
             const cancel_path = try u.join(&.{ downloads_dir, cancel_name });
             defer u.a.free(cancel_path);
             std.fs.cwd().makePath(downloads_dir) catch {};
-            try u.write(cancel_path, "cancel");
+            try writeUnlockedAtomic(cancel_path, "cancel");
             try send(stream, 200, .{ .downloadId = id_text, .status = "cancelling" });
             return true;
         }
@@ -2535,7 +2948,7 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
                 else => return err,
             };
             defer u.a.free(bytes);
-            try backend.sendResponse(stream, 200, "application/json; charset=utf-8", bytes);
+            try sendRawJson(stream, 200, bytes);
             return true;
         }
     }
@@ -2544,16 +2957,20 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
         if (std.mem.eql(u8, method, "GET")) {
             const bytes = try readOrEmpty(libraries_path, "libraries");
             defer u.a.free(bytes);
-            try backend.sendResponse(stream, 200, "application/json; charset=utf-8", bytes);
+            try sendRawJson(stream, 200, bytes);
             return true;
         }
     }
     if (std.mem.eql(u8, tail, "libraries/scan")) {
         if (std.mem.eql(u8, method, "POST")) {
-            const id = scanId();
-            const metadata = (try dispatchInspect(ctx, stream, "inspect-sofa", body, .{ .scan_id = id })) orelse return true;
-            defer u.a.free(metadata);
-            try finalizeScanResponse(stream, libraries_path, id, metadata, false);
+            const id = enqueueAsyncScan(ctx, libraries_path, body, null) catch |err| switch (err) {
+                error.ScanQueueFull => {
+                    try send(stream, 503, .{ .@"error" = "ServerBusy" });
+                    return true;
+                },
+                else => return err,
+            };
+            try send(stream, 200, .{ .scanId = id, .status = "running", .results = [_]u.Value{}, .summary = .{} });
             return true;
         }
     }
@@ -2585,9 +3002,14 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
         try request.value.object.put("approvedRoots", .{ .array = approved });
         const normalized = try u.json(request.value);
         defer u.a.free(normalized);
+        if (!sync_subprocess_limiter.tryAcquire()) {
+            try send(stream, 503, .{ .@"error" = "ServerBusy" });
+            return true;
+        }
+        defer sync_subprocess_limiter.release();
         const metadata = (try dispatchInspect(ctx, stream, "build-candidates", normalized, .{})) orelse return true;
         defer u.a.free(metadata);
-        try backend.sendResponse(stream, 200, "application/json; charset=utf-8", metadata);
+        try sendRawJson(stream, 200, metadata);
         return true;
     }
     if (std.mem.eql(u8, tail, "selection/preview") and std.mem.eql(u8, method, "POST")) {
@@ -2603,13 +3025,17 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
                 try request.value.object.put("sofaPath", .{ .string = try request.arena.allocator().dupe(u8, safe) });
             }
         }
+        if (builtin.os.tag != .windows) {
+            try send(stream, 503, .{ .@"error" = "BackendUnavailable" });
+            return true;
+        }
         const reply = backend.requestWeb(ctx.backend_runtime_dir, ctx.fallback_web_dir, ctx.allow_runtime_fallback, "preview-binaural-profile", request.value) catch |err| {
             const code: u16 = if (err == error.StalePreviewSession or err == error.BinauralPreviewUnavailable) 409 else if (err == error.BackendUnavailable) 503 else 400;
             try send(stream, code, .{ .@"error" = @errorName(err) });
             return true;
         };
         defer u.a.free(reply);
-        try backend.sendResponse(stream, 200, "application/json; charset=utf-8", reply);
+        try sendRawJson(stream, 200, reply);
         return true;
     }
     if (std.mem.eql(u8, tail, "selection/audition-audio") and std.mem.eql(u8, method, "POST")) {
@@ -2650,7 +3076,7 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
         defer u.a.free(output_path);
         const sanitized = try u.json(request.value);
         defer u.a.free(sanitized);
-        try u.write(request_path, sanitized);
+        try writeUnlockedAtomic(request_path, sanitized);
         defer u.remove(request_path);
         try request.value.object.put("request", .{ .string = try request.arena.allocator().dupe(u8, request_path) });
         try request.value.object.put("output", .{ .string = try request.arena.allocator().dupe(u8, output_path) });
@@ -2669,7 +3095,7 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
             try send(stream, 502, .{ .@"error" = "InvalidWave" });
             return true;
         }
-        try backend.sendResponse(stream, 200, "audio/wav", audio);
+        try sendRawResponse(stream, 200, "audio/wav", audio);
         return true;
     }
     if (std.mem.eql(u8, tail, "calibration/compile-personal-l1")) {
@@ -2681,13 +3107,12 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
         if (std.mem.endsWith(u8, rest, "/cancel")) {
             if (std.mem.eql(u8, method, "POST")) {
                 const id_text = rest[0 .. rest.len - "/cancel".len];
-                var state = (knownScan(id_text) catch null) orelse {
+                const final_status = (cancelScan(id_text) catch null) orelse {
                     try send(stream, 404, .{ .@"error" = "NotFound" });
                     return true;
                 };
-                defer state.deinit();
-                try rememberScan(state.id, "cancelled", state.results, state.summary);
-                try send(stream, 200, .{ .scanId = id_text, .status = "cancelled" });
+                defer u.a.free(final_status);
+                try send(stream, 200, .{ .scanId = id_text, .status = final_status });
                 return true;
             }
         } else if (std.mem.eql(u8, method, "GET")) {
@@ -2696,11 +3121,9 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
                 return true;
             };
             defer state.deinit();
-            var results = u.parse(state.results) catch null;
-            defer if (results) |*parsed| parsed.deinit();
-            var summary = u.parse(state.summary) catch null;
-            defer if (summary) |*parsed| parsed.deinit();
-            try send(stream, 200, .{ .scanId = state.id, .status = state.status, .results = if (results) |parsed| parsed.value else @as(u.Value, .null), .summary = if (summary) |parsed| parsed.value else @as(u.Value, .null) });
+            const payload = try serializeScanState(&state);
+            defer u.a.free(payload);
+            try sendRawJson(stream, 200, payload);
             return true;
         }
     }
@@ -2714,7 +3137,6 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
                     try send(stream, 404, .{ .@"error" = "NotFound" });
                     return true;
                 }
-                const scan_id = scanId();
                 var scan_body: []u8 = try u.a.dupe(u8, body);
                 defer u.a.free(scan_body);
                 if (body.len == 0 or std.mem.eql(u8, std.mem.trim(u8, body, " \r\n\t"), "{}")) {
@@ -2734,11 +3156,14 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
                         break;
                     };
                 }
-                const inspected = (try dispatchInspect(ctx, stream, "inspect-sofa", scan_body, .{ .scan_id = scan_id })) orelse return true;
-                defer u.a.free(inspected);
-                const normalized = try normalizeScannedLibrary(inspected, id, libraries_path);
-                defer u.a.free(normalized);
-                try finalizeScanResponse(stream, libraries_path, scan_id, normalized, true);
+                const scan_id = enqueueAsyncScan(ctx, libraries_path, scan_body, id) catch |err| switch (err) {
+                    error.ScanQueueFull => {
+                        try send(stream, 503, .{ .@"error" = "ServerBusy" });
+                        return true;
+                    },
+                    else => return err,
+                };
+                try send(stream, 200, .{ .scanId = scan_id, .status = "running", .library = .{ .id = id }, .results = [_]u.Value{}, .summary = .{} });
                 return true;
             }
         } else if (std.mem.indexOfScalar(u8, rest, '/') == null) {
@@ -2809,7 +3234,7 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
                     if (std.mem.eql(u8, u.string(u.field(entry, "id")) catch "", id)) {
                         const encoded = try u.json(entry);
                         defer u.a.free(encoded);
-                        try backend.sendResponse(stream, 200, "application/json; charset=utf-8", encoded);
+                        try sendRawJson(stream, 200, encoded);
                         return true;
                     }
                 }
@@ -2838,7 +3263,7 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
                 return true;
             }
         }
-        var history_lock = try config_file.WriteLock.acquire(history_path);
+        var history_lock = try FileWriteGuard.acquire(history_path);
         defer history_lock.release();
         var existing: []const u8 = "[]";
         var owns_existing = false;
@@ -2868,7 +3293,7 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
         const combined = try u.json(entries.items);
         defer u.a.free(combined);
         const count = entries.items.len;
-        try u.write(history_path, combined);
+        try writeUnlockedAtomic(history_path, combined);
         try send(stream, 200, .{ .saved = true, .count = count });
         return true;
     }
@@ -2922,9 +3347,9 @@ test "compile FR response classification maps compiler contracts" {
     try std.testing.expectEqual(.unavailable, classifyCompileResponse(null, "{\"ok\":true}"));
     try std.testing.expect(hasShellMetacharacters("x\" & whoami & \""));
     try std.testing.expect(!hasShellMetacharacters("D:\\merula\\build\\headphone-calibrations\\req.json"));
-    try std.testing.expectEqual(@as(c.DWORD, 120_000), inspectTimeoutMs("inspect-sofa"));
-    try std.testing.expectEqual(@as(c.DWORD, 120_000), inspectTimeoutMs("build-candidates"));
-    try std.testing.expectEqual(@as(c.DWORD, 30_000), inspectTimeoutMs("render-audition"));
+    try std.testing.expectEqual(@as(u32, 120_000), inspectTimeoutMs("inspect-sofa"));
+    try std.testing.expectEqual(@as(u32, 120_000), inspectTimeoutMs("build-candidates"));
+    try std.testing.expectEqual(@as(u32, 30_000), inspectTimeoutMs("render-audition"));
     try std.testing.expect(findCatalogPack("sonicom-chinese-east-asian-48k") != null);
     try std.testing.expect(findCatalogPack("sadie2-v2-2-human-48k") != null);
     try std.testing.expect(findCatalogPack("riec-east-asian-human-48k") != null);
@@ -2936,6 +3361,1078 @@ test "compile FR response classification maps compiler contracts" {
     try std.testing.expect(!isSafeCustomDestination("\\\\server\\share\\sofa"));
     try std.testing.expect(!isSafeCustomDestination("D:\\merula\\..\\escape"));
     try std.testing.expect(!isSafeCustomDestination("D:\\sofa & whoami"));
+}
+
+const TestHttpReply = struct {
+    status: u16,
+    body: []u8,
+
+    fn deinit(self: *TestHttpReply) void {
+        u.a.free(self.body);
+    }
+};
+
+fn dispatchForTest(ctx: RequestContext, method: []const u8, path: []const u8, body: []const u8) !TestHttpReply {
+    const addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var server = try addr.listen(.{ .reuse_address = true });
+    defer server.deinit();
+
+    const ClientState = struct {
+        listen_addr: std.net.Address,
+        raw: []u8 = &.{},
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            const client = std.net.tcpConnectToAddress(self.listen_addr) catch |e| {
+                self.err = e;
+                return;
+            };
+            defer client.close();
+            self.raw = client.reader().readAllAlloc(u.a, 1024 * 1024) catch |e| {
+                self.err = e;
+                return;
+            };
+        }
+    };
+
+    var client_state = ClientState{ .listen_addr = server.listen_address };
+    const client_thread = try std.Thread.spawn(.{}, ClientState.run, .{&client_state});
+    const conn = try server.accept();
+    const dispatch_err: ?anyerror = blk: {
+        _ = dispatch(ctx, conn.stream, method, path, body) catch |e| break :blk e;
+        break :blk null;
+    };
+    conn.stream.close();
+    client_thread.join();
+    if (dispatch_err) |e| {
+        if (client_state.raw.len != 0) u.a.free(client_state.raw);
+        return e;
+    }
+    if (client_state.err) |e| return e;
+    defer u.a.free(client_state.raw);
+
+    const header_end = std.mem.indexOf(u8, client_state.raw, "\r\n\r\n") orelse return error.InvalidHttpResponse;
+    const first_line_end = std.mem.indexOf(u8, client_state.raw[0..header_end], "\r\n") orelse header_end;
+    const first_line = client_state.raw[0..first_line_end];
+    var parts = std.mem.splitScalar(u8, first_line, ' ');
+    _ = parts.next() orelse return error.InvalidHttpResponse;
+    const status_str = parts.next() orelse return error.InvalidHttpResponse;
+    const status = try std.fmt.parseInt(u16, status_str, 10);
+    const resp_body = try u.a.dupe(u8, client_state.raw[header_end + 4 ..]);
+    return .{ .status = status, .body = resp_body };
+}
+
+fn writeMockScript(dir: std.fs.Dir, name: []const u8, content: []const u8) ![]u8 {
+    const file = try dir.createFile(name, .{});
+    defer file.close();
+    try file.writeAll(content);
+    if (builtin.os.tag != .windows) {
+        try file.chmod(0o755);
+    }
+    const resolved = try dir.realpathAlloc(u.a, name);
+    if (builtin.os.tag == .windows and std.mem.startsWith(u8, resolved, "\\\\?\\")) {
+        defer u.a.free(resolved);
+        return try u.a.dupe(u8, resolved[4..]);
+    }
+    return resolved;
+}
+
+test "runChildBounded terminates stalled subprocess after timeout_ms" {
+    const start_ms = std.time.milliTimestamp();
+    const argv: []const []const u8 = if (builtin.os.tag == .windows)
+        &.{ "ping.exe", "-n", "15", "127.0.0.1" }
+    else
+        &.{ "/bin/sleep", "15" };
+    const result = runChildBounded(u.a, argv, 64 * 1024, 150);
+    const elapsed_ms = std.time.milliTimestamp() - start_ms;
+    try std.testing.expectError(error.ChildTimedOut, result);
+    try std.testing.expect(elapsed_ms >= 100 and elapsed_ms < 5000);
+}
+
+test "runChildBounded terminates shell-wrapped grandchild subprocess without pipe hang" {
+    const start_ms = std.time.milliTimestamp();
+    const argv: []const []const u8 = if (builtin.os.tag == .windows)
+        &.{ "cmd.exe", "/c", "ping", "-n", "8", "127.0.0.1" }
+    else
+        &.{ "/bin/sh", "-c", "/bin/sleep 6" };
+    const result = runChildBounded(u.a, argv, 64 * 1024, 150);
+    const elapsed_ms = std.time.milliTimestamp() - start_ms;
+    try std.testing.expectError(error.ChildTimedOut, result);
+    try std.testing.expect(elapsed_ms >= 100 and elapsed_ms < 5000);
+}
+
+test "runChildBounded kills POSIX process group including shell-wrapped grandchild" {
+    if (builtin.os.tag == .windows) return;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realpathAlloc(u.a, ".");
+    defer u.a.free(home);
+    const pid_file = try u.join(&.{ home, "grandchild.pid" });
+    defer u.a.free(pid_file);
+
+    const cmd = try u.fmt("/bin/sleep 30 & echo $! > \"{s}\"; wait", .{pid_file});
+    defer u.a.free(cmd);
+    const argv = [_][]const u8{ "/bin/sh", "-c", cmd };
+
+    const start_ms = std.time.milliTimestamp();
+    const result = runChildBounded(u.a, &argv, 64 * 1024, 250);
+    const elapsed_ms = std.time.milliTimestamp() - start_ms;
+    try std.testing.expectError(error.ChildTimedOut, result);
+    try std.testing.expect(elapsed_ms >= 200 and elapsed_ms < 5000);
+
+    const pid_text_raw = try u.read(pid_file);
+    defer u.a.free(pid_text_raw);
+    const grandchild_pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, pid_text_raw, " \r\n\t"), 10);
+    try std.testing.expect(grandchild_pid > 1);
+
+    // Wait briefly for the OS to finalize grandchild termination after SIGKILL to -pgid.
+    var dead = false;
+    var iter: usize = 0;
+    while (iter < 40) : (iter += 1) {
+        if (std.posix.kill(grandchild_pid, 0)) |_| {
+            std.time.sleep(10 * std.time.ns_per_ms);
+        } else |err| switch (err) {
+            error.ProcessNotFound => {
+                dead = true;
+                break;
+            },
+            else => return err,
+        }
+    }
+    try std.testing.expect(dead);
+}
+
+test "classifyWindowsWaitResult treats WAIT_FAILED and abnormal values as wait_failed" {
+    if (builtin.os.tag == .windows) {
+        try std.testing.expectEqual(@as(u32, u.c.WAIT_OBJECT_0), win_wait_object_0);
+        try std.testing.expectEqual(@as(u32, u.c.WAIT_TIMEOUT), win_wait_timeout);
+        try std.testing.expectEqual(@as(u32, u.c.WAIT_FAILED), win_wait_failed);
+    }
+    try std.testing.expectEqual(ChildWaitOutcome.exited, classifyWindowsWaitResult(win_wait_object_0));
+    try std.testing.expectEqual(ChildWaitOutcome.timed_out, classifyWindowsWaitResult(win_wait_timeout));
+    try std.testing.expectEqual(ChildWaitOutcome.wait_failed, classifyWindowsWaitResult(win_wait_failed));
+    try std.testing.expectEqual(ChildWaitOutcome.wait_failed, classifyWindowsWaitResult(win_wait_abandoned));
+    try std.testing.expectEqual(ChildWaitOutcome.wait_failed, classifyWindowsWaitResult(0x0000_0042));
+    try std.testing.expectEqual(ChildWaitOutcome.cancelled, classifyWindowsMultiWaitResult(win_wait_object_1, true));
+    try std.testing.expectEqual(ChildWaitOutcome.wait_failed, classifyWindowsMultiWaitResult(win_wait_object_1, false));
+    try std.testing.expectEqual(ChildWaitOutcome.exited, classifyWindowsMultiWaitResult(win_wait_object_0, true));
+    try std.testing.expectEqual(ChildWaitOutcome.timed_out, classifyWindowsMultiWaitResult(win_wait_timeout, true));
+    try std.testing.expectEqual(ChildWaitOutcome.wait_failed, classifyWindowsMultiWaitResult(win_wait_failed, true));
+}
+
+test "runChildBounded terminates and reaps boundedly on WAIT_FAILED and abnormal wait results" {
+    defer test_wait_result_override = null;
+    const argv: []const []const u8 = if (builtin.os.tag == .windows)
+        &.{ "ping.exe", "-n", "15", "127.0.0.1" }
+    else
+        &.{ "/bin/sleep", "15" };
+
+    for ([_]u32{ win_wait_failed, win_wait_abandoned, 0x0000_0042 }) |abnormal_res| {
+        test_wait_result_override = abnormal_res;
+        const start_ms = std.time.milliTimestamp();
+        const result = runChildBounded(u.a, argv, 64 * 1024, 15_000);
+        const elapsed_ms = std.time.milliTimestamp() - start_ms;
+        try std.testing.expectError(error.ChildWaitFailed, result);
+        try std.testing.expect(elapsed_ms < 5000);
+    }
+}
+
+test "cancelScan does not race before or during upsertLibrary commit" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realpathAlloc(u.a, ".");
+    defer u.a.free(home);
+    const libraries_path = try u.join(&.{ home, "sofa-libraries.json" });
+    defer u.a.free(libraries_path);
+
+    // Case A: cancel arrives before beginScanCommit -> commit is rejected and file is untouched.
+    const cancel_first_id = scanId();
+    try registerRunningScan(cancel_first_id, null);
+    var id_buf_a: [32]u8 = undefined;
+    const id_text_a = try std.fmt.bufPrint(&id_buf_a, "{d}", .{cancel_first_id});
+    const status_a = (try cancelScan(id_text_a)) orelse unreachable;
+    defer u.a.free(status_a);
+    try std.testing.expectEqualStrings("cancelled", status_a);
+    try std.testing.expect(!beginScanCommit(cancel_first_id));
+    try std.testing.expect(!u.exists(libraries_path));
+
+    // Case B: cancel arrives while upsertLibrary commit is in flight -> cancel waits and observes "complete".
+    const commit_first_id = scanId();
+    try registerRunningScan(commit_first_id, null);
+    try std.testing.expect(beginScanCommit(commit_first_id));
+
+    const CancelWaiter = struct {
+        id: u64,
+        started: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        finished: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        result_status: ?[]u8 = null,
+
+        fn run(self: *@This()) void {
+            var buf: [32]u8 = undefined;
+            const text = std.fmt.bufPrint(&buf, "{d}", .{self.id}) catch return;
+            self.started.store(true, .release);
+            self.result_status = (cancelScan(text) catch null);
+            self.finished.store(true, .release);
+        }
+    };
+
+    var waiter_b = CancelWaiter{ .id = commit_first_id };
+    const thread_b = try std.Thread.spawn(.{}, CancelWaiter.run, .{&waiter_b});
+    while (!waiter_b.started.load(.acquire)) std.time.sleep(1 * std.time.ns_per_ms);
+    std.time.sleep(20 * std.time.ns_per_ms);
+    // Cancel must still be blocked while committing is true.
+    try std.testing.expect(!waiter_b.finished.load(.acquire));
+
+    const ndjson =
+        \\{"type":"entry","path":"commit-race.sofa","status":"ok"}
+        \\{"type":"summary","total":1,"valid":1}
+        \\
+    ;
+    var inspected = (try parseInspectedLibrary(ndjson, "{\"name\":\"commit-race-lib\",\"mode\":\"files\"}", null)) orelse unreachable;
+    defer inspected.deinit();
+    const rev = try upsertLibrary(libraries_path, &inspected.library_value);
+    try std.testing.expectEqual(@as(u64, 1), rev);
+    try completeScan(commit_first_id, inspected.results_json, inspected.summary_json, inspected.id, rev, false);
+
+    thread_b.join();
+    try std.testing.expect(waiter_b.result_status != null);
+    defer u.a.free(waiter_b.result_status.?);
+    try std.testing.expectEqualStrings("complete", waiter_b.result_status.?);
+
+    var id_buf_b: [32]u8 = undefined;
+    const id_text_b = try std.fmt.bufPrint(&id_buf_b, "{d}", .{commit_first_id});
+    var final_state_b = (try knownScan(id_text_b)) orelse unreachable;
+    defer final_state_b.deinit();
+    try std.testing.expectEqualStrings("complete", final_state_b.status);
+    try std.testing.expectEqual(@as(?u64, 1), final_state_b.library_revision);
+
+    // Case C: cancel arrives while committing, and commit fails -> cancel unblocks and observes "failed".
+    const commit_fail_id = scanId();
+    try registerRunningScan(commit_fail_id, null);
+    try std.testing.expect(beginScanCommit(commit_fail_id));
+
+    var waiter_c = CancelWaiter{ .id = commit_fail_id };
+    const thread_c = try std.Thread.spawn(.{}, CancelWaiter.run, .{&waiter_c});
+    while (!waiter_c.started.load(.acquire)) std.time.sleep(1 * std.time.ns_per_ms);
+    std.time.sleep(20 * std.time.ns_per_ms);
+    try std.testing.expect(!waiter_c.finished.load(.acquire));
+
+    failScan(commit_fail_id, "LibraryWriteFailed");
+    thread_c.join();
+    try std.testing.expect(waiter_c.result_status != null);
+    defer u.a.free(waiter_c.result_status.?);
+    try std.testing.expectEqualStrings("failed", waiter_c.result_status.?);
+}
+
+test "parseInspectedLibrary parses NDJSON once and upserts structured library" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realpathAlloc(u.a, ".");
+    defer u.a.free(home);
+    const libraries_path = try u.join(&.{ home, "sofa-libraries.json" });
+    defer u.a.free(libraries_path);
+
+    const ndjson =
+        \\{"type":"entry","path":"room-a.sofa","status":"ok"}
+        \\{"type":"entry","path":"room-b.sofa","status":"ok"}
+        \\{"type":"summary","total":2,"valid":2}
+        \\
+    ;
+    var inspected = (try parseInspectedLibrary(ndjson, "{\"name\":\"studio-lib\",\"mode\":\"directory\",\"root\":\"/sofa\"}", null)) orelse unreachable;
+    defer inspected.deinit();
+
+    try std.testing.expectEqualStrings("studio-lib", inspected.id);
+    try std.testing.expect(inspected.library_value == .object);
+    const results = u.field(inspected.library_value, "results");
+    try std.testing.expect(results == .array and results.array.items.len == 2);
+    try std.testing.expect(std.mem.indexOf(u8, inspected.results_json, "room-a.sofa") != null);
+    try std.testing.expect(std.mem.indexOf(u8, inspected.summary_json, "\"valid\":2") != null);
+
+    const rev1 = try upsertLibrary(libraries_path, &inspected.library_value);
+    try std.testing.expectEqual(@as(u64, 1), rev1);
+    const rev2 = try upsertLibrary(libraries_path, &inspected.library_value);
+    try std.testing.expectEqual(@as(u64, 2), rev2);
+
+    const saved_bytes = try u.read(libraries_path);
+    defer u.a.free(saved_bytes);
+    var saved = try u.parse(saved_bytes);
+    defer saved.deinit();
+    try std.testing.expectEqual(@as(u64, 2), try u.number(u.field(saved.value, "revision")));
+    const saved_libs = u.field(saved.value, "libraries");
+    try std.testing.expect(saved_libs == .array and saved_libs.array.items.len == 1);
+}
+
+test "sync subprocess admission cap returns HTTP 503 when saturated" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realpathAlloc(u.a, ".");
+    defer u.a.free(home);
+    const ctx = RequestContext{ .home = home, .root = home };
+
+    try std.testing.expect(sync_subprocess_limiter.tryAcquire());
+    defer sync_subprocess_limiter.release();
+    try std.testing.expect(sync_subprocess_limiter.tryAcquire());
+    defer sync_subprocess_limiter.release();
+    try std.testing.expect(!sync_subprocess_limiter.tryAcquire());
+
+    var compile_reply = try dispatchForTest(ctx, "POST", "/api/web/binaural/calibration/compile-fr", "{\"format\":\"rew\",\"curve\":\"100,0\"}");
+    defer compile_reply.deinit();
+    try std.testing.expectEqual(@as(u16, 503), compile_reply.status);
+    try std.testing.expect(std.mem.indexOf(u8, compile_reply.body, "ServerBusy") != null);
+
+    var cand_reply = try dispatchForTest(ctx, "POST", "/api/web/binaural/libraries/candidates", "{\"manifest\":\"m.json\"}");
+    defer cand_reply.deinit();
+    try std.testing.expectEqual(@as(u16, 503), cand_reply.status);
+    try std.testing.expect(std.mem.indexOf(u8, cand_reply.body, "ServerBusy") != null);
+}
+
+test "runChildBoundedWithCancel interrupts long timeout wait immediately on cancelScan" {
+    const cancel_id = scanId();
+    try registerRunningScan(cancel_id, null);
+    const id_text = try std.fmt.allocPrint(u.a, "{d}", .{cancel_id});
+    defer u.a.free(id_text);
+
+    const Canceller = struct {
+        id_text: []const u8,
+        fn run(self: *@This()) void {
+            std.time.sleep(100 * std.time.ns_per_ms);
+            if (cancelScan(self.id_text) catch null) |status| u.a.free(status);
+        }
+    };
+    var canceller = Canceller{ .id_text = id_text };
+    const cancel_thread = try std.Thread.spawn(.{}, Canceller.run, .{&canceller});
+    defer cancel_thread.join();
+
+    const argv: []const []const u8 = if (builtin.os.tag == .windows)
+        &.{ "ping.exe", "-n", "30", "127.0.0.1" }
+    else
+        &.{ "/bin/sleep", "30" };
+
+    const start_ms = std.time.milliTimestamp();
+    const result = runChildBoundedWithCancel(u.a, argv, 64 * 1024, scan_timeout_ms, cancel_id);
+    const elapsed_ms = std.time.milliTimestamp() - start_ms;
+    try std.testing.expectError(error.ChildCancelled, result);
+    try std.testing.expect(elapsed_ms < 3000);
+}
+
+test "async scan returns scanId immediately and cancel terminates running child without modifying sofa-libraries.json" {
+    defer shutdown();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const raw_home = try tmp.dir.realpathAlloc(u.a, ".");
+    defer u.a.free(raw_home);
+    const home = if (builtin.os.tag == .windows and std.mem.startsWith(u8, raw_home, "\\\\?\\"))
+        raw_home[4..]
+    else
+        raw_home;
+    const started_marker = try u.join(&.{ home, "child-started.txt" });
+    defer u.a.free(started_marker);
+    const libraries_path = try u.join(&.{ home, "sofa-libraries.json" });
+    defer u.a.free(libraries_path);
+
+    const script_body = if (builtin.os.tag == .windows)
+        try u.fmt(
+            "@echo off\r\necho started > \"{s}\"\r\nping.exe -n 30 127.0.0.1 > nul\r\n",
+            .{started_marker},
+        )
+    else
+        try u.fmt(
+            "#!/bin/sh\necho $$ > \"{s}\"\nexec /bin/sleep 30\n",
+            .{started_marker},
+        );
+    defer u.a.free(script_body);
+    const script_name = if (builtin.os.tag == .windows) "mock-slow-inspect.cmd" else "mock-slow-inspect.sh";
+    const script_path = try writeMockScript(tmp.dir, script_name, script_body);
+    defer u.a.free(script_path);
+
+    test_inspect_executable_override = script_path;
+    defer test_inspect_executable_override = null;
+
+    const ctx = RequestContext{ .home = home, .root = home };
+    const t0 = std.time.milliTimestamp();
+    var start_reply = try dispatchForTest(ctx, "POST", "/api/web/binaural/libraries/scan", "{\"mode\":\"files\",\"inputs\":[\"slow.sofa\"]}");
+    defer start_reply.deinit();
+    const post_ms = std.time.milliTimestamp() - t0;
+
+    try std.testing.expectEqual(@as(u16, 200), start_reply.status);
+    try std.testing.expect(post_ms < 500);
+    var start_doc = try u.parse(start_reply.body);
+    defer start_doc.deinit();
+    try std.testing.expectEqualStrings("running", try u.string(u.field(start_doc.value, "status")));
+    const id = try u.number(u.field(start_doc.value, "scanId"));
+
+    // Wait until the child subprocess is actually running.
+    var started = false;
+    var wait_iter: usize = 0;
+    while (wait_iter < 200) : (wait_iter += 1) {
+        if (u.exists(started_marker)) {
+            started = true;
+            break;
+        }
+        std.time.sleep(10 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(started);
+
+    const cancel_path = try u.fmt("/api/web/binaural/libraries/scan/{d}/cancel", .{id});
+    defer u.a.free(cancel_path);
+    const cancel_t0 = std.time.milliTimestamp();
+    var cancel_reply = try dispatchForTest(ctx, "POST", cancel_path, "");
+    defer cancel_reply.deinit();
+    try std.testing.expectEqual(@as(u16, 200), cancel_reply.status);
+    try std.testing.expect(std.mem.indexOf(u8, cancel_reply.body, "\"cancelled\"") != null);
+
+    // Wait for child handle to clear (proving child exited and was reaped).
+    var child_exited = false;
+    var reap_iter: usize = 0;
+    while (reap_iter < 200) : (reap_iter += 1) {
+        scan_mutex.lock();
+        const active = if (findScanSlotLocked(id)) |slot| scan_states[slot].?.active_child != null else false;
+        scan_mutex.unlock();
+        if (!active) {
+            child_exited = true;
+            break;
+        }
+        std.time.sleep(5 * std.time.ns_per_ms);
+    }
+    const cancel_elapsed_ms = std.time.milliTimestamp() - cancel_t0;
+    try std.testing.expect(child_exited);
+    try std.testing.expect(cancel_elapsed_ms < (if (builtin.os.tag == .windows) @as(i64, 2000) else @as(i64, 500)));
+
+    // Status remains cancelled and sofa-libraries.json was never written.
+    const status_path = try u.fmt("/api/web/binaural/libraries/scan/{d}", .{id});
+    defer u.a.free(status_path);
+    var status_reply = try dispatchForTest(ctx, "GET", status_path, "");
+    defer status_reply.deinit();
+    try std.testing.expectEqual(@as(u16, 200), status_reply.status);
+    try std.testing.expect(std.mem.indexOf(u8, status_reply.body, "\"cancelled\"") != null);
+    try std.testing.expect(!u.exists(libraries_path));
+}
+
+test "8 concurrent scans leave HTTP worker pool responsive with low status-poll latency" {
+    if (builtin.os.tag == .windows) return;
+    defer shutdown();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realpathAlloc(u.a, ".");
+    defer u.a.free(home);
+
+    const script_body =
+        "#!/bin/sh\n" ++
+        "/bin/sleep 0.2\n" ++
+        "printf '{\"type\":\"entry\",\"path\":\"room.sofa\",\"status\":\"ok\"}\\n'\n" ++
+        "printf '{\"type\":\"summary\",\"total\":1,\"valid\":1}\\n'\n";
+    const script_path = try writeMockScript(tmp.dir, "mock-200ms-inspect.sh", script_body);
+    defer u.a.free(script_path);
+
+    test_inspect_executable_override = script_path;
+    defer test_inspect_executable_override = null;
+
+    const ctx = RequestContext{ .home = home, .root = home };
+    var http_pool: std.Thread.Pool = undefined;
+    try http_pool.init(.{ .allocator = u.a, .n_jobs = 8 });
+    defer http_pool.deinit();
+
+    var wg = std.Thread.WaitGroup{};
+    var scan_latencies: [8]i64 = [_]i64{0} ** 8;
+    var scan_statuses: [8]u16 = [_]u16{0} ** 8;
+    var scan_ids: [8]u64 = [_]u64{0} ** 8;
+    var poll_latencies: [8]i64 = [_]i64{0} ** 8;
+    var poll_statuses: [8]u16 = [_]u16{0} ** 8;
+
+    const ScanTask = struct {
+        fn run(req_ctx: RequestContext, lat_out: *i64, status_out: *u16, id_out: *u64) void {
+            const t0 = std.time.milliTimestamp();
+            var reply = dispatchForTest(req_ctx, "POST", "/api/web/binaural/libraries/scan", "{\"mode\":\"files\",\"inputs\":[\"room.sofa\"]}") catch return;
+            defer reply.deinit();
+            lat_out.* = std.time.milliTimestamp() - t0;
+            status_out.* = reply.status;
+            if (u.parse(reply.body)) |parsed| {
+                var doc = parsed;
+                defer doc.deinit();
+                id_out.* = u.number(u.field(doc.value, "scanId")) catch 0;
+            } else |_| {}
+        }
+    };
+    const PollTask = struct {
+        fn run(req_ctx: RequestContext, lat_out: *i64, status_out: *u16) void {
+            const t0 = std.time.milliTimestamp();
+            var reply = dispatchForTest(req_ctx, "GET", "/api/web/binaural/libraries", "") catch return;
+            defer reply.deinit();
+            lat_out.* = std.time.milliTimestamp() - t0;
+            status_out.* = reply.status;
+        }
+    };
+
+    for (0..8) |i| {
+        http_pool.spawnWg(&wg, ScanTask.run, .{ ctx, &scan_latencies[i], &scan_statuses[i], &scan_ids[i] });
+    }
+    for (0..8) |i| {
+        http_pool.spawnWg(&wg, PollTask.run, .{ ctx, &poll_latencies[i], &poll_statuses[i] });
+    }
+    wg.wait();
+
+    for (0..8) |i| {
+        try std.testing.expectEqual(@as(u16, 200), scan_statuses[i]);
+        try std.testing.expect(scan_ids[i] != 0);
+        // Must return asynchronously well before the 200ms mock subprocess exits.
+        try std.testing.expect(scan_latencies[i] < 100);
+        try std.testing.expectEqual(@as(u16, 200), poll_statuses[i]);
+        try std.testing.expect(poll_latencies[i] < 100);
+    }
+
+    // Wait for the first scan to reach "complete" and verify populated schema.
+    const status_path = try u.fmt("/api/web/binaural/libraries/scan/{d}", .{scan_ids[0]});
+    defer u.a.free(status_path);
+    var completed = false;
+    var iter: usize = 0;
+    while (iter < 100) : (iter += 1) {
+        var reply = try dispatchForTest(ctx, "GET", status_path, "");
+        defer reply.deinit();
+        if (std.mem.indexOf(u8, reply.body, "\"complete\"") != null) {
+            try std.testing.expect(std.mem.indexOf(u8, reply.body, "room.sofa") != null);
+            try std.testing.expect(std.mem.indexOf(u8, reply.body, "\"revision\":") != null);
+            completed = true;
+            break;
+        }
+        std.time.sleep(25 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(completed);
+}
+
+test "async rescan returns scanId immediately and completes with changed=true" {
+    if (builtin.os.tag == .windows) return;
+    defer shutdown();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realpathAlloc(u.a, ".");
+    defer u.a.free(home);
+    const libraries_path = try u.join(&.{ home, "sofa-libraries.json" });
+    defer u.a.free(libraries_path);
+
+    // Seed an existing library entry so rescan finds it.
+    try writeLocked(libraries_path, "{\"revision\":1,\"libraries\":[{\"id\":\"my-lib\",\"name\":\"my-lib\",\"mode\":\"files\",\"root\":\"\",\"revision\":1,\"entries\":[],\"summary\":{}}]}");
+
+    const script_body =
+        "#!/bin/sh\n" ++
+        "/bin/sleep 0.1\n" ++
+        "printf '{\"type\":\"entry\",\"path\":\"updated.sofa\",\"status\":\"ok\"}\\n'\n" ++
+        "printf '{\"type\":\"summary\",\"total\":1,\"valid\":1}\\n'\n";
+    const script_path = try writeMockScript(tmp.dir, "mock-rescan.sh", script_body);
+    defer u.a.free(script_path);
+
+    test_inspect_executable_override = script_path;
+    defer test_inspect_executable_override = null;
+
+    const ctx = RequestContext{ .home = home, .root = home };
+    const t0 = std.time.milliTimestamp();
+    var rescan_reply = try dispatchForTest(ctx, "POST", "/api/web/binaural/libraries/my-lib/rescan", "{}");
+    defer rescan_reply.deinit();
+    const elapsed_ms = std.time.milliTimestamp() - t0;
+
+    try std.testing.expectEqual(@as(u16, 200), rescan_reply.status);
+    try std.testing.expect(elapsed_ms < 50);
+    var rescan_doc = try u.parse(rescan_reply.body);
+    defer rescan_doc.deinit();
+    try std.testing.expectEqualStrings("running", try u.string(u.field(rescan_doc.value, "status")));
+    const id = try u.number(u.field(rescan_doc.value, "scanId"));
+
+    const status_path = try u.fmt("/api/web/binaural/libraries/scan/{d}", .{id});
+    defer u.a.free(status_path);
+    var completed = false;
+    var iter: usize = 0;
+    while (iter < 100) : (iter += 1) {
+        var reply = try dispatchForTest(ctx, "GET", status_path, "");
+        defer reply.deinit();
+        if (std.mem.indexOf(u8, reply.body, "\"complete\"") != null) {
+            try std.testing.expect(std.mem.indexOf(u8, reply.body, "\"changed\":true") != null);
+            try std.testing.expect(std.mem.indexOf(u8, reply.body, "\"revision\":2") != null);
+            try std.testing.expect(std.mem.indexOf(u8, reply.body, "updated.sofa") != null);
+            completed = true;
+            break;
+        }
+        std.time.sleep(20 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(completed);
+}
+
+test "8 concurrent compile-fr requests leave at least 6 HTTP workers free" {
+    if (builtin.os.tag == .windows) return;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realpathAlloc(u.a, ".");
+    defer u.a.free(home);
+
+    const script_body =
+        "#!/bin/sh\n" ++
+        "/bin/sleep 0.25\n" ++
+        "printf '{\"ok\":true,\"firFile\":\"out.wav\"}\\n'\n";
+    const script_path = try writeMockScript(tmp.dir, "mock-compile-250ms.sh", script_body);
+    defer u.a.free(script_path);
+
+    test_inspect_executable_override = script_path;
+    defer test_inspect_executable_override = null;
+
+    const ctx = RequestContext{ .home = home, .root = home };
+    var http_pool: std.Thread.Pool = undefined;
+    try http_pool.init(.{ .allocator = u.a, .n_jobs = 8 });
+    defer http_pool.deinit();
+
+    var wg = std.Thread.WaitGroup{};
+    var compile_statuses: [8]u16 = [_]u16{0} ** 8;
+    var poll_latencies: [8]i64 = [_]i64{0} ** 8;
+    var poll_statuses: [8]u16 = [_]u16{0} ** 8;
+
+    const CompileTask = struct {
+        fn run(req_ctx: RequestContext, status_out: *u16) void {
+            var reply = dispatchForTest(req_ctx, "POST", "/api/web/binaural/calibration/compile-fr", "{\"format\":\"rew\",\"curve\":\"100,0\"}") catch return;
+            defer reply.deinit();
+            status_out.* = reply.status;
+        }
+    };
+    const PollTask = struct {
+        fn run(req_ctx: RequestContext, lat_out: *i64, status_out: *u16) void {
+            const t0 = std.time.milliTimestamp();
+            var reply = dispatchForTest(req_ctx, "GET", "/api/web/binaural/libraries", "") catch return;
+            defer reply.deinit();
+            lat_out.* = std.time.milliTimestamp() - t0;
+            status_out.* = reply.status;
+        }
+    };
+
+    for (0..8) |i| {
+        http_pool.spawnWg(&wg, CompileTask.run, .{ ctx, &compile_statuses[i] });
+    }
+    // Brief stagger so the first 2 compiles enter the subprocess while excess 6 reject immediately.
+    std.time.sleep(20 * std.time.ns_per_ms);
+    for (0..8) |i| {
+        http_pool.spawnWg(&wg, PollTask.run, .{ ctx, &poll_latencies[i], &poll_statuses[i] });
+    }
+    wg.wait();
+
+    var ok_count: usize = 0;
+    var busy_count: usize = 0;
+    for (compile_statuses) |st| {
+        if (st == 200) ok_count += 1 else if (st == 503) busy_count += 1;
+    }
+    try std.testing.expect(ok_count <= max_sync_subprocesses);
+    try std.testing.expect(ok_count >= 1);
+    try std.testing.expectEqual(@as(usize, 8), ok_count + busy_count);
+
+    for (0..8) |i| {
+        try std.testing.expectEqual(@as(u16, 200), poll_statuses[i]);
+        try std.testing.expect(poll_latencies[i] < 100);
+    }
+}
+
+test "runChildBounded reaps POSIX grandchild holding pipes on cancel, WAIT_FAILED, and stderr-reader spawn failure" {
+    if (builtin.os.tag == .windows) return;
+
+    const assertPidDead = struct {
+        fn check(pid: std.posix.pid_t) !void {
+            var dead = false;
+            var iter: usize = 0;
+            while (iter < 50) : (iter += 1) {
+                if (std.posix.kill(pid, 0)) |_| {
+                    std.time.sleep(10 * std.time.ns_per_ms);
+                } else |err| switch (err) {
+                    error.ProcessNotFound => {
+                        dead = true;
+                        break;
+                    },
+                    else => return err,
+                }
+            }
+            try std.testing.expect(dead);
+        }
+    }.check;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realpathAlloc(u.a, ".");
+    defer u.a.free(home);
+
+    // 1) Cancel path with shell grandchild actively holding stdout/stderr pipes.
+    {
+        const pid_file = try u.join(&.{ home, "cancel-gc.pid" });
+        defer u.a.free(pid_file);
+        const cmd = try u.fmt("(/bin/sleep 30) & echo $! > \"{s}\"; echo ready; echo err-ready >&2; wait", .{pid_file});
+        defer u.a.free(cmd);
+        const argv = [_][]const u8{ "/bin/sh", "-c", cmd };
+
+        const cancel_id = scanId();
+        try registerRunningScan(cancel_id, null);
+
+        const CancelThread = struct {
+            id: u64,
+            pid_file: []const u8,
+            fn run(self: *@This()) void {
+                var iter: usize = 0;
+                while (iter < 100) : (iter += 1) {
+                    if (std.fs.openFileAbsolute(self.pid_file, .{})) |f| {
+                        f.close();
+                        break;
+                    } else |_| {
+                        std.time.sleep(10 * std.time.ns_per_ms);
+                    }
+                }
+                const id_text = std.fmt.allocPrint(u.a, "{d}", .{self.id}) catch return;
+                defer u.a.free(id_text);
+                if (cancelScan(id_text) catch null) |status| u.a.free(status);
+            }
+        };
+        var cancel_ctx = CancelThread{ .id = cancel_id, .pid_file = pid_file };
+        const cancel_thread = try std.Thread.spawn(.{}, CancelThread.run, .{&cancel_ctx});
+        defer cancel_thread.join();
+
+        const start_ms = std.time.milliTimestamp();
+        const result = runChildBoundedWithCancel(u.a, &argv, 64 * 1024, 10_000, cancel_id);
+        const elapsed_ms = std.time.milliTimestamp() - start_ms;
+        try std.testing.expectError(error.ChildCancelled, result);
+        try std.testing.expect(elapsed_ms < 5000);
+
+        const pid_text = try u.read(pid_file);
+        defer u.a.free(pid_text);
+        const gc_pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, pid_text, " \r\n\t"), 10);
+        try assertPidDead(gc_pid);
+    }
+
+    // 2) WAIT_FAILED path with shell grandchild holding stdout/stderr pipes.
+    {
+        defer test_wait_result_override = null;
+        const pid_file = try u.join(&.{ home, "waitfail-gc.pid" });
+        defer u.a.free(pid_file);
+        const cmd = try u.fmt("/bin/sleep 30 & echo $! > \"{s}\"; wait", .{pid_file});
+        defer u.a.free(cmd);
+        const argv = [_][]const u8{ "/bin/sh", "-c", cmd };
+
+        test_wait_result_override = win_wait_failed;
+        const start_ms = std.time.milliTimestamp();
+        const result = runChildBounded(u.a, &argv, 64 * 1024, 10_000);
+        const elapsed_ms = std.time.milliTimestamp() - start_ms;
+        try std.testing.expectError(error.ChildWaitFailed, result);
+        try std.testing.expect(elapsed_ms < 5000);
+
+        if (u.read(pid_file)) |pid_text| {
+            defer u.a.free(pid_text);
+            const trimmed = std.mem.trim(u8, pid_text, " \r\n\t");
+            if (trimmed.len > 0) {
+                const gc_pid = try std.fmt.parseInt(std.posix.pid_t, trimmed, 10);
+                try assertPidDead(gc_pid);
+            }
+        } else |_| {}
+    }
+
+    // 3) stderr-reader thread spawn failure path with shell grandchild holding pipes.
+    {
+        defer test_fail_stderr_thread_spawn = false;
+        const pid_file = try u.join(&.{ home, "stderrfail-gc.pid" });
+        defer u.a.free(pid_file);
+        const cmd = try u.fmt("/bin/sleep 30 & echo $! > \"{s}\"; wait", .{pid_file});
+        defer u.a.free(cmd);
+        const argv = [_][]const u8{ "/bin/sh", "-c", cmd };
+
+        test_fail_stderr_thread_spawn = true;
+        const start_ms = std.time.milliTimestamp();
+        const result = runChildBounded(u.a, &argv, 64 * 1024, 10_000);
+        const elapsed_ms = std.time.milliTimestamp() - start_ms;
+        try std.testing.expectError(error.SystemResources, result);
+        try std.testing.expect(elapsed_ms < 5000);
+
+        if (u.read(pid_file)) |pid_text| {
+            defer u.a.free(pid_text);
+            const trimmed = std.mem.trim(u8, pid_text, " \r\n\t");
+            if (trimmed.len > 0) {
+                const gc_pid = try std.fmt.parseInt(std.posix.pid_t, trimmed, 10);
+                try assertPidDead(gc_pid);
+            }
+        } else |_| {}
+    }
+}
+
+test "runChildBounded does not hang if detached POSIX grandchild keeps pipe open" {
+    if (builtin.os.tag == .windows) return;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realpathAlloc(u.a, ".");
+    defer u.a.free(home);
+    const pid_file = try u.join(&.{ home, "detached-gc.pid" });
+    defer u.a.free(pid_file);
+
+    // Spawn a grandchild in a new session so it survives -pgid SIGKILL while
+    // inheriting stdout/stderr pipe write descriptors.
+    const cmd = try u.fmt("setsid /bin/sleep 15 & echo $! > \"{s}\"; /bin/sleep 15", .{pid_file});
+    defer u.a.free(cmd);
+    const argv = [_][]const u8{ "/bin/sh", "-c", cmd };
+
+    const start_ms = std.time.milliTimestamp();
+    const result = runChildBounded(u.a, &argv, 64 * 1024, 250);
+    const elapsed_ms = std.time.milliTimestamp() - start_ms;
+
+    // Clean up the detached sleep process after measuring bounded return.
+    if (u.read(pid_file)) |pid_text| {
+        defer u.a.free(pid_text);
+        const trimmed = std.mem.trim(u8, pid_text, " \r\n\t");
+        if (std.fmt.parseInt(std.posix.pid_t, trimmed, 10)) |gc_pid| {
+            if (gc_pid > 1) std.posix.kill(gc_pid, std.posix.SIG.KILL) catch {};
+        } else |_| {}
+    } else |_| {}
+
+    try std.testing.expectError(error.ChildTimedOut, result);
+    try std.testing.expect(elapsed_ms >= 200 and elapsed_ms < 5000);
+}
+
+test "runChildBounded does not hang when POSIX child exits immediately and detached grandchild keeps pipe open" {
+    if (builtin.os.tag == .windows) return;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realpathAlloc(u.a, ".");
+    defer u.a.free(home);
+
+    // 1. Timeout path: direct child exits 0 immediately while a setsid grandchild
+    // keeps stdout/stderr pipe write ends open.
+    {
+        const pid_file = try u.join(&.{ home, "detached-exit0-timeout.pid" });
+        defer u.a.free(pid_file);
+        const cmd = try u.fmt("setsid /bin/sleep 15 & echo $! > \"{s}\"; exit 0", .{pid_file});
+        defer u.a.free(cmd);
+        const argv = [_][]const u8{ "/bin/sh", "-c", cmd };
+
+        const start_ms = std.time.milliTimestamp();
+        const result = runChildBounded(u.a, &argv, 64 * 1024, 250);
+        const elapsed_ms = std.time.milliTimestamp() - start_ms;
+
+        if (u.read(pid_file)) |pid_text| {
+            defer u.a.free(pid_text);
+            const trimmed = std.mem.trim(u8, pid_text, " \r\n\t");
+            if (std.fmt.parseInt(std.posix.pid_t, trimmed, 10)) |gc_pid| {
+                if (gc_pid > 1) std.posix.kill(gc_pid, std.posix.SIG.KILL) catch {};
+            } else |_| {}
+        } else |_| {}
+
+        try std.testing.expectError(error.ChildTimedOut, result);
+        try std.testing.expect(elapsed_ms >= 200 and elapsed_ms < 5000);
+    }
+
+    // 2. Cancel path: direct child exits 0 immediately while a setsid grandchild
+    // keeps pipes open, and cancelScan stops the pipe readers promptly.
+    {
+        const pid_file = try u.join(&.{ home, "detached-exit0-cancel.pid" });
+        defer u.a.free(pid_file);
+        const cmd = try u.fmt("setsid /bin/sleep 15 & echo $! > \"{s}\"; exit 0", .{pid_file});
+        defer u.a.free(cmd);
+        const argv = [_][]const u8{ "/bin/sh", "-c", cmd };
+
+        const cancel_id = scanId();
+        try registerRunningScan(cancel_id, null);
+        const CancelRunner = struct {
+            id: u64,
+            pid_file: []const u8,
+            fn run(self: *@This()) void {
+                var iter: usize = 0;
+                while (iter < 100) : (iter += 1) {
+                    if (std.fs.openFileAbsolute(self.pid_file, .{})) |f| {
+                        f.close();
+                        break;
+                    } else |_| {
+                        std.time.sleep(10 * std.time.ns_per_ms);
+                    }
+                }
+                std.time.sleep(50 * std.time.ns_per_ms);
+                const id_text = std.fmt.allocPrint(u.a, "{d}", .{self.id}) catch return;
+                defer u.a.free(id_text);
+                if (cancelScan(id_text) catch null) |status| u.a.free(status);
+            }
+        };
+        var cancel_ctx = CancelRunner{ .id = cancel_id, .pid_file = pid_file };
+        const cancel_thread = try std.Thread.spawn(.{}, CancelRunner.run, .{&cancel_ctx});
+        defer cancel_thread.join();
+
+        const start_ms = std.time.milliTimestamp();
+        const result = runChildBoundedWithCancel(u.a, &argv, 64 * 1024, 10_000, cancel_id);
+        const elapsed_ms = std.time.milliTimestamp() - start_ms;
+
+        if (u.read(pid_file)) |pid_text| {
+            defer u.a.free(pid_text);
+            const trimmed = std.mem.trim(u8, pid_text, " \r\n\t");
+            if (std.fmt.parseInt(std.posix.pid_t, trimmed, 10)) |gc_pid| {
+                if (gc_pid > 1) std.posix.kill(gc_pid, std.posix.SIG.KILL) catch {};
+            } else |_| {}
+        } else |_| {}
+
+        try std.testing.expectError(error.ChildCancelled, result);
+        try std.testing.expect(elapsed_ms < 5000);
+    }
+}
+
+test "runChildBounded kills same-pgid POSIX grandchild when direct child exits first" {
+    if (builtin.os.tag == .windows) return;
+
+    const assertPidDead = struct {
+        fn check(pid: std.posix.pid_t) !void {
+            errdefer if (pid > 1) std.posix.kill(pid, std.posix.SIG.KILL) catch {};
+            var dead = false;
+            var iter: usize = 0;
+            while (iter < 50) : (iter += 1) {
+                if (std.posix.kill(pid, 0)) |_| {
+                    std.time.sleep(10 * std.time.ns_per_ms);
+                } else |err| switch (err) {
+                    error.ProcessNotFound => {
+                        dead = true;
+                        break;
+                    },
+                    else => return err,
+                }
+            }
+            try std.testing.expect(dead);
+        }
+    }.check;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realpathAlloc(u.a, ".");
+    defer u.a.free(home);
+
+    // 1. Timeout path: direct child exits 0 immediately while a same-pgid
+    // grandchild inherits stdout/stderr pipes. On reader timeout with
+    // posix_reaped_term != null, the process group must be killed so sleep exits.
+    {
+        const pid_file = try u.join(&.{ home, "samepgid-exit0-timeout.pid" });
+        defer u.a.free(pid_file);
+        const cmd = try u.fmt("/bin/sleep 30 & echo $! > \"{s}\"; exit 0", .{pid_file});
+        defer u.a.free(cmd);
+        const argv = [_][]const u8{ "/bin/sh", "-c", cmd };
+
+        const start_ms = std.time.milliTimestamp();
+        const result = runChildBounded(u.a, &argv, 64 * 1024, 250);
+        const elapsed_ms = std.time.milliTimestamp() - start_ms;
+
+        try std.testing.expectError(error.ChildTimedOut, result);
+        try std.testing.expect(elapsed_ms >= 200 and elapsed_ms < 5000);
+
+        const pid_text = try u.read(pid_file);
+        defer u.a.free(pid_text);
+        const gc_pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, pid_text, " \r\n\t"), 10);
+        try assertPidDead(gc_pid);
+    }
+
+    // 2. Cancel path: direct child exits 0 immediately while a same-pgid
+    // grandchild keeps stdout/stderr pipes open, and cancelScan cancels after
+    // waitpid has already reaped the shell. The process group must still be killed.
+    {
+        const pid_file = try u.join(&.{ home, "samepgid-exit0-cancel.pid" });
+        defer u.a.free(pid_file);
+        const cmd = try u.fmt("/bin/sleep 30 & echo $! > \"{s}\"; exit 0", .{pid_file});
+        defer u.a.free(cmd);
+        const argv = [_][]const u8{ "/bin/sh", "-c", cmd };
+
+        const cancel_id = scanId();
+        try registerRunningScan(cancel_id, null);
+        const CancelRunner = struct {
+            id: u64,
+            pid_file: []const u8,
+            fn run(self: *@This()) void {
+                var iter: usize = 0;
+                while (iter < 100) : (iter += 1) {
+                    if (std.fs.openFileAbsolute(self.pid_file, .{})) |f| {
+                        f.close();
+                        break;
+                    } else |_| {
+                        std.time.sleep(10 * std.time.ns_per_ms);
+                    }
+                }
+                std.time.sleep(50 * std.time.ns_per_ms);
+                const id_text = std.fmt.allocPrint(u.a, "{d}", .{self.id}) catch return;
+                defer u.a.free(id_text);
+                if (cancelScan(id_text) catch null) |status| u.a.free(status);
+            }
+        };
+        var cancel_ctx = CancelRunner{ .id = cancel_id, .pid_file = pid_file };
+        const cancel_thread = try std.Thread.spawn(.{}, CancelRunner.run, .{&cancel_ctx});
+        defer cancel_thread.join();
+
+        const start_ms = std.time.milliTimestamp();
+        const result = runChildBoundedWithCancel(u.a, &argv, 64 * 1024, 10_000, cancel_id);
+        const elapsed_ms = std.time.milliTimestamp() - start_ms;
+
+        try std.testing.expectError(error.ChildCancelled, result);
+        try std.testing.expect(elapsed_ms < 5000);
+
+        const pid_text = try u.read(pid_file);
+        defer u.a.free(pid_text);
+        const gc_pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, pid_text, " \r\n\t"), 10);
+        try assertPidDead(gc_pid);
+    }
+}
+
+test "runChildBounded does not hang when Windows child exits immediately and grandchild keeps pipe open" {
+    if (builtin.os.tag != .windows) return;
+
+    // 1. Default Job Object path: cmd.exe spawns a background ping.exe that
+    // inherits stdout/stderr pipes and exits 0 immediately. Terminating/closing
+    // the Job Object before joining pipe readers must kill the grandchild and
+    // return promptly without waiting for ping.exe (~14s).
+    {
+        const argv = [_][]const u8{ "cmd.exe", "/c", "start", "/b", "ping.exe", "-n", "15", "127.0.0.1" };
+        const start_ms = std.time.milliTimestamp();
+        const result = try runChildBounded(u.a, &argv, 64 * 1024, 10_000);
+        const elapsed_ms = std.time.milliTimestamp() - start_ms;
+        defer u.a.free(result.stdout);
+        defer u.a.free(result.stderr);
+        try std.testing.expectEqual(std.process.Child.Term{ .Exited = 0 }, result.term);
+        try std.testing.expect(elapsed_ms < 5000);
+    }
+
+    // 2. Fallback timeout path when Job Object is unavailable: cmd.exe exits 0
+    // immediately while ping.exe keeps stdout/stderr pipes open (~7s). The
+    // bounded reader loop + CancelIoEx must fail with error.ChildTimedOut.
+    {
+        test_disable_windows_job = true;
+        defer test_disable_windows_job = false;
+
+        const argv = [_][]const u8{ "cmd.exe", "/c", "start", "/b", "ping.exe", "-n", "8", "127.0.0.1" };
+        const start_ms = std.time.milliTimestamp();
+        const result = runChildBounded(u.a, &argv, 64 * 1024, 250);
+        const elapsed_ms = std.time.milliTimestamp() - start_ms;
+        try std.testing.expectError(error.ChildTimedOut, result);
+        try std.testing.expect(elapsed_ms >= 200 and elapsed_ms < 4000);
+    }
+
+    // 3. Fallback cancel path when Job Object is unavailable: cancelScan must
+    // abort blocked Windows pipe readers via CancelIoEx promptly.
+    {
+        test_disable_windows_job = true;
+        defer test_disable_windows_job = false;
+
+        const argv = [_][]const u8{ "cmd.exe", "/c", "start", "/b", "ping.exe", "-n", "8", "127.0.0.1" };
+        const cancel_id = scanId();
+        try registerRunningScan(cancel_id, null);
+
+        const CancelRunner = struct {
+            id: u64,
+            fn run(self: *@This()) void {
+                std.time.sleep(100 * std.time.ns_per_ms);
+                const id_text = std.fmt.allocPrint(u.a, "{d}", .{self.id}) catch return;
+                defer u.a.free(id_text);
+                if (cancelScan(id_text) catch null) |status| u.a.free(status);
+            }
+        };
+        var cancel_ctx = CancelRunner{ .id = cancel_id };
+        const cancel_thread = try std.Thread.spawn(.{}, CancelRunner.run, .{&cancel_ctx});
+        defer cancel_thread.join();
+
+        const start_ms = std.time.milliTimestamp();
+        const result = runChildBoundedWithCancel(u.a, &argv, 64 * 1024, 10_000, cancel_id);
+        const elapsed_ms = std.time.milliTimestamp() - start_ms;
+        try std.testing.expectError(error.ChildCancelled, result);
+        try std.testing.expect(elapsed_ms < 4000);
+    }
 }
 
 test "compile personal L1 output path uses platform-native join without hardcoded backslashes" {
@@ -2975,1437 +4472,6 @@ test "compile personal L1 response classification maps exit codes 2 and 20 to HT
     try std.testing.expect(extractPersonalL1ErrorDetail("not-json") == null);
 }
 
-test "Windows bounded child wait closes pipes before join and reaps boundedly on WAIT_FAILED and TerminateProcess failure" {
-    try std.testing.expectEqual(WindowsChildWaitAction.exited, classifyWindowsChildWait(c.WAIT_OBJECT_0));
-    try std.testing.expectEqual(WindowsChildWaitAction.timed_out, classifyWindowsChildWait(c.WAIT_TIMEOUT));
-    try std.testing.expectEqual(WindowsChildWaitAction.wait_failed, classifyWindowsChildWait(c.WAIT_FAILED));
-    try std.testing.expectEqual(WindowsChildWaitAction.wait_failed, classifyWindowsChildWait(c.WAIT_ABANDONED));
-    try std.testing.expectEqual(WindowsChildWaitAction.wait_failed, classifyWindowsChildWait(0x1234));
-
-    const Step = enum { sleep, terminate, close_pipes, join_pipes, bounded_wait_reap, close_process_handles };
-    const MockWaitContext = struct {
-        terminate_ok: bool = true,
-        reap_wait_result: c.DWORD = c.WAIT_OBJECT_0,
-        last_reap_timeout_ms: ?c.DWORD = null,
-        pipes_done: bool = true,
-        sleeps_before_pipes_done: ?usize = null,
-        sleep_count: usize = 0,
-        now_ms: i64 = 1000,
-        steps: [16]Step = undefined,
-        len: usize = 0,
-
-        fn record(self: *@This(), step: Step) void {
-            if (self.len < self.steps.len) {
-                self.steps[self.len] = step;
-                self.len += 1;
-            }
-        }
-
-        fn pipesFinished(self: *@This()) bool {
-            return self.pipes_done;
-        }
-
-        fn nowMs(self: *@This()) i64 {
-            return self.now_ms;
-        }
-
-        fn sleepMs(self: *@This(), ms: u32) void {
-            self.record(.sleep);
-            self.now_ms += @intCast(ms);
-            self.sleep_count += 1;
-            if (self.sleeps_before_pipes_done) |target| {
-                if (self.sleep_count >= target) {
-                    self.pipes_done = true;
-                }
-            }
-        }
-
-        fn terminate(self: *@This()) bool {
-            self.record(.terminate);
-            return self.terminate_ok;
-        }
-
-        fn closePipes(self: *@This()) void {
-            self.record(.close_pipes);
-        }
-
-        fn joinPipes(self: *@This()) void {
-            self.record(.join_pipes);
-        }
-
-        fn boundedWaitReap(self: *@This(), timeout_ms: c.DWORD) c.DWORD {
-            self.record(.bounded_wait_reap);
-            self.last_reap_timeout_ms = timeout_ms;
-            return self.reap_wait_result;
-        }
-
-        fn closeProcessHandles(self: *@This()) void {
-            self.record(.close_process_handles);
-        }
-
-        fn slice(self: *const @This()) []const Step {
-            return self.steps[0..self.len];
-        }
-    };
-
-    var ok_ctx = MockWaitContext{};
-    try awaitWindowsChildOutcome(
-        c.WAIT_OBJECT_0,
-        50,
-        &ok_ctx,
-        MockWaitContext.pipesFinished,
-        MockWaitContext.nowMs,
-        MockWaitContext.sleepMs,
-        MockWaitContext.terminate,
-        MockWaitContext.closePipes,
-        MockWaitContext.joinPipes,
-        MockWaitContext.boundedWaitReap,
-        MockWaitContext.closeProcessHandles,
-    );
-    try std.testing.expectEqualSlices(Step, &.{.join_pipes}, ok_ctx.slice());
-
-    // Child-exits-first: readers finish draining before remaining deadline -> joins pipes without terminating.
-    var drain_ok_ctx = MockWaitContext{
-        .pipes_done = false,
-        .sleeps_before_pipes_done = 1,
-    };
-    try awaitWindowsChildOutcome(
-        c.WAIT_OBJECT_0,
-        50,
-        &drain_ok_ctx,
-        MockWaitContext.pipesFinished,
-        MockWaitContext.nowMs,
-        MockWaitContext.sleepMs,
-        MockWaitContext.terminate,
-        MockWaitContext.closePipes,
-        MockWaitContext.joinPipes,
-        MockWaitContext.boundedWaitReap,
-        MockWaitContext.closeProcessHandles,
-    );
-    try std.testing.expectEqualSlices(Step, &.{ .sleep, .join_pipes }, drain_ok_ctx.slice());
-
-    // Child-exits-first: descendant keeps pipe open past remaining deadline -> terminates job/process, closes pipes, joins, reaps, returns ChildTimedOut.
-    var child_exited_pipe_hang_ctx = MockWaitContext{
-        .pipes_done = false,
-    };
-    try std.testing.expectError(
-        error.ChildTimedOut,
-        awaitWindowsChildOutcome(
-            c.WAIT_OBJECT_0,
-            25,
-            &child_exited_pipe_hang_ctx,
-            MockWaitContext.pipesFinished,
-            MockWaitContext.nowMs,
-            MockWaitContext.sleepMs,
-            MockWaitContext.terminate,
-            MockWaitContext.closePipes,
-            MockWaitContext.joinPipes,
-            MockWaitContext.boundedWaitReap,
-            MockWaitContext.closeProcessHandles,
-        ),
-    );
-    try std.testing.expectEqual(@as(i64, 1025), child_exited_pipe_hang_ctx.now_ms);
-    try std.testing.expectEqual(@as(?c.DWORD, child_reap_timeout_ms), child_exited_pipe_hang_ctx.last_reap_timeout_ms);
-    try std.testing.expectEqualSlices(
-        Step,
-        &.{ .sleep, .sleep, .sleep, .terminate, .close_pipes, .join_pipes, .bounded_wait_reap, .close_process_handles },
-        child_exited_pipe_hang_ctx.slice(),
-    );
-
-    var timeout_ctx = MockWaitContext{};
-    try std.testing.expectError(
-        error.ChildTimedOut,
-        awaitWindowsChildOutcome(
-            c.WAIT_TIMEOUT,
-            0,
-            &timeout_ctx,
-            MockWaitContext.pipesFinished,
-            MockWaitContext.nowMs,
-            MockWaitContext.sleepMs,
-            MockWaitContext.terminate,
-            MockWaitContext.closePipes,
-            MockWaitContext.joinPipes,
-            MockWaitContext.boundedWaitReap,
-            MockWaitContext.closeProcessHandles,
-        ),
-    );
-    try std.testing.expectEqualSlices(
-        Step,
-        &.{ .terminate, .close_pipes, .join_pipes, .bounded_wait_reap, .close_process_handles },
-        timeout_ctx.slice(),
-    );
-    try std.testing.expectEqual(@as(?c.DWORD, child_reap_timeout_ms), timeout_ctx.last_reap_timeout_ms);
-
-    var failed_reap_timeout_ctx = MockWaitContext{ .reap_wait_result = c.WAIT_TIMEOUT };
-    try std.testing.expectError(
-        error.ChildWaitFailed,
-        awaitWindowsChildOutcome(
-            c.WAIT_FAILED,
-            0,
-            &failed_reap_timeout_ctx,
-            MockWaitContext.pipesFinished,
-            MockWaitContext.nowMs,
-            MockWaitContext.sleepMs,
-            MockWaitContext.terminate,
-            MockWaitContext.closePipes,
-            MockWaitContext.joinPipes,
-            MockWaitContext.boundedWaitReap,
-            MockWaitContext.closeProcessHandles,
-        ),
-    );
-    try std.testing.expectEqualSlices(
-        Step,
-        &.{ .terminate, .close_pipes, .join_pipes, .bounded_wait_reap, .close_process_handles },
-        failed_reap_timeout_ctx.slice(),
-    );
-    try std.testing.expectEqual(@as(?c.DWORD, child_reap_timeout_ms), failed_reap_timeout_ctx.last_reap_timeout_ms);
-
-    var failed_terminate_ctx = MockWaitContext{ .terminate_ok = false };
-    try std.testing.expectError(
-        error.ChildWaitFailed,
-        awaitWindowsChildOutcome(
-            c.WAIT_FAILED,
-            0,
-            &failed_terminate_ctx,
-            MockWaitContext.pipesFinished,
-            MockWaitContext.nowMs,
-            MockWaitContext.sleepMs,
-            MockWaitContext.terminate,
-            MockWaitContext.closePipes,
-            MockWaitContext.joinPipes,
-            MockWaitContext.boundedWaitReap,
-            MockWaitContext.closeProcessHandles,
-        ),
-    );
-    try std.testing.expectEqualSlices(
-        Step,
-        &.{ .terminate, .close_pipes, .join_pipes, .close_process_handles },
-        failed_terminate_ctx.slice(),
-    );
-    try std.testing.expectEqual(@as(?c.DWORD, null), failed_terminate_ctx.last_reap_timeout_ms);
-
-    var unexpected_terminate_fail_ctx = MockWaitContext{ .terminate_ok = false };
-    try std.testing.expectError(
-        error.ChildWaitFailed,
-        awaitWindowsChildOutcome(
-            c.WAIT_ABANDONED,
-            0,
-            &unexpected_terminate_fail_ctx,
-            MockWaitContext.pipesFinished,
-            MockWaitContext.nowMs,
-            MockWaitContext.sleepMs,
-            MockWaitContext.terminate,
-            MockWaitContext.closePipes,
-            MockWaitContext.joinPipes,
-            MockWaitContext.boundedWaitReap,
-            MockWaitContext.closeProcessHandles,
-        ),
-    );
-    try std.testing.expectEqualSlices(
-        Step,
-        &.{ .terminate, .close_pipes, .join_pipes, .close_process_handles },
-        unexpected_terminate_fail_ctx.slice(),
-    );
-
-    if (builtin.os.tag == .windows) {
-        var read_handle: c.HANDLE = null;
-        var write_handle: c.HANDLE = null;
-        try std.testing.expect(u.c.CreatePipe(&read_handle, &write_handle, null, 0) != 0);
-        defer _ = u.c.CloseHandle(write_handle);
-
-        const dummy_proc = u.c.CreateEventW(null, 1, 0, null);
-        try std.testing.expect(dummy_proc != null);
-        const dummy_thread = u.c.CreateEventW(null, 1, 0, null);
-        try std.testing.expect(dummy_thread != null);
-
-        var child = std.process.Child.init(&.{"dummy"}, std.testing.allocator);
-        child.id = @ptrCast(dummy_proc.?);
-        child.thread_handle = @ptrCast(dummy_thread.?);
-        child.stdout = .{ .handle = @ptrCast(read_handle.?) };
-
-        var collector = PipeCollector{
-            .file = child.stdout.?,
-            .allocator = std.testing.allocator,
-            .max_bytes = 1024,
-        };
-        const stdout_thread = try std.Thread.spawn(.{}, PipeCollector.run, .{&collector});
-        std.time.sleep(20 * std.time.ns_per_ms);
-
-        var wait_ctx = WindowsChildCleanupContext{
-            .child = &child,
-            .stdout_stop = &collector.stop,
-            .stdout_done = &collector.finished,
-            .stdout_thread = stdout_thread,
-        };
-        try std.testing.expectError(
-            error.ChildWaitFailed,
-            awaitWindowsChildOutcome(
-                c.WAIT_FAILED,
-                0,
-                &wait_ctx,
-                WindowsChildCleanupContext.pipesFinished,
-                WindowsChildCleanupContext.nowMs,
-                WindowsChildCleanupContext.sleepMs,
-                WindowsChildCleanupContext.terminate,
-                WindowsChildCleanupContext.closePipes,
-                WindowsChildCleanupContext.joinPipes,
-                WindowsChildCleanupContext.boundedWaitReap,
-                WindowsChildCleanupContext.closeProcessHandles,
-            ),
-        );
-        try std.testing.expect(child.stdout == null);
-        try std.testing.expect(wait_ctx.stdout_thread == null);
-        if (collector.output.len != 0) std.testing.allocator.free(collector.output);
-
-        // Real Windows child-exits-first with pipe write end kept open (simulating descendant holding pipe):
-        // awaitWindowsChildOutcome(WAIT_OBJECT_0, 100, ...) must enforce deadline-bound reader shutdown.
-        {
-            var r_handle: c.HANDLE = null;
-            var w_handle: c.HANDLE = null;
-            try std.testing.expect(u.c.CreatePipe(&r_handle, &w_handle, null, 0) != 0);
-            defer _ = u.c.CloseHandle(w_handle);
-
-            const signaled_proc = u.c.CreateEventW(null, 1, 1, null);
-            try std.testing.expect(signaled_proc != null);
-            const signaled_thread = u.c.CreateEventW(null, 1, 1, null);
-            try std.testing.expect(signaled_thread != null);
-
-            var exited_child = std.process.Child.init(&.{"dummy"}, std.testing.allocator);
-            exited_child.id = @ptrCast(signaled_proc.?);
-            exited_child.thread_handle = @ptrCast(signaled_thread.?);
-            exited_child.stdout = .{ .handle = @ptrCast(r_handle.?) };
-
-            var exited_collector = PipeCollector{
-                .file = exited_child.stdout.?,
-                .allocator = std.testing.allocator,
-                .max_bytes = 1024,
-            };
-            const exited_stdout_thread = try std.Thread.spawn(.{}, PipeCollector.run, .{&exited_collector});
-            std.time.sleep(20 * std.time.ns_per_ms);
-
-            var exited_wait_ctx = WindowsChildCleanupContext{
-                .child = &exited_child,
-                .stdout_stop = &exited_collector.stop,
-                .stdout_done = &exited_collector.finished,
-                .stdout_thread = exited_stdout_thread,
-            };
-            const start_ms = monotonicNowMs();
-            try std.testing.expectError(
-                error.ChildTimedOut,
-                awaitWindowsChildOutcome(
-                    c.WAIT_OBJECT_0,
-                    100,
-                    &exited_wait_ctx,
-                    WindowsChildCleanupContext.pipesFinished,
-                    WindowsChildCleanupContext.nowMs,
-                    WindowsChildCleanupContext.sleepMs,
-                    WindowsChildCleanupContext.terminate,
-                    WindowsChildCleanupContext.closePipes,
-                    WindowsChildCleanupContext.joinPipes,
-                    WindowsChildCleanupContext.boundedWaitReap,
-                    WindowsChildCleanupContext.closeProcessHandles,
-                ),
-            );
-            const elapsed_ms = monotonicNowMs() - start_ms;
-            try std.testing.expect(elapsed_ms < 5_000);
-            try std.testing.expect(exited_child.stdout == null);
-            try std.testing.expect(exited_wait_ctx.stdout_thread == null);
-            if (exited_collector.output.len != 0) std.testing.allocator.free(exited_collector.output);
-        }
-
-        // Real Windows child-exits-first process-tree test via runChildBounded:
-        // wrapper cmd.exe exits immediately while background ping keeps stdout/stderr open;
-        // Job Object + deadline-bound reader cleanup must terminate descendant and return ChildTimedOut promptly.
-        {
-            const start_ms = monotonicNowMs();
-            try std.testing.expectError(
-                error.ChildTimedOut,
-                runChildBounded(
-                    std.testing.allocator,
-                    &.{ "cmd.exe", "/c", "start /b ping -n 30 127.0.0.1 & exit 0" },
-                    4096,
-                    200,
-                ),
-            );
-            const elapsed_ms = monotonicNowMs() - start_ms;
-            try std.testing.expect(elapsed_ms < 5_000);
-        }
-    }
-}
-
-test "Windows bounded child reader spawn failure terminates and reaps process handles" {
-    const Step = enum {
-        spawn_stdout,
-        spawn_stderr,
-        terminate,
-        close_pipes,
-        join_pipes,
-        bounded_wait_reap,
-        close_process_handles,
-    };
-    const MockSpawnContext = struct {
-        fail_stdout: bool = false,
-        fail_stderr: bool = false,
-        terminate_ok: bool = true,
-        stdout_started: bool = false,
-        stdout_joined: bool = false,
-        last_reap_timeout_ms: ?c.DWORD = null,
-        steps: [8]Step = undefined,
-        len: usize = 0,
-
-        fn record(self: *@This(), step: Step) void {
-            self.steps[self.len] = step;
-            self.len += 1;
-        }
-
-        fn spawnStdout(self: *@This()) anyerror!void {
-            self.record(.spawn_stdout);
-            if (self.fail_stdout) return error.SystemResources;
-            self.stdout_started = true;
-        }
-
-        fn spawnStderr(self: *@This()) anyerror!void {
-            self.record(.spawn_stderr);
-            if (self.fail_stderr) return error.SystemResources;
-        }
-
-        fn terminate(self: *@This()) bool {
-            self.record(.terminate);
-            return self.terminate_ok;
-        }
-
-        fn closePipes(self: *@This()) void {
-            self.record(.close_pipes);
-        }
-
-        fn joinPipes(self: *@This()) void {
-            self.record(.join_pipes);
-            if (self.stdout_started) self.stdout_joined = true;
-        }
-
-        fn boundedWaitReap(self: *@This(), timeout_ms: c.DWORD) c.DWORD {
-            self.record(.bounded_wait_reap);
-            self.last_reap_timeout_ms = timeout_ms;
-            return c.WAIT_OBJECT_0;
-        }
-
-        fn closeProcessHandles(self: *@This()) void {
-            self.record(.close_process_handles);
-        }
-
-        fn slice(self: *const @This()) []const Step {
-            return self.steps[0..self.len];
-        }
-    };
-
-    var stdout_fail_ctx = MockSpawnContext{ .fail_stdout = true };
-    try std.testing.expectError(
-        error.SystemResources,
-        spawnBoundedPipeReaders(
-            &stdout_fail_ctx,
-            MockSpawnContext.spawnStdout,
-            MockSpawnContext.spawnStderr,
-            MockSpawnContext.terminate,
-            MockSpawnContext.closePipes,
-            MockSpawnContext.joinPipes,
-            MockSpawnContext.boundedWaitReap,
-            MockSpawnContext.closeProcessHandles,
-        ),
-    );
-    try std.testing.expect(!stdout_fail_ctx.stdout_started);
-    try std.testing.expectEqual(@as(?c.DWORD, child_reap_timeout_ms), stdout_fail_ctx.last_reap_timeout_ms);
-    try std.testing.expectEqualSlices(
-        Step,
-        &.{ .spawn_stdout, .terminate, .close_pipes, .join_pipes, .bounded_wait_reap, .close_process_handles },
-        stdout_fail_ctx.slice(),
-    );
-
-    var stderr_fail_ctx = MockSpawnContext{ .fail_stderr = true };
-    try std.testing.expectError(
-        error.SystemResources,
-        spawnBoundedPipeReaders(
-            &stderr_fail_ctx,
-            MockSpawnContext.spawnStdout,
-            MockSpawnContext.spawnStderr,
-            MockSpawnContext.terminate,
-            MockSpawnContext.closePipes,
-            MockSpawnContext.joinPipes,
-            MockSpawnContext.boundedWaitReap,
-            MockSpawnContext.closeProcessHandles,
-        ),
-    );
-    try std.testing.expect(stderr_fail_ctx.stdout_started);
-    try std.testing.expect(stderr_fail_ctx.stdout_joined);
-    try std.testing.expectEqual(@as(?c.DWORD, child_reap_timeout_ms), stderr_fail_ctx.last_reap_timeout_ms);
-    try std.testing.expectEqualSlices(
-        Step,
-        &.{ .spawn_stdout, .spawn_stderr, .terminate, .close_pipes, .join_pipes, .bounded_wait_reap, .close_process_handles },
-        stderr_fail_ctx.slice(),
-    );
-
-    var stderr_fail_term_fail_ctx = MockSpawnContext{ .fail_stderr = true, .terminate_ok = false };
-    try std.testing.expectError(
-        error.SystemResources,
-        spawnBoundedPipeReaders(
-            &stderr_fail_term_fail_ctx,
-            MockSpawnContext.spawnStdout,
-            MockSpawnContext.spawnStderr,
-            MockSpawnContext.terminate,
-            MockSpawnContext.closePipes,
-            MockSpawnContext.joinPipes,
-            MockSpawnContext.boundedWaitReap,
-            MockSpawnContext.closeProcessHandles,
-        ),
-    );
-    try std.testing.expect(stderr_fail_term_fail_ctx.stdout_joined);
-    try std.testing.expectEqual(@as(?c.DWORD, null), stderr_fail_term_fail_ctx.last_reap_timeout_ms);
-    try std.testing.expectEqualSlices(
-        Step,
-        &.{ .spawn_stdout, .spawn_stderr, .terminate, .close_pipes, .join_pipes, .close_process_handles },
-        stderr_fail_term_fail_ctx.slice(),
-    );
-
-    if (builtin.os.tag == .windows) {
-        var read_handle: c.HANDLE = null;
-        var write_handle: c.HANDLE = null;
-        try std.testing.expect(u.c.CreatePipe(&read_handle, &write_handle, null, 0) != 0);
-        defer _ = u.c.CloseHandle(write_handle);
-
-        const dummy_proc = u.c.CreateEventW(null, 1, 0, null);
-        try std.testing.expect(dummy_proc != null);
-        const dummy_thread = u.c.CreateEventW(null, 1, 0, null);
-        try std.testing.expect(dummy_thread != null);
-
-        var child = std.process.Child.init(&.{"dummy"}, std.testing.allocator);
-        child.id = @ptrCast(dummy_proc.?);
-        child.thread_handle = @ptrCast(dummy_thread.?);
-        child.stdout = .{ .handle = @ptrCast(read_handle.?) };
-
-        var collector = PipeCollector{
-            .file = child.stdout.?,
-            .allocator = std.testing.allocator,
-            .max_bytes = 1024,
-        };
-        var wait_ctx = WindowsChildCleanupContext{
-            .child = &child,
-            .stdout_stop = &collector.stop,
-        };
-        const RealSpawnFailContext = struct {
-            wait_ctx: *WindowsChildCleanupContext,
-            collector: *PipeCollector,
-
-            fn spawnStdout(self: *@This()) anyerror!void {
-                self.wait_ctx.stdout_thread = try std.Thread.spawn(.{}, PipeCollector.run, .{self.collector});
-                std.time.sleep(20 * std.time.ns_per_ms);
-            }
-
-            fn spawnStderr(_: *@This()) anyerror!void {
-                return error.SystemResources;
-            }
-
-            fn terminate(self: *@This()) bool {
-                return self.wait_ctx.terminate();
-            }
-
-            fn closePipes(self: *@This()) void {
-                self.wait_ctx.closePipes();
-            }
-
-            fn joinPipes(self: *@This()) void {
-                self.wait_ctx.joinPipes();
-            }
-
-            fn boundedWaitReap(self: *@This(), timeout: c.DWORD) c.DWORD {
-                return self.wait_ctx.boundedWaitReap(timeout);
-            }
-
-            fn closeProcessHandles(self: *@This()) void {
-                self.wait_ctx.closeProcessHandles();
-            }
-        };
-        var real_ctx = RealSpawnFailContext{
-            .wait_ctx = &wait_ctx,
-            .collector = &collector,
-        };
-        try std.testing.expectError(
-            error.SystemResources,
-            spawnBoundedPipeReaders(
-                &real_ctx,
-                RealSpawnFailContext.spawnStdout,
-                RealSpawnFailContext.spawnStderr,
-                RealSpawnFailContext.terminate,
-                RealSpawnFailContext.closePipes,
-                RealSpawnFailContext.joinPipes,
-                RealSpawnFailContext.boundedWaitReap,
-                RealSpawnFailContext.closeProcessHandles,
-            ),
-        );
-        try std.testing.expect(child.stdout == null);
-        try std.testing.expect(wait_ctx.stdout_thread == null);
-        if (collector.output.len != 0) std.testing.allocator.free(collector.output);
-    }
-}
-
-test "POSIX bounded child reader spawn failure kills closes pipes joins and waits to reap" {
-    const Step = enum {
-        spawn_stdout,
-        spawn_stderr,
-        kill_sigkill,
-        close_stdout,
-        close_stderr,
-        close_stdin,
-        join_stdout,
-        child_wait,
-    };
-    const StepLog = struct {
-        steps: [12]Step = undefined,
-        len: usize = 0,
-
-        fn record(self: *@This(), step: Step) void {
-            self.steps[self.len] = step;
-            self.len += 1;
-        }
-
-        fn slice(self: *const @This()) []const Step {
-            return self.steps[0..self.len];
-        }
-    };
-    const MockPipe = struct {
-        log: *StepLog,
-        step: Step,
-
-        fn close(self: *@This()) void {
-            self.log.record(self.step);
-        }
-    };
-    const MockThread = struct {
-        log: *StepLog,
-
-        fn join(self: *@This()) void {
-            self.log.record(.join_stdout);
-        }
-    };
-    const MockPosixChild = struct {
-        log: *StepLog,
-        stdout: ?MockPipe = null,
-        stderr: ?MockPipe = null,
-        stdin: ?MockPipe = null,
-        waited: bool = false,
-
-        fn killSigkill(self: *@This()) void {
-            self.log.record(.kill_sigkill);
-        }
-
-        fn wait(self: *@This()) !void {
-            self.log.record(.child_wait);
-            self.waited = true;
-        }
-    };
-    const MockCleanup = PosixChildCleanupContext(MockPosixChild, MockThread);
-    const MockPosixSpawnContext = struct {
-        cleanup: *MockCleanup,
-        log: *StepLog,
-        fail_stdout: bool = false,
-        fail_stderr: bool = false,
-
-        fn spawnStdout(self: *@This()) anyerror!void {
-            self.log.record(.spawn_stdout);
-            if (self.fail_stdout) return error.SystemResources;
-            self.cleanup.stdout_thread = .{ .log = self.log };
-        }
-
-        fn spawnStderr(self: *@This()) anyerror!void {
-            self.log.record(.spawn_stderr);
-            if (self.fail_stderr) return error.SystemResources;
-        }
-
-        fn terminate(self: *@This()) bool {
-            return self.cleanup.terminate();
-        }
-
-        fn closePipes(self: *@This()) void {
-            self.cleanup.closePipes();
-        }
-
-        fn joinPipes(self: *@This()) void {
-            self.cleanup.joinPipes();
-        }
-
-        fn boundedWaitReap(self: *@This(), timeout: c.DWORD) c.DWORD {
-            return self.cleanup.boundedWaitReap(timeout);
-        }
-
-        fn closeProcessHandles(self: *@This()) void {
-            self.cleanup.closeProcessHandles();
-        }
-    };
-
-    // Case 1: stdout reader spawn failure kills child, closes pipes, and reaps via child.wait().
-    {
-        var log = StepLog{};
-        var stdout_stop = std.atomic.Value(bool).init(false);
-        var stderr_stop = std.atomic.Value(bool).init(false);
-        var child = MockPosixChild{
-            .log = &log,
-            .stdout = .{ .log = &log, .step = .close_stdout },
-            .stderr = .{ .log = &log, .step = .close_stderr },
-            .stdin = .{ .log = &log, .step = .close_stdin },
-        };
-        var cleanup = MockCleanup{
-            .child = &child,
-            .stdout_stop = &stdout_stop,
-            .stderr_stop = &stderr_stop,
-        };
-        var spawn_ctx = MockPosixSpawnContext{
-            .cleanup = &cleanup,
-            .log = &log,
-            .fail_stdout = true,
-        };
-        try std.testing.expectError(
-            error.SystemResources,
-            spawnBoundedPipeReaders(
-                &spawn_ctx,
-                MockPosixSpawnContext.spawnStdout,
-                MockPosixSpawnContext.spawnStderr,
-                MockPosixSpawnContext.terminate,
-                MockPosixSpawnContext.closePipes,
-                MockPosixSpawnContext.joinPipes,
-                MockPosixSpawnContext.boundedWaitReap,
-                MockPosixSpawnContext.closeProcessHandles,
-            ),
-        );
-        try std.testing.expect(stdout_stop.load(.acquire));
-        try std.testing.expect(stderr_stop.load(.acquire));
-        try std.testing.expect(child.stdout == null);
-        try std.testing.expect(child.stderr == null);
-        try std.testing.expect(child.stdin == null);
-        try std.testing.expect(cleanup.stdout_thread == null);
-        try std.testing.expect(child.waited);
-        try std.testing.expectEqualSlices(
-            Step,
-            &.{ .spawn_stdout, .kill_sigkill, .close_stdout, .close_stderr, .close_stdin, .child_wait },
-            log.slice(),
-        );
-    }
-
-    // Case 2: stderr reader spawn failure kills child, closes pipes, joins stdout thread, and reaps via child.wait().
-    {
-        var log = StepLog{};
-        var stdout_stop = std.atomic.Value(bool).init(false);
-        var stderr_stop = std.atomic.Value(bool).init(false);
-        var child = MockPosixChild{
-            .log = &log,
-            .stdout = .{ .log = &log, .step = .close_stdout },
-            .stderr = .{ .log = &log, .step = .close_stderr },
-            .stdin = .{ .log = &log, .step = .close_stdin },
-        };
-        var cleanup = MockCleanup{
-            .child = &child,
-            .stdout_stop = &stdout_stop,
-            .stderr_stop = &stderr_stop,
-        };
-        var spawn_ctx = MockPosixSpawnContext{
-            .cleanup = &cleanup,
-            .log = &log,
-            .fail_stderr = true,
-        };
-        try std.testing.expectError(
-            error.SystemResources,
-            spawnBoundedPipeReaders(
-                &spawn_ctx,
-                MockPosixSpawnContext.spawnStdout,
-                MockPosixSpawnContext.spawnStderr,
-                MockPosixSpawnContext.terminate,
-                MockPosixSpawnContext.closePipes,
-                MockPosixSpawnContext.joinPipes,
-                MockPosixSpawnContext.boundedWaitReap,
-                MockPosixSpawnContext.closeProcessHandles,
-            ),
-        );
-        try std.testing.expect(stdout_stop.load(.acquire));
-        try std.testing.expect(stderr_stop.load(.acquire));
-        try std.testing.expect(child.stdout == null);
-        try std.testing.expect(child.stderr == null);
-        try std.testing.expect(child.stdin == null);
-        try std.testing.expect(cleanup.stdout_thread == null);
-        try std.testing.expect(child.waited);
-        try std.testing.expectEqualSlices(
-            Step,
-            &.{ .spawn_stdout, .spawn_stderr, .kill_sigkill, .close_stdout, .close_stderr, .close_stdin, .join_stdout, .child_wait },
-            log.slice(),
-        );
-    }
-
-    if (builtin.os.tag != .windows) {
-        var child = std.process.Child.init(&.{ "/bin/sleep", "60" }, std.testing.allocator);
-        child.stdin_behavior = .Ignore;
-        child.stdout_behavior = .Pipe;
-        child.stderr_behavior = .Pipe;
-        try child.spawn();
-        const pid = child.id;
-
-        var stdout_collector = PipeCollector{
-            .file = child.stdout.?,
-            .allocator = std.testing.allocator,
-            .max_bytes = 1024,
-        };
-        var stderr_collector = PipeCollector{
-            .file = child.stderr.?,
-            .allocator = std.testing.allocator,
-            .max_bytes = 1024,
-        };
-        const RealPosixCleanup = PosixChildCleanupContext(std.process.Child, std.Thread);
-        var wait_ctx = RealPosixCleanup{
-            .child = &child,
-            .stdout_stop = &stdout_collector.stop,
-            .stderr_stop = &stderr_collector.stop,
-        };
-        const RealPosixSpawnFail = struct {
-            wait_ctx: *RealPosixCleanup,
-            stdout_collector: *PipeCollector,
-
-            fn spawnStdout(self: *@This()) anyerror!void {
-                self.wait_ctx.stdout_thread = try std.Thread.spawn(.{}, PipeCollector.run, .{self.stdout_collector});
-                std.time.sleep(20 * std.time.ns_per_ms);
-            }
-
-            fn spawnStderr(_: *@This()) anyerror!void {
-                return error.SystemResources;
-            }
-
-            fn terminate(self: *@This()) bool {
-                return self.wait_ctx.terminate();
-            }
-
-            fn closePipes(self: *@This()) void {
-                self.wait_ctx.closePipes();
-            }
-
-            fn joinPipes(self: *@This()) void {
-                self.wait_ctx.joinPipes();
-            }
-
-            fn boundedWaitReap(self: *@This(), timeout: c.DWORD) c.DWORD {
-                return self.wait_ctx.boundedWaitReap(timeout);
-            }
-
-            fn closeProcessHandles(self: *@This()) void {
-                self.wait_ctx.closeProcessHandles();
-            }
-        };
-        var real_ctx = RealPosixSpawnFail{
-            .wait_ctx = &wait_ctx,
-            .stdout_collector = &stdout_collector,
-        };
-        try std.testing.expectError(
-            error.SystemResources,
-            spawnBoundedPipeReaders(
-                &real_ctx,
-                RealPosixSpawnFail.spawnStdout,
-                RealPosixSpawnFail.spawnStderr,
-                RealPosixSpawnFail.terminate,
-                RealPosixSpawnFail.closePipes,
-                RealPosixSpawnFail.joinPipes,
-                RealPosixSpawnFail.boundedWaitReap,
-                RealPosixSpawnFail.closeProcessHandles,
-            ),
-        );
-        try std.testing.expect(child.stdout == null);
-        try std.testing.expect(child.stderr == null);
-        try std.testing.expect(wait_ctx.stdout_thread == null);
-        try std.testing.expectError(error.ProcessNotFound, std.posix.kill(pid, 0));
-        if (stdout_collector.output.len != 0) std.testing.allocator.free(stdout_collector.output);
-        if (stderr_collector.output.len != 0) std.testing.allocator.free(stderr_collector.output);
-    }
-}
-
-test "POSIX bounded child wait enforces timeout terminates and reaps" {
-    const Step = enum {
-        poll,
-        sleep,
-        kill_sigkill,
-        close_stdout,
-        close_stderr,
-        close_stdin,
-        join_stdout,
-        join_stderr,
-        child_wait,
-    };
-    const StepLog = struct {
-        items: [32]Step = undefined,
-        len: usize = 0,
-
-        fn record(self: *@This(), step: Step) void {
-            if (self.len < self.items.len) {
-                self.items[self.len] = step;
-                self.len += 1;
-            }
-        }
-
-        fn slice(self: *const @This()) []const Step {
-            return self.items[0..self.len];
-        }
-    };
-    const MockPipe = struct {
-        log: *StepLog,
-        step: Step,
-
-        fn close(self: *@This()) void {
-            self.log.record(self.step);
-        }
-    };
-    const MockThread = struct {
-        log: *StepLog,
-        step: Step,
-
-        fn join(self: *@This()) void {
-            self.log.record(self.step);
-        }
-    };
-    const MockPosixChild = struct {
-        log: *StepLog,
-        stdout: ?MockPipe = null,
-        stderr: ?MockPipe = null,
-        stdin: ?MockPipe = null,
-        polls_before_exit: ?usize = null,
-        fail_poll: bool = false,
-        poll_count: usize = 0,
-        waited: bool = false,
-
-        fn pollNoHang(self: *@This()) PosixChildPollResult {
-            self.log.record(.poll);
-            self.poll_count += 1;
-            if (self.fail_poll) return .wait_failed;
-            if (self.polls_before_exit) |target| {
-                if (self.poll_count >= target) return .{ .exited = .{ .Exited = 0 } };
-            }
-            return .running;
-        }
-
-        fn killSigkill(self: *@This()) void {
-            self.log.record(.kill_sigkill);
-        }
-
-        fn wait(self: *@This()) !void {
-            self.log.record(.child_wait);
-            self.waited = true;
-        }
-    };
-    const MockCleanup = PosixChildCleanupContext(MockPosixChild, MockThread);
-    const MockWaitContext = struct {
-        cleanup: *MockCleanup,
-        log: *StepLog,
-        now_ms: i64 = 1000,
-        sleeps_before_pipes_done: ?usize = null,
-        sleep_count: usize = 0,
-        stdout_done_flag: ?*std.atomic.Value(bool) = null,
-        stderr_done_flag: ?*std.atomic.Value(bool) = null,
-
-        fn pollNoHang(self: *@This()) PosixChildPollResult {
-            return self.cleanup.pollNoHang();
-        }
-
-        fn pipesFinished(self: *@This()) bool {
-            return self.cleanup.pipesFinished();
-        }
-
-        fn nowMs(self: *@This()) i64 {
-            return self.now_ms;
-        }
-
-        fn sleepMs(self: *@This(), ms: u32) void {
-            self.log.record(.sleep);
-            self.now_ms += @intCast(ms);
-            self.sleep_count += 1;
-            if (self.sleeps_before_pipes_done) |target| {
-                if (self.sleep_count >= target) {
-                    if (self.stdout_done_flag) |done| done.store(true, .release);
-                    if (self.stderr_done_flag) |done| done.store(true, .release);
-                }
-            }
-        }
-
-        fn terminate(self: *@This()) bool {
-            return self.cleanup.terminate();
-        }
-
-        fn closePipes(self: *@This()) void {
-            self.cleanup.closePipes();
-        }
-
-        fn joinPipes(self: *@This()) void {
-            self.cleanup.joinPipes();
-        }
-
-        fn boundedWaitReap(self: *@This(), timeout: c.DWORD) c.DWORD {
-            return self.cleanup.boundedWaitReap(timeout);
-        }
-
-        fn closeProcessHandles(self: *@This()) void {
-            self.cleanup.closeProcessHandles();
-        }
-    };
-
-    // Case 1: child exits before timeout and readers finish -> joins pipes and returns term without killing or re-reaping.
-    {
-        var log = StepLog{};
-        var stdout_stop = std.atomic.Value(bool).init(false);
-        var stderr_stop = std.atomic.Value(bool).init(false);
-        var stdout_done = std.atomic.Value(bool).init(true);
-        var stderr_done = std.atomic.Value(bool).init(true);
-        var child = MockPosixChild{
-            .log = &log,
-            .stdout = .{ .log = &log, .step = .close_stdout },
-            .stderr = .{ .log = &log, .step = .close_stderr },
-            .stdin = .{ .log = &log, .step = .close_stdin },
-            .polls_before_exit = 2,
-        };
-        var cleanup = MockCleanup{
-            .child = &child,
-            .stdout_stop = &stdout_stop,
-            .stderr_stop = &stderr_stop,
-            .stdout_done = &stdout_done,
-            .stderr_done = &stderr_done,
-            .stdout_thread = .{ .log = &log, .step = .join_stdout },
-            .stderr_thread = .{ .log = &log, .step = .join_stderr },
-        };
-        var ctx = MockWaitContext{ .cleanup = &cleanup, .log = &log };
-        const term = try awaitPosixChildOutcome(
-            50,
-            &ctx,
-            MockWaitContext.pollNoHang,
-            MockWaitContext.pipesFinished,
-            MockWaitContext.nowMs,
-            MockWaitContext.sleepMs,
-            MockWaitContext.terminate,
-            MockWaitContext.closePipes,
-            MockWaitContext.joinPipes,
-            MockWaitContext.boundedWaitReap,
-            MockWaitContext.closeProcessHandles,
-        );
-        try std.testing.expectEqual(std.process.Child.Term{ .Exited = 0 }, term);
-        try std.testing.expect(!stdout_stop.load(.acquire));
-        try std.testing.expect(!stderr_stop.load(.acquire));
-        try std.testing.expect(!child.waited);
-        try std.testing.expectEqualSlices(
-            Step,
-            &.{ .poll, .sleep, .poll, .join_stdout, .join_stderr },
-            log.slice(),
-        );
-    }
-
-    // Case 2: child exceeds timeout -> kills with SIGKILL, closes pipes, joins readers, reaps, returns ChildTimedOut.
-    {
-        var log = StepLog{};
-        var stdout_stop = std.atomic.Value(bool).init(false);
-        var stderr_stop = std.atomic.Value(bool).init(false);
-        var child = MockPosixChild{
-            .log = &log,
-            .stdout = .{ .log = &log, .step = .close_stdout },
-            .stderr = .{ .log = &log, .step = .close_stderr },
-            .stdin = .{ .log = &log, .step = .close_stdin },
-        };
-        var cleanup = MockCleanup{
-            .child = &child,
-            .stdout_stop = &stdout_stop,
-            .stderr_stop = &stderr_stop,
-            .stdout_thread = .{ .log = &log, .step = .join_stdout },
-            .stderr_thread = .{ .log = &log, .step = .join_stderr },
-        };
-        var ctx = MockWaitContext{ .cleanup = &cleanup, .log = &log };
-        try std.testing.expectError(
-            error.ChildTimedOut,
-            awaitPosixChildOutcome(
-                25,
-                &ctx,
-                MockWaitContext.pollNoHang,
-                MockWaitContext.pipesFinished,
-                MockWaitContext.nowMs,
-                MockWaitContext.sleepMs,
-                MockWaitContext.terminate,
-                MockWaitContext.closePipes,
-                MockWaitContext.joinPipes,
-                MockWaitContext.boundedWaitReap,
-                MockWaitContext.closeProcessHandles,
-            ),
-        );
-        try std.testing.expect(stdout_stop.load(.acquire));
-        try std.testing.expect(stderr_stop.load(.acquire));
-        try std.testing.expect(child.stdout == null);
-        try std.testing.expect(child.stderr == null);
-        try std.testing.expect(child.stdin == null);
-        try std.testing.expect(cleanup.stdout_thread == null);
-        try std.testing.expect(cleanup.stderr_thread == null);
-        try std.testing.expect(child.waited);
-        try std.testing.expectEqual(@as(i64, 1025), ctx.now_ms);
-        try std.testing.expectEqualSlices(
-            Step,
-            &.{
-                .poll,
-                .sleep,
-                .poll,
-                .sleep,
-                .poll,
-                .sleep,
-                .poll,
-                .kill_sigkill,
-                .close_stdout,
-                .close_stderr,
-                .close_stdin,
-                .join_stdout,
-                .join_stderr,
-                .child_wait,
-            },
-            log.slice(),
-        );
-    }
-
-    // Case 3: waitpid failure -> kills, closes pipes, joins readers, reaps, returns ChildWaitFailed.
-    {
-        var log = StepLog{};
-        var stdout_stop = std.atomic.Value(bool).init(false);
-        var stderr_stop = std.atomic.Value(bool).init(false);
-        var child = MockPosixChild{
-            .log = &log,
-            .stdout = .{ .log = &log, .step = .close_stdout },
-            .stderr = .{ .log = &log, .step = .close_stderr },
-            .stdin = .{ .log = &log, .step = .close_stdin },
-            .fail_poll = true,
-        };
-        var cleanup = MockCleanup{
-            .child = &child,
-            .stdout_stop = &stdout_stop,
-            .stderr_stop = &stderr_stop,
-            .stdout_thread = .{ .log = &log, .step = .join_stdout },
-            .stderr_thread = .{ .log = &log, .step = .join_stderr },
-        };
-        var ctx = MockWaitContext{ .cleanup = &cleanup, .log = &log };
-        try std.testing.expectError(
-            error.ChildWaitFailed,
-            awaitPosixChildOutcome(
-                50,
-                &ctx,
-                MockWaitContext.pollNoHang,
-                MockWaitContext.pipesFinished,
-                MockWaitContext.nowMs,
-                MockWaitContext.sleepMs,
-                MockWaitContext.terminate,
-                MockWaitContext.closePipes,
-                MockWaitContext.joinPipes,
-                MockWaitContext.boundedWaitReap,
-                MockWaitContext.closeProcessHandles,
-            ),
-        );
-        try std.testing.expect(child.waited);
-        try std.testing.expectEqualSlices(
-            Step,
-            &.{
-                .poll,
-                .kill_sigkill,
-                .close_stdout,
-                .close_stderr,
-                .close_stdin,
-                .join_stdout,
-                .join_stderr,
-                .child_wait,
-            },
-            log.slice(),
-        );
-    }
-
-    // Case 4: child exits first, but descendant keeps stdout pipe open past deadline ->
-    // bounded reader wait expires, kills process group, stops/closes pipes, joins, reaps, returns ChildTimedOut.
-    {
-        var log = StepLog{};
-        var stdout_stop = std.atomic.Value(bool).init(false);
-        var stderr_stop = std.atomic.Value(bool).init(false);
-        var stdout_done = std.atomic.Value(bool).init(false);
-        var stderr_done = std.atomic.Value(bool).init(true);
-        var child = MockPosixChild{
-            .log = &log,
-            .stdout = .{ .log = &log, .step = .close_stdout },
-            .stderr = .{ .log = &log, .step = .close_stderr },
-            .stdin = .{ .log = &log, .step = .close_stdin },
-            .polls_before_exit = 1,
-        };
-        var cleanup = MockCleanup{
-            .child = &child,
-            .process_group_leader = true,
-            .stdout_stop = &stdout_stop,
-            .stderr_stop = &stderr_stop,
-            .stdout_done = &stdout_done,
-            .stderr_done = &stderr_done,
-            .stdout_thread = .{ .log = &log, .step = .join_stdout },
-            .stderr_thread = .{ .log = &log, .step = .join_stderr },
-        };
-        var ctx = MockWaitContext{ .cleanup = &cleanup, .log = &log };
-        try std.testing.expectError(
-            error.ChildTimedOut,
-            awaitPosixChildOutcome(
-                25,
-                &ctx,
-                MockWaitContext.pollNoHang,
-                MockWaitContext.pipesFinished,
-                MockWaitContext.nowMs,
-                MockWaitContext.sleepMs,
-                MockWaitContext.terminate,
-                MockWaitContext.closePipes,
-                MockWaitContext.joinPipes,
-                MockWaitContext.boundedWaitReap,
-                MockWaitContext.closeProcessHandles,
-            ),
-        );
-        try std.testing.expect(stdout_stop.load(.acquire));
-        try std.testing.expect(stderr_stop.load(.acquire));
-        try std.testing.expect(child.stdout == null);
-        try std.testing.expect(child.stderr == null);
-        try std.testing.expect(child.stdin == null);
-        try std.testing.expect(cleanup.stdout_thread == null);
-        try std.testing.expect(cleanup.stderr_thread == null);
-        try std.testing.expect(child.waited);
-        try std.testing.expectEqual(@as(i64, 1025), ctx.now_ms);
-        try std.testing.expectEqualSlices(
-            Step,
-            &.{
-                .poll,
-                .sleep,
-                .sleep,
-                .sleep,
-                .kill_sigkill,
-                .close_stdout,
-                .close_stderr,
-                .close_stdin,
-                .join_stdout,
-                .join_stderr,
-                .child_wait,
-            },
-            log.slice(),
-        );
-    }
-
-    // Case 5: child exits first and readers finish draining before deadline -> returns term without killing.
-    {
-        var log = StepLog{};
-        var stdout_stop = std.atomic.Value(bool).init(false);
-        var stderr_stop = std.atomic.Value(bool).init(false);
-        var stdout_done = std.atomic.Value(bool).init(false);
-        var stderr_done = std.atomic.Value(bool).init(false);
-        var child = MockPosixChild{
-            .log = &log,
-            .stdout = .{ .log = &log, .step = .close_stdout },
-            .stderr = .{ .log = &log, .step = .close_stderr },
-            .stdin = .{ .log = &log, .step = .close_stdin },
-            .polls_before_exit = 1,
-        };
-        var cleanup = MockCleanup{
-            .child = &child,
-            .process_group_leader = true,
-            .stdout_stop = &stdout_stop,
-            .stderr_stop = &stderr_stop,
-            .stdout_done = &stdout_done,
-            .stderr_done = &stderr_done,
-            .stdout_thread = .{ .log = &log, .step = .join_stdout },
-            .stderr_thread = .{ .log = &log, .step = .join_stderr },
-        };
-        var ctx = MockWaitContext{
-            .cleanup = &cleanup,
-            .log = &log,
-            .sleeps_before_pipes_done = 1,
-            .stdout_done_flag = &stdout_done,
-            .stderr_done_flag = &stderr_done,
-        };
-        const term = try awaitPosixChildOutcome(
-            50,
-            &ctx,
-            MockWaitContext.pollNoHang,
-            MockWaitContext.pipesFinished,
-            MockWaitContext.nowMs,
-            MockWaitContext.sleepMs,
-            MockWaitContext.terminate,
-            MockWaitContext.closePipes,
-            MockWaitContext.joinPipes,
-            MockWaitContext.boundedWaitReap,
-            MockWaitContext.closeProcessHandles,
-        );
-        try std.testing.expectEqual(std.process.Child.Term{ .Exited = 0 }, term);
-        try std.testing.expect(!stdout_stop.load(.acquire));
-        try std.testing.expect(!stderr_stop.load(.acquire));
-        try std.testing.expect(!child.waited);
-        try std.testing.expectEqualSlices(
-            Step,
-            &.{ .poll, .sleep, .join_stdout, .join_stderr },
-            log.slice(),
-        );
-    }
-
-    if (builtin.os.tag != .windows) {
-        // Real POSIX child timeout through runChildBounded returns ChildTimedOut promptly.
-        const start_ms = monotonicNowMs();
-        try std.testing.expectError(
-            error.ChildTimedOut,
-            runChildBounded(std.testing.allocator, &.{ "/bin/sleep", "60" }, 4096, 100),
-        );
-        const elapsed_ms = monotonicNowMs() - start_ms;
-        try std.testing.expect(elapsed_ms < 5_000);
-
-        // Real POSIX child-exits-first with same-group descendant holding stdout/stderr pipe open:
-        // wrapper exits immediately while `/bin/sleep 30` keeps pipes open; runChildBounded must
-        // enforce bounded reader shutdown, kill the process group, and return ChildTimedOut promptly.
-        {
-            const pg_start_ms = monotonicNowMs();
-            try std.testing.expectError(
-                error.ChildTimedOut,
-                runChildBounded(
-                    std.testing.allocator,
-                    &.{ "/bin/sh", "-c", "/bin/sleep 30 & exit 0" },
-                    4096,
-                    150,
-                ),
-            );
-            const pg_elapsed_ms = monotonicNowMs() - pg_start_ms;
-            try std.testing.expect(pg_elapsed_ms < 5_000);
-        }
-
-        // Verify process-group SIGKILL actually terminates same-group grandchild holding pipes open.
-        {
-            var child = try spawnPosixChildInNewProcessGroup(
-                std.testing.allocator,
-                &.{ "/bin/sh", "-c", "/bin/sleep 30 & exit 0" },
-            );
-            const pgid = child.id;
-
-            var stdout_collector = PipeCollector{
-                .file = child.stdout.?,
-                .allocator = std.testing.allocator,
-                .max_bytes = 1024,
-            };
-            var stderr_collector = PipeCollector{
-                .file = child.stderr.?,
-                .allocator = std.testing.allocator,
-                .max_bytes = 1024,
-            };
-            const RealPosixCleanup = PosixChildCleanupContext(std.process.Child, std.Thread);
-            var wait_ctx = RealPosixCleanup{
-                .child = &child,
-                .process_group_leader = true,
-                .stdout_stop = &stdout_collector.stop,
-                .stderr_stop = &stderr_collector.stop,
-                .stdout_done = &stdout_collector.finished,
-                .stderr_done = &stderr_collector.finished,
-            };
-            wait_ctx.stdout_thread = try std.Thread.spawn(.{}, PipeCollector.run, .{&stdout_collector});
-            wait_ctx.stderr_thread = try std.Thread.spawn(.{}, PipeCollector.run, .{&stderr_collector});
-
-            const pg_start_ms = monotonicNowMs();
-            try std.testing.expectError(
-                error.ChildTimedOut,
-                awaitPosixChildOutcome(
-                    150,
-                    &wait_ctx,
-                    RealPosixCleanup.pollNoHang,
-                    RealPosixCleanup.pipesFinished,
-                    RealPosixCleanup.nowMs,
-                    RealPosixCleanup.sleepMs,
-                    RealPosixCleanup.terminate,
-                    RealPosixCleanup.closePipes,
-                    RealPosixCleanup.joinPipes,
-                    RealPosixCleanup.boundedWaitReap,
-                    RealPosixCleanup.closeProcessHandles,
-                ),
-            );
-            const pg_elapsed_ms = monotonicNowMs() - pg_start_ms;
-            try std.testing.expect(pg_elapsed_ms < 5_000);
-            try std.testing.expect(child.stdout == null);
-            try std.testing.expect(child.stderr == null);
-            try std.testing.expect(wait_ctx.stdout_thread == null);
-            try std.testing.expect(wait_ctx.stderr_thread == null);
-
-            // Wait briefly for kernel teardown of the SIGKILL'd grandchild in -pgid.
-            var pgrp_gone = false;
-            var attempt: usize = 0;
-            while (attempt < 50) : (attempt += 1) {
-                if (std.posix.kill(-pgid, 0)) |_| {
-                    std.time.sleep(20 * std.time.ns_per_ms);
-                } else |err| {
-                    if (err == error.ProcessNotFound) {
-                        pgrp_gone = true;
-                        break;
-                    }
-                    return err;
-                }
-            }
-            try std.testing.expect(pgrp_gone);
-            if (stdout_collector.output.len != 0) std.testing.allocator.free(stdout_collector.output);
-            if (stderr_collector.output.len != 0) std.testing.allocator.free(stderr_collector.output);
-        }
-
-        // Real POSIX child completing before timeout returns exit status and captured output.
-        const ok_res = try runChildBounded(
-            std.testing.allocator,
-            &.{ "/bin/sh", "-c", "printf 'ok-out'; printf 'ok-err' >&2" },
-            4096,
-            5_000,
-        );
-        defer std.testing.allocator.free(ok_res.stdout);
-        defer std.testing.allocator.free(ok_res.stderr);
-        try std.testing.expectEqual(std.process.Child.Term{ .Exited = 0 }, ok_res.term);
-        try std.testing.expectEqualStrings("ok-out", ok_res.stdout);
-        try std.testing.expectEqualStrings("ok-err", ok_res.stderr);
-
-        // Real POSIX child timed out via awaitPosixChildOutcome is killed and reaped (no zombie).
-        var child = std.process.Child.init(&.{ "/bin/sleep", "60" }, std.testing.allocator);
-        child.stdin_behavior = .Ignore;
-        child.stdout_behavior = .Pipe;
-        child.stderr_behavior = .Pipe;
-        try child.spawn();
-        const pid = child.id;
-
-        var stdout_collector = PipeCollector{
-            .file = child.stdout.?,
-            .allocator = std.testing.allocator,
-            .max_bytes = 1024,
-        };
-        var stderr_collector = PipeCollector{
-            .file = child.stderr.?,
-            .allocator = std.testing.allocator,
-            .max_bytes = 1024,
-        };
-        const RealPosixCleanup = PosixChildCleanupContext(std.process.Child, std.Thread);
-        var wait_ctx = RealPosixCleanup{
-            .child = &child,
-            .stdout_stop = &stdout_collector.stop,
-            .stderr_stop = &stderr_collector.stop,
-            .stdout_done = &stdout_collector.finished,
-            .stderr_done = &stderr_collector.finished,
-        };
-        wait_ctx.stdout_thread = try std.Thread.spawn(.{}, PipeCollector.run, .{&stdout_collector});
-        wait_ctx.stderr_thread = try std.Thread.spawn(.{}, PipeCollector.run, .{&stderr_collector});
-        try std.testing.expectError(
-            error.ChildTimedOut,
-            awaitPosixChildOutcome(
-                100,
-                &wait_ctx,
-                RealPosixCleanup.pollNoHang,
-                RealPosixCleanup.pipesFinished,
-                RealPosixCleanup.nowMs,
-                RealPosixCleanup.sleepMs,
-                RealPosixCleanup.terminate,
-                RealPosixCleanup.closePipes,
-                RealPosixCleanup.joinPipes,
-                RealPosixCleanup.boundedWaitReap,
-                RealPosixCleanup.closeProcessHandles,
-            ),
-        );
-        try std.testing.expect(child.stdout == null);
-        try std.testing.expect(child.stderr == null);
-        try std.testing.expect(wait_ctx.stdout_thread == null);
-        try std.testing.expect(wait_ctx.stderr_thread == null);
-        try std.testing.expectError(error.ProcessNotFound, std.posix.kill(pid, 0));
-        if (stdout_collector.output.len != 0) std.testing.allocator.free(stdout_collector.output);
-        if (stderr_collector.output.len != 0) std.testing.allocator.free(stderr_collector.output);
-    }
-}
-
 test "SOFA library manifest and entry revisions stay synchronized across multi-library mutations" {
     var temp = std.testing.tmpDir(.{});
     defer temp.cleanup();
@@ -4414,9 +4480,14 @@ test "SOFA library manifest and entry revisions stay synchronized across multi-l
     const path = try u.join(&.{ home, "sofa-libraries.json" });
     defer u.a.free(path);
 
-    const rev1 = try upsertLibrary(path, "{\"id\":\"lib-a\",\"name\":\"Alpha\",\"enabled\":true,\"results\":[]}");
+    var lib_a = try u.parse("{\"id\":\"lib-a\",\"name\":\"Alpha\",\"enabled\":true,\"results\":[]}");
+    defer lib_a.deinit();
+    const rev1 = try upsertLibrary(path, &lib_a.value);
     try std.testing.expectEqual(@as(u64, 1), rev1);
-    const rev2 = try upsertLibrary(path, "{\"id\":\"lib-b\",\"name\":\"Beta\",\"enabled\":true,\"results\":[]}");
+
+    var lib_b = try u.parse("{\"id\":\"lib-b\",\"name\":\"Beta\",\"enabled\":true,\"results\":[]}");
+    defer lib_b.deinit();
+    const rev2 = try upsertLibrary(path, &lib_b.value);
     try std.testing.expectEqual(@as(u64, 2), rev2);
 
     try std.testing.expectError(error.RevisionConflict, patchLibrary(path, "lib-a", "{\"revision\":1,\"enabled\":false}"));
