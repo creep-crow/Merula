@@ -5,9 +5,45 @@ const module_guard = @import("module_guard.zig");
 const host = @import("host.zig");
 const backend = @import("backend.zig");
 const control = @import("control.zig");
+fn isHelpArg(arg: []const u8) bool {
+    return std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h");
+}
+
+fn writeUsage(writer: anytype) !void {
+    try writer.writeAll(
+        \\Usage: merula-scheduler.exe <command> [options]
+        \\
+        \\Commands:
+        \\  validate-binaural       Offline binaural playback configuration validation
+        \\  validate-playback       Validate playback configuration JSON
+        \\  list-tracker-midi       List available WinMM MIDI head-tracking inputs
+        \\  profile-resolve         Resolve capture profile
+        \\  profile-import          Import capture profile
+        \\  web-host                Start local WebHost UI server
+        \\  host                    Run scheduler host
+        \\  serve                   Serve scheduler backend
+        \\  backend-start           Ensure scheduler backend is running
+        \\  request                 Send a JSON action request to the backend
+        \\  standby-start           Start resident AoIP standby
+        \\  aoip-resident           Serve resident AoIP process
+        \\  resident-session        Run resident AoIP session
+        \\  verify-hook-baseline    Print hook baseline verification
+        \\  media-foundation        Update Media Foundation state
+        \\
+        \\Options:
+        \\  -h, --help              Show this help message and exit
+        \\
+        \\Run 'merula-scheduler.exe validate-binaural --help' for offline binaural validation flags.
+        \\
+    );
+}
+
 pub fn main() void {
     execute() catch |err| {
         std.debug.print("Merula Zig scheduler: {s}\n", .{@errorName(err)});
+        if (err == error.CommandRequired) {
+            writeUsage(std.io.getStdErr().writer()) catch {};
+        }
         std.process.exit(20);
     };
 }
@@ -15,6 +51,14 @@ fn execute() !void {
     const args = try std.process.argsAlloc(u.a);
     defer std.process.argsFree(u.a, args);
     if (args.len < 2) return error.CommandRequired;
+    if (isHelpArg(args[1])) {
+        try writeUsage(std.io.getStdOut().writer());
+        return;
+    }
+    if (std.mem.eql(u8, args[1], "validate-binaural") and @import("validate_binaural.zig").isHelpRequested(args[2..])) {
+        try @import("validate_binaural.zig").writeUsage(std.io.getStdOut().writer());
+        return;
+    }
     if (std.mem.eql(u8, args[1], "list-tracker-midi")) return @import("tracker_midi.zig").listCommand(args);
     const exe = try std.fs.selfExePathAlloc(u.a);
     defer u.a.free(exe);

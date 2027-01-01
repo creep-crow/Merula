@@ -1,0 +1,2686 @@
+{
+  "cases": [
+    {
+      "name": "jit_with_head_tracking_enabled",
+      "valid": true,
+      "expectedField": null,
+      "config": {
+        "renderer": "binaural",
+        "outputBackend": "asio",
+        "driver": "asio:test",
+        "binaural": {
+          "enabled": true,
+          "lowLatencyMode": "jit",
+          "headTracking": {
+            "enabled": true,
+            "source": "opentrack"
+          }
+        }
+      }
+    },
+    {
+      "name": "standard_without_head_tracking",
+      "valid": true,
+      "expectedField": null,
+      "config": {
+        "renderer": "binaural",
+        "outputBackend": "asio",
+        "driver": "asio:test",
+        "binaural": {
+          "enabled": true,
+          "lowLatencyMode": "standard",
+          "headTracking": {
+            "enabled": false,
+            "source": "none"
+          }
+        }
+      }
+    },
+    {
+      "name": "auto_with_omitted_head_tracking",
+      "valid": true,
+      "expectedField": null,
+      "config": {
+        "renderer": "binaural",
+        "outputBackend": "asio",
+        "driver": "asio:test",
+        "binaural": {
+          "enabled": true,
+          "lowLatencyMode": "auto"
+        }
+      }
+    },
+    {
+      "name": "jit_with_omitted_head_tracking_rejected",
+      "valid": false,
+      "expectedField": "binaural.lowLatencyMode",
+      "config": {
+        "renderer": "binaural",
+        "outputBackend": "asio",
+        "driver": "asio:test",
+        "binaural": {
+          "enabled": true,
+          "lowLatencyMode": "jit"
+        }
+      }
+    },
+    {
+      "name": "jit_with_head_tracking_disabled_rejected",
+      "valid": false,
+      "expectedField": "binaural.lowLatencyMode",
+      "config": {
+        "renderer": "binaural",
+        "outputBackend": "asio",
+        "driver": "asio:test",
+        "binaural": {
+          "enabled": true,
+          "lowLatencyMode": "jit",
+          "headTracking": {
+            "enabled": false,
+            "source": "opentrack"
+          }
+        }
+      }
+    },
+    {
+      "name": "calibration_model_5128_valid_fir_and_reference",
+      "valid": true,
+      "expectedField": null,
+      "config": {
+        "renderer": "binaural",
+        "outputBackend": "asio",
+        "driver": "asio:test",
+        "outputProcessing": {
+          "headphoneCalibration": {
+            "source": "model-5128",
+            "firFile": "C:/fixture/model.wav",
+            "digest": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "reference": "B&K 5128",
+            "compensationPolicy": "auto"
+          }
+        }
+      }
+    },
+    {
+      "name": "calibration_bypass_valid_draft_fir",
+      "valid": true,
+      "expectedField": null,
+      "config": {
+        "renderer": "binaural",
+        "outputBackend": "asio",
+        "driver": "asio:test",
+        "outputProcessing": {
+          "headphoneCalibration": {
+            "source": "bypass",
+            "firFile": "D:/calibration/draft.WAV"
+          }
+        }
+      }
+    },
+    {
+      "name": "calibration_bypass_null_fir",
+      "valid": true,
+      "expectedField": null,
+      "config": {
+        "renderer": "binaural",
+        "outputBackend": "asio",
+        "driver": "asio:test",
+        "outputProcessing": {
+          "headphoneCalibration": {
+            "source": "bypass",
+            "firFile": null
+          }
+        }
+      }
+    },
+    {
+      "name": "calibration_null_accepted",
+      "valid": true,
+      "expectedField": null,
+      "config": {
+        "renderer": "binaural",
+        "outputBackend": "asio",
+        "driver": "asio:test",
+        "outputProcessing": {
+          "headphoneCalibration": null
+        }
+      }
+    },
+    {
+      "name": "calibration_model_relative_fir_rejected",
+      "valid": false,
+      "expectedField": "outputProcessing.headphoneCalibration.firFile",
+      "config": {
+        "renderer": "binaural",
+        "outputBackend": "asio",
+        "driver": "asio:test",
+        "outputProcessing": {
+          "headphoneCalibration": {
+            "source": "model-5128",
+            "firFile": "relative.wav"
+          }
+        }
+      }
+    },
+    {
+      "name": "calibration_personal_relative_subdir_fir_rejected",
+      "valid": false,
+      "expectedField": "outputProcessing.headphoneCalibration.firFile",
+      "config": {
+        "renderer": "binaural",
+        "outputBackend": "asio",
+        "driver": "asio:test",
+        "outputProcessing": {
+          "headphoneCalibration": {
+            "source": "personal",
+            "firFile": "sub/head.wav"
+          }
+        }
+      }
+    },
+    {
+      "name": "calibration_bypass_relative_fir_rejected",
+      "valid": false,
+      "expectedField": "outputProcessing.headphoneCalibration.firFile",
+      "config": {
+        "renderer": "binaural",
+        "outputBackend": "asio",
+        "driver": "asio:test",
+        "outputProcessing": {
+          "headphoneCalibration": {
+            "source": "bypass",
+            "firFile": "relative.wav"
+          }
+        }
+      }
+    },
+    {
+      "name": "calibration_bypass_dot_wav_rejected",
+      "valid": false,
+      "expectedField": "outputProcessing.headphoneCalibration.firFile",
+      "config": {
+        "renderer": "binaural",
+        "outputBackend": "asio",
+        "driver": "asio:test",
+        "outputProcessing": {
+          "headphoneCalibration": {
+            "source": "bypass",
+            "firFile": "C:/fixture/.wav"
+          }
+        }
+      }
+    },
+    {
+      "name": "calibration_personal_reserved_device_fir_rejected",
+      "valid": false,
+      "expectedField": "outputProcessing.headphoneCalibration.firFile",
+      "config": {
+        "renderer": "binaural",
+        "outputBackend": "asio",
+        "driver": "asio:test",
+        "outputProcessing": {
+          "headphoneCalibration": {
+            "source": "personal",
+            "firFile": "C:/fixture/CON.wav"
+          }
+        }
+      }
+    },
+    {
+      "name": "calibration_personal_unc_fir_rejected",
+      "valid": false,
+      "expectedField": "outputProcessing.headphoneCalibration.firFile",
+      "config": {
+        "renderer": "binaural",
+        "outputBackend": "asio",
+        "driver": "asio:test",
+        "outputProcessing": {
+          "headphoneCalibration": {
+            "source": "personal",
+            "firFile": "//server/share/head.wav"
+          }
+        }
+      }
+    },
+    {
+      "name": "calibration_personal_null_fir_rejected",
+      "valid": false,
+      "expectedField": "outputProcessing.headphoneCalibration.firFile",
+      "config": {
+        "renderer": "binaural",
+        "outputBackend": "asio",
+        "driver": "asio:test",
+        "outputProcessing": {
+          "headphoneCalibration": {
+            "source": "personal",
+            "firFile": null
+          }
+        }
+      }
+    },
+    {
+      "name": "calibration_reference_128_chars_valid",
+      "valid": true,
+      "expectedField": null,
+      "config": {
+        "renderer": "binaural",
+        "outputBackend": "asio",
+        "driver": "asio:test",
+        "outputProcessing": {
+          "headphoneCalibration": {
+            "source": "bypass",
+            "reference": "RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR"
+          }
+        }
+      }
+    },
+    {
+      "name": "calibration_reference_null_valid",
+      "valid": true,
+      "expectedField": null,
+      "config": {
+        "renderer": "binaural",
+        "outputBackend": "asio",
+        "driver": "asio:test",
+        "outputProcessing": {
+          "headphoneCalibration": {
+            "source": "bypass",
+            "reference": null
+          }
+        }
+      }
+    },
+    {
+      "name": "calibration_reference_empty_rejected",
+      "valid": false,
+      "expectedField": "outputProcessing.headphoneCalibration.reference",
+      "config": {
+        "renderer": "binaural",
+        "outputBackend": "asio",
+        "driver": "asio:test",
+        "outputProcessing": {
+          "headphoneCalibration": {
+            "source": "bypass",
+            "reference": ""
+          }
+        }
+      }
+    },
+    {
+      "name": "calibration_reference_129_chars_rejected",
+      "valid": false,
+      "expectedField": "outputProcessing.headphoneCalibration.reference",
+      "config": {
+        "renderer": "binaural",
+        "outputBackend": "asio",
+        "driver": "asio:test",
+        "outputProcessing": {
+          "headphoneCalibration": {
+            "source": "bypass",
+            "reference": "RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR"
+          }
+        }
+      }
+    },
+    {
+      "name": "calibration_reference_newline_rejected",
+      "valid": false,
+      "expectedField": "outputProcessing.headphoneCalibration.reference",
+      "config": {
+        "renderer": "binaural",
+        "outputBackend": "asio",
+        "driver": "asio:test",
+        "outputProcessing": {
+          "headphoneCalibration": {
+            "source": "bypass",
+            "reference": "line1\nline2"
+          }
+        }
+      }
+    },
+    {
+      "name": "calibration_reference_tab_rejected",
+      "valid": false,
+      "expectedField": "outputProcessing.headphoneCalibration.reference",
+      "config": {
+        "renderer": "binaural",
+        "outputBackend": "asio",
+        "driver": "asio:test",
+        "outputProcessing": {
+          "headphoneCalibration": {
+            "source": "bypass",
+            "reference": "tab\there"
+          }
+        }
+      }
+    },
+    {
+      "name": "calibration_reference_del_control_rejected",
+      "valid": false,
+      "expectedField": "outputProcessing.headphoneCalibration.reference",
+      "config": {
+        "renderer": "binaural",
+        "outputBackend": "asio",
+        "driver": "asio:test",
+        "outputProcessing": {
+          "headphoneCalibration": {
+            "source": "bypass",
+            "reference": "bad\u007fref"
+          }
+        }
+      }
+    },
+    {
+      "name": "calibration_reference_non_string_rejected",
+      "valid": false,
+      "expectedField": "outputProcessing.headphoneCalibration.reference",
+      "config": {
+        "renderer": "binaural",
+        "outputBackend": "asio",
+        "driver": "asio:test",
+        "outputProcessing": {
+          "headphoneCalibration": {
+            "source": "bypass",
+            "reference": 42
+          }
+        }
+      }
+    },
+    {
+      "name": "sofa_library_all_roles_and_metadata_valid",
+      "valid": true,
+      "expectedField": null,
+      "config": {
+        "renderer": "binaural",
+        "outputBackend": "asio",
+        "driver": "asio:test",
+        "binaural": {
+          "enabled": true,
+          "sofaLibrary": [
+            {
+              "path": "C:/fixture/listener.sofa",
+              "role": "listener",
+              "subjectId": "H7",
+              "dataset": "SADIE II",
+              "license": "CC-BY-4.0"
+            },
+            {
+              "path": "C:/fixture/ref5128.sofa",
+              "role": "reference-5128"
+            },
+            {
+              "path": "C:/fixture/ref711.sofa",
+              "role": "reference-711"
+            },
+            {
+              "path": "D:/rooms/hall.SOFA",
+              "role": "room",
+              "subjectId": null,
+              "dataset": null,
+              "license": null
+            },
+            {
+              "path": "C:/fixture/sim.sofa",
+              "role": "simulation"
+            },
+            {
+              "path": "C:/fixture/other.sofa",
+              "role": "unknown"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "sofa_library_256_entries_valid",
+      "valid": true,
+      "expectedField": null,
+      "config": {
+        "renderer": "binaural",
+        "outputBackend": "asio",
+        "driver": "asio:test",
+        "binaural": {
+          "enabled": true,
+          "sofaLibrary": [
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "sofa_library_plain_string_rejected",
+      "valid": false,
+      "expectedField": "binaural.sofaLibrary",
+      "config": {
+        "renderer": "binaural",
+        "outputBackend": "asio",
+        "driver": "asio:test",
+        "binaural": {
+          "enabled": true,
+          "sofaLibrary": [
+            "C:/fixture/ears.sofa"
+          ]
+        }
+      }
+    },
+    {
+      "name": "sofa_library_missing_role_rejected",
+      "valid": false,
+      "expectedField": "binaural.sofaLibrary.role",
+      "config": {
+        "renderer": "binaural",
+        "outputBackend": "asio",
+        "driver": "asio:test",
+        "binaural": {
+          "enabled": true,
+          "sofaLibrary": [
+            {
+              "path": "C:/fixture/ears.sofa"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "sofa_library_invalid_role_rejected",
+      "valid": false,
+      "expectedField": "binaural.sofaLibrary.role",
+      "config": {
+        "renderer": "binaural",
+        "outputBackend": "asio",
+        "driver": "asio:test",
+        "binaural": {
+          "enabled": true,
+          "sofaLibrary": [
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "custom"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "sofa_library_missing_path_rejected",
+      "valid": false,
+      "expectedField": "binaural.sofaLibrary.path",
+      "config": {
+        "renderer": "binaural",
+        "outputBackend": "asio",
+        "driver": "asio:test",
+        "binaural": {
+          "enabled": true,
+          "sofaLibrary": [
+            {
+              "role": "listener"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "sofa_library_relative_path_rejected",
+      "valid": false,
+      "expectedField": "binaural.sofaLibrary.path",
+      "config": {
+        "renderer": "binaural",
+        "outputBackend": "asio",
+        "driver": "asio:test",
+        "binaural": {
+          "enabled": true,
+          "sofaLibrary": [
+            {
+              "path": "ears.sofa",
+              "role": "listener"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "sofa_library_wrong_extension_rejected",
+      "valid": false,
+      "expectedField": "binaural.sofaLibrary.path",
+      "config": {
+        "renderer": "binaural",
+        "outputBackend": "asio",
+        "driver": "asio:test",
+        "binaural": {
+          "enabled": true,
+          "sofaLibrary": [
+            {
+              "path": "C:/fixture/ears.wav",
+              "role": "listener"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "sofa_library_empty_subject_id_rejected",
+      "valid": false,
+      "expectedField": "binaural.sofaLibrary.subjectId",
+      "config": {
+        "renderer": "binaural",
+        "outputBackend": "asio",
+        "driver": "asio:test",
+        "binaural": {
+          "enabled": true,
+          "sofaLibrary": [
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener",
+              "subjectId": ""
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "sofa_library_control_char_dataset_rejected",
+      "valid": false,
+      "expectedField": "binaural.sofaLibrary.dataset",
+      "config": {
+        "renderer": "binaural",
+        "outputBackend": "asio",
+        "driver": "asio:test",
+        "binaural": {
+          "enabled": true,
+          "sofaLibrary": [
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener",
+              "dataset": "bad\ndataset"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "sofa_library_129_char_license_rejected",
+      "valid": false,
+      "expectedField": "binaural.sofaLibrary.license",
+      "config": {
+        "renderer": "binaural",
+        "outputBackend": "asio",
+        "driver": "asio:test",
+        "binaural": {
+          "enabled": true,
+          "sofaLibrary": [
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener",
+              "license": "LLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLL"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "sofa_library_257_entries_rejected",
+      "valid": false,
+      "expectedField": "binaural.sofaLibrary",
+      "config": {
+        "renderer": "binaural",
+        "outputBackend": "asio",
+        "driver": "asio:test",
+        "binaural": {
+          "enabled": true,
+          "sofaLibrary": [
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            },
+            {
+              "path": "C:/fixture/ears.sofa",
+              "role": "listener"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

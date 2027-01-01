@@ -44,6 +44,9 @@ pub fn Worker(comptime Backend: type) type {
             self.thread = try std.Thread.spawn(.{}, run, .{self});
             return self;
         }
+        fn signalBackendWake(self: *Self) void {
+            if (@hasDecl(Backend, "signalWake")) self.backend.signalWake();
+        }
         pub fn setGeneration(self: *Self, generation: u64) !void {
             self.mutex.lock();
             defer self.mutex.unlock();
@@ -51,6 +54,7 @@ pub fn Worker(comptime Backend: type) type {
             if (generation <= self.generation) return error.GenerationMustIncrease;
             self.generation = generation;
             self.wake.signal();
+            self.signalBackendWake();
         }
         pub fn submit(self: *Self, generation: u64, op: Operation, config: ?Backend.Config, timeout_ms: ?u32) !u64 {
             self.mutex.lock();
@@ -66,6 +70,7 @@ pub fn Worker(comptime Backend: type) type {
             self.count += 1;
             self.outstanding += 1;
             self.wake.signal();
+            self.signalBackendWake();
             return id;
         }
         pub fn poll(self: *Self) ?Result {
@@ -90,6 +95,7 @@ pub fn Worker(comptime Backend: type) type {
             self.closing = true;
             self.retry_cleanup = true;
             self.wake.signal();
+            self.signalBackendWake();
         }
         pub fn tryDestroy(self: *Self) bool {
             self.mutex.lock();
