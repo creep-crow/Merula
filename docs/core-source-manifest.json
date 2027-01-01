@@ -1522,7 +1522,7 @@
     },
     {
       "path": "modules/croksor/src/packet.rs",
-      "sha256": "61c16147bedcd53fe3deb899e361cc2cd6548170112798ce19505b9f06dd19f1"
+      "sha256": "da8b9db7dd92a609da9eb92d69981abd6314372d3f9debfd0f590fae8d927f12"
     },
     {
       "path": "modules/croksor/src/render/backend.rs",
