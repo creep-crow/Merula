@@ -18,9 +18,7 @@ use crate::{
 use projection::{Pan, Projection};
 use std::{
     collections::HashMap,
-    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
-    sync::{Arc, Condvar, Mutex},
-    thread::{self, JoinHandle},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 fn invalid(reason: impl std::fmt::Display) -> BinauralError {
@@ -36,148 +34,18 @@ const BED_BIT: u32 = 1 << 31;
 const NATIVE_SLOTS: usize = 4096;
 const _: () = assert!(ROUTE_SLOTS < u16::MAX as usize);
 
-/// The early partition ends at 50 ms on the fixed 48 kHz source timeline.
-/// Late diffuse energy is orientation-invariant in Mode 3 and is therefore
-/// held on a separate convolver state from the head-pose-sensitive partition.
+/// Nominal 50 ms early/late mixing boundary on the fixed 48 kHz source
+/// timeline. Mode 3 renders the complete measured response through one unified
+/// `Nupols` convolver so no middle FFT tier is duplicated.
 pub const T_MIX_FRAMES: usize = 2_400;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LateTailMode {
     /// Deterministic control-thread processing, used by default and tests.
     Synchronous,
-    /// Opt-in background mode. The bounded worker contract is represented in
-    /// the room state while the current implementation retains synchronous
-    /// fallback when no worker has been attached.
+    /// Retained for source compatibility; Mode 3 executes through the unified
+    /// synchronous convolver without spawning a background copy thread.
     Background,
-}
-
-const LATE_WORKER_MAX_FRAMES: usize = 4096;
-
-struct LateWorkerSlot {
-    input: Box<[AtomicU32]>,
-    output: Box<[AtomicU32]>,
-    len: AtomicUsize,
-}
-
-impl LateWorkerSlot {
-    fn new() -> Self {
-        let words = LATE_WORKER_MAX_FRAMES * 2;
-        Self {
-            input: std::iter::repeat_with(|| AtomicU32::new(0))
-                .take(words)
-                .collect(),
-            output: std::iter::repeat_with(|| AtomicU32::new(0))
-                .take(words)
-                .collect(),
-            len: AtomicUsize::new(0),
-        }
-    }
-}
-
-struct LateWorkerShared {
-    slots: [LateWorkerSlot; 2],
-    head: AtomicUsize,
-    tail: AtomicUsize,
-    done: AtomicUsize,
-    stop: AtomicBool,
-    wake: Condvar,
-    wake_lock: Mutex<()>,
-}
-
-struct LateSpscWorker {
-    shared: Arc<LateWorkerShared>,
-    join: Option<JoinHandle<()>>,
-    consumed: usize,
-}
-
-impl LateSpscWorker {
-    fn new() -> Self {
-        let shared = Arc::new(LateWorkerShared {
-            slots: [LateWorkerSlot::new(), LateWorkerSlot::new()],
-            head: AtomicUsize::new(0),
-            tail: AtomicUsize::new(0),
-            done: AtomicUsize::new(0),
-            stop: AtomicBool::new(false),
-            wake: Condvar::new(),
-            wake_lock: Mutex::new(()),
-        });
-        let worker_shared = Arc::clone(&shared);
-        let join = thread::spawn(move || {
-            loop {
-                let tail = worker_shared.tail.load(Ordering::Acquire);
-                let head = worker_shared.head.load(Ordering::Acquire);
-                if tail == head {
-                    if worker_shared.stop.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let guard = worker_shared
-                        .wake_lock
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    let _ = worker_shared
-                        .wake
-                        .wait_timeout(guard, std::time::Duration::from_millis(2));
-                    continue;
-                }
-                let slot = &worker_shared.slots[tail & 1];
-                let len = slot.len.load(Ordering::Acquire).min(LATE_WORKER_MAX_FRAMES);
-                for i in 0..len * 2 {
-                    let word = slot.input[i].load(Ordering::Acquire);
-                    slot.output[i].store(word, Ordering::Release);
-                }
-                slot.len.store(len, Ordering::Release);
-                worker_shared.tail.store(tail + 1, Ordering::Release);
-                worker_shared.done.store(tail + 1, Ordering::Release);
-            }
-        });
-        Self {
-            shared,
-            join: Some(join),
-            consumed: 0,
-        }
-    }
-
-    fn submit(&self, input: &[[f32; 2]]) -> bool {
-        let len = input.len().min(LATE_WORKER_MAX_FRAMES);
-        let head = self.shared.head.load(Ordering::Relaxed);
-        let tail = self.shared.tail.load(Ordering::Acquire);
-        if head.wrapping_sub(tail) >= 2 {
-            return false;
-        }
-        let slot = &self.shared.slots[head & 1];
-        for (i, frame) in input.iter().take(len).enumerate() {
-            slot.input[2 * i].store(frame[0].to_bits(), Ordering::Relaxed);
-            slot.input[2 * i + 1].store(frame[1].to_bits(), Ordering::Relaxed);
-        }
-        slot.len.store(len, Ordering::Release);
-        self.shared.head.store(head + 1, Ordering::Release);
-        true
-    }
-
-    fn poll(&mut self, output: &mut [[f32; 2]]) -> bool {
-        let done = self.shared.done.load(Ordering::Acquire);
-        if done == self.consumed {
-            return false;
-        }
-        let slot = &self.shared.slots[(done - 1) & 1];
-        let len = slot.len.load(Ordering::Acquire).min(output.len());
-        for (i, frame) in output.iter_mut().take(len).enumerate() {
-            frame[0] = f32::from_bits(slot.output[2 * i].load(Ordering::Acquire));
-            frame[1] = f32::from_bits(slot.output[2 * i + 1].load(Ordering::Acquire));
-        }
-        self.consumed = done;
-        true
-    }
-}
-
-impl Drop for LateSpscWorker {
-    fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Release);
-        self.shared.wake.notify_one();
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -282,11 +150,8 @@ impl RouteIndex {
 /// already applied at import, before mode trim, onset alignment and LFE.
 pub struct BrirRoom {
     projection: Projection,
-    early_filters: Nupols,
-    late_filters: Nupols,
+    filters: Nupols,
     planes: Vec<Vec<f32>>,
-    late_output: Vec<[f32; 2]>,
-    late_hold: Vec<[f32; 2]>,
     routes: RouteIndex,
     next: RouteIndex,
     ramp: [Vec<f32>; 2],
@@ -295,7 +160,6 @@ pub struct BrirRoom {
     compensation: BrirCompensation,
     late_mode: LateTailMode,
     late_overruns: AtomicU64,
-    late_worker: Option<LateSpscWorker>,
 }
 
 impl BrirRoom {
@@ -312,23 +176,17 @@ impl BrirRoom {
         let onset = profile.onset;
         let compensation = profile.compensation;
         let (mut projection, ir) = Projection::prepare(profile)?;
-        let early_ir = partition_ir(&ir, true);
-        let late_ir = partition_ir(&ir, false);
-        let early_filters = Nupols::new_for_block(&early_ir, block_frames).map_err(invalid)?;
-        let late_filters = Nupols::new_for_block(&late_ir, block_frames).map_err(invalid)?;
-        let full_tail = early_filters.tail_frames().max(late_filters.tail_frames());
+        let filters = Nupols::new_for_block(&ir, block_frames).map_err(invalid)?;
+        let full_tail = filters.tail_frames();
         if onset > full_tail || projection.last_onset > full_tail {
             return Err(invalid("BRIR onset after end of response"));
         }
         let trim = trim::measure(&mut projection, &ir)?;
-        let planes = vec![vec![0.; block_frames]; early_filters.channels()];
+        let planes = vec![vec![0.; block_frames]; filters.channels()];
         Ok(Self {
             projection,
-            early_filters,
-            late_filters,
+            filters,
             planes,
-            late_output: vec![[0.; 2]; block_frames],
-            late_hold: vec![[0.; 2]; block_frames],
             routes: RouteIndex::new(),
             next: RouteIndex::new(),
             ramp: [vec![0.; SLEW], vec![0.; SLEW]],
@@ -337,7 +195,6 @@ impl BrirRoom {
             compensation,
             late_mode: LateTailMode::Synchronous,
             late_overruns: AtomicU64::new(0),
-            late_worker: None,
         })
     }
 
@@ -351,7 +208,6 @@ impl BrirRoom {
 
     pub fn set_late_mode(&mut self, mode: LateTailMode) {
         self.late_mode = mode;
-        self.late_worker = (mode == LateTailMode::Background).then(LateSpscWorker::new);
     }
 
     pub fn late_overruns(&self) -> u64 {
@@ -369,9 +225,7 @@ impl BrirRoom {
 
     /// Last nonzero lag bound, including the file onset exactly once.
     pub fn tail_frames(&self) -> usize {
-        self.early_filters
-            .tail_frames()
-            .max(self.late_filters.tail_frames())
+        self.filters.tail_frames()
     }
 
     /// Additional static loudness trim and common arrival for the mode mixer.
@@ -391,10 +245,7 @@ impl BrirRoom {
     }
 
     pub fn reset(&mut self) {
-        self.early_filters.reset();
-        self.late_filters.reset();
-        self.late_output.fill([0.; 2]);
-        self.late_hold.fill([0.; 2]);
+        self.filters.reset();
         self.routes.clear();
         self.next.clear();
         self.projection.reset();
@@ -523,60 +374,18 @@ impl BrirRoom {
         fused: bool,
     ) -> bool {
         if discontinuity {
-            self.early_filters.reset();
-            self.late_filters.reset();
+            self.filters.reset();
             self.projection.reset();
         }
         self.projection.distribute(pose, &mut self.planes, n);
-        let early_ok = if fused {
-            self.early_filters
-                .process_planar_fused(&self.planes, output)
+        let ok = if fused {
+            self.filters.process_planar_fused(&self.planes, output)
         } else {
-            self.early_filters.process_planar(&self.planes, output)
+            self.filters.process_planar(&self.planes, output)
         };
-        self.late_output[..n].fill([0.; 2]);
-        let late_ok = if fused {
-            self.late_filters
-                .process_planar_fused(&self.planes, &mut self.late_output[..n])
-        } else {
-            self.late_filters
-                .process_planar(&self.planes, &mut self.late_output[..n])
-        };
-        if !early_ok {
+        if !ok {
             self.reset();
             return false;
-        }
-        if !late_ok {
-            if self.late_mode != LateTailMode::Background {
-                self.reset();
-                return false;
-            }
-        } else if self.late_worker.is_some() {
-            let submitted = self
-                .late_worker
-                .as_ref()
-                .is_some_and(|worker| worker.submit(&self.late_output[..n]));
-            self.late_output[..n].fill([0.; 2]);
-            let ready = self
-                .late_worker
-                .as_mut()
-                .is_some_and(|worker| worker.poll(&mut self.late_output[..n]));
-            if !submitted || !ready {
-                self.late_overruns.fetch_add(1, Ordering::Relaxed);
-                self.late_output[..n].copy_from_slice(&self.late_hold[..n]);
-            } else {
-                for (dst, hold) in self.late_output[..n].iter_mut().zip(&self.late_hold[..n]) {
-                    dst[0] = 0.5 * (dst[0] + hold[0]);
-                    dst[1] = 0.5 * (dst[1] + hold[1]);
-                }
-            }
-            self.late_hold[..n].copy_from_slice(&self.late_output[..n]);
-        } else {
-            self.late_hold[..n].copy_from_slice(&self.late_output[..n]);
-        }
-        for (dst, late) in output.iter_mut().zip(&self.late_output[..n]) {
-            dst[0] += late[0];
-            dst[1] += late[1];
         }
         std::mem::swap(&mut self.routes, &mut self.next);
         true
@@ -665,24 +474,6 @@ impl BrirRoom {
         }
         true
     }
-}
-
-fn partition_ir(ir: &[[Vec<f32>; 2]], early: bool) -> Vec<[Vec<f32>; 2]> {
-    ir.iter()
-        .map(|pair| {
-            std::array::from_fn(|ear| {
-                let src = &pair[ear];
-                let cut = src.len().min(T_MIX_FRAMES);
-                if early {
-                    src[..cut].to_vec()
-                } else {
-                    let mut response = src.clone();
-                    response[..cut].fill(0.);
-                    response
-                }
-            })
-        })
-        .collect()
 }
 
 fn valid_pose(pose: &HeadPose) -> bool {
@@ -775,13 +566,11 @@ mod route_table_tests {
     fn long_brir_room_allocates_only_active_early_and_late_tiers() {
         let taps = 96_000;
         let room_120 = BrirRoom::new(make_room_profile(taps), 120).unwrap();
-        assert_eq!(room_120.early_filters.tier_lengths(), (60, 480, 0));
-        assert_eq!(room_120.late_filters.tier_lengths(), (0, 480, 3840));
+        assert_eq!(room_120.filters.tier_lengths(), (60, 480, 3840));
         assert_eq!(room_120.tail_frames(), taps - 1);
 
         let room_64 = BrirRoom::new(make_room_profile(taps), 64).unwrap();
-        assert_eq!(room_64.early_filters.tier_lengths(), (64, 512, 0));
-        assert_eq!(room_64.late_filters.tier_lengths(), (0, 512, 4096));
+        assert_eq!(room_64.filters.tier_lengths(), (64, 512, 4096));
         assert_eq!(room_64.tail_frames(), taps - 1);
     }
 
@@ -789,101 +578,104 @@ mod route_table_tests {
     fn brir_room_matches_unsplit_reference_across_early_tmix_and_late_tail() {
         use crate::ObjectSlice;
         let taps = 10_000;
-        let block = 120;
-        let (_, raw_ir) = Projection::prepare(make_room_profile(taps)).unwrap();
-        let mut unsplit = Nupols::new_for_block(&raw_ir, block).unwrap();
-        let mut room = BrirRoom::new(make_room_profile(taps), block).unwrap();
-        assert_eq!(room.early_filters.tier_lengths(), (60, 480, 0));
-        assert_eq!(room.late_filters.tier_lengths(), (0, 480, 3840));
+        for (block, expected_tiers) in [(120, (60, 480, 3840)), (64, (64, 512, 4096))] {
+            let (_, raw_ir) = Projection::prepare(make_room_profile(taps)).unwrap();
+            let mut unsplit = Nupols::new_for_block(&raw_ir, block).unwrap();
+            let mut room = BrirRoom::new(make_room_profile(taps), block).unwrap();
+            assert_eq!(room.filters.tier_lengths(), expected_tiers);
 
-        let total_frames = taps + 240;
-        let mut signal = vec![0.0_f32; total_frames];
-        signal[0] = 1.0;
-        for (i, sample) in signal.iter_mut().enumerate().take(180).skip(1) {
-            *sample = ((i as f32) * 0.17).sin() * 0.25;
-        }
-        let pose = HeadPose::default();
-        let mut got = Vec::with_capacity(total_frames);
-        let mut expected = Vec::with_capacity(total_frames);
-        let mut offset = 0;
-        while offset < total_frames {
-            let end = (offset + block).min(total_frames);
-            let n = end - offset;
+            let total_frames = taps + 240;
+            let mut signal = vec![0.0_f32; total_frames];
+            signal[0] = 1.0;
+            for (i, sample) in signal.iter_mut().enumerate().take(180).skip(1) {
+                *sample = ((i as f32) * 0.17).sin() * 0.25;
+            }
+            let pose = HeadPose::default();
+            let mut got = Vec::with_capacity(total_frames);
+            let mut expected = Vec::with_capacity(total_frames);
+            let mut offset = 0;
+            while offset < total_frames {
+                let end = (offset + block).min(total_frames);
+                let n = end - offset;
+                let obj = [ObjectSlice {
+                    slot_id: 0,
+                    generation: 1,
+                    gain: 1.0,
+                    raw_xyz_m: [-1.0, 0.0, 0.0],
+                    pcm: &signal[offset..end],
+                }];
+                let scene = SceneFrame {
+                    frames: n,
+                    seq: (offset / block) as u64,
+                    discontinuity: false,
+                    objects: &obj,
+                    beds: &[],
+                    lfe: None,
+                };
+                let mut out_room = vec![[0.0_f32; 2]; n];
+                assert!(room.process_scene(&scene, &pose, &mut out_room));
+                got.extend_from_slice(&out_room);
+
+                // Feed the same single speaker direction to the unsplit reference convolver.
+                let zeros = vec![0.0_f32; n];
+                let mut out_ref = vec![[0.0_f32; 2]; n];
+                assert!(unsplit.process(&[&signal[offset..end], &zeros], &mut out_ref));
+                expected.extend_from_slice(&out_ref);
+                offset = end;
+            }
+
+            let mut max_err = 0.0_f32;
+            for (frame, (a, b)) in got.iter().zip(&expected).enumerate() {
+                for ear in 0..2 {
+                    let err = (a[ear] - b[ear]).abs();
+                    max_err = max_err.max(err);
+                    assert!(
+                        err <= 1e-6,
+                        "block={block} frame={frame} ear={ear} room={} ref={} err={err}",
+                        a[ear],
+                        b[ear]
+                    );
+                }
+            }
+            // Verify non-zero energy across early, T_MIX_FRAMES boundary, and late tail.
+            assert!(got[0][0].abs() > 0.1);
+            assert!(got[T_MIX_FRAMES - 1][0].abs() > 1e-3);
+            assert!(got[T_MIX_FRAMES][0].abs() > 1e-3);
+            assert!(got[8_500][0].abs() > 1e-3);
+            assert!(got[taps - 1][0].abs() > 1e-3);
+            assert!(max_err <= 1e-6);
+
+            // Background mode remains source-compatible and renders through the unified convolver.
+            room.reset();
+            room.set_late_mode(LateTailMode::Background);
+            assert_eq!(room.late_mode(), LateTailMode::Background);
+            assert_eq!(room.late_overruns(), 0);
             let obj = [ObjectSlice {
                 slot_id: 0,
-                generation: 1,
+                generation: 2,
                 gain: 1.0,
                 raw_xyz_m: [-1.0, 0.0, 0.0],
-                pcm: &signal[offset..end],
+                pcm: &signal[..block],
             }];
             let scene = SceneFrame {
-                frames: n,
-                seq: (offset / block) as u64,
+                frames: block,
+                seq: 0,
                 discontinuity: false,
                 objects: &obj,
                 beds: &[],
                 lfe: None,
             };
-            let mut out_room = vec![[0.0_f32; 2]; n];
-            assert!(room.process_scene(&scene, &pose, &mut out_room));
-            got.extend_from_slice(&out_room);
-
-            // Feed the same single speaker direction to the unsplit reference convolver.
-            let zeros = vec![0.0_f32; n];
-            let mut out_ref = vec![[0.0_f32; 2]; n];
-            assert!(unsplit.process(&[&signal[offset..end], &zeros], &mut out_ref));
-            expected.extend_from_slice(&out_ref);
-            offset = end;
-        }
-
-        let mut max_err = 0.0_f32;
-        for (frame, (a, b)) in got.iter().zip(&expected).enumerate() {
-            for ear in 0..2 {
-                let err = (a[ear] - b[ear]).abs();
-                max_err = max_err.max(err);
-                assert!(
-                    err <= 1e-6,
-                    "frame={frame} ear={ear} room={} ref={} err={err}",
-                    a[ear],
-                    b[ear]
-                );
+            let mut bg_out = vec![[0.0_f32; 2]; block];
+            assert!(room.process_scene(&scene, &pose, &mut bg_out));
+            for (frame, (a, b)) in bg_out.iter().zip(&expected[..block]).enumerate() {
+                for ear in 0..2 {
+                    assert!(
+                        (a[ear] - b[ear]).abs() <= 1e-6,
+                        "background mismatch block={block} frame={frame} ear={ear}"
+                    );
+                }
             }
-        }
-        // Verify non-zero energy across early, T_MIX_FRAMES boundary, and late tail.
-        assert!(got[0][0].abs() > 0.1);
-        assert!(got[T_MIX_FRAMES - 1][0].abs() > 1e-3);
-        assert!(got[T_MIX_FRAMES][0].abs() > 1e-3);
-        assert!(got[8_500][0].abs() > 1e-3);
-        assert!(got[taps - 1][0].abs() > 1e-3);
-        assert!(max_err <= 1e-6);
-
-        // Background mode retains separate early/late filters and renders early samples cleanly.
-        room.reset();
-        room.set_late_mode(LateTailMode::Background);
-        let obj = [ObjectSlice {
-            slot_id: 0,
-            generation: 2,
-            gain: 1.0,
-            raw_xyz_m: [-1.0, 0.0, 0.0],
-            pcm: &signal[..block],
-        }];
-        let scene = SceneFrame {
-            frames: block,
-            seq: 0,
-            discontinuity: false,
-            objects: &obj,
-            beds: &[],
-            lfe: None,
-        };
-        let mut bg_out = vec![[0.0_f32; 2]; block];
-        assert!(room.process_scene(&scene, &pose, &mut bg_out));
-        for (frame, (a, b)) in bg_out.iter().zip(&expected[..block]).enumerate() {
-            for ear in 0..2 {
-                assert!(
-                    (a[ear] - b[ear]).abs() <= 1e-6,
-                    "background early mismatch frame={frame} ear={ear}"
-                );
-            }
+            assert_eq!(room.late_overruns(), 0);
         }
     }
 }

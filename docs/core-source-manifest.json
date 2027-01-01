@@ -749,7 +749,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/brir.rs",
-      "sha256": "4df627d92046878d8df92030466b324de6feacfda3afde390433728a135f97cd"
+      "sha256": "bdcfc452f7e391d7aab49c0cefbbe9224f0e94690a602bd09ef5e9b32e883088"
     },
     {
       "path": "modules/binaural-renderer/src/brir/projection.rs",
