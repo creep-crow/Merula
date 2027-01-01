@@ -48,6 +48,21 @@ constexpr size_t kRenderRingMask = kRenderRingFrames - 1;
 constexpr size_t kResamplerBatchFrames = 512;
 constexpr unsigned kMaxRecoveryAttempts = 8;
 constexpr UINT32 kWasapiFlagLowLatencyTracked = 1u;
+constexpr DWORD kResamplerWatchdogMs = 250;
+constexpr DWORD kPreStartWatchdogMs = 250;
+constexpr DWORD kSharedWatchdogMinMs = 200;
+constexpr DWORD kSharedWatchdogMaxMs = 1000;
+
+constexpr DWORD computeSharedWatchdogMs(REFERENCE_TIME devicePeriod) noexcept {
+  if (devicePeriod <= 0) return kSharedWatchdogMinMs;
+  const uint64_t periodMs = (static_cast<uint64_t>(devicePeriod) + 9999ULL) / 10000ULL;
+  if (periodMs >= static_cast<uint64_t>(kSharedWatchdogMaxMs) / 20ULL) {
+    return kSharedWatchdogMaxMs;
+  }
+  const uint64_t scaledMs = periodMs * 20ULL;
+  return static_cast<DWORD>(std::clamp<uint64_t>(
+      scaledMs, static_cast<uint64_t>(kSharedWatchdogMinMs), static_cast<uint64_t>(kSharedWatchdogMaxMs)));
+}
 
 constexpr bool supportedDeviceRate(UINT32 rate) noexcept {
   return rate == 44100 || rate == 48000 || rate == 88200 || rate == 96000 ||
@@ -523,6 +538,13 @@ struct WasapiPool {
         requestedRate(rate),
         rateAware(v3),
         lowLatencyTracked(lowLatency) {
+#ifdef NSP_WASAPI_MOCK_TEST
+    wasapi_mock::tagEvent(stop, wasapi_mock::EventKind::Stop);
+    wasapi_mock::tagEvent(inputReadyEvent, wasapi_mock::EventKind::InputReady);
+    wasapi_mock::tagEvent(inputSpaceEvent, wasapi_mock::EventKind::InputSpace);
+    wasapi_mock::tagEvent(renderReadyEvent, wasapi_mock::EventKind::RenderReady);
+    wasapi_mock::tagEvent(drainEvent, wasapi_mock::EventKind::Drain);
+#endif
 #ifdef NSP_WASAPI_TRACE
     trace.open();
 #endif
@@ -938,7 +960,7 @@ struct WasapiPool {
           resampledUpToInputFrames.store(resampledInputFramesCount, std::memory_order_release);
         }
         HANDLE waits[]{stop, inputReadyEvent};
-        WaitForMultipleObjects(2, waits, FALSE, 5);
+        WaitForMultipleObjects(2, waits, FALSE, kResamplerWatchdogMs);
         continue;
       }
       if (curState == static_cast<UINT32>(PoolState::faulted) ||
@@ -1047,12 +1069,27 @@ struct WasapiPool {
         wasapi_mock::notifyResamplerIdle();
 #endif
         HANDLE waits[]{stop, inputReadyEvent};
-        WaitForMultipleObjects(2, waits, FALSE, 2);
+        WaitForMultipleObjects(2, waits, FALSE, kResamplerWatchdogMs);
       }
     }
+#ifdef NSP_WASAPI_MOCK_TEST
+    wasapi_mock::notifyResamplerExited();
+#endif
   }
 
   void run() {
+#ifdef NSP_WASAPI_MOCK_TEST
+    struct RenderThreadScope {
+      explicit RenderThreadScope(const std::atomic<uint64_t>* seq) noexcept {
+        wasapi_mock::g_isRenderThread = true;
+        wasapi_mock::g_renderThreadClockSeq = seq;
+      }
+      ~RenderThreadScope() noexcept {
+        wasapi_mock::g_isRenderThread = false;
+        wasapi_mock::g_renderThreadClockSeq = nullptr;
+      }
+    } renderThreadScope(&clockSeq);
+#endif
     const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     HRESULT hr = co;
     HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -1101,8 +1138,11 @@ struct WasapiPool {
         gapRamp.Process(std::span<float>(zeroFrame, 2), false);
       }
 
-      state.store(static_cast<UINT32>(PoolState::running), std::memory_order_release);
       error.store(S_OK, std::memory_order_release);
+      if (state.exchange(static_cast<UINT32>(PoolState::running), std::memory_order_acq_rel) ==
+          static_cast<UINT32>(PoolState::recovering)) {
+        SetEvent(inputReadyEvent);
+      }
 
       bool started = false;
       bool clockAnchored = false;
@@ -1143,6 +1183,7 @@ struct WasapiPool {
           ? (std::min)(static_cast<UINT32>(kRenderRingFrames), exclusivePreroll)
           : (std::min)(capacity, effectivePeriodFrames * 2U);
       const UINT32 targetFillFrames = exclusive ? capacity : prerollFrames;
+      const DWORD sharedWatchdogMs = computeSharedWatchdogMs(ep.devicePeriod);
 
       // Active MMCSS "Pro Audio" render loop:
       // ZERO std::mutex, ZERO condition variables, ZERO heap allocations, ZERO COM enumeration.
@@ -1158,14 +1199,14 @@ struct WasapiPool {
           preStartDrain = draining.load(std::memory_order_acquire) && resamplerDone && preStartAvail > 0;
           if (preStartAvail < prerollFrames && !preStartDrain) {
             HANDLE waits[]{stop, renderReadyEvent};
-            WaitForMultipleObjects(2, waits, FALSE, 20);
+            WaitForMultipleObjects(2, waits, FALSE, kPreStartWatchdogMs);
             continue;
           }
         }
         if (started) {
           phase.store(2, std::memory_order_relaxed);
           HANDLE waits[]{stop, event};
-          const DWORD wait = WaitForMultipleObjects(2, waits, FALSE, exclusive ? 1000 : 5);
+          const DWORD wait = WaitForMultipleObjects(2, waits, FALSE, exclusive ? 1000 : sharedWatchdogMs);
           if (wait == WAIT_OBJECT_0) break;
           if (exclusive && wait == WAIT_TIMEOUT) {
             hr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
@@ -1269,9 +1310,6 @@ struct WasapiPool {
           started = true;
         }
         committedRenderReadPos.store(renderRing.readPos.load(std::memory_order_relaxed), std::memory_order_release);
-        if (at != 0) {
-          SetEvent(inputReadyEvent);
-        }
 
         const uint64_t curRenderGapEpoch = clockGapEpoch.load(std::memory_order_acquire);
         if (curRenderGapEpoch != seenRenderGapEpoch) {
@@ -1354,6 +1392,7 @@ struct WasapiPool {
             state.store(static_cast<UINT32>(PoolState::faulted), std::memory_order_release);
             SetEvent(drainEvent);
             SetEvent(inputSpaceEvent);
+            SetEvent(inputReadyEvent);
           }
           break;
         }
@@ -1397,6 +1436,7 @@ struct WasapiPool {
         state.store(static_cast<UINT32>(PoolState::faulted), std::memory_order_release);
         SetEvent(drainEvent);
         SetEvent(inputSpaceEvent);
+        SetEvent(inputReadyEvent);
         break;
       }
 
@@ -1405,6 +1445,7 @@ struct WasapiPool {
       state.store(static_cast<UINT32>(PoolState::faulted), std::memory_order_release);
       SetEvent(drainEvent);
       SetEvent(inputSpaceEvent);
+      SetEvent(inputReadyEvent);
       break;
     }
 
@@ -1689,6 +1730,10 @@ namespace wasapi_pool_test {
 bool isDraining(void* context) noexcept {
   return context != nullptr &&
          static_cast<WasapiPool*>(context)->draining.load(std::memory_order_acquire);
+}
+
+DWORD sharedWatchdogMsForPeriod(REFERENCE_TIME devicePeriod) noexcept {
+  return computeSharedWatchdogMs(devicePeriod);
 }
 
 size_t renderRingCapacity() noexcept {

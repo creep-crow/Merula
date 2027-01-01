@@ -23,7 +23,7 @@ pub fn main() !void {
     const version = dll.lookup(*const @TypeOf(c.nsp_asio_abi_version), "nsp_asio_abi_version") orelse return error.MissingVersion;
     if (version() != c.NSP_ASIO_ABI_VERSION) return error.AbiVersionMismatch;
     // Resolve all entry points using their actual C-imported function types.
-    inline for (.{ "open", "start", "submit", "prime", "service", "service_wait", "finish_input", "hold", "get_stats", "get_device_frames", "stop", "close", "last_error" }) |name| {
+    inline for (.{ "open", "start", "submit", "prime", "service", "service_wait", "signal_wake", "finish_input", "hold", "get_stats", "get_device_frames", "stop", "close", "last_error" }) |name| {
         _ = dll.lookup(*const @TypeOf(@field(c, "nsp_asio_" ++ name)), "nsp_asio_" ++ name) orelse return error.MissingExport;
     }
     const open = dll.lookup(*const @TypeOf(c.nsp_asio_open), "nsp_asio_open").?;

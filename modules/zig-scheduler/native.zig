@@ -643,15 +643,14 @@ pub const Hook = struct {
         return joined;
     }
     fn verifyBoundProcessLive(process: c.HANDLE, expected_created: u64) !void {
-        if (c.WaitForSingleObject(process, 0) != c.WAIT_TIMEOUT) return error.TargetInstanceChanged;
-        if (expected_created != 0) {
-            var created: c.FILETIME = undefined;
-            var exited: c.FILETIME = undefined;
-            var kernel: c.FILETIME = undefined;
-            var user: c.FILETIME = undefined;
-            if (c.GetProcessTimes(process, &created, &exited, &kernel, &user) == 0) return error.TargetIdentityFailed;
-            const actual_created: u64 = (@as(u64, created.dwHighDateTime) << 32) | created.dwLowDateTime;
-            if (actual_created != expected_created) return error.TargetInstanceChanged;
+        switch (u.probeProcessHandle(process)) {
+            .alive => |actual_created| {
+                if (expected_created != 0 and actual_created != expected_created) {
+                    return error.TargetInstanceChanged;
+                }
+            },
+            .exited, .wait_failed => return error.TargetInstanceChanged,
+            .query_failed => if (expected_created != 0) return error.TargetIdentityFailed,
         }
     }
     fn ensureStatusBinding(self: *Hook, dll_path: []const u8, local_dll: CachedLocalDll) !void {

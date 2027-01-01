@@ -7,8 +7,10 @@
 
 use crate::BinauralError;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, HashMap},
     f64::consts::TAU,
+    hash::{BuildHasherDefault, Hasher},
+    ops::Range,
 };
 
 type Point = [f64; 3];
@@ -16,6 +18,11 @@ type Weights = [(usize, f32); 3];
 const SPHERE: f64 = 2.0 * TAU;
 const COINCIDENT: f64 = 1e-6;
 const MAX_ROWS: usize = 16_384;
+const VISIBLE_EPS: f64 = 1e-14;
+const NONE: usize = usize::MAX;
+// Slightly wider than COINCIDENT so floating-point rounding at cell boundaries
+// never pushes two points within COINCIDENT more than 1 cell apart.
+const INV_CELL: f64 = 1.0 / (COINCIDENT * (1.0 + 1e-6));
 
 fn invalid(reason: &str) -> BinauralError {
     BinauralError::SofaLoadFailed(format!("SourcePosition: {reason}"))
@@ -68,78 +75,240 @@ enum Geometry {
     Surface(Surface),
 }
 
-impl Mesh {
-    pub(crate) fn build(directions: &[[f32; 3]]) -> Result<Self, BinauralError> {
+#[derive(Default)]
+struct CellHasher(u64);
+
+impl Hasher for CellHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    #[inline]
+    fn write_i32(&mut self, i: i32) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u32 as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+struct SpatialHash {
+    heads: HashMap<[i32; 3], usize, BuildHasherDefault<CellHasher>>,
+    next: Vec<usize>,
+    #[cfg(test)]
+    dedup_checks: usize,
+}
+
+impl SpatialHash {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            heads: HashMap::with_capacity_and_hasher(capacity, BuildHasherDefault::default()),
+            next: Vec::with_capacity(capacity),
+            #[cfg(test)]
+            dedup_checks: 0,
+        }
+    }
+
+    #[inline]
+    fn cell(p: Point) -> [i32; 3] {
+        [
+            (p[0] * INV_CELL).floor() as i32,
+            (p[1] * INV_CELL).floor() as i32,
+            (p[2] * INV_CELL).floor() as i32,
+        ]
+    }
+
+    /// Probe the 27 neighboring cells and return the lowest matching site index
+    /// within COINCIDENT chord distance, matching sequential first-row order.
+    fn find_duplicate(&mut self, p: Point, sites: &[Point]) -> Option<usize> {
+        let [cx, cy, cz] = Self::cell(p);
+        let limit2 = COINCIDENT * COINCIDENT;
+        let mut best: Option<usize> = None;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if let Some(&head) = self.heads.get(&[cx + dx, cy + dy, cz + dz]) {
+                        let mut idx = head;
+                        while idx != NONE {
+                            if best.is_none_or(|b| idx < b) {
+                                #[cfg(test)]
+                                {
+                                    self.dedup_checks += 1;
+                                }
+                                if norm2(sub(sites[idx], p)) <= limit2 {
+                                    best = Some(idx);
+                                }
+                            }
+                            idx = self.next[idx];
+                        }
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    fn insert(&mut self, p: Point, site_idx: usize) {
+        let prev = self.heads.insert(Self::cell(p), site_idx).unwrap_or(NONE);
+        debug_assert_eq!(self.next.len(), site_idx);
+        self.next.push(prev);
+    }
+}
+
+pub(crate) struct MeshBuilder {
+    total_rows: usize,
+    sites: Vec<Point>,
+    labels: Vec<usize>,
+    copies: Vec<u32>,
+    duplicates: Vec<(usize, usize)>,
+    spatial: SpatialHash,
+    hull: Option<Hull>,
+}
+
+impl MeshBuilder {
+    fn new(directions: &[[f32; 3]]) -> Result<Self, BinauralError> {
         if !(1..=MAX_ROWS).contains(&directions.len()) {
             return Err(invalid("direction count outside mesh budget"));
         }
+        let mut builder = Self {
+            total_rows: 0,
+            sites: Vec::with_capacity(directions.len()),
+            labels: Vec::with_capacity(directions.len()),
+            copies: Vec::with_capacity(directions.len()),
+            duplicates: Vec::new(),
+            spatial: SpatialHash::with_capacity(directions.len()),
+            hull: None,
+        };
+        builder.ingest(directions)?;
+        Ok(builder)
+    }
+
+    fn ingest(&mut self, directions: &[[f32; 3]]) -> Result<usize, BinauralError> {
+        let first_new_site = self.sites.len();
         // Several azimuths may name the same pole. The first row owns the
         // vertex, but repeats share its integration area without extra gain.
-        let mut sites = Vec::with_capacity(directions.len());
-        let mut labels = Vec::with_capacity(directions.len());
-        let mut copies = vec![1_u32; directions.len()];
-        let mut duplicates = Vec::new();
-        for (row, &dir) in directions.iter().enumerate() {
+        for &dir in directions {
+            let row = self.total_rows;
+            self.total_rows += 1;
+            self.copies.push(1);
             let p = unit(dir.map(f64::from))?;
-            if let Some(i) = sites
-                .iter()
-                .position(|&s| norm2(sub(s, p)) <= COINCIDENT.powi(2))
-            {
-                copies[labels[i]] += 1;
-                duplicates.push((labels[i], row));
+            if let Some(i) = self.spatial.find_duplicate(p, &self.sites) {
+                self.copies[self.labels[i]] += 1;
+                self.duplicates.push((self.labels[i], row));
             } else {
-                sites.push(p);
-                labels.push(row);
+                let site_idx = self.sites.len();
+                self.sites.push(p);
+                self.labels.push(row);
+                self.spatial.insert(p, site_idx);
             }
         }
+        Ok(first_new_site)
+    }
 
-        let mut cells = vec![0.; sites.len()];
-        let (geometry, cos_radius) = if sites.len() <= 2 {
-            cells.fill(SPHERE / sites.len() as f64);
-            let last = sites.len() - 1;
-            let d = sub(sites[last], sites[0]);
+    fn build_geometry(&mut self) -> Result<(Geometry, f64, Vec<f64>), BinauralError> {
+        let mut cells = vec![0.; self.sites.len()];
+        let (geometry, cos_radius) = if self.sites.len() <= 2 {
+            self.hull = None;
+            cells.fill(SPHERE / self.sites.len() as f64);
+            let last = self.sites.len() - 1;
+            let d = sub(self.sites[last], self.sites[0]);
             let scale = norm2(d).max(COINCIDENT.powi(2));
             let axis = d.map(|v| v / scale);
             let radius = -(1.0 - norm2(d) * 0.25).max(0.).sqrt();
             (
                 Geometry::Pair {
-                    origin: sites[0],
+                    origin: self.sites[0],
                     axis,
-                    labels: [0, labels[last]],
+                    labels: [0, self.labels[last]],
                 },
                 radius,
             )
         } else {
-            let start = seed(&sites)?;
+            let start = seed(&self.sites)?;
             // Scale the coplanarity tolerance with the chord span. A small
             // spherical cap can have measurable curvature far below 1e-6.
-            let span = norm2(sub(sites[start.face.ids[1]], sites[0]))
+            let span = norm2(sub(self.sites[start.face.ids[1]], self.sites[0]))
                 .sqrt()
                 .min(1.);
             if start.height < COINCIDENT * span {
-                Ring::build(&sites, &labels, &mut cells, start.face.normal)?
+                self.hull = None;
+                Ring::build(&self.sites, &self.labels, &mut cells, start.face.normal)?
             } else {
-                let hull = hull(&sites, start)?;
-                Surface::build(&sites, &labels, &mut cells, &hull)?
+                let h = Hull::build(&self.sites, start)?;
+                let faces = h.faces();
+                let res = Surface::build(&self.sites, &self.labels, &mut cells, &faces)?;
+                self.hull = Some(h);
+                res
             }
         };
+        Ok((geometry, cos_radius, cells))
+    }
+
+    fn finalize(
+        &self,
+        geometry: Geometry,
+        cos_radius: f64,
+        cells: Vec<f64>,
+    ) -> Result<Mesh, BinauralError> {
         let area = cells.iter().sum::<f64>();
         if (area - SPHERE).abs() > 1e-5 || cells.iter().any(|&a| !a.is_finite() || a <= 0.) {
             return Err(invalid("degenerate spherical Voronoi cells"));
         }
-        let mut areas = vec![0.; directions.len()];
-        for (row, cell) in labels.into_iter().zip(cells) {
-            areas[row] = (cell * SPHERE / (area * f64::from(copies[row]))) as f32;
+        let mut areas = vec![0.; self.total_rows];
+        for (&row, cell) in self.labels.iter().zip(cells) {
+            areas[row] = (cell * SPHERE / (area * f64::from(self.copies[row]))) as f32;
         }
-        for &(first, repeat) in &duplicates {
+        for &(first, repeat) in &self.duplicates {
             areas[repeat] = areas[first];
         }
-        Ok(Self {
+        Ok(Mesh {
             areas,
-            duplicates,
+            duplicates: self.duplicates.clone(),
             radius: cos_radius.clamp(-1., 1.).acos() as f32,
             geometry,
         })
+    }
+
+    /// Incrementally insert additional directions into the retained hull
+    /// without rebuilding the measured hull from scratch.
+    pub(crate) fn extend(&mut self, extra: &[[f32; 3]]) -> Result<Mesh, BinauralError> {
+        if self.total_rows + extra.len() > MAX_ROWS {
+            return Err(invalid("direction count outside mesh budget"));
+        }
+        let first_new_site = self.ingest(extra)?;
+        if let Some(h) = &mut self.hull {
+            if self.sites.len() > first_new_site {
+                h.insert_sites(&self.sites, first_new_site..self.sites.len())?;
+            }
+            let faces = h.faces();
+            let mut cells = vec![0.; self.sites.len()];
+            let (geometry, cos_radius) =
+                Surface::build(&self.sites, &self.labels, &mut cells, &faces)?;
+            self.finalize(geometry, cos_radius, cells)
+        } else {
+            let (geometry, cos_radius, cells) = self.build_geometry()?;
+            self.finalize(geometry, cos_radius, cells)
+        }
+    }
+}
+
+impl Mesh {
+    pub(crate) fn build(directions: &[[f32; 3]]) -> Result<Self, BinauralError> {
+        Self::build_with_builder(directions).map(|(mesh, _)| mesh)
+    }
+
+    pub(crate) fn build_with_builder(
+        directions: &[[f32; 3]],
+    ) -> Result<(Self, MeshBuilder), BinauralError> {
+        let mut builder = MeshBuilder::new(directions)?;
+        let (geometry, cos_radius, cells) = builder.build_geometry()?;
+        let mesh = builder.finalize(geometry, cos_radius, cells)?;
+        Ok((mesh, builder))
     }
 
     /// Steradians in original SOFA measurement order, including repeats.
@@ -264,6 +433,7 @@ impl Ring {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Face {
     ids: [usize; 3],
     normal: Point,
@@ -319,52 +489,553 @@ fn seed(sites: &[Point]) -> Result<Seed, BinauralError> {
     })
 }
 
-// Insert one unit direction at a time. Cancelling opposite edges of visible
-// faces leaves the oriented horizon. Coplanar ties keep the earlier diagonal.
-fn hull(sites: &[Point], start: Seed) -> Result<Vec<Face>, BinauralError> {
-    let [a, b, c] = start.face.ids;
-    let d = start.fourth;
-    let mut faces = Vec::with_capacity(2 * sites.len() - 4);
-    for ([i, j, k], other) in [
-        ([a, b, c], d),
-        ([a, b, d], c),
-        ([a, c, d], b),
-        ([b, c, d], a),
-    ] {
-        let mut f = Face::new([i, j, k], sites)?;
-        if dot(f.normal, sites[other]) > f.offset {
-            f = Face::new([j, i, k], sites)?;
-        }
-        faces.push(f);
-    }
-    let mut horizon = BTreeSet::new();
-    for (i, &p) in sites.iter().enumerate() {
-        if [a, b, c, d].contains(&i) {
-            continue;
-        }
-        faces.retain(|f| {
-            if dot(p, f.normal) <= f.offset + 1e-14 {
-                return true;
+struct HullFace {
+    face: Face,
+    neighbors: [usize; 3],
+    alive: bool,
+    outside: Vec<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct HorizonEdge {
+    u: usize,
+    v: usize,
+    nb_face: usize,
+    nb_edge: usize,
+}
+
+struct Hull {
+    faces: Vec<HullFace>,
+    free_list: Vec<usize>,
+    live_faces: usize,
+    interior: Point,
+    worklist: Vec<usize>,
+    visible_mark: Vec<u32>,
+    vertex_mark: Vec<u32>,
+    stamp: u32,
+    visible_list: Vec<usize>,
+    horizon: Vec<HorizonEdge>,
+    orphans: Vec<usize>,
+    new_face_ids: Vec<usize>,
+    #[cfg(test)]
+    visibility_checks: usize,
+}
+
+impl Hull {
+    fn build(sites: &[Point], start: Seed) -> Result<Self, BinauralError> {
+        let [a, b, c] = start.face.ids;
+        let d = start.fourth;
+        let cap = (2 * sites.len()).saturating_sub(4).max(4);
+        let mut faces = Vec::with_capacity(cap);
+        for ([i, j, k], other) in [
+            ([a, b, c], d),
+            ([a, b, d], c),
+            ([a, c, d], b),
+            ([b, c, d], a),
+        ] {
+            let mut face = Face::new([i, j, k], sites)?;
+            if dot(face.normal, sites[other]) > face.offset {
+                face = Face::new([j, i, k], sites)?;
             }
-            for (u, v) in f.edges() {
-                if !horizon.remove(&(v, u)) {
-                    horizon.insert((u, v));
+            faces.push(HullFace {
+                face,
+                neighbors: [NONE; 3],
+                alive: true,
+                outside: Vec::new(),
+            });
+        }
+        // Wire mutual neighbor pointers for the 4 seed tetrahedron faces.
+        for fi in 0..4 {
+            let edges = faces[fi].face.edges();
+            for (ei, (u, v)) in edges.into_iter().enumerate() {
+                let mut found = NONE;
+                for (fj, other) in faces.iter().enumerate() {
+                    if fj != fi && other.face.edges().contains(&(v, u)) {
+                        found = fj;
+                        break;
+                    }
+                }
+                if found == NONE {
+                    return Err(invalid("non-manifold spherical hull"));
+                }
+                faces[fi].neighbors[ei] = found;
+            }
+        }
+        let interior = [
+            0.25 * (sites[a][0] + sites[b][0] + sites[c][0] + sites[d][0]),
+            0.25 * (sites[a][1] + sites[b][1] + sites[c][1] + sites[d][1]),
+            0.25 * (sites[a][2] + sites[b][2] + sites[c][2] + sites[d][2]),
+        ];
+        let mut hull = Self {
+            faces,
+            free_list: Vec::new(),
+            live_faces: 4,
+            interior,
+            worklist: Vec::with_capacity(64),
+            visible_mark: vec![0; 4],
+            vertex_mark: vec![0; sites.len()],
+            stamp: 0,
+            visible_list: Vec::with_capacity(32),
+            horizon: Vec::with_capacity(32),
+            orphans: Vec::with_capacity(64),
+            new_face_ids: Vec::with_capacity(32),
+            #[cfg(test)]
+            visibility_checks: 0,
+        };
+        // Partition all remaining sites into the 4 seed faces' outside sets.
+        for (i, &p) in sites.iter().enumerate() {
+            if [a, b, c, d].contains(&i) {
+                continue;
+            }
+            let mut best_f = NONE;
+            let mut best_dist = VISIBLE_EPS;
+            for (fi, hf) in hull.faces.iter().enumerate() {
+                #[cfg(test)]
+                {
+                    hull.visibility_checks += 1;
+                }
+                let f = &hf.face;
+                let dist = dot(p, f.normal) - f.offset;
+                if dist > best_dist {
+                    best_dist = dist;
+                    best_f = fi;
                 }
             }
-            false
-        });
-        for &(u, v) in &horizon {
-            faces.push(Face::new([u, v, i], sites)?);
+            if best_f != NONE {
+                hull.faces[best_f].outside.push(i);
+            }
         }
-        horizon.clear();
-        if faces.len() > 2 * sites.len() - 4 {
-            return Err(invalid("non-manifold spherical hull"));
+        for fi in 0..4 {
+            if !hull.faces[fi].outside.is_empty() {
+                hull.worklist.push(fi);
+            }
+        }
+        hull.expand(sites)?;
+        if hull.live_faces != 2 * sites.len() - 4 {
+            return Err(invalid("unresolved spherical vertices"));
+        }
+        Ok(hull)
+    }
+
+    fn insert_sites(
+        &mut self,
+        sites: &[Point],
+        new_sites: Range<usize>,
+    ) -> Result<(), BinauralError> {
+        if self.vertex_mark.len() < sites.len() {
+            self.vertex_mark.resize(sites.len(), 0);
+        }
+        let mut last_face = self
+            .any_alive_face()
+            .ok_or_else(|| invalid("incomplete spherical hull"))?;
+        for site_idx in new_sites {
+            let p = sites[site_idx];
+            if let Some(fi) = self.locate_visible_face(sites, p, last_face) {
+                last_face = fi;
+                let was_empty = self.faces[fi].outside.is_empty();
+                self.faces[fi].outside.push(site_idx);
+                if was_empty {
+                    self.worklist.push(fi);
+                }
+            }
+        }
+        self.expand(sites)?;
+        if self.live_faces != 2 * sites.len() - 4 {
+            return Err(invalid("unresolved spherical vertices"));
+        }
+        Ok(())
+    }
+
+    fn faces(&self) -> Vec<Face> {
+        let mut out = Vec::with_capacity(self.live_faces);
+        for hf in &self.faces {
+            if hf.alive {
+                out.push(hf.face);
+            }
+        }
+        out
+    }
+
+    fn any_alive_face(&self) -> Option<usize> {
+        self.faces.iter().position(|f| f.alive)
+    }
+
+    fn next_stamp(&mut self) -> u32 {
+        if self.stamp == u32::MAX {
+            self.visible_mark.fill(0);
+            self.vertex_mark.fill(0);
+            self.stamp = 1;
+        } else {
+            self.stamp += 1;
+        }
+        self.stamp
+    }
+
+    fn find_edge(face: &Face, u: usize, v: usize) -> Result<usize, BinauralError> {
+        let [a, b, c] = face.ids;
+        if a == u && b == v {
+            Ok(0)
+        } else if b == u && c == v {
+            Ok(1)
+        } else if c == u && a == v {
+            Ok(2)
+        } else {
+            Err(invalid("non-manifold spherical hull"))
         }
     }
-    if faces.len() != 2 * sites.len() - 4 {
-        return Err(invalid("unresolved spherical vertices"));
+
+    fn find_neighbor_edge(hf: &HullFace, neighbor: usize) -> Result<usize, BinauralError> {
+        if hf.neighbors[0] == neighbor {
+            Ok(0)
+        } else if hf.neighbors[1] == neighbor {
+            Ok(1)
+        } else if hf.neighbors[2] == neighbor {
+            Ok(2)
+        } else {
+            Err(invalid("non-manifold spherical hull"))
+        }
     }
-    Ok(faces)
+
+    /// Locate an alive face strictly visible from `p` using a star-shaped
+    /// ray-piercing walk from `self.interior`, with a safe fallback scan.
+    fn locate_visible_face(&mut self, sites: &[Point], p: Point, start: usize) -> Option<usize> {
+        let mut curr = if start < self.faces.len() && self.faces[start].alive {
+            start
+        } else {
+            self.any_alive_face()?
+        };
+        let r = sub(p, self.interior);
+        let mut prev = NONE;
+        let max_steps = self.live_faces;
+        for _ in 0..max_steps {
+            #[cfg(test)]
+            {
+                self.visibility_checks += 1;
+            }
+            let f = &self.faces[curr].face;
+            if dot(p, f.normal) > f.offset + VISIBLE_EPS {
+                return Some(curr);
+            }
+            let [i0, i1, i2] = f.ids;
+            let a = sub(sites[i0], self.interior);
+            let b = sub(sites[i1], self.interior);
+            let c = sub(sites[i2], self.interior);
+            let s = [
+                dot(r, cross(a, b)),
+                dot(r, cross(b, c)),
+                dot(r, cross(c, a)),
+            ];
+            let mut best_e = 0;
+            if s[1] < s[best_e] {
+                best_e = 1;
+            }
+            if s[2] < s[best_e] {
+                best_e = 2;
+            }
+            if s[best_e] < 0.0 {
+                let next = self.faces[curr].neighbors[best_e];
+                if next == prev || !self.faces[next].alive {
+                    break;
+                }
+                prev = curr;
+                curr = next;
+            } else {
+                // Ray pierces `curr`; check its immediate neighbors before fallback.
+                for &nb in &self.faces[curr].neighbors {
+                    if self.faces[nb].alive {
+                        #[cfg(test)]
+                        {
+                            self.visibility_checks += 1;
+                        }
+                        let nf = &self.faces[nb].face;
+                        if dot(p, nf.normal) > nf.offset + VISIBLE_EPS {
+                            return Some(nb);
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        // Fallback scan if numerical roundoff prevented walk convergence.
+        let mut best_f = NONE;
+        let mut best_dist = VISIBLE_EPS;
+        for (fi, hf) in self.faces.iter().enumerate() {
+            if !hf.alive {
+                continue;
+            }
+            #[cfg(test)]
+            {
+                self.visibility_checks += 1;
+            }
+            let dist = dot(p, hf.face.normal) - hf.face.offset;
+            if dist > best_dist {
+                best_dist = dist;
+                best_f = fi;
+            }
+        }
+        (best_f != NONE).then_some(best_f)
+    }
+
+    /// Walk the boundary of `self.visible_list` in O(|visible|) via face
+    /// adjacency to produce the oriented horizon cycle, checking that it is a
+    /// single simple cycle.
+    fn extract_horizon(&mut self, vis_stamp: u32, apex_pt: Point) -> Result<(), BinauralError> {
+        loop {
+            let mut start = None;
+            let mut total_horizon = 0_usize;
+            for &vf in &self.visible_list {
+                for (ei, &nb) in self.faces[vf].neighbors.iter().enumerate() {
+                    if self.visible_mark[nb] != vis_stamp {
+                        if start.is_none() {
+                            start = Some((vf, ei));
+                        }
+                        total_horizon += 1;
+                    }
+                }
+            }
+            let Some((start_f, start_e)) = start else {
+                return Err(invalid("non-manifold spherical hull"));
+            };
+            self.horizon.clear();
+            let v_stamp = self.next_stamp();
+            let mut curr_f = start_f;
+            let mut curr_e = start_e;
+            let mut pinched_vertex = None;
+            loop {
+                let nb = self.faces[curr_f].neighbors[curr_e];
+                let u = self.faces[curr_f].face.ids[curr_e];
+                let v = self.faces[curr_f].face.ids[(curr_e + 1) % 3];
+                if self.vertex_mark[u] == v_stamp {
+                    pinched_vertex = Some(u);
+                    break;
+                }
+                self.vertex_mark[u] = v_stamp;
+                let nb_edge = Self::find_edge(&self.faces[nb].face, v, u)?;
+                self.horizon.push(HorizonEdge {
+                    u,
+                    v,
+                    nb_face: nb,
+                    nb_edge,
+                });
+                // Fan around vertex `v` through visible faces to the next horizon edge.
+                let mut next_f = curr_f;
+                let mut next_e = (curr_e + 1) % 3;
+                while self.visible_mark[self.faces[next_f].neighbors[next_e]] == vis_stamp {
+                    let adj = self.faces[next_f].neighbors[next_e];
+                    let back_e = Self::find_neighbor_edge(&self.faces[adj], next_f)?;
+                    next_f = adj;
+                    next_e = (back_e + 1) % 3;
+                }
+                curr_f = next_f;
+                curr_e = next_e;
+                if curr_f == start_f && curr_e == start_e {
+                    break;
+                }
+                if self.horizon.len() > total_horizon {
+                    return Err(invalid("non-manifold spherical hull"));
+                }
+            }
+            if pinched_vertex.is_none() && self.horizon.len() == total_horizon {
+                return Ok(());
+            }
+            // Rare coplanar roundoff created a hole or pinched horizon vertex.
+            // Absorb a non-visible face whose 3 neighbors are all visible (a hole),
+            // or the best nearly-coplanar face adjacent to the pinched vertex.
+            let mut hole_face = NONE;
+            let mut best_candidate = NONE;
+            let mut best_dist = -1e-11_f64;
+            for &vf in &self.visible_list {
+                for &nb in &self.faces[vf].neighbors {
+                    if !self.faces[nb].alive || self.visible_mark[nb] == vis_stamp {
+                        continue;
+                    }
+                    let all_vis = self.faces[nb]
+                        .neighbors
+                        .iter()
+                        .all(|&n2| self.visible_mark[n2] == vis_stamp);
+                    if all_vis {
+                        hole_face = nb;
+                        break;
+                    }
+                    if let Some(pv) = pinched_vertex
+                        && self.faces[nb].face.ids.contains(&pv)
+                    {
+                        let dist =
+                            dot(apex_pt, self.faces[nb].face.normal) - self.faces[nb].face.offset;
+                        if dist > best_dist {
+                            best_dist = dist;
+                            best_candidate = nb;
+                        }
+                    }
+                }
+                if hole_face != NONE {
+                    break;
+                }
+            }
+            let absorb = if hole_face != NONE {
+                hole_face
+            } else if best_candidate != NONE {
+                best_candidate
+            } else {
+                return Err(invalid("non-manifold spherical hull"));
+            };
+            self.visible_mark[absorb] = vis_stamp;
+            self.visible_list.push(absorb);
+        }
+    }
+
+    fn expand(&mut self, sites: &[Point]) -> Result<(), BinauralError> {
+        if self.vertex_mark.len() < sites.len() {
+            self.vertex_mark.resize(sites.len(), 0);
+        }
+        while let Some(f_idx) = self.worklist.pop() {
+            if !self.faces[f_idx].alive || self.faces[f_idx].outside.is_empty() {
+                continue;
+            }
+            let normal = self.faces[f_idx].face.normal;
+            let offset = self.faces[f_idx].face.offset;
+            let mut apex = self.faces[f_idx].outside[0];
+            let mut max_dot = dot(sites[apex], normal);
+            for &idx in &self.faces[f_idx].outside[1..] {
+                let d = dot(sites[idx], normal);
+                if d > max_dot {
+                    max_dot = d;
+                    apex = idx;
+                }
+            }
+            if max_dot <= offset + VISIBLE_EPS {
+                self.faces[f_idx].outside.clear();
+                continue;
+            }
+            let apex_pt = sites[apex];
+
+            // BFS over face adjacency to collect all faces visible from `apex`.
+            let vis_stamp = self.next_stamp();
+            self.visible_list.clear();
+            self.visible_mark[f_idx] = vis_stamp;
+            self.visible_list.push(f_idx);
+            let mut head = 0;
+            while head < self.visible_list.len() {
+                let vf = self.visible_list[head];
+                head += 1;
+                let neighbors = self.faces[vf].neighbors;
+                for nb in neighbors {
+                    if self.faces[nb].alive && self.visible_mark[nb] != vis_stamp {
+                        #[cfg(test)]
+                        {
+                            self.visibility_checks += 1;
+                        }
+                        let nf = &self.faces[nb].face;
+                        if dot(apex_pt, nf.normal) > nf.offset + VISIBLE_EPS {
+                            self.visible_mark[nb] = vis_stamp;
+                            self.visible_list.push(nb);
+                        }
+                    }
+                }
+            }
+
+            // Walk the boundary of visible faces to build the oriented horizon cycle.
+            self.extract_horizon(vis_stamp, apex_pt)?;
+
+            // Remove visible faces and gather their orphaned outside points.
+            self.orphans.clear();
+            for &vf in &self.visible_list {
+                let hf = &mut self.faces[vf];
+                hf.alive = false;
+                self.live_faces -= 1;
+                for p_idx in hf.outside.drain(..) {
+                    if p_idx != apex {
+                        self.orphans.push(p_idx);
+                    }
+                }
+                self.free_list.push(vf);
+            }
+
+            // Allocate slots for the `k` new cone faces and wire adjacency in O(k).
+            let k = self.horizon.len();
+            self.new_face_ids.clear();
+            for _ in 0..k {
+                let fid = if let Some(slot) = self.free_list.pop() {
+                    slot
+                } else {
+                    let slot = self.faces.len();
+                    self.faces.push(HullFace {
+                        face: Face {
+                            ids: [0; 3],
+                            normal: [0.; 3],
+                            offset: 0.,
+                        },
+                        neighbors: [NONE; 3],
+                        alive: false,
+                        outside: Vec::new(),
+                    });
+                    self.visible_mark.push(0);
+                    slot
+                };
+                self.new_face_ids.push(fid);
+            }
+            for m in 0..k {
+                let fid = self.new_face_ids[m];
+                let h = self.horizon[m];
+                let face = Face::new([h.u, h.v, apex], sites)?;
+                let next_id = self.new_face_ids[(m + 1) % k];
+                let prev_id = self.new_face_ids[(m + k - 1) % k];
+                let hf = &mut self.faces[fid];
+                hf.face = face;
+                hf.neighbors = [h.nb_face, next_id, prev_id];
+                hf.alive = true;
+                self.faces[h.nb_face].neighbors[h.nb_edge] = fid;
+                self.live_faces += 1;
+            }
+            if self.live_faces > 2 * sites.len() - 4 {
+                return Err(invalid("non-manifold spherical hull"));
+            }
+
+            // Reassign orphaned outside points to the new cone faces.
+            let walk_seed = self.horizon[0].nb_face;
+            for idx in 0..self.orphans.len() {
+                let p_idx = self.orphans[idx];
+                let p = sites[p_idx];
+                let mut best_f = NONE;
+                let mut best_dist = VISIBLE_EPS;
+                for &nf in &self.new_face_ids {
+                    #[cfg(test)]
+                    {
+                        self.visibility_checks += 1;
+                    }
+                    let f = &self.faces[nf].face;
+                    let dist = dot(p, f.normal) - f.offset;
+                    if dist > best_dist {
+                        best_dist = dist;
+                        best_f = nf;
+                    }
+                }
+                if best_f != NONE {
+                    self.faces[best_f].outside.push(p_idx);
+                } else if let Some(wf) = self.locate_visible_face(sites, p, walk_seed) {
+                    // Rare 3D spherical-cap overlap: point is behind the new cone
+                    // faces but still strictly outside an adjacent kept face.
+                    let was_empty = self.faces[wf].outside.is_empty();
+                    self.faces[wf].outside.push(p_idx);
+                    if was_empty {
+                        self.worklist.push(wf);
+                    }
+                }
+            }
+
+            for &nf in &self.new_face_ids {
+                if !self.faces[nf].outside.is_empty() {
+                    self.worklist.push(nf);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+fn hull(sites: &[Point], start: Seed) -> Result<Vec<Face>, BinauralError> {
+    Hull::build(sites, start).map(|h| h.faces())
 }
 
 fn cover(sites: &[Point], hull: &[Face]) -> f64 {
@@ -898,5 +1569,130 @@ mod tests {
             ));
         }
         assert!(Mesh::build(&vec![AXES[0]; MAX_ROWS + 1]).is_err());
+    }
+
+    fn fibonacci_sphere(count: usize) -> Vec<[f32; 3]> {
+        let golden_angle = TAU * (3.0 - 5.0_f64.sqrt()) / 2.0;
+        (0..count)
+            .map(|i| {
+                let z = 1.0 - 2.0 * (i as f64 + 0.5) / count as f64;
+                let r = (1.0 - z * z).max(0.0).sqrt();
+                let (s, c) = (i as f64 * golden_angle).sin_cos();
+                [(c * r) as f32, (s * r) as f32, z as f32]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mesh_build_scaling_benchmark() {
+        use std::time::Instant;
+
+        let fib_1550 = fibonacci_sphere(1_550);
+        let sadie = crate::sofa::raw_hrir(include_bytes!("../data/sadie-h7.sofa").to_vec())
+            .unwrap()
+            .directions;
+        let fib_max = fibonacci_sphere(MAX_ROWS);
+
+        let mut checks_1550 = 0_usize;
+        let mut checks_max = 0_usize;
+
+        for (label, dirs) in [
+            ("fibonacci-1550", &fib_1550),
+            ("sadie-h7-2818", &sadie),
+            ("fibonacci-16384", &fib_max),
+        ] {
+            let start = Instant::now();
+            let (mesh, builder) = Mesh::build_with_builder(dirs).unwrap();
+            let elapsed = start.elapsed();
+            let Geometry::Surface(s) = &mesh.geometry else {
+                panic!("expected 3D surface for {label}");
+            };
+            assert_eq!(s.triangles.len(), 2 * dirs.len() - 4);
+            let dedup_checks = builder.spatial.dedup_checks;
+            let vis_checks = builder.hull.as_ref().unwrap().visibility_checks;
+            eprintln!(
+                "[mesh_build_scaling_benchmark] {label}: {} dirs -> {:.2} ms (dedup_checks={dedup_checks}, visibility_checks={vis_checks})",
+                dirs.len(),
+                elapsed.as_secs_f64() * 1e3
+            );
+            // O(M) spatial-hash deduplication must never regress to O(M^2) scanning.
+            assert!(
+                dedup_checks <= 10 * dirs.len(),
+                "{label}: dedup_checks={dedup_checks} exceeded linear budget for {} dirs",
+                dirs.len()
+            );
+            // O(M log M) Quickhull must stay far below O(M^2) = (M - 4) * (M - 1).
+            assert!(
+                vis_checks <= 500 * dirs.len(),
+                "{label}: visibility_checks={vis_checks} exceeded O(M log M) budget for {} dirs",
+                dirs.len()
+            );
+            if dirs.len() == 1_550 {
+                checks_1550 = vis_checks;
+            } else if dirs.len() == MAX_ROWS {
+                checks_max = vis_checks;
+            }
+        }
+        // Quadratic scaling from 1,550 to 16,384 would be ~111.7x; O(M log M) is ~14x.
+        let ratio = checks_max as f64 / checks_1550 as f64;
+        assert!(
+            ratio < 35.0,
+            "hull visibility check scaling ratio 16384/1550 was {ratio:.2}x (expected O(M log M), not O(M^2))"
+        );
+    }
+
+    #[test]
+    fn spatial_hash_preserves_first_row_duplicate_order_across_cell_boundaries() {
+        // Two distinct sites separated by ~1.4e-6 (just above COINCIDENT = 1e-6),
+        // straddling a 1e-6 quantization boundary, with a third point equidistant
+        // (~0.7e-6) from both. First-row order must match site 0, not site 1.
+        let s0 = [1.0_f32, 0.999_4e-6, 0.0];
+        let s1 = [1.0_f32, 2.399_4e-6, 0.0];
+        let mid = [1.0_f32, 1.699_4e-6, 0.0];
+        let mut dirs = vec![s0, s1, mid];
+        dirs.extend_from_slice(&AXES[1..]);
+        let mesh = Mesh::build(&dirs).unwrap();
+        assert_eq!(mesh.duplicates(), &[(0, 2)]);
+        assert!((mesh.areas()[0] - mesh.areas()[2]).abs() < 1e-7);
+    }
+
+    #[test]
+    fn incremental_extend_matches_full_build_without_rebuilding_measured_hull() {
+        let measured = fibonacci_sphere(256);
+        let extra: Vec<[f32; 3]> = fibonacci_sphere(768).into_iter().skip(256).collect();
+        let mut all = measured.clone();
+        all.extend_from_slice(&extra);
+
+        let (initial_mesh, mut builder) = Mesh::build_with_builder(&measured).unwrap();
+        check_anchors(&initial_mesh, &measured);
+        let checks_before = builder.hull.as_ref().unwrap().visibility_checks;
+        let incremental_mesh = builder.extend(&extra).unwrap();
+        let checks_delta = builder.hull.as_ref().unwrap().visibility_checks - checks_before;
+
+        let (full_mesh, full_builder) = Mesh::build_with_builder(&all).unwrap();
+        let full_checks = full_builder.hull.as_ref().unwrap().visibility_checks;
+
+        assert_eq!(incremental_mesh.duplicates(), full_mesh.duplicates());
+        assert!((incremental_mesh.cover_radius_rad() - full_mesh.cover_radius_rad()).abs() < 1e-5);
+        for (&a, &b) in incremental_mesh.areas().iter().zip(full_mesh.areas()) {
+            assert!((a - b).abs() < 1e-6, "area mismatch: {a} vs {b}");
+        }
+        check_anchors(&incremental_mesh, &all);
+        for &p in &AXES {
+            check_ray(&incremental_mesh, &all, p);
+        }
+        // Incremental extension should only process the newly inserted points.
+        assert!(
+            checks_delta < full_checks,
+            "incremental checks ({checks_delta}) should be fewer than full rebuild ({full_checks})"
+        );
+
+        // Also verify extending from a planar ring to a 3D surface and handling duplicates.
+        let ring = [0., 90., 180., 270.].map(|az| direction(az, 0.));
+        let (ring_mesh, mut ring_builder) = Mesh::build_with_builder(&ring).unwrap();
+        assert!(ring_mesh.is_planar());
+        let extended = ring_builder.extend(&[AXES[4], AXES[5], ring[0]]).unwrap();
+        assert!(!extended.is_planar());
+        assert_eq!(extended.duplicates(), &[(0, 6)]);
     }
 }

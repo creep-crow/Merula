@@ -36,4 +36,8 @@ if($Test){
  if($LASTEXITCODE){throw 'PCM scan gate test build failed'}
  & "$out/scan-gate-test.exe"
  if($LASTEXITCODE){throw 'PCM scan gate test failed'}
+ & "$llvm/clang++.exe" -std=c++20 -O2 @warningFlags "$PSScriptRoot/capture_cadence_test.cpp" -static-libstdc++ -static-libgcc -o "$out/capture-cadence-test.exe"
+ if($LASTEXITCODE){throw 'PCM capture cadence test build failed'}
+ & "$out/capture-cadence-test.exe"
+ if($LASTEXITCODE){throw 'PCM capture cadence test failed'}
 }
