@@ -4571,7 +4571,7 @@
     },
     {
       "path": "modules/zig-scheduler/module_guard.zig",
-      "sha256": "039a30867d252ddda369c9774839f323c2b2615449e36550a836da1d73845906"
+      "sha256": "8bfd4208c4095872b556e5d4df44078a24adbd830d6cb623a4abe210d2c9f9c4"
     },
     {
       "path": "modules/zig-scheduler/native.zig",
