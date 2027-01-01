@@ -1507,11 +1507,11 @@
     },
     {
       "path": "modules/croksor/src/output/output_pool/aoip.rs",
-      "sha256": "be037888609da1804aa4cf86bc594bd692eb4f5215eeb91e30b2d49e5ca1d7ca"
+      "sha256": "e81112e22673025b7dcf4b495b4be6e76959304e95163e1372daa077935ead2e"
     },
     {
       "path": "modules/croksor/src/output/output_pool/aoip_source.rs",
-      "sha256": "dd5c6ca6e7fbeeb1722ea66eb445bfbe2d79a848cc084f0ac847b44588cc4a55"
+      "sha256": "79b81539e5c6cc71904c04ad12f6f138903fef5fba4ea3d1eea0c1f44f133d84"
     },
     {
       "path": "modules/croksor/src/output/output_pool/network.rs",
@@ -1519,7 +1519,7 @@
     },
     {
       "path": "modules/croksor/src/output/output_pool/output_route.rs",
-      "sha256": "c337dbf37a3678cc5a9477e3f16d9d2b152382d165ccab0e650fde852da9e59a"
+      "sha256": "f28c4c79dc4791191a15983a3d18a9955236b03f2cc1c86db579f8f37fd445b1"
     },
     {
       "path": "modules/croksor/src/packet.rs",
@@ -2183,7 +2183,7 @@
     },
     {
       "path": "modules/inferno-windows/inferno_aoip/src/device_server/flows_tx.rs",
-      "sha256": "80797f5ed4e8f3086bda20909d8e61ce38beb22ca0861bc8d4174f209e484554"
+      "sha256": "1db89562c7f9c5cdc4a6c83a9a3d265401c82c916348305c9874e8924b6a094a"
     },
     {
       "path": "modules/inferno-windows/inferno_aoip/src/device_server/info_mcast_server.rs",
@@ -2195,7 +2195,7 @@
     },
     {
       "path": "modules/inferno-windows/inferno_aoip/src/device_server/mod.rs",
-      "sha256": "55d26b02f6e87c8df17614386ab22fe552852b659baa93bd84852de39d4fd135"
+      "sha256": "239e949584487bf917a817c06b2fd4a82ce4e0ce6dbad12acb2d0161ba8d3028"
     },
     {
       "path": "modules/inferno-windows/inferno_aoip/src/device_server/peaks.rs",
@@ -2235,7 +2235,7 @@
     },
     {
       "path": "modules/inferno-windows/inferno_aoip/src/media_clock.rs",
-      "sha256": "493e560a7da0d40ab0578888f488995a096b7c5b7a52b61fc782ff3d66ace8cf"
+      "sha256": "a0d6a670b461678dd6cf409a68c1269a8235121f2d4e34368008d6477a9f2b6f"
     },
     {
       "path": "modules/inferno-windows/inferno_aoip/src/protocol/flows_control.rs",
@@ -2295,7 +2295,7 @@
     },
     {
       "path": "modules/inferno-windows/inferno_aoip/src/windows_clock.rs",
-      "sha256": "d902eaf81120d4f0bcdfb90398d370cc238508e7192aaa227a93753a9851716b"
+      "sha256": "26db4937274ad74ad13e5ee70f3d34b2a6ebe40cf0754a4f83641500a2967c07"
     },
     {
       "path": "modules/inferno-windows/inferno_aoip/tests/loopback_trx.rs",

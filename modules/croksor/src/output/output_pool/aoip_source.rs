@@ -7,7 +7,7 @@ use super::{
     network::{Error, MAX_FLOWS, Prepared, ResampleSpan, SINC_HALF_WIDTH, Source},
 };
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     mpsc::{Receiver, SyncSender, TrySendError},
 };
@@ -90,6 +90,7 @@ pub struct Metrics {
     pub clipped_samples: AtomicU64,
     first_error: Mutex<Option<[u64; STANDBY_FIRST_ERROR_LEN]>>,
     pub slow_flows: Mutex<SlowFlowStats>,
+    wake: OnceLock<Arc<dyn Fn() + Send + Sync>>,
 }
 pub const STANDBY_STATUS_V1_LEN: usize = 8;
 pub const STANDBY_STATUS_V2_LEN: usize = 12;
@@ -110,6 +111,17 @@ impl Metrics {
 
     pub fn first_error(&self) -> Option<[u64; STANDBY_FIRST_ERROR_LEN]> {
         *self.first_error.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    #[cfg_attr(not(feature = "aoip-output"), allow(dead_code))]
+    pub fn set_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        let _ = self.wake.set(wake);
+    }
+
+    pub fn notify_wake(&self) {
+        if let Some(wake) = self.wake.get() {
+            wake();
+        }
     }
 
     pub fn on_reset_enqueued(&self) {
@@ -257,6 +269,7 @@ impl Publisher {
     pub fn send_reset(&self) -> Result<(), TrySendError<Message>> {
         self.tx.try_send(Message::Reset)?;
         self.metrics.on_reset_enqueued();
+        self.metrics.notify_wake();
         Ok(())
     }
     pub(super) fn try_publish_routed(
@@ -280,7 +293,10 @@ impl Publisher {
             drops,
             block,
         }) {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                self.metrics.notify_wake();
+                Ok(true)
+            }
             Err(TrySendError::Full(Message::RoutedBlock { block, .. })) => {
                 recycle(block);
                 self.metrics.channel_drops.fetch_add(1, Ordering::Release);
@@ -316,7 +332,10 @@ impl Publisher {
             drops,
             block,
         }) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.metrics.notify_wake();
+                Ok(())
+            }
             Err(TrySendError::Full(Message::Block { block, .. })) => {
                 recycle(block);
                 self.metrics.channel_drops.fetch_add(1, Ordering::Release);
