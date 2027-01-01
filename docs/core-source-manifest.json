@@ -4013,7 +4013,7 @@
     },
     {
       "path": "modules/visualization-frontend/configuration-model.js",
-      "sha256": "5eb18f328cdf7af962b6a25a5c4795bb62f217818a3670c3a227c716cdeec91c"
+      "sha256": "2442853c3e31470fd6e0ce37fcf541e0193bb4a97ccfba235b6d2c11bc4fa8db"
     },
     {
       "path": "modules/visualization-frontend/configuration-nav.css",
@@ -4241,7 +4241,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-configuration.js",
-      "sha256": "24d85f964b1a67082a193f9c710f90fb086bc9aa2ac5a58fe87d25ec7ce923e1"
+      "sha256": "987d7aab34b2247e2ebb7ab9ec7685f90094763ad5e461c6000fa5e64c813744"
     },
     {
       "path": "modules/visualization-frontend/test-contrast.js",
@@ -4417,7 +4417,7 @@
     },
     {
       "path": "modules/zig-scheduler/Test-Scheduler.py",
-      "sha256": "5839db2f890c46f8af60637a74296a033b9aa61f31c1d8998779f8ec7796019c"
+      "sha256": "49aaa760b0800a48d3bc4e311a8323f898f72cbde410ffd00066da5c05cd8c5e"
     },
     {
       "path": "modules/zig-scheduler/Test-WebHost.py",
@@ -4449,7 +4449,11 @@
     },
     {
       "path": "modules/zig-scheduler/binaural.zig",
-      "sha256": "be4720525cdeff4de045e195b377168e3be027d279104c2d9a5b23f1bc94c647"
+      "sha256": "6077aedcb266ee54db8229986cb4c1522e930475332b8d90603442f8fd55b4fd"
+    },
+    {
+      "path": "modules/zig-scheduler/binaural_validation_parity_fixtures.json",
+      "sha256": "a6ba1dca96c074a5d9a9e154328587be02db054933f66c77f1ba78b63d9988b5"
     },
     {
       "path": "modules/zig-scheduler/common.zig",
@@ -4521,7 +4525,7 @@
     },
     {
       "path": "modules/zig-scheduler/main.zig",
-      "sha256": "0f02f568558612af6faac2229840a324df19173c2cbfe0aef81a9fd6d73926b3"
+      "sha256": "2c3080f28336a6dba31d079b640e776bbf944daf0f93eda18e19123cc4a29cda"
     },
     {
       "path": "modules/zig-scheduler/media_foundation.zig",
@@ -4705,7 +4709,7 @@
     },
     {
       "path": "modules/zig-scheduler/validate_binaural.zig",
-      "sha256": "31a75fed8765e5d619997ad30c773db2e03e0ba93753996c7eb35cecd0b62642"
+      "sha256": "6843cb18717f7e1defc9a089b1a2ba67c3c97604c6fa1785a707beef0703678b"
     },
     {
       "path": "modules/zig-scheduler/wasapi_control.zig",
