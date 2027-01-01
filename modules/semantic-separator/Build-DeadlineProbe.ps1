@@ -12,7 +12,7 @@ if($DualWorker){$flags+='-DNSP_JOINT_DUAL_WORKER'}
 if($SharedOutput){if(-not $DualWorker){throw 'SharedOutput requires dual-worker mode'};$flags+='-DNSP_VOCAL_SHARED_OUTPUT'}
 & "$llvm/clang++.exe" -std=c++20 -O2 -DNSP_VOCAL_OPENVINO "-DNSP_JOINT_BLOCK=$SourceBlockFrames" @flags -DUNICODE -D_UNICODE -I "$ov/include" -I "$PSScriptRoot/vendor" -static-libstdc++ -static-libgcc -municode "$PSScriptRoot/joint_deadline_probe.cpp" "$PSScriptRoot/vendor/StemgenRT/StreamingSampleRateAdapter.cpp" "$ov/libs/openvino_c.lib" -lavrt -o "$out/joint-deadline-probe.exe"
 if($LASTEXITCODE){throw 'Joint deadline probe build failed'}
-foreach($name in @('openvino_c.dll','openvino.dll','openvino_onnx_frontend.dll','openvino_ir_frontend.dll','openvino_intel_npu_plugin.dll','openvino_intel_npu_compiler.dll','openvino_intel_npu_compiler_loader.dll','openvino_intel_npu_vm_runtime.dll','tbb12.dll','tbbbind_2_5.dll','tbbmalloc.dll','tbbmalloc_proxy.dll')){Copy-Item "$ov/libs/$name" $out -Force}
+& "$PSScriptRoot/Stage-OpenVinoRuntime.ps1" -OpenVinoDir $ov -TargetDirectory $out -Backend Npu
 Copy-Item "$llvm/libunwind.dll" $out -Force
 if($SharedOutput){
  & "$llvm/clang++.exe" -std=c++20 -O2 -DUNICODE -D_UNICODE -I "$ov/include" -static-libstdc++ -static-libgcc -municode "$PSScriptRoot/shared_model_probe.cpp" "$ov/libs/openvino_c.lib" -o "$out/shared-model-probe.exe"

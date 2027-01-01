@@ -24,9 +24,8 @@ if($DirectML -or $OrtCpu){
  Copy-Item "$llvm/libunwind.dll" $out -Force
  return
 }
-$plugins=@('openvino_intel_cpu_plugin.dll')
 # Windows may resolve both workers to the OpenVINO runtime loaded by the first
 # worker. Its directory must also contain the standby CPU plugin.
-if($Gpu){$plugins+=@('openvino_intel_gpu_plugin.dll')}elseif(-not $Cpu){$plugins+=@('openvino_intel_npu_plugin.dll','openvino_intel_npu_compiler.dll','openvino_intel_npu_compiler_loader.dll','openvino_intel_npu_vm_runtime.dll')}
-foreach($name in @('openvino_c.dll','openvino.dll','openvino_onnx_frontend.dll','openvino_ir_frontend.dll','tbb12.dll','tbbbind_2_5.dll','tbbmalloc.dll','tbbmalloc_proxy.dll')+$plugins){Copy-Item "$ov/libs/$name" $out -Force}
+$ovBackend=if($Cpu){'Cpu'}elseif($Gpu){'Gpu'}else{'Npu'}
+& "$PSScriptRoot/Stage-OpenVinoRuntime.ps1" -OpenVinoDir $ov -TargetDirectory $out -Backend $ovBackend -IncludeStandbyCpu
 Copy-Item "$llvm/libunwind.dll" $out -Force
