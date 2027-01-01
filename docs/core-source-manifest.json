@@ -883,7 +883,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/metrics.rs",
-      "sha256": "bbdd805d4da6fe4abb5c1cebd5f384fc53813f1eff42d9ed0b6290691183433b"
+      "sha256": "dce35231e8853075ed28d108aacf541681dec9687b7d454b18cee0e371867ab1"
     },
     {
       "path": "modules/binaural-renderer/src/mixer.rs",
