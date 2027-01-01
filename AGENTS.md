@@ -370,6 +370,9 @@ Other individual contract suites:
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/Test-ResolveLlvmBin.ps1
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/Test-MinHookSource.ps1
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/Test-DownloadSofaCatalog.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/Test-InvokePcmProfileCodegen.ps1 -Python (python -c "import sys; print(sys.executable)")
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File modules/semantic-separator/Test-StageOpenVinoRuntime.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File modules/native-capture/Test-BuildCaptureFixtures.ps1
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/ci/Test-PrepareWindows.ps1
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/ci/Test-InstallLayoutStage.ps1 -Python (python -c "import sys; print(sys.executable)")
 cargo +1.97.1-x86_64-pc-windows-gnullvm test --config tools/aoip/cargo-official-index.toml --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/croksor/Cargo.toml --features aoip-output --target-dir build/ci-test/croksor

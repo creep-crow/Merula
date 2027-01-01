@@ -25,13 +25,5 @@ if($LASTEXITCODE){throw 'Controller build failed'}
 if($LASTEXITCODE){throw 'Fixture host build failed'}
 
 if($TestFixtures){
- foreach($kind in @('capture-fixture','capture-fixture-delay','capture-fixture-abi')){
-  $fixture=Join-Path $root ('build/'+$kind)
-  New-Item -ItemType Directory -Force -Path $fixture|Out-Null
-  $flags=@('-O2','-shared') + $warningFlags
-  if($kind -eq 'capture-fixture-delay'){$flags+='-DNSP_TEST_BOUNDARY_DELAY'}
-  if($kind -eq 'capture-fixture-abi'){$flags+='-DNSP_TEST_HOOK_ABI'}
-  & $clang @flags "$root/tools/endpoint-probe/Capture-Fixture.c" -o "$fixture/nsp_fixture.dll"
-  if($LASTEXITCODE){throw 'Native hook fixture build failed'}
- }
+ & "$PSScriptRoot/Build-CaptureFixtures.ps1" -Root $root -Clang $clang -WarningFlags $warningFlags -Variants @('capture-fixture','capture-fixture-delay','capture-fixture-abi') -FailureMessage 'Native hook fixture build failed'
 }
