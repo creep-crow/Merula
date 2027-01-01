@@ -231,11 +231,21 @@ pub fn canonicalize_allowed_root(allowed_root: &Path) -> io::Result<PathBuf> {
                 break;
             }
         }
+        #[cfg(not(windows))]
+        {
+            if current == Path::new("/") {
+                break;
+            }
+        }
         let meta = std::fs::symlink_metadata(current)?;
         if is_reparse_or_symlink(&meta) {
             return Err(unsafe_path());
         }
-        cursor = current.parent();
+        let next = current.parent();
+        if next == Some(current) {
+            break;
+        }
+        cursor = next;
     }
     let root_meta = std::fs::symlink_metadata(check_path)?;
     if !root_meta.is_dir() || is_reparse_or_symlink(&root_meta) {
@@ -495,14 +505,18 @@ fn open_readonly_nofollow(path: &Path) -> io::Result<File> {
 fn verify_no_symlink_ancestors(path: &Path) -> io::Result<()> {
     let mut cursor = Some(path);
     while let Some(current) = cursor {
-        if current.as_os_str().is_empty() {
+        if current.as_os_str().is_empty() || current == Path::new("/") {
             break;
         }
         let meta = std::fs::symlink_metadata(current)?;
         if meta.file_type().is_symlink() {
             return Err(unsafe_path());
         }
-        cursor = current.parent();
+        let next = current.parent();
+        if next == Some(current) {
+            break;
+        }
+        cursor = next;
     }
     Ok(())
 }
@@ -1116,5 +1130,12 @@ mod tests {
             let _ = fs::remove_file(&linked_root);
         }
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn canonicalize_allowed_root_terminates_at_posix_filesystem_root() {
+        let canonical = canonicalize_allowed_root(Path::new("/")).unwrap();
+        assert_eq!(canonical, PathBuf::from("/"));
     }
 }

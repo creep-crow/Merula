@@ -897,7 +897,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/profile_file.rs",
-      "sha256": "1b502b3f2c87f4c5f909c0f9bc8c0e10907e4b08086e075bbd4f2d94ddeffb9c"
+      "sha256": "2195929c3b47ca628c92339ddfe567bfe4992fb27e07f55f0b40ca49f72ac441"
     },
     {
       "path": "modules/binaural-renderer/src/room.rs",
