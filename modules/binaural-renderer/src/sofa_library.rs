@@ -33,6 +33,7 @@ const ERB_LOW: f64 = 700.0;
 const ERB_HIGH: f64 = 18_000.0;
 const SAMPLE_RATE: f64 = 48_000.0;
 const MATCH_TOLERANCE_DEG: f64 = 5.0;
+const MAX_WORKERS: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -295,46 +296,29 @@ pub fn inspect_path(path: &Path) -> Result<SofaLibraryEntry, String> {
     inspect_file(path)
 }
 
-/// Inspect a sorted batch of SOFA paths in parallel while preserving exact
-/// input ordering for deterministic JSONL emission and deduplication.
-pub fn inspect_paths_parallel(
-    paths: &[PathBuf],
-    compute_auditory_features: bool,
-) -> Vec<Result<SofaLibraryEntry, String>> {
-    if paths.len() <= 1 {
-        return paths
-            .iter()
-            .map(|path| inspect_file_with_features(path, compute_auditory_features))
-            .collect();
-    }
+fn map_indexed_parallel<T, R, F>(items: &[T], min_parallel_items: usize, f: F) -> Vec<Option<R>>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> R + Sync,
+{
     let workers = thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .clamp(1, 8)
-        .min(paths.len());
-    if workers <= 1 {
-        return paths
-            .iter()
-            .map(|path| inspect_file_with_features(path, compute_auditory_features))
-            .collect();
+        .map_or(1, |n| n.get())
+        .clamp(1, MAX_WORKERS)
+        .min(items.len());
+    if items.len() < min_parallel_items || workers <= 1 {
+        return items.iter().map(|item| Some(f(item))).collect();
     }
     let next = AtomicUsize::new(0);
-    let mut results: Vec<Option<Result<SofaLibraryEntry, String>>> =
-        (0..paths.len()).map(|_| None).collect();
-    let shards: Vec<Vec<(usize, Result<SofaLibraryEntry, String>)>> = thread::scope(|scope| {
+    let shards: Vec<Vec<(usize, R)>> = thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
                 scope.spawn(|| {
                     let mut local = Vec::new();
                     loop {
                         let idx = next.fetch_add(1, AtomicOrdering::Relaxed);
-                        if idx >= paths.len() {
-                            break;
-                        }
-                        local.push((
-                            idx,
-                            inspect_file_with_features(&paths[idx], compute_auditory_features),
-                        ));
+                        let Some(item) = items.get(idx) else { break };
+                        local.push((idx, f(item)));
                     }
                     local
                 })
@@ -342,18 +326,28 @@ pub fn inspect_paths_parallel(
             .collect();
         handles
             .into_iter()
-            .map(|handle| handle.join().unwrap_or_default())
+            .map(|h| h.join().unwrap_or_default())
             .collect()
     });
-    for shard in shards {
-        for (idx, result) in shard {
-            results[idx] = Some(result);
-        }
+    let mut results: Vec<Option<R>> = (0..items.len()).map(|_| None).collect();
+    for (idx, result) in shards.into_iter().flatten() {
+        results[idx] = Some(result);
     }
     results
-        .into_iter()
-        .map(|slot| slot.unwrap_or_else(|| Err("SOFA worker panicked".into())))
-        .collect()
+}
+
+/// Inspect a sorted batch of SOFA paths in parallel while preserving exact
+/// input ordering for deterministic JSONL emission and deduplication.
+pub fn inspect_paths_parallel(
+    paths: &[PathBuf],
+    compute_auditory_features: bool,
+) -> Vec<Result<SofaLibraryEntry, String>> {
+    map_indexed_parallel(paths, 2, |path| {
+        inspect_file_with_features(path, compute_auditory_features)
+    })
+    .into_iter()
+    .map(|slot| slot.unwrap_or_else(|| Err("SOFA worker panicked".into())))
+    .collect()
 }
 
 pub fn inspect_bytes(path: String, bytes: &[u8]) -> Result<SofaLibraryEntry, String> {
@@ -792,48 +786,12 @@ pub fn cluster_candidates(
             pairs.push((left, right));
         }
     }
-    let pair_distances: Vec<Option<f32>> = if pairs.len() >= 6 {
-        let workers = thread::available_parallelism()
-            .map(|c| c.get())
-            .unwrap_or(1)
-            .clamp(1, 8)
-            .min(pairs.len());
-        let next = AtomicUsize::new(0);
-        let shards: Vec<Vec<(usize, Option<f32>)>> = thread::scope(|scope| {
-            let handles: Vec<_> = (0..workers)
-                .map(|_| {
-                    scope.spawn(|| {
-                        let mut local = Vec::new();
-                        loop {
-                            let idx = next.fetch_add(1, AtomicOrdering::Relaxed);
-                            if idx >= pairs.len() {
-                                break;
-                            }
-                            let (left, right) = pairs[idx];
-                            local.push((idx, auditory_distance(&pool[left], &pool[right])));
-                        }
-                        local
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| handle.join().unwrap_or_default())
-                .collect()
-        });
-        let mut flat = vec![None; pairs.len()];
-        for shard in shards {
-            for (idx, value) in shard {
-                flat[idx] = value;
-            }
-        }
-        flat
-    } else {
-        pairs
-            .iter()
-            .map(|&(left, right)| auditory_distance(&pool[left], &pool[right]))
-            .collect()
-    };
+    let pair_distances: Vec<Option<f32>> = map_indexed_parallel(&pairs, 6, |&(left, right)| {
+        auditory_distance(&pool[left], &pool[right])
+    })
+    .into_iter()
+    .map(Option::flatten)
+    .collect();
     for (&(left, right), value) in pairs.iter().zip(pair_distances) {
         let Some(d) = value else {
             return ClusterPlan::Bypassed {
@@ -1440,6 +1398,21 @@ pub fn build_candidates_json(
     )
 }
 
+fn format_validation_report_json(report: &ValidationReport) -> String {
+    let checks: Vec<_> = report
+        .checks
+        .iter()
+        .map(|c| {
+            let (name, detail) = (json_escape(&c.name), json_escape(&c.detail));
+            format!(
+                "{{\"name\":\"{name}\",\"ok\":{},\"detail\":\"{detail}\"}}",
+                c.ok
+            )
+        })
+        .collect();
+    format!("{{\"ok\":{},\"checks\":[{}]}}", report.ok, checks.join(","))
+}
+
 pub fn validate_binaural_json(
     sofa: &Path,
     brir: Option<&Path>,
@@ -1447,23 +1420,7 @@ pub fn validate_binaural_json(
     digest: Option<&str>,
 ) -> Result<(bool, String), String> {
     let report = validate_binaural(sofa, brir, fir, digest);
-    let checks = report
-        .checks
-        .iter()
-        .map(|c| {
-            format!(
-                "{{\"name\":\"{}\",\"ok\":{},\"detail\":\"{}\"}}",
-                json_escape(&c.name),
-                c.ok,
-                json_escape(&c.detail)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    Ok((
-        report.ok,
-        format!("{{\"ok\":{},\"checks\":[{}]}}", report.ok, checks),
-    ))
+    Ok((report.ok, format_validation_report_json(&report)))
 }
 
 fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
@@ -1661,23 +1618,7 @@ pub fn validate_playback_config_json(
     libraries: Option<&Path>,
 ) -> Result<(bool, String), String> {
     let report = validate_playback_config(config, libraries);
-    let checks = report
-        .checks
-        .iter()
-        .map(|c| {
-            format!(
-                "{{\"name\":\"{}\",\"ok\":{},\"detail\":\"{}\"}}",
-                json_escape(&c.name),
-                c.ok,
-                json_escape(&c.detail)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    Ok((
-        report.ok,
-        format!("{{\"ok\":{},\"checks\":[{}]}}", report.ok, checks),
-    ))
+    Ok((report.ok, format_validation_report_json(&report)))
 }
 
 #[cfg(test)]
@@ -2530,5 +2471,61 @@ mod tests {
         assert!(parse_json_bounded(r#"{"x":NaN}"#).is_err());
         assert!(parse_json_bounded(r#"{"x":1e999}"#).is_err());
         assert!(parse_json_bounded(r#"{"x":1,"x":2}"#).is_err());
+    }
+
+    #[test]
+    fn map_indexed_parallel_covers_serial_ordered_and_panic_paths() {
+        assert!(map_indexed_parallel::<usize, _, _>(&[], 2, |&x| x).is_empty());
+        let main_id = thread::current().id();
+        let serial = map_indexed_parallel(&[1, 2, 3, 4, 5], 6, |&x| {
+            assert_eq!(thread::current().id(), main_id);
+            x * 10
+        });
+        assert_eq!(serial, [10, 20, 30, 40, 50].map(Some));
+        let items: Vec<usize> = (0..32).collect();
+        let want: Vec<_> = (0..32).map(|x| Some(x * 3 + 1)).collect();
+        assert_eq!(map_indexed_parallel(&items, 2, |&x| x * 3 + 1), want);
+        if thread::available_parallelism().map_or(1, |n| n.get()) >= 2 {
+            let out = map_indexed_parallel(&items[..16], 2, |&x| {
+                assert_ne!(x, 7, "simulated worker panic");
+                x + 100
+            });
+            assert_eq!(out.len(), 16);
+            assert!(out[7].is_none());
+            for (i, v) in out.into_iter().enumerate() {
+                assert!(v.is_none_or(|n| n == i + 100));
+            }
+        }
+    }
+
+    #[test]
+    fn format_validation_report_json_escapes_special_characters() {
+        let chk = |n: &str, ok, d: &str| ValidationCheck {
+            name: n.into(),
+            ok,
+            detail: d.into(),
+        };
+        let empty = ValidationReport {
+            ok: true,
+            checks: vec![],
+        };
+        assert_eq!(
+            format_validation_report_json(&empty),
+            r#"{"ok":true,"checks":[]}"#
+        );
+        let report = ValidationReport {
+            ok: false,
+            checks: vec![
+                chk("sofa\"path", true, "C:\\a\nb"),
+                chk("hptf\tchk", false, "bad \"q\" \\"),
+            ],
+        };
+        let json = format_validation_report_json(&report);
+        assert_eq!(
+            json,
+            r#"{"ok":false,"checks":[{"name":"sofa\"path","ok":true,"detail":"C:\\a\nb"},{"name":"hptf\tchk","ok":false,"detail":"bad \"q\" \\"}]}"#
+        );
+        let v = parse_json_bounded(&json).unwrap();
+        assert_eq!(json_bool(json_object_field(&v, "ok")), Some(false));
     }
 }
