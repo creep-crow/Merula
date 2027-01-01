@@ -5,12 +5,82 @@ import SofaLibraryClient, {
   libraryEntryStatusLabel,
   normalizeLibraryEntryRole,
 } from './sofa-library.js';
-import {t} from './i18n.js';
+import {getLanguage, t} from './i18n.js';
 import {formatBinauralError, formatSofaCatalogError, formatSofaCatalogPack} from './i18n-mappers.js';
 import {append, createElement as el} from './dom-helpers.js';
 
 const accepted = isLibraryEntryAccepted;
 const role = normalizeLibraryEntryRole;
+
+function syncChildren(parent, desired) {
+  if (!parent) return;
+  const next = desired.filter(node => node !== null && node !== undefined);
+  const current = Array.from(parent.children ?? []);
+  if (current.length === next.length && current.every((node, idx) => node === next[idx])) {
+    return;
+  }
+  if (typeof parent.insertBefore === 'function') {
+    const keep = new Set(next);
+    for (const child of current) {
+      if (!keep.has(child)) child.remove?.();
+    }
+    for (let i = 0; i < next.length; i += 1) {
+      const target = next[i];
+      const existing = parent.children?.[i] ?? null;
+      if (existing !== target) {
+        parent.insertBefore(target, existing);
+      }
+    }
+    return;
+  }
+  parent.replaceChildren?.(...next);
+}
+
+function catalogDataKey(packs, catalogError, defaultRoot, locale) {
+  const errKey = catalogError
+    ? `err:${String(catalogError?.code ?? '')}:${String(catalogError?.message ?? catalogError)}`
+    : 'ok';
+  const packKeys = (Array.isArray(packs) ? packs : []).map(pack => [
+    pack?.id ?? '',
+    pack?.name ?? '',
+    pack?.region ?? '',
+    pack?.subjectCount ?? '',
+    pack?.sampleRateHz ?? '',
+    pack?.approxSizeMb ?? '',
+    pack?.license ?? '',
+    pack?.commercialSafe ? '1' : '0',
+    pack?.recommendedForChinese ? '1' : '0',
+    pack?.installed ? '1' : '0',
+    pack?.installedFiles ?? '',
+    pack?.sourceUrl ?? '',
+  ].join('\x1f')).join('\x1e');
+  return `${locale}\x1d${errKey}\x1d${defaultRoot}\x1d${packKeys}`;
+}
+
+function librariesDataKey(libraries, activeMode, showWizard, showEmpty, hasCatalogPacks, locale) {
+  const libKeys = (Array.isArray(libraries) ? libraries : []).map(lib => {
+    const entries = Array.isArray(lib?.results) ? lib.results : [];
+    const entryKeys = entries.map(entry => [
+      entry?.path ?? entry?.sofaPath ?? '',
+      entry?.role ?? '',
+      entry?.status ?? '',
+      entry?.duplicate ? '1' : '0',
+      entry?.corrupt ? '1' : '0',
+      entry?.escaped ? '1' : '0',
+      entry?.room ? '1' : '0',
+      entry?.reason ?? '',
+      entry?.enabled === false ? '0' : '1',
+    ].join('\x1f')).join('\x1e');
+    return [
+      lib?.id ?? '',
+      lib?.name ?? '',
+      lib?.enabled === false ? '0' : '1',
+      lib?.revision ?? '',
+      entryKeys,
+    ].join('\x1d');
+  }).join('\x1c');
+  return `${locale}|${activeMode}|${showWizard ? '1' : '0'}|${showEmpty ? '1' : '0'}|${hasCatalogPacks ? '1' : '0'}|${libKeys}`;
+}
 export function isLibraryRoleApplicableForMode(entryOrRole, mode) {
   const entryRole = typeof entryOrRole === 'string' ? entryOrRole : role(entryOrRole);
   const activeMode = mode ?? 'hybrid';
@@ -37,6 +107,7 @@ function isPendingScanResult(result) {
 }
 
 export class SofaLibraryPanel {
+  #shell = null;
   constructor({container, client = new SofaLibraryClient(), getConfig = () => ({}), onChange = () => {}, onStartWizard = () => {}, onLibrariesChanged = () => {}, loadLibraries = null, scanTimeoutMs = null, scanPollIntervalMs = 250} = {}) {
     this.container = container;
     this.client = client;
@@ -126,7 +197,7 @@ export class SofaLibraryPanel {
     return this.statusText;
   }
   updateStatusDom() {
-    const textEl = this.container?.querySelector?.('[data-sofa-library-status-text]');
+    const textEl = this.#shell?.statusTextNode ?? this.container?.querySelector?.('[data-sofa-library-status-text]');
     if (textEl) textEl.textContent = this.currentBusyStatusText();
   }
   startScanTimer() {
@@ -161,7 +232,7 @@ export class SofaLibraryPanel {
     }
     return this.catalogPacks;
   }
-  async refresh(force = false) {
+  async refresh(force = false, {render = true} = {}) {
     try {
       const result = await (this.loadLibraries ? this.loadLibraries(force) : this.client.libraries());
       this.syncManifestRevision(result);
@@ -173,7 +244,7 @@ export class SofaLibraryPanel {
     } catch (error) { this.error = error; }
     this.onLibrariesChanged(this.libraries);
     await this.refreshCatalog();
-    this.render();
+    if (render) this.render();
     return this.libraries;
   }
   async runRefresh() {
@@ -183,21 +254,21 @@ export class SofaLibraryPanel {
     this.error = null;
     this.statusText = '';
     this.statusTone = 'live';
-    this.render();
+    this.#patchBusyEntry();
     try {
-      return await this.refresh(true);
+      return await this.refresh(true, {render: false});
     } finally {
       this.busyAction = null;
       this.render();
     }
   }
   updateCatalogStatusDom() {
-    const statusEl = this.container?.querySelector?.('[data-sofa-catalog-status]');
+    const statusEl = this.#shell?.catalogStatusEl ?? this.container?.querySelector?.('[data-sofa-catalog-status]');
     if (statusEl) {
       statusEl.textContent = this.downloadStatusText;
       statusEl.dataset.tone = this.downloadStatusTone;
     }
-    const bar = this.container?.querySelector?.('[data-sofa-catalog-progress]');
+    const bar = this.#shell?.catalogProgress ?? this.container?.querySelector?.('[data-sofa-catalog-progress]');
     if (bar) {
       bar.hidden = !this.downloadActive;
       bar.max = Math.max(1, this.downloadProgressMax || 1);
@@ -215,13 +286,13 @@ export class SofaLibraryPanel {
     if (!ids.length) {
       this.downloadStatusTone = 'error';
       this.downloadStatusText = t('config.sofaLibrary.catalogSelectFirst');
-      this.render();
+      this.#patchCatalogStatus();
       return [];
     }
     if (!acknowledgeLicense) {
       this.downloadStatusTone = 'error';
       this.downloadStatusText = t('config.sofaLibrary.catalogAckRequired');
-      this.render();
+      this.#patchCatalogStatus();
       return [];
     }
     const cleanRoot = String(destination ?? '').trim().replace(/^"(.*)"$/, '$1').trim().replace(/[\\/]+$/, '');
@@ -229,7 +300,7 @@ export class SofaLibraryPanel {
     this.downloadCancelRequested = false;
     this.downloadStatusTone = 'live';
     this.catalogOpen = true;
-    this.render();
+    this.#patchBusyEntry();
     const outcomes = [];
     let completedPacks = 0;
     try {
@@ -280,12 +351,11 @@ export class SofaLibraryPanel {
         this.downloadStatusTone = 'live';
         this.downloadStatusText = t('config.sofaLibrary.catalogDone', {count: completedPacks});
       }
-      await this.refresh(true);
+      await this.refresh(true, {render: false});
       return outcomes;
     } catch (error) {
       this.downloadStatusTone = 'error';
       this.downloadStatusText = formatSofaCatalogError(error);
-      this.render();
       throw error;
     } finally {
       this.downloadActive = false;
@@ -377,7 +447,7 @@ export class SofaLibraryPanel {
     this.statusText = '';
     this.statusTone = 'live';
     this.startScanTimer();
-    this.render();
+    this.#patchBusyEntry();
     try {
       const requestOptions = {
         ...(controller ? {signal: controller.signal} : {}),
@@ -402,7 +472,7 @@ export class SofaLibraryPanel {
       this.syncManifestRevision(initialResult);
       this.syncManifestRevision(result);
       onBeforeRefresh?.(result, initialResult);
-      await this.refresh(true);
+      await this.refresh(true, {render: false});
       const summarySource = resolveSummarySource ? resolveSummarySource(result, initialResult) : {results: []};
       this.statusText = t('config.sofaLibrary.scanCompleteSummary', this.summarizeLibraryCounts(summarySource));
       this.statusTone = 'live';
@@ -496,17 +566,17 @@ export class SofaLibraryPanel {
     this.error = null;
     this.statusText = '';
     this.statusTone = 'live';
-    this.render();
+    this.#patchBusyEntry();
     try {
       const result = await action();
       this.syncManifestRevision(result);
       if (kind === 'remove') this.pendingRemoveId = null;
-      await this.refresh(true);
+      await this.refresh(true, {render: false});
       return result;
     } catch (error) {
       if (error?.status === 409 || error?.code === 'RevisionConflict') {
         this.pendingRemoveId = null;
-        await this.refresh(true);
+        await this.refresh(true, {render: false});
         this.error = null;
         this.statusText = t('config.sofaLibrary.revisionConflict');
         this.statusTone = 'warn';
@@ -527,125 +597,332 @@ export class SofaLibraryPanel {
     if (!path) return false;
     if (this.isEntryFromDisabledLibrary(entry, library)) {
       this.profileNotice = t('config.sofaLibrary.disabledLibraryHint');
-      this.render();
+      this.#patchProfileNotice();
       return false;
     }
     if (!isLibraryRoleApplicableForMode(entryRole, mode)) {
       this.profileNotice = modeMismatchNotice(entryRole);
-      this.render();
+      this.#patchProfileNotice();
       return false;
     }
     this.profileNotice = '';
     if (config.binaural) config.binaural[entryRole === 'room' ? 'brirFile' : 'sofaFile'] = path;
     this.onChange(config, entry);
-    this.render();
+    this.#patchProfileNotice();
     return true;
   }
-  render() {
-    if (!this.container || !globalThis.document?.createElement) return this.container;
-    this.container.replaceChildren?.();
-    const isBusy = this.busyAction !== null || this.downloadActive;
-    const isScanning = this.busyAction?.kind === 'scan' || this.busyAction?.kind === 'rescan';
-    const isRefreshing = this.busyAction?.kind === 'refresh';
+  #isShellMounted() {
+    if (!this.#shell || !this.container || this.#shell.container !== this.container) return false;
+    return Array.from(this.container.children ?? []).includes(this.#shell.header);
+  }
+  #ensureShell() {
+    if (!this.container || !globalThis.document?.createElement) return null;
+    if (this.#isShellMounted()) return this.#shell;
+    const locale = getLanguage();
     const header = el('div', '', {className: 'sofa-library-header'});
     const heading = el('h3', t('config.sofaLibrary.title'));
+    const revBadge = el('span', '', {className: 'sofa-library-revision'});
     append(header, heading);
-    if (this.manifestRevision !== null) {
-      const revBadge = el('span', t('config.sofaLibrary.manifestRevision', {revision: this.manifestRevision}), {
-        className: 'sofa-library-revision',
-        dataset: {'sofaManifestRevision': String(this.manifestRevision)},
-      });
-      append(header, revBadge);
-    }
+
     const form = el('form', '', {className: 'sofa-library-import', dataset: {'sofaLibraryForm': 'true'}});
-    const path = el('input', '', {
+    const pathInput = el('input', '', {
       type: 'text',
       placeholder: t('config.sofaLibrary.path'),
       dataset: {'sofaLibraryInput': 'path'},
       'aria-label': t('config.sofaLibrary.path'),
-      ...(this.pathValidationError ? {'aria-invalid': 'true', 'aria-describedby': 'sofa-library-path-error'} : {}),
     });
-    const name = el('input', '', {type: 'text', placeholder: t('config.sofaLibrary.name'), dataset: {'sofaLibraryInput': 'name'}, 'aria-label': t('config.sofaLibrary.name')});
-    if (path) {
-      path.value = this.draftPath;
-      path.disabled = isScanning || this.downloadActive;
-      path.addEventListener?.('input', () => {
-        this.draftPath = String(path.value ?? '');
-        if (this.pathValidationError) {
-          this.pathValidationError = '';
-          path.removeAttribute?.('aria-invalid');
-          path.removeAttribute?.('aria-describedby');
-          const errNode = this.container?.querySelector?.('[data-sofa-library-path-error]');
-          if (errNode?.remove) errNode.remove();
-          else if (errNode) errNode.textContent = '';
-        }
-      });
-    }
-    if (name) {
-      name.value = this.draftName;
-      name.disabled = isScanning || this.downloadActive;
-      name.addEventListener?.('input', () => { this.draftName = String(name.value ?? ''); });
-    }
-    const submit = el('button', t('config.sofaLibrary.scan'), {type: 'submit', dataset: {'sofaLibraryAction': 'scan'}});
-    const refresh = el('button', t('config.sofaLibrary.refresh'), {type: 'button', dataset: {'sofaLibraryAction': 'refresh'}});
-    if (submit) submit.disabled = isBusy;
-    if (refresh) refresh.disabled = isBusy;
-    append(form, path, name, submit, refresh);
+    const nameInput = el('input', '', {
+      type: 'text',
+      placeholder: t('config.sofaLibrary.name'),
+      dataset: {'sofaLibraryInput': 'name'},
+      'aria-label': t('config.sofaLibrary.name'),
+    });
+    const submitBtn = el('button', t('config.sofaLibrary.scan'), {type: 'submit', dataset: {'sofaLibraryAction': 'scan'}});
+    const refreshBtn = el('button', t('config.sofaLibrary.refresh'), {type: 'button', dataset: {'sofaLibraryAction': 'refresh'}});
+    append(form, pathInput, nameInput, submitBtn, refreshBtn);
+
+    pathInput?.addEventListener?.('input', () => {
+      this.draftPath = String(pathInput.value ?? '');
+      if (this.pathValidationError) {
+        this.pathValidationError = '';
+        this.#patchPathValidationError();
+      }
+    });
+    nameInput?.addEventListener?.('input', () => {
+      this.draftName = String(nameInput.value ?? '');
+    });
     form?.addEventListener?.('submit', async event => {
       event.preventDefault?.();
       if (this.busyAction || this.downloadActive) return;
-      const trimmedPath = String(path?.value ?? '').trim();
+      const trimmedPath = String(pathInput?.value ?? '').trim();
       if (!trimmedPath) {
-        this.draftPath = String(path?.value ?? '');
+        this.draftPath = String(pathInput?.value ?? '');
         this.pathValidationError = t('config.sofaLibrary.pathRequired');
-        this.render();
-        const nextPath = this.container?.querySelector?.('[data-sofa-library-input="path"]');
-        nextPath?.focus?.();
+        this.#patchPathValidationError();
+        pathInput?.focus?.();
         return;
       }
       this.pathValidationError = '';
-      try { await this.scan(trimmedPath, String(name?.value ?? '').trim()); } catch { /* render() already exposes the localized error */ }
+      this.#patchPathValidationError();
+      try { await this.scan(trimmedPath, String(nameInput?.value ?? '').trim()); } catch { /* render() already exposes the localized error */ }
     });
-    refresh?.addEventListener?.('click', () => { void this.runRefresh(); });
-    append(this.container, header, form);
-    if (this.pathValidationError) {
-      append(this.container, el('p', this.pathValidationError, {
-        id: 'sofa-library-path-error',
-        className: 'sofa-library-field-error',
-        role: 'alert',
-        dataset: {'sofaLibraryPathError': 'true'},
-      }));
-    }
+    refreshBtn?.addEventListener?.('click', () => { void this.runRefresh(); });
+
+    const pathError = el('p', '', {
+      id: 'sofa-library-path-error',
+      className: 'sofa-library-field-error',
+      role: 'alert',
+      dataset: {'sofaLibraryPathError': 'true'},
+    });
+
+    const statusBar = el('div', '', {
+      className: 'sofa-library-status-bar',
+      role: 'status',
+      'aria-live': 'polite',
+      dataset: {'sofaLibraryStatus': 'true', tone: 'live'},
+    });
+    const statusTextNode = el('p', '', {className: 'sofa-library-status-text', dataset: {'sofaLibraryStatusText': 'true'}});
+    const cancelScanBtn = el('button', t('config.sofaLibrary.cancelScan'), {type: 'button', dataset: {'sofaLibraryAction': 'cancel-scan'}});
+    cancelScanBtn?.addEventListener?.('click', () => { this.cancelActiveScan(); });
+    append(statusBar, statusTextNode);
+
+    const errorBanner = el('p', '', {className: 'sofa-library-error', role: 'alert'});
+    const noticeBanner = el('p', '', {className: 'sofa-library-notice', role: 'status', dataset: {'sofaLibraryNotice': 'true'}});
+
+    const catalogDisclosure = el('details', '', {className: 'sofa-catalog-disclosure', dataset: {'sofaCatalog': 'true'}});
+    catalogDisclosure?.addEventListener?.('toggle', () => { this.catalogOpen = Boolean(catalogDisclosure.open); });
+    const catalogSummary = el('summary', t('config.sofaLibrary.catalogTitle'), {dataset: {'sofaCatalogSummary': 'true'}});
+    const catalogHint = el('p', t('config.sofaLibrary.catalogHint'), {className: 'sofa-catalog-hint'});
+    const catalogErrorBanner = el('p', '', {className: 'sofa-library-error', role: 'alert'});
+    const catalogPackList = el('div', '', {className: 'sofa-catalog-list'});
+    const catalogOptionsBox = el('div', '', {className: 'sofa-catalog-options'});
+    const destInput = el('input', '', {
+      type: 'text',
+      placeholder: t('config.sofaLibrary.catalogDestination'),
+      dataset: {'sofaCatalogDestination': 'true'},
+      'aria-label': t('config.sofaLibrary.catalogDestination'),
+    });
+    destInput?.addEventListener?.('input', () => { this.catalogDestination = String(destInput.value ?? ''); });
+    const autoScanLabel = el('label', '', {className: 'sofa-catalog-check'});
+    const autoScanBox = el('input', '', {type: 'checkbox', dataset: {'sofaCatalogAutoScan': 'true'}});
+    autoScanBox?.addEventListener?.('change', () => { this.catalogAutoScan = Boolean(autoScanBox.checked); });
+    const autoScanText = el('span', t('config.sofaLibrary.catalogAutoScan'));
+    append(autoScanLabel, autoScanBox, autoScanText);
+    const ackLabel = el('label', '', {className: 'sofa-catalog-check'});
+    const ackBox = el('input', '', {type: 'checkbox', dataset: {'sofaCatalogAck': 'true'}});
+    ackBox?.addEventListener?.('change', () => { this.catalogAck = Boolean(ackBox.checked); });
+    const ackText = el('span', t('config.sofaLibrary.catalogAck'));
+    append(ackLabel, ackBox, ackText);
+    const catalogActions = el('div', '', {className: 'sofa-catalog-controls'});
+    const downloadBtn = el('button', t('config.sofaLibrary.catalogDownload'), {type: 'button', dataset: {'sofaCatalogAction': 'download'}});
+    downloadBtn?.addEventListener?.('click', () => { void this.downloadSelectedCatalog().catch(() => {}); });
+    const cancelDownloadBtn = el('button', t('config.sofaLibrary.catalogCancel'), {type: 'button', dataset: {'sofaCatalogAction': 'cancel'}});
+    cancelDownloadBtn?.addEventListener?.('click', () => { void this.cancelActiveDownload(); });
+    append(catalogActions, downloadBtn);
+    const catalogProgress = el('progress', '', {className: 'sofa-catalog-progress', dataset: {'sofaCatalogProgress': 'true'}});
+    const catalogStatusEl = el('p', '', {className: 'sofa-catalog-status', role: 'status', dataset: {'sofaCatalogStatus': 'true', tone: 'live'}});
+    append(catalogOptionsBox, destInput, autoScanLabel, ackLabel, catalogActions, catalogProgress, catalogStatusEl);
+    append(catalogDisclosure, catalogSummary, catalogHint, catalogPackList, catalogOptionsBox);
+
+    const list = el('div', '', {className: 'sofa-library-list', dataset: {'sofaLibraryList': 'true'}});
+
+    this.#shell = {
+      container: this.container,
+      locale,
+      catalogKey: null,
+      listKey: null,
+      header,
+      heading,
+      revBadge,
+      form,
+      pathInput,
+      nameInput,
+      submitBtn,
+      refreshBtn,
+      pathError,
+      statusBar,
+      statusTextNode,
+      cancelScanBtn,
+      errorBanner,
+      noticeBanner,
+      catalogDisclosure,
+      catalogSummary,
+      catalogHint,
+      catalogErrorBanner,
+      catalogPackList,
+      catalogPackCheckboxes: new Map(),
+      catalogOptionsBox,
+      destInput,
+      autoScanBox,
+      autoScanText,
+      ackBox,
+      ackText,
+      catalogActions,
+      downloadBtn,
+      cancelDownloadBtn,
+      catalogProgress,
+      catalogStatusEl,
+      list,
+      emptyFocusPathBtn: null,
+      libraryRows: new Map(),
+    };
+    this.container.replaceChildren?.(header, form, list);
+    return this.#shell;
+  }
+  #syncLocale(shell) {
+    const locale = getLanguage();
+    if (shell.locale === locale) return locale;
+    shell.locale = locale;
+    if (shell.heading) shell.heading.textContent = t('config.sofaLibrary.title');
+    shell.pathInput?.setAttribute?.('placeholder', t('config.sofaLibrary.path'));
+    shell.pathInput?.setAttribute?.('aria-label', t('config.sofaLibrary.path'));
+    shell.nameInput?.setAttribute?.('placeholder', t('config.sofaLibrary.name'));
+    shell.nameInput?.setAttribute?.('aria-label', t('config.sofaLibrary.name'));
+    if (shell.submitBtn) shell.submitBtn.textContent = t('config.sofaLibrary.scan');
+    if (shell.refreshBtn) shell.refreshBtn.textContent = t('config.sofaLibrary.refresh');
+    if (shell.cancelScanBtn) shell.cancelScanBtn.textContent = t('config.sofaLibrary.cancelScan');
+    if (shell.catalogSummary) shell.catalogSummary.textContent = t('config.sofaLibrary.catalogTitle');
+    if (shell.catalogHint) shell.catalogHint.textContent = t('config.sofaLibrary.catalogHint');
+    shell.destInput?.setAttribute?.('aria-label', t('config.sofaLibrary.catalogDestination'));
+    if (shell.autoScanText) shell.autoScanText.textContent = t('config.sofaLibrary.catalogAutoScan');
+    if (shell.ackText) shell.ackText.textContent = t('config.sofaLibrary.catalogAck');
+    if (shell.downloadBtn) shell.downloadBtn.textContent = t('config.sofaLibrary.catalogDownload');
+    if (shell.cancelDownloadBtn) shell.cancelDownloadBtn.textContent = t('config.sofaLibrary.catalogCancel');
+    return locale;
+  }
+  #syncTopLevel(shell) {
+    const isBusy = this.busyAction !== null || this.downloadActive;
     const liveStatusText = this.currentBusyStatusText();
-    if (isBusy || liveStatusText) {
-      const statusBar = el('div', '', {
-        className: 'sofa-library-status-bar',
-        role: 'status',
-        'aria-live': 'polite',
-        dataset: {'sofaLibraryStatus': 'true', tone: isBusy ? 'live' : this.statusTone},
-      });
-      const statusTextNode = el('p', liveStatusText, {className: 'sofa-library-status-text', dataset: {'sofaLibraryStatusText': 'true'}});
-      append(statusBar, statusTextNode);
-      if (isScanning) {
-        const cancelScanBtn = el('button', t('config.sofaLibrary.cancelScan'), {type: 'button', dataset: {'sofaLibraryAction': 'cancel-scan'}});
-        cancelScanBtn?.addEventListener?.('click', () => { this.cancelActiveScan(); });
-        append(statusBar, cancelScanBtn);
+    const showCatalog = typeof this.client?.catalog === 'function' || this.catalogPacks.length > 0;
+    const desired = [shell.header, shell.form];
+    if (this.pathValidationError) desired.push(shell.pathError);
+    if (isBusy || liveStatusText) desired.push(shell.statusBar);
+    if (this.error) desired.push(shell.errorBanner);
+    if (this.profileNotice) desired.push(shell.noticeBanner);
+    if (showCatalog) desired.push(shell.catalogDisclosure);
+    desired.push(shell.list);
+    syncChildren(this.container, desired);
+  }
+  #patchHeader(shell) {
+    if (this.manifestRevision !== null) {
+      if (shell.revBadge) {
+        shell.revBadge.textContent = t('config.sofaLibrary.manifestRevision', {revision: this.manifestRevision});
+        if (shell.revBadge.dataset) shell.revBadge.dataset.sofaManifestRevision = String(this.manifestRevision);
       }
-      append(this.container, statusBar);
+      syncChildren(shell.header, [shell.heading, shell.revBadge]);
+    } else {
+      syncChildren(shell.header, [shell.heading]);
     }
-    if (this.error) append(this.container, el('p', t('config.sofaLibrary.loadFailed', {error: formatBinauralError(this.error, {fallbackKey: 'config.err.LibraryOperationFailed'})}), {className: 'sofa-library-error', role: 'alert'}));
-    if (this.profileNotice) append(this.container, el('p', this.profileNotice, {className: 'sofa-library-notice', role: 'status', dataset: {'sofaLibraryNotice': 'true'}}));
-    if (typeof this.client?.catalog === 'function' || this.catalogPacks.length > 0) {
-      const disclosure = el('details', '', {className: 'sofa-catalog-disclosure', dataset: {'sofaCatalog': 'true'}});
-      if (disclosure && this.catalogOpen) disclosure.open = true;
-      disclosure?.addEventListener?.('toggle', () => { this.catalogOpen = Boolean(disclosure.open); });
-      const summaryEl = el('summary', t('config.sofaLibrary.catalogTitle'), {dataset: {'sofaCatalogSummary': 'true'}});
-      const hintEl = el('p', t('config.sofaLibrary.catalogHint'), {className: 'sofa-catalog-hint'});
-      append(disclosure, summaryEl, hintEl);
+  }
+  #patchPathValidationError(shell = null) {
+    const target = shell ?? (this.#isShellMounted() ? this.#shell : null);
+    if (!target) {
+      if (this.container) this.render();
+      return;
+    }
+    if (this.pathValidationError) {
+      target.pathInput?.setAttribute?.('aria-invalid', 'true');
+      target.pathInput?.setAttribute?.('aria-describedby', 'sofa-library-path-error');
+      if (target.pathError) target.pathError.textContent = this.pathValidationError;
+    } else {
+      target.pathInput?.removeAttribute?.('aria-invalid');
+      target.pathInput?.removeAttribute?.('aria-describedby');
+      if (target.pathError) target.pathError.textContent = '';
+    }
+    if (!shell) this.#syncTopLevel(target);
+  }
+  #patchStatusBar(shell) {
+    const isBusy = this.busyAction !== null || this.downloadActive;
+    const isScanning = this.busyAction?.kind === 'scan' || this.busyAction?.kind === 'rescan';
+    const liveStatusText = this.currentBusyStatusText();
+    if (shell.statusBar?.dataset) {
+      shell.statusBar.dataset.tone = isBusy ? 'live' : this.statusTone;
+    }
+    if (shell.statusTextNode) {
+      shell.statusTextNode.textContent = liveStatusText;
+    }
+    syncChildren(shell.statusBar, isScanning ? [shell.statusTextNode, shell.cancelScanBtn] : [shell.statusTextNode]);
+  }
+  #patchErrorBanner(shell) {
+    if (this.error && shell.errorBanner) {
+      shell.errorBanner.textContent = t('config.sofaLibrary.loadFailed', {
+        error: formatBinauralError(this.error, {fallbackKey: 'config.err.LibraryOperationFailed'}),
+      });
+    } else if (shell.errorBanner) {
+      shell.errorBanner.textContent = '';
+    }
+  }
+  #patchProfileNotice(shell = null) {
+    const target = shell ?? (this.#isShellMounted() ? this.#shell : null);
+    if (!target) {
+      if (this.container) this.render();
+      return;
+    }
+    if (target.noticeBanner) target.noticeBanner.textContent = this.profileNotice;
+    if (!shell) this.#syncTopLevel(target);
+  }
+  #patchCatalogOpen(shell = null) {
+    const target = shell ?? (this.#isShellMounted() ? this.#shell : null);
+    if (!target) {
+      if (this.container) this.render();
+      return;
+    }
+    if (target.catalogDisclosure) {
+      target.catalogDisclosure.open = Boolean(this.catalogOpen);
+    }
+  }
+  #patchCatalogStatus(shell = null) {
+    const target = shell ?? (this.#isShellMounted() ? this.#shell : null);
+    if (!target) {
+      if (this.container) this.render();
+      return;
+    }
+    this.updateCatalogStatusDom();
+  }
+  #patchCatalogControls(shell) {
+    if (shell.catalogDisclosure && shell.catalogDisclosure.open !== Boolean(this.catalogOpen)) {
+      shell.catalogDisclosure.open = Boolean(this.catalogOpen);
+    }
+    for (const [packId, box] of shell.catalogPackCheckboxes.entries()) {
+      if (!box) continue;
+      box.checked = this.selectedPackIds.has(packId);
+      box.disabled = this.downloadActive;
+    }
+    if (shell.destInput) {
+      if (shell.destInput.value !== this.catalogDestination) shell.destInput.value = this.catalogDestination;
+      shell.destInput.disabled = this.downloadActive;
+    }
+    if (shell.autoScanBox) {
+      shell.autoScanBox.checked = this.catalogAutoScan;
+      shell.autoScanBox.disabled = this.downloadActive;
+    }
+    if (shell.ackBox) {
+      shell.ackBox.checked = this.catalogAck;
+      shell.ackBox.disabled = this.downloadActive;
+    }
+    if (shell.downloadBtn) shell.downloadBtn.disabled = this.downloadActive;
+    syncChildren(
+      shell.catalogActions,
+      this.downloadActive ? [shell.downloadBtn, shell.cancelDownloadBtn] : [shell.downloadBtn],
+    );
+    this.updateCatalogStatusDom();
+  }
+  #patchCatalogSection(shell, locale) {
+    const showCatalog = typeof this.client?.catalog === 'function' || this.catalogPacks.length > 0;
+    if (!showCatalog) return;
+    const nextKey = catalogDataKey(this.catalogPacks, this.catalogError, this.catalogDefaultRoot, locale);
+    if (shell.catalogKey !== nextKey) {
+      shell.catalogKey = nextKey;
       if (this.catalogError) {
-        append(disclosure, el('p', t('config.sofaLibrary.catalogUnavailable', {error: formatSofaCatalogError(this.catalogError)}), {className: 'sofa-library-error', role: 'alert'}));
+        if (shell.catalogErrorBanner) {
+          shell.catalogErrorBanner.textContent = t('config.sofaLibrary.catalogUnavailable', {
+            error: formatSofaCatalogError(this.catalogError),
+          });
+        }
+        syncChildren(shell.catalogDisclosure, [shell.catalogSummary, shell.catalogHint, shell.catalogErrorBanner]);
       } else {
-        const packList = el('div', '', {className: 'sofa-catalog-list'});
+        const packNodes = [];
+        shell.catalogPackCheckboxes.clear();
         for (const pack of this.catalogPacks) {
           const localizedPack = formatSofaCatalogPack(pack);
           const row = el('div', '', {className: 'sofa-catalog-row', dataset: {'catalogPackId': pack.id}});
@@ -658,6 +935,7 @@ export class SofaLibraryPanel {
               if (box.checked) this.selectedPackIds.add(pack.id);
               else this.selectedPackIds.delete(pack.id);
             });
+            shell.catalogPackCheckboxes.set(pack.id, box);
           }
           const titleText = el('span', localizedPack.name, {className: 'sofa-catalog-name'});
           append(label, box, titleText);
@@ -677,211 +955,313 @@ export class SofaLibraryPanel {
             append(licLine, el('span', ' · '), link);
           }
           append(row, label, meta, licLine);
-          append(packList, row);
+          packNodes.push(row);
         }
-        const optionsBox = el('div', '', {className: 'sofa-catalog-options'});
-        const destInput = el('input', '', {type: 'text', placeholder: this.catalogDefaultRoot ? `${t('config.sofaLibrary.catalogDestination')} (${this.catalogDefaultRoot})` : t('config.sofaLibrary.catalogDestination'), dataset: {'sofaCatalogDestination': 'true'}, 'aria-label': t('config.sofaLibrary.catalogDestination')});
-        if (destInput) {
-          destInput.value = this.catalogDestination;
-          destInput.disabled = this.downloadActive;
-          destInput.addEventListener?.('input', () => { this.catalogDestination = String(destInput.value ?? ''); });
-        }
-        const autoScanLabel = el('label', '', {className: 'sofa-catalog-check'});
-        const autoScanBox = el('input', '', {type: 'checkbox', dataset: {'sofaCatalogAutoScan': 'true'}});
-        if (autoScanBox) {
-          autoScanBox.checked = this.catalogAutoScan;
-          autoScanBox.disabled = this.downloadActive;
-          autoScanBox.addEventListener?.('change', () => { this.catalogAutoScan = Boolean(autoScanBox.checked); });
-        }
-        append(autoScanLabel, autoScanBox, el('span', t('config.sofaLibrary.catalogAutoScan')));
-        const ackLabel = el('label', '', {className: 'sofa-catalog-check'});
-        const ackBox = el('input', '', {type: 'checkbox', dataset: {'sofaCatalogAck': 'true'}});
-        if (ackBox) {
-          ackBox.checked = this.catalogAck;
-          ackBox.disabled = this.downloadActive;
-          ackBox.addEventListener?.('change', () => { this.catalogAck = Boolean(ackBox.checked); });
-        }
-        append(ackLabel, ackBox, el('span', t('config.sofaLibrary.catalogAck')));
-        const actions = el('div', '', {className: 'sofa-catalog-controls'});
-        const downloadBtn = el('button', t('config.sofaLibrary.catalogDownload'), {type: 'button', dataset: {'sofaCatalogAction': 'download'}});
-        if (downloadBtn) {
-          downloadBtn.disabled = this.downloadActive;
-          downloadBtn.addEventListener?.('click', () => { void this.downloadSelectedCatalog().catch(() => {}); });
-        }
-        append(actions, downloadBtn);
-        if (this.downloadActive) {
-          const cancelBtn = el('button', t('config.sofaLibrary.catalogCancel'), {type: 'button', dataset: {'sofaCatalogAction': 'cancel'}});
-          cancelBtn?.addEventListener?.('click', () => { void this.cancelActiveDownload(); });
-          append(actions, cancelBtn);
-        }
-        const progress = el('progress', '', {className: 'sofa-catalog-progress', dataset: {'sofaCatalogProgress': 'true'}});
-        if (progress) {
-          progress.hidden = !this.downloadActive;
-          progress.max = Math.max(1, this.downloadProgressMax || 1);
-          progress.value = Math.min(progress.max, this.downloadProgressValue || 0);
-        }
-        const statusEl = el('p', this.downloadStatusText, {className: 'sofa-catalog-status', role: 'status', dataset: {'sofaCatalogStatus': 'true', tone: this.downloadStatusTone}});
-        append(optionsBox, destInput, autoScanLabel, ackLabel, actions, progress, statusEl);
-        append(disclosure, packList, optionsBox);
+        shell.catalogPackList.replaceChildren?.(...packNodes);
+        shell.destInput?.setAttribute?.(
+          'placeholder',
+          this.catalogDefaultRoot
+            ? `${t('config.sofaLibrary.catalogDestination')} (${this.catalogDefaultRoot})`
+            : t('config.sofaLibrary.catalogDestination'),
+        );
+        syncChildren(shell.catalogDisclosure, [shell.catalogSummary, shell.catalogHint, shell.catalogPackList, shell.catalogOptionsBox]);
       }
-      append(this.container, disclosure);
     }
+    if (!this.catalogError) {
+      this.#patchCatalogControls(shell);
+    } else if (shell.catalogDisclosure && this.catalogOpen) {
+      shell.catalogDisclosure.open = true;
+    }
+  }
+  #syncRowConfirmBar(rowRec, isBusy) {
+    const {library} = rowRec;
+    const shouldShow = this.pendingRemoveId === library.id;
+    if (rowRec.removeBtn) rowRec.removeBtn.disabled = isBusy || shouldShow;
+    if (shouldShow && !rowRec.confirmBar) {
+      const confirmBar = el('div', '', {className: 'sofa-library-confirm', role: 'region', dataset: {'sofaRemoveConfirm': library.id}});
+      const promptText = el('p', t('config.sofaLibrary.confirmRemovePrompt', {name: library.name ?? library.id}), {className: 'sofa-library-confirm-prompt'});
+      const confirmActions = el('div', '', {className: 'sofa-library-confirm-actions'});
+      const confirmRemove = el('button', t('config.sofaLibrary.confirmRemove'), {type: 'button', className: 'sofa-library-danger', dataset: {'sofaLibraryAction': 'confirm-remove'}});
+      const cancelRemove = el('button', t('config.sofaLibrary.cancel'), {type: 'button', dataset: {'sofaLibraryAction': 'cancel-remove'}});
+      if (confirmRemove) confirmRemove.disabled = isBusy;
+      if (cancelRemove) cancelRemove.disabled = isBusy;
+      confirmRemove?.addEventListener?.('click', () => {
+        void this.runAction('remove', library, () => this.client.remove(library.id, {revision: this.currentRevisionFor(library)}));
+      });
+      cancelRemove?.addEventListener?.('click', () => {
+        if (this.busyAction || this.downloadActive) return;
+        this.pendingRemoveId = null;
+        this.#patchPendingRemove();
+      });
+      append(confirmActions, confirmRemove, cancelRemove);
+      append(confirmBar, promptText, confirmActions);
+      rowRec.confirmBar = confirmBar;
+      rowRec.confirmRemoveBtn = confirmRemove;
+      rowRec.cancelRemoveBtn = cancelRemove;
+      syncChildren(rowRec.row, [
+        rowRec.rowHeader,
+        rowRec.summary,
+        rowRec.controls,
+        rowRec.disabledHint,
+        rowRec.confirmBar,
+        rowRec.entryList,
+        rowRec.startWizardBtn,
+      ]);
+    } else if (!shouldShow && rowRec.confirmBar) {
+      rowRec.confirmBar = null;
+      rowRec.confirmRemoveBtn = null;
+      rowRec.cancelRemoveBtn = null;
+      syncChildren(rowRec.row, [
+        rowRec.rowHeader,
+        rowRec.summary,
+        rowRec.controls,
+        rowRec.disabledHint,
+        rowRec.entryList,
+        rowRec.startWizardBtn,
+      ]);
+    } else if (shouldShow && rowRec.confirmBar) {
+      if (rowRec.confirmRemoveBtn) rowRec.confirmRemoveBtn.disabled = isBusy;
+      if (rowRec.cancelRemoveBtn) rowRec.cancelRemoveBtn.disabled = isBusy;
+    }
+  }
+  #patchPendingRemove(shell = null) {
+    const target = shell ?? (this.#isShellMounted() ? this.#shell : null);
+    if (!target) {
+      if (this.container) this.render();
+      return;
+    }
+    const isBusy = this.busyAction !== null || this.downloadActive;
+    for (const rowRec of target.libraryRows.values()) {
+      this.#syncRowConfirmBar(rowRec, isBusy);
+    }
+  }
+  #patchListBusyState(shell) {
+    const isBusy = this.busyAction !== null || this.downloadActive;
+    if (shell.emptyFocusPathBtn) shell.emptyFocusPathBtn.disabled = isBusy;
+    for (const rowRec of shell.libraryRows.values()) {
+      if (rowRec.toggleBtn) rowRec.toggleBtn.disabled = isBusy;
+      if (rowRec.rescanBtn) rowRec.rescanBtn.disabled = isBusy;
+      this.#syncRowConfirmBar(rowRec, isBusy);
+    }
+  }
+  #patchListSection(shell, locale) {
+    const isBusy = this.busyAction !== null || this.downloadActive;
+    const isScanning = this.busyAction?.kind === 'scan' || this.busyAction?.kind === 'rescan';
+    const isRefreshing = this.busyAction?.kind === 'refresh';
     const activeMode = this.getConfig()?.binaural?.mode ?? 'hybrid';
     const showWizard = activeMode === 'hybrid' && typeof this.onStartWizard === 'function';
-    const list = el('div', '', {className: 'sofa-library-list', dataset: {'sofaLibraryList': 'true'}});
-    if (this.libraries.length === 0 && !this.error && !isScanning && !isRefreshing) {
-      const emptyCard = el('section', '', {className: 'sofa-library-empty', dataset: {'sofaLibraryEmpty': 'true'}});
-      const emptyTitle = el('h4', t('config.sofaLibrary.emptyTitle'));
-      const emptyBody = el('p', t('config.sofaLibrary.emptyBody'));
-      const emptyActions = el('div', '', {className: 'sofa-library-empty-actions'});
-      const focusPathBtn = el('button', t('config.sofaLibrary.emptyFocusPath'), {type: 'button', dataset: {'sofaLibraryAction': 'focus-path'}});
-      if (focusPathBtn) {
-        focusPathBtn.disabled = isBusy;
-        focusPathBtn.addEventListener?.('click', () => {
+    const showEmpty = this.libraries.length === 0 && !this.error && !isScanning && !isRefreshing;
+    const hasCatalogPacks = this.catalogPacks.length > 0;
+    const nextKey = librariesDataKey(this.libraries, activeMode, showWizard, showEmpty, hasCatalogPacks, locale);
+    if (shell.listKey !== nextKey) {
+      shell.listKey = nextKey;
+      shell.emptyFocusPathBtn = null;
+      shell.libraryRows.clear();
+      const listNodes = [];
+      if (showEmpty) {
+        const emptyCard = el('section', '', {className: 'sofa-library-empty', dataset: {'sofaLibraryEmpty': 'true'}});
+        const emptyTitle = el('h4', t('config.sofaLibrary.emptyTitle'));
+        const emptyBody = el('p', t('config.sofaLibrary.emptyBody'));
+        const emptyActions = el('div', '', {className: 'sofa-library-empty-actions'});
+        const focusPathBtn = el('button', t('config.sofaLibrary.emptyFocusPath'), {type: 'button', dataset: {'sofaLibraryAction': 'focus-path'}});
+        if (focusPathBtn) {
+          focusPathBtn.disabled = isBusy;
+          focusPathBtn.addEventListener?.('click', () => {
+            if (this.busyAction || this.downloadActive) return;
+            shell.pathInput?.focus?.();
+          });
+        }
+        shell.emptyFocusPathBtn = focusPathBtn;
+        append(emptyActions, focusPathBtn);
+        if (hasCatalogPacks) {
+          const openCatalogBtn = el('button', t('config.sofaLibrary.emptyOpenCatalog'), {type: 'button', dataset: {'sofaLibraryAction': 'open-catalog'}});
+          openCatalogBtn?.addEventListener?.('click', () => {
+            this.catalogOpen = true;
+            this.#patchCatalogOpen();
+            shell.catalogSummary?.focus?.();
+          });
+          append(emptyActions, openCatalogBtn);
+        }
+        append(emptyCard, emptyTitle, emptyBody, emptyActions);
+        listNodes.push(emptyCard);
+      }
+      for (const library of this.libraries) {
+        const entries = Array.isArray(library.results) ? library.results : [];
+        const heads = entries.filter(item => role(item) === 'head');
+        const isDisabled = library.enabled === false;
+        const disabledHintText = t('config.sofaLibrary.disabledLibraryHint');
+        const row = el('section', '', {
+          className: 'sofa-library-row',
+          dataset: {
+            libraryId: library.id,
+            enabled: isDisabled ? 'false' : 'true',
+            ...(library.revision != null ? {libraryRevision: String(library.revision)} : {}),
+          },
+        });
+        const rowHeader = el('div', '', {className: 'sofa-library-row-header'});
+        const title = el('h4', String(library.name ?? library.id ?? ''));
+        append(rowHeader, title);
+        if (isDisabled) {
+          append(rowHeader, el('span', t('config.sofaLibrary.disabledBadge'), {
+            className: 'sofa-library-badge',
+            dataset: {'sofaLibraryBadge': 'disabled'},
+          }));
+        }
+        const summary = el('p', t('config.sofaLibrary.summary', this.summarizeLibraryCounts(library)));
+        const controls = el('div', '', {className: 'sofa-library-controls'});
+        const toggle = el('button', isDisabled ? t('config.sofaLibrary.enable') : t('config.sofaLibrary.disable'), {type: 'button', dataset: {'sofaLibraryAction': 'toggle'}});
+        const rescan = el('button', t('config.sofaLibrary.rescan'), {type: 'button', dataset: {'sofaLibraryAction': 'rescan'}});
+        const remove = el('button', t('config.sofaLibrary.remove'), {type: 'button', dataset: {'sofaLibraryAction': 'remove'}});
+        if (toggle) toggle.disabled = isBusy;
+        if (rescan) rescan.disabled = isBusy;
+        if (remove) remove.disabled = isBusy || this.pendingRemoveId === library.id;
+        append(controls, toggle, rescan, remove);
+        toggle?.addEventListener?.('click', () => {
+          void this.runAction('toggle', library, () => this.client.update(library.id, {enabled: isDisabled, revision: this.currentRevisionFor(library)}));
+        });
+        rescan?.addEventListener?.('click', () => { void this.rescanLibrary(library); });
+        remove?.addEventListener?.('click', () => {
           if (this.busyAction || this.downloadActive) return;
-          path?.focus?.();
+          this.pendingRemoveId = library.id;
+          this.#patchPendingRemove();
         });
-      }
-      append(emptyActions, focusPathBtn);
-      if (this.catalogPacks.length > 0) {
-        const openCatalogBtn = el('button', t('config.sofaLibrary.emptyOpenCatalog'), {type: 'button', dataset: {'sofaLibraryAction': 'open-catalog'}});
-        openCatalogBtn?.addEventListener?.('click', () => {
-          this.catalogOpen = true;
-          this.render();
-          const summaryNode = this.container?.querySelector?.('[data-sofa-catalog-summary]');
-          summaryNode?.focus?.();
-        });
-        append(emptyActions, openCatalogBtn);
-      }
-      append(emptyCard, emptyTitle, emptyBody, emptyActions);
-      append(list, emptyCard);
-    }
-    for (const library of this.libraries) {
-      const entries = Array.isArray(library.results) ? library.results : [];
-      const heads = entries.filter(item => role(item) === 'head');
-      const isDisabled = library.enabled === false;
-      const disabledHintText = t('config.sofaLibrary.disabledLibraryHint');
-      const row = el('section', '', {
-        className: 'sofa-library-row',
-        dataset: {
-          libraryId: library.id,
-          enabled: isDisabled ? 'false' : 'true',
-          ...(library.revision != null ? {libraryRevision: String(library.revision)} : {}),
-        },
-      });
-      const rowHeader = el('div', '', {className: 'sofa-library-row-header'});
-      const title = el('h4', String(library.name ?? library.id ?? ''));
-      append(rowHeader, title);
-      if (isDisabled) {
-        append(rowHeader, el('span', t('config.sofaLibrary.disabledBadge'), {
-          className: 'sofa-library-badge',
-          dataset: {'sofaLibraryBadge': 'disabled'},
-        }));
-      }
-      const summary = el('p', t('config.sofaLibrary.summary', this.summarizeLibraryCounts(library)));
-      const controls = el('div', '', {className: 'sofa-library-controls'});
-      const toggle = el('button', isDisabled ? t('config.sofaLibrary.enable') : t('config.sofaLibrary.disable'), {type: 'button', dataset: {'sofaLibraryAction': 'toggle'}});
-      const rescan = el('button', t('config.sofaLibrary.rescan'), {type: 'button', dataset: {'sofaLibraryAction': 'rescan'}});
-      const remove = el('button', t('config.sofaLibrary.remove'), {type: 'button', dataset: {'sofaLibraryAction': 'remove'}});
-      if (toggle) toggle.disabled = isBusy;
-      if (rescan) rescan.disabled = isBusy;
-      if (remove) remove.disabled = isBusy || this.pendingRemoveId === library.id;
-      append(controls, toggle, rescan, remove);
-      toggle?.addEventListener?.('click', () => {
-        void this.runAction('toggle', library, () => this.client.update(library.id, {enabled: isDisabled, revision: this.currentRevisionFor(library)}));
-      });
-      rescan?.addEventListener?.('click', () => { void this.rescanLibrary(library); });
-      remove?.addEventListener?.('click', () => {
-        if (this.busyAction || this.downloadActive) return;
-        this.pendingRemoveId = library.id;
-        this.render();
-      });
-      append(row, rowHeader, summary, controls);
-      if (isDisabled) {
-        append(row, el('p', disabledHintText, {className: 'sofa-library-disabled-hint', dataset: {'sofaLibraryDisabledHint': 'true'}}));
-      }
-      if (this.pendingRemoveId === library.id) {
-        const confirmBar = el('div', '', {className: 'sofa-library-confirm', role: 'region', dataset: {'sofaRemoveConfirm': library.id}});
-        const promptText = el('p', t('config.sofaLibrary.confirmRemovePrompt', {name: library.name ?? library.id}), {className: 'sofa-library-confirm-prompt'});
-        const confirmActions = el('div', '', {className: 'sofa-library-confirm-actions'});
-        const confirmRemove = el('button', t('config.sofaLibrary.confirmRemove'), {type: 'button', className: 'sofa-library-danger', dataset: {'sofaLibraryAction': 'confirm-remove'}});
-        const cancelRemove = el('button', t('config.sofaLibrary.cancel'), {type: 'button', dataset: {'sofaLibraryAction': 'cancel-remove'}});
-        if (confirmRemove) confirmRemove.disabled = isBusy;
-        if (cancelRemove) cancelRemove.disabled = isBusy;
-        confirmRemove?.addEventListener?.('click', () => {
-          void this.runAction('remove', library, () => this.client.remove(library.id, {revision: this.currentRevisionFor(library)}));
-        });
-        cancelRemove?.addEventListener?.('click', () => {
-          if (this.busyAction || this.downloadActive) return;
-          this.pendingRemoveId = null;
-          this.render();
-        });
-        append(confirmActions, confirmRemove, cancelRemove);
-        append(confirmBar, promptText, confirmActions);
-        append(row, confirmBar);
-      }
-      const entryList = el('ul', '', {className: 'sofa-library-entries'});
-      for (const entry of entries) {
-        const entryRole = role(entry);
-        const item = el('li', '', {
-          dataset: {role: entryRole, status: libraryEntryStatus(entry)},
-        });
-        const pathLabel = el('span', `${entry.path ?? ''} · ${libraryEntryRoleLabel(entry)} · ${libraryEntryStatusLabel(entry)}`, {className: 'sofa-library-entry-path'});
-        if (accepted(entry)) {
-          const applicable = isLibraryRoleApplicableForMode(entryRole, activeMode);
-          const mismatch = applicable ? '' : modeMismatchNotice(entryRole);
-          const canUse = !isDisabled && applicable;
-          const useTitle = isDisabled ? disabledHintText : (mismatch || undefined);
-          const use = el('button', t('config.sofaLibrary.useProfile'), {
+        const disabledHint = isDisabled
+          ? el('p', disabledHintText, {className: 'sofa-library-disabled-hint', dataset: {'sofaLibraryDisabledHint': 'true'}})
+          : null;
+        const entryList = el('ul', '', {className: 'sofa-library-entries'});
+        for (const entry of entries) {
+          const entryRole = role(entry);
+          const item = el('li', '', {
+            dataset: {role: entryRole, status: libraryEntryStatus(entry)},
+          });
+          const pathLabel = el('span', `${entry.path ?? ''} · ${libraryEntryRoleLabel(entry)} · ${libraryEntryStatusLabel(entry)}`, {className: 'sofa-library-entry-path'});
+          if (accepted(entry)) {
+            const applicable = isLibraryRoleApplicableForMode(entryRole, activeMode);
+            const mismatch = applicable ? '' : modeMismatchNotice(entryRole);
+            const canUse = !isDisabled && applicable;
+            const useTitle = isDisabled ? disabledHintText : (mismatch || undefined);
+            const use = el('button', t('config.sofaLibrary.useProfile'), {
+              type: 'button',
+              title: useTitle,
+              'aria-disabled': canUse ? undefined : 'true',
+              dataset: {
+                'sofaLibraryAction': 'use',
+                'sofaEntryRole': entryRole,
+                ...(applicable ? {} : {'modeMismatch': 'true'}),
+                ...(isDisabled ? {'libraryDisabled': 'true'} : {}),
+              },
+            });
+            if (use) {
+              use.disabled = !canUse;
+              use.addEventListener?.('click', () => this.setProfile(entry, library));
+            }
+            if (mismatch && !isDisabled) {
+              const meta = el('div', '', {className: 'sofa-library-entry-meta'});
+              append(meta, pathLabel, el('small', mismatch, {className: 'sofa-library-mode-hint'}));
+              append(item, meta, use);
+            } else {
+              append(item, pathLabel, use);
+            }
+          } else {
+            append(item, pathLabel);
+          }
+          append(entryList, item);
+        }
+        let startWizardBtn = null;
+        if (showWizard && heads.some(accepted)) {
+          startWizardBtn = el('button', t('config.sofaLibrary.startWizard'), {
             type: 'button',
-            title: useTitle,
-            'aria-disabled': canUse ? undefined : 'true',
+            title: isDisabled ? disabledHintText : undefined,
+            'aria-disabled': isDisabled ? 'true' : undefined,
             dataset: {
-              'sofaLibraryAction': 'use',
-              'sofaEntryRole': entryRole,
-              ...(applicable ? {} : {'modeMismatch': 'true'}),
+              'sofaLibraryAction': 'wizard',
               ...(isDisabled ? {'libraryDisabled': 'true'} : {}),
             },
           });
-          if (use) {
-            use.disabled = !canUse;
-            use.addEventListener?.('click', () => this.setProfile(entry, library));
+          if (startWizardBtn) {
+            startWizardBtn.disabled = isDisabled;
+            startWizardBtn.addEventListener?.('click', () => {
+              if (isDisabled) return;
+              this.onStartWizard(heads.filter(accepted));
+            });
           }
-          if (mismatch && !isDisabled) {
-            const meta = el('div', '', {className: 'sofa-library-entry-meta'});
-            append(meta, pathLabel, el('small', mismatch, {className: 'sofa-library-mode-hint'}));
-            append(item, meta, use);
-          } else {
-            append(item, pathLabel, use);
-          }
-        } else {
-          append(item, pathLabel);
         }
-        append(entryList, item);
-      }
-      append(row, entryList);
-      if (showWizard && heads.some(accepted)) {
-        const start = el('button', t('config.sofaLibrary.startWizard'), {
-          type: 'button',
-          title: isDisabled ? disabledHintText : undefined,
-          'aria-disabled': isDisabled ? 'true' : undefined,
-          dataset: {
-            'sofaLibraryAction': 'wizard',
-            ...(isDisabled ? {'libraryDisabled': 'true'} : {}),
-          },
-        });
-        if (start) {
-          start.disabled = isDisabled;
-          start.addEventListener?.('click', () => {
-            if (isDisabled) return;
-            this.onStartWizard(heads.filter(accepted));
-          });
+        append(row, rowHeader, summary, controls, disabledHint, entryList, startWizardBtn);
+        const rowRec = {
+          library,
+          row,
+          rowHeader,
+          summary,
+          controls,
+          disabledHint,
+          entryList,
+          startWizardBtn,
+          toggleBtn: toggle,
+          rescanBtn: rescan,
+          removeBtn: remove,
+          confirmBar: null,
+          confirmRemoveBtn: null,
+          cancelRemoveBtn: null,
+        };
+        if (this.pendingRemoveId === library.id) {
+          this.#syncRowConfirmBar(rowRec, isBusy);
         }
-        append(row, start);
+        shell.libraryRows.set(library.id, rowRec);
+        listNodes.push(row);
       }
-      append(list, row);
+      shell.list.replaceChildren?.(...listNodes);
+    } else {
+      this.#patchListBusyState(shell);
     }
-    append(this.container, list);
+  }
+  #patchFormControls(shell) {
+    const isBusy = this.busyAction !== null || this.downloadActive;
+    const isScanning = this.busyAction?.kind === 'scan' || this.busyAction?.kind === 'rescan';
+    if (shell.pathInput) {
+      if (shell.pathInput.value !== this.draftPath) shell.pathInput.value = this.draftPath;
+      shell.pathInput.disabled = isScanning || this.downloadActive;
+    }
+    if (shell.nameInput) {
+      if (shell.nameInput.value !== this.draftName) shell.nameInput.value = this.draftName;
+      shell.nameInput.disabled = isScanning || this.downloadActive;
+    }
+    if (shell.submitBtn) shell.submitBtn.disabled = isBusy;
+    if (shell.refreshBtn) shell.refreshBtn.disabled = isBusy;
+  }
+  #patchBusyEntry() {
+    if (!this.container || !globalThis.document?.createElement) return;
+    if (!this.#isShellMounted()) {
+      this.render();
+      return;
+    }
+    const shell = this.#shell;
+    this.#patchFormControls(shell);
+    this.#patchPathValidationError(shell);
+    this.#patchStatusBar(shell);
+    this.#patchErrorBanner(shell);
+    if ((typeof this.client?.catalog === 'function' || this.catalogPacks.length > 0) && !this.catalogError) {
+      this.#patchCatalogControls(shell);
+    }
+    if (this.libraries.length === 0) {
+      this.#patchListSection(shell, shell.locale);
+    } else {
+      this.#patchListBusyState(shell);
+    }
+    this.#syncTopLevel(shell);
+  }
+  render() {
+    const shell = this.#ensureShell();
+    if (!shell) return this.container;
+    const locale = this.#syncLocale(shell);
+    this.#patchHeader(shell);
+    this.#patchFormControls(shell);
+    this.#patchPathValidationError(shell);
+    this.#patchStatusBar(shell);
+    this.#patchErrorBanner(shell);
+    this.#patchProfileNotice(shell);
+    this.#patchCatalogSection(shell, locale);
+    this.#patchListSection(shell, locale);
+    this.#syncTopLevel(shell);
     return this.container;
   }
 }
