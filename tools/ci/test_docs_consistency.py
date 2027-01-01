@@ -367,8 +367,11 @@ class DocsConsistencyTests(unittest.TestCase):
             core_scripts,
             "Expected Core script entry points in tools/ci/Test-Candidate.ps1",
         )
+        shared_ps_test_helpers = {"tools/Test-Helpers.ps1"}
         disk_tools_ps_tests = sorted(
-            p.relative_to(ROOT).as_posix() for p in (ROOT / "tools").glob("Test-*.ps1")
+            p.relative_to(ROOT).as_posix()
+            for p in (ROOT / "tools").glob("Test-*.ps1")
+            if p.relative_to(ROOT).as_posix() not in shared_ps_test_helpers
         )
         self.assertTrue(
             disk_tools_ps_tests,

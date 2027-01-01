@@ -2,31 +2,7 @@ $ErrorActionPreference = 'Stop'
 
 $repoRoot = (Resolve-Path "$PSScriptRoot/..").Path
 $resolver = Join-Path $repoRoot 'tools/Resolve-LlvmBin.ps1'
-
-function Assert-PathEqual([string]$Actual, [string]$Expected, [string]$Message) {
-    $normActual = (Resolve-Path -LiteralPath $Actual).Path
-    $normExpected = (Resolve-Path -LiteralPath $Expected).Path
-    if ($normActual -ne $normExpected) {
-        throw "$Message. Expected '$normExpected', got '$normActual'."
-    }
-}
-
-function Assert-Throws([scriptblock]$Action, [string[]]$ExpectedSubstrings, [string]$Message) {
-    $caught = $null
-    try {
-        & $Action | Out-Null
-    } catch {
-        $caught = $_.Exception.Message
-    }
-    if ($null -eq $caught) {
-        throw "$Message. Expected an exception, but none was thrown."
-    }
-    foreach ($needle in $ExpectedSubstrings) {
-        if ($caught -notlike "*$needle*") {
-            throw "$Message. Expected error to contain '$needle', got: $caught"
-        }
-    }
-}
+. (Join-Path $repoRoot 'tools/Test-Helpers.ps1')
 
 function New-FakeBin([string]$Directory, [string[]]$Files) {
     New-Item -ItemType Directory -Path $Directory -Force | Out-Null
@@ -36,7 +12,7 @@ function New-FakeBin([string]$Directory, [string[]]$Files) {
 }
 
 $savedEnv = $env:NSP_LLVM_BIN
-$tempRoot = Join-Path ([IO.Path]::GetTempPath()) ('nsp-resolve-llvm-' + [Guid]::NewGuid().ToString('N'))
+$tempRoot = New-TestTempRoot 'nsp-resolve-llvm'
 
 try {
     New-Item -ItemType Directory -Path $tempRoot -Force | Out-Null
@@ -125,7 +101,5 @@ try {
     Write-Output 'Resolve-LlvmBin.ps1 regression tests passed.'
 } finally {
     $env:NSP_LLVM_BIN = $savedEnv
-    if (Test-Path -LiteralPath $tempRoot) {
-        Remove-Item -LiteralPath $tempRoot -Recurse -Force
-    }
+    Remove-TestTempRoot $tempRoot
 }

@@ -2,31 +2,7 @@ $ErrorActionPreference = 'Stop'
 
 $repoRoot = (Resolve-Path "$PSScriptRoot/..").Path
 . (Join-Path $repoRoot 'tools/MinHookSource.ps1')
-
-function Assert-PathEqual([string]$Actual, [string]$Expected, [string]$Message) {
-    $normActual = (Resolve-Path -LiteralPath $Actual).Path
-    $normExpected = (Resolve-Path -LiteralPath $Expected).Path
-    if ($normActual -ne $normExpected) {
-        throw "$Message. Expected '$normExpected', got '$normActual'."
-    }
-}
-
-function Assert-Throws([scriptblock]$Action, [string[]]$ExpectedSubstrings, [string]$Message) {
-    $caught = $null
-    try {
-        & $Action | Out-Null
-    } catch {
-        $caught = $_.Exception.Message
-    }
-    if ($null -eq $caught) {
-        throw "$Message. Expected an exception, but none was thrown."
-    }
-    foreach ($needle in $ExpectedSubstrings) {
-        if ($caught -notlike "*$needle*") {
-            throw "$Message. Expected error to contain '$needle', got: $caught"
-        }
-    }
-}
+. (Join-Path $repoRoot 'tools/Test-Helpers.ps1')
 
 function Invoke-GitChecked([string[]]$Arguments, [string]$Message) {
     $output = & git @Arguments
@@ -38,7 +14,7 @@ function Invoke-GitChecked([string[]]$Arguments, [string]$Message) {
 
 $savedFakeLog = $env:FAKE_CLANG_LOG
 $savedFakeFailOn = $env:FAKE_CLANG_FAIL_ON
-$tempRoot = Join-Path ([IO.Path]::GetTempPath()) ('nsp-minhook-source-' + [Guid]::NewGuid().ToString('N'))
+$tempRoot = New-TestTempRoot 'nsp-minhook-source'
 
 try {
     New-Item -ItemType Directory -Path $tempRoot -Force | Out-Null
@@ -217,7 +193,5 @@ try {
 } finally {
     $env:FAKE_CLANG_LOG = $savedFakeLog
     $env:FAKE_CLANG_FAIL_ON = $savedFakeFailOn
-    if (Test-Path -LiteralPath $tempRoot) {
-        Remove-Item -LiteralPath $tempRoot -Recurse -Force
-    }
+    Remove-TestTempRoot $tempRoot
 }

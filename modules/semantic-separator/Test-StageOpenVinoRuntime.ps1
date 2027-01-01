@@ -1,23 +1,8 @@
 $ErrorActionPreference = 'Stop'
 
+$repoRoot = (Resolve-Path "$PSScriptRoot/../..").Path
 $helper = Join-Path $PSScriptRoot 'Stage-OpenVinoRuntime.ps1'
-
-function Assert-Throws([scriptblock]$Action, [string[]]$ExpectedSubstrings, [string]$Message) {
-    $caught = $null
-    try {
-        & $Action | Out-Null
-    } catch {
-        $caught = $_.Exception.Message
-    }
-    if ($null -eq $caught) {
-        throw "$Message. Expected an exception, but none was thrown."
-    }
-    foreach ($needle in $ExpectedSubstrings) {
-        if ($caught -notlike "*$needle*") {
-            throw "$Message. Expected error to contain '$needle', got: $caught"
-        }
-    }
-}
+. (Join-Path $repoRoot 'tools/Test-Helpers.ps1')
 
 function Assert-StagedDlls([string]$TargetDir, [string[]]$ExpectedNames, [string]$SourceLibsDir, [string]$Context) {
     $actual = @(Get-ChildItem -LiteralPath $TargetDir -File | ForEach-Object { $_.Name } | Sort-Object)
@@ -53,7 +38,7 @@ $npuDlls = @(
 $cpuDll = 'openvino_intel_cpu_plugin.dll'
 $gpuDll = 'openvino_intel_gpu_plugin.dll'
 
-$tempRoot = Join-Path ([IO.Path]::GetTempPath()) ('nsp-stage-openvino-' + [Guid]::NewGuid().ToString('N'))
+$tempRoot = New-TestTempRoot 'nsp-stage-openvino'
 
 try {
     $fakeOv = Join-Path $tempRoot 'openvino'
@@ -121,7 +106,5 @@ try {
 
     Write-Output 'Stage-OpenVinoRuntime.ps1 regression tests passed.'
 } finally {
-    if (Test-Path -LiteralPath $tempRoot) {
-        Remove-Item -LiteralPath $tempRoot -Recurse -Force
-    }
+    Remove-TestTempRoot $tempRoot
 }
