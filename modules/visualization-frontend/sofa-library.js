@@ -199,15 +199,23 @@ export class SofaLibraryClient {
     if (body?.scanId) this.activeScans.set(body.scanId, {cancelled: false});
     return body;
   }
-  scanStatus(id) { return this.request(`/libraries/scan/${encodeLibraryId(id)}`); }
+  scanStatus(id, options = {}) {
+    const {signal, timeoutMs} = options ?? {};
+    return this.request(`/libraries/scan/${encodeLibraryId(id)}`, {
+      ...(signal ? {signal} : {}),
+      ...(timeoutMs !== undefined ? {timeoutMs} : {}),
+    });
+  }
   async cancel(id) {
     const result = await this.request(`/libraries/scan/${encodeLibraryId(id)}/cancel`, {method: 'POST'});
     this.activeScans.delete(id);
     return result;
   }
-  rescan(id, options = {}) {
+  async rescan(id, options = {}) {
     const {signal, timeoutMs = this.scanTimeoutMs, ...payload} = options ?? {};
-    return this.request(`/libraries/${encodeLibraryId(id)}/rescan`, {method: 'POST', body: JSON.stringify(payload), signal, timeoutMs});
+    const body = await this.request(`/libraries/${encodeLibraryId(id)}/rescan`, {method: 'POST', body: JSON.stringify(payload), signal, timeoutMs});
+    if (body?.scanId) this.activeScans.set(body.scanId, {cancelled: false});
+    return body;
   }
   update(id, patch) { return this.request(`/libraries/${encodeLibraryId(id)}`, {method: 'PATCH', body: JSON.stringify(patch)}); }
   remove(id, {revision} = {}) { return this.request(`/libraries/${encodeLibraryId(id)}`, {method: 'DELETE', body: JSON.stringify({revision})}); }
@@ -245,13 +253,65 @@ export class SofaLibraryClient {
   }
   compilePersonalL1(payload = {}) { return this.request('/calibration/compile-personal-l1', {method: 'POST', body: JSON.stringify(payload)}); }
   selectionSummary(payload = {}) { return this.request('/selection/summary', {method: 'POST', body: JSON.stringify(payload)}); }
-  async scanUntilDone(id, {onProgress, signal, intervalMs = 250} = {}) {
+  async scanUntilDone(id, {onProgress, signal, intervalMs = 250, timeoutMs = 0} = {}) {
+    const effectiveTimeoutMs = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? Number(timeoutMs) : 0;
+    const deadline = effectiveTimeoutMs > 0 ? Date.now() + effectiveTimeoutMs : 0;
+    const makeAbortError = () => Object.assign(new Error('Scan cancelled'), {name: 'AbortError', code: 'ScanCancelled'});
+    const makeTimeoutError = () => Object.assign(
+      new Error(`Request timed out after ${Math.max(1, Math.round(effectiveTimeoutMs / 1000))}s`),
+      {name: 'TimeoutError', code: 'RequestTimeout', timedOut: true, timeoutMs: effectiveTimeoutMs},
+    );
+    const waitInterval = ms => new Promise(resolve => {
+      if (!signal) {
+        setTimeout(resolve, ms);
+        return;
+      }
+      if (signal.aborted) { resolve(); return; }
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        signal.removeEventListener?.('abort', onAbort);
+        resolve();
+      }, ms);
+      signal.addEventListener?.('abort', onAbort, {once: true});
+    });
     while (true) {
-      if (signal?.aborted) { await this.cancel(id); throw Object.assign(new Error('Scan cancelled'), {name: 'AbortError'}); }
-      const state = await this.scanStatus(id);
+      if (signal?.aborted) {
+        await this.cancel(id).catch(() => {});
+        throw makeAbortError();
+      }
+      const remainingMs = deadline > 0 ? deadline - Date.now() : 0;
+      if (deadline > 0 && remainingMs <= 0) {
+        await this.cancel(id).catch(() => {});
+        throw makeTimeoutError();
+      }
+      let state;
+      try {
+        state = await this.scanStatus(id, {
+          ...(signal ? {signal} : {}),
+          ...(deadline > 0 ? {timeoutMs: remainingMs} : {}),
+        });
+      } catch (error) {
+        if (signal?.aborted || error?.name === 'AbortError') {
+          await this.cancel(id).catch(() => {});
+          throw makeAbortError();
+        }
+        if (error?.code === 'RequestTimeout' || error?.name === 'TimeoutError') {
+          await this.cancel(id).catch(() => {});
+          throw makeTimeoutError();
+        }
+        throw error;
+      }
       onProgress?.(state);
-      if (['complete', 'completed', 'done', 'cancelled', 'error', 'failed'].includes(String(state?.status).toLowerCase())) return state;
-      await new Promise(resolve => setTimeout(resolve, intervalMs));
+      const status = String(state?.status ?? '').toLowerCase();
+      if (['complete', 'completed', 'done', 'cancelled', 'error', 'failed'].includes(status)) {
+        this.activeScans.delete(id);
+        return state;
+      }
+      const sleepMs = deadline > 0 ? Math.min(intervalMs, Math.max(0, deadline - Date.now())) : intervalMs;
+      if (sleepMs > 0) await waitInterval(sleepMs);
     }
   }
 }
