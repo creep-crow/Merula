@@ -3815,7 +3815,11 @@
     },
     {
       "path": "modules/semantic-separator/joint_pipeline.h",
-      "sha256": "42360001f94a5502fc3b4112b42f83ba5932e7771156dd9300b39a11e2e860fd"
+      "sha256": "e27c749dfeb5e5ffda4858b777b47a66ec463bf832c5e0608d8af70e0d9cd9d6"
+    },
+    {
+      "path": "modules/semantic-separator/joint_worker_tests.cpp",
+      "sha256": "14d7fe4bb95f74bdd7b125678e8b771842108b4430f6dddac39624a38a7490a3"
     },
     {
       "path": "modules/semantic-separator/shared_model_probe.cpp",
@@ -3835,7 +3839,7 @@
     },
     {
       "path": "modules/semantic-separator/vocal_model.h",
-      "sha256": "1a32794c62ab0185890a6cd3ee994584075807cbdd2e31e74a5c58fcfa9a2ed0"
+      "sha256": "06b251e79f036cf8dbd128325668930cbb4254e01999a87861afa0d4a738c752"
     },
     {
       "path": "modules/semantic-separator/vocal_model_openvino.h",
@@ -5158,5 +5162,5 @@
       "sha256": "9bbc0a87a7c53e20d46a73bdaf2c6c7e62da208569e5fecb134e813c71bdafba"
     }
   ],
-  "file_count": 1285
+  "file_count": 1288
 }
