@@ -4166,11 +4166,11 @@
     },
     {
       "path": "modules/visualization-frontend/sofa-library-panel.js",
-      "sha256": "0420069f28a40ac1d3f392fab8f63411d036035fce47b0e3c3645c16c9cfee67"
+      "sha256": "f24354b48fc2b2b1d6811da3a3c8b05ceab0f45ffbe52168b9c04b53cf281597"
     },
     {
       "path": "modules/visualization-frontend/sofa-library.js",
-      "sha256": "a518e6747af241d31f442c60e9e1b1d0e1fb335ca3586cc0c5936bcb734d05f4"
+      "sha256": "6f48b55a0bc5e87f1cb58f1e5ac5ed8815206a173819c8df83d58cbaadb5fd48"
     },
     {
       "path": "modules/visualization-frontend/sofa-wizard.css",
@@ -4299,7 +4299,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-sofa-library.js",
-      "sha256": "d246016a643698b47bce5ae0797b3214fd35f1fc749540f76a0d1ddf6aeff7dc"
+      "sha256": "14cbf5fcdbd9a8461d2db9ba64ae491d184ff9cbdd8d4ea8770d968424e8df26"
     },
     {
       "path": "modules/visualization-frontend/test-spatial-pattern.js",
@@ -4663,7 +4663,7 @@
     },
     {
       "path": "modules/zig-scheduler/sofa_library_web.zig",
-      "sha256": "e30916a2ed4d072da9445efdee4f8777522777ceb267b3eb07469e2587dad9b7"
+      "sha256": "0ab80927f28fe620427480bb455384841697a9a2a4aa2f6092b4f21e64ad9571"
     },
     {
       "path": "modules/zig-scheduler/stop_proof.zig",

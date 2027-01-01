@@ -19,12 +19,15 @@ const max_sync_subprocesses: usize = 2;
 const max_scan_states: usize = 16;
 
 const win_wait_object_0: u32 = 0x0000_0000;
+const win_wait_object_1: u32 = win_wait_object_0 + 1;
 const win_wait_abandoned: u32 = 0x0000_0080;
 const win_wait_timeout: u32 = 0x0000_0102;
 const win_wait_failed: u32 = 0xFFFF_FFFF;
+const win_wait_slice_ms: u32 = 25;
 
 const ChildWaitOutcome = enum {
     exited,
+    cancelled,
     timed_out,
     wait_failed,
 };
@@ -35,6 +38,11 @@ fn classifyWindowsWaitResult(wait_res: u32) ChildWaitOutcome {
         win_wait_timeout => .timed_out,
         else => .wait_failed,
     };
+}
+
+fn classifyWindowsMultiWaitResult(wait_res: u32, has_cancel_event: bool) ChildWaitOutcome {
+    if (has_cancel_event and wait_res == win_wait_object_1) return .cancelled;
+    return classifyWindowsWaitResult(wait_res);
 }
 
 fn inspectTimeoutMs(command: []const u8) u32 {
@@ -104,6 +112,7 @@ const ScanState = struct {
 const ActiveChild = struct {
     id: std.process.Child.Id,
     job: if (builtin.os.tag == .windows) ?u.c.HANDLE else void = if (builtin.os.tag == .windows) null else {},
+    cancel_event: if (builtin.os.tag == .windows) ?u.c.HANDLE else void = if (builtin.os.tag == .windows) null else {},
 };
 
 const ScanRecord = struct {
@@ -1140,6 +1149,9 @@ fn terminatePosixProcessGroup(active: ActiveChild) void {
 
 fn terminateChildProcess(active: ActiveChild) void {
     if (builtin.os.tag == .windows) {
+        if (active.cancel_event) |ev| {
+            _ = u.c.SetEvent(ev);
+        }
         if (active.job) |job| {
             _ = u.c.TerminateJobObject(job, 1);
         }
@@ -1757,7 +1769,13 @@ fn runChildBoundedWithCancel(
     defer if (builtin.os.tag == .windows) {
         if (child_job) |job| _ = u.c.CloseHandle(job);
     };
-    const active_child = ActiveChild{ .id = child.id, .job = child_job };
+    const cancel_event: if (builtin.os.tag == .windows) ?u.c.HANDLE else void = if (builtin.os.tag == .windows)
+        (if (cancel_scan_id != null) u.c.CreateEventW(null, 1, 0, null) else null)
+    else {};
+    defer if (builtin.os.tag == .windows) {
+        if (cancel_event) |ev| _ = u.c.CloseHandle(ev);
+    };
+    const active_child = ActiveChild{ .id = child.id, .job = child_job, .cancel_event = cancel_event };
 
     if (cancel_scan_id) |scan_id_val| {
         if (!attachScanChild(scan_id_val, active_child)) {
@@ -1814,24 +1832,49 @@ fn runChildBoundedWithCancel(
     var posix_reaped_term: ?std.process.Child.Term = null;
 
     if (builtin.os.tag == .windows) {
-        const wait_res: u32 = if (builtin.is_test and test_wait_result_override != null)
-            test_wait_result_override.?
-        else
-            u.c.WaitForSingleObject(@ptrCast(child.id), timeout_ms);
-        const wait_outcome = classifyWindowsWaitResult(wait_res);
+        var wait_outcome: ChildWaitOutcome = .timed_out;
+        if (builtin.is_test and test_wait_result_override != null) {
+            wait_outcome = classifyWindowsMultiWaitResult(test_wait_result_override.?, cancel_event != null);
+        } else {
+            while (true) {
+                if (cancel_scan_id) |scan_id_val| {
+                    if (isScanCancelled(scan_id_val)) {
+                        wait_outcome = .cancelled;
+                        break;
+                    }
+                }
+                const now_ns = std.time.nanoTimestamp();
+                if (now_ns >= deadline_ns) {
+                    wait_outcome = .timed_out;
+                    break;
+                }
+                const rem_ns = deadline_ns - now_ns;
+                const rem_ms_i128 = @divTrunc(rem_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms);
+                const slice_ms: u32 = @intCast(@min(@max(rem_ms_i128, 1), @as(i128, win_wait_slice_ms)));
+                const wait_res: u32 = if (cancel_event) |ev| blk: {
+                    var handles = [_]u.c.HANDLE{ @ptrCast(child.id), ev };
+                    break :blk u.c.WaitForMultipleObjects(2, &handles, 0, slice_ms);
+                } else u.c.WaitForSingleObject(@ptrCast(child.id), slice_ms);
+                const slice_outcome = classifyWindowsMultiWaitResult(wait_res, cancel_event != null);
+                if (slice_outcome == .timed_out) continue;
+                wait_outcome = slice_outcome;
+                break;
+            }
+        }
         if (cancel_scan_id) |scan_id_val| {
             scan_mutex.lock();
             defer scan_mutex.unlock();
             if (findScanSlotLocked(scan_id_val)) |slot| {
                 const record = &scan_states[slot].?;
                 record.active_child = null;
-                cancelled = record.cancel_requested;
+                cancelled = record.cancel_requested or wait_outcome == .cancelled;
             } else {
                 cancelled = true;
             }
             if (!cancelled) {
                 switch (wait_outcome) {
                     .exited => {},
+                    .cancelled => unreachable,
                     .timed_out => {
                         timed_out = true;
                         terminateChildProcess(active_child);
@@ -1847,6 +1890,10 @@ fn runChildBoundedWithCancel(
         } else {
             switch (wait_outcome) {
                 .exited => {},
+                .cancelled => {
+                    cancelled = true;
+                    terminateChildProcess(active_child);
+                },
                 .timed_out => {
                     timed_out = true;
                     terminateChildProcess(active_child);
@@ -3263,7 +3310,12 @@ fn writeMockScript(dir: std.fs.Dir, name: []const u8, content: []const u8) ![]u8
     if (builtin.os.tag != .windows) {
         try file.chmod(0o755);
     }
-    return try dir.realpathAlloc(u.a, name);
+    const resolved = try dir.realpathAlloc(u.a, name);
+    if (builtin.os.tag == .windows and std.mem.startsWith(u8, resolved, "\\\\?\\")) {
+        defer u.a.free(resolved);
+        return try u.a.dupe(u8, resolved[4..]);
+    }
+    return resolved;
 }
 
 test "runChildBounded terminates stalled subprocess after timeout_ms" {
@@ -3343,6 +3395,11 @@ test "classifyWindowsWaitResult treats WAIT_FAILED and abnormal values as wait_f
     try std.testing.expectEqual(ChildWaitOutcome.wait_failed, classifyWindowsWaitResult(win_wait_failed));
     try std.testing.expectEqual(ChildWaitOutcome.wait_failed, classifyWindowsWaitResult(win_wait_abandoned));
     try std.testing.expectEqual(ChildWaitOutcome.wait_failed, classifyWindowsWaitResult(0x0000_0042));
+    try std.testing.expectEqual(ChildWaitOutcome.cancelled, classifyWindowsMultiWaitResult(win_wait_object_1, true));
+    try std.testing.expectEqual(ChildWaitOutcome.wait_failed, classifyWindowsMultiWaitResult(win_wait_object_1, false));
+    try std.testing.expectEqual(ChildWaitOutcome.exited, classifyWindowsMultiWaitResult(win_wait_object_0, true));
+    try std.testing.expectEqual(ChildWaitOutcome.timed_out, classifyWindowsMultiWaitResult(win_wait_timeout, true));
+    try std.testing.expectEqual(ChildWaitOutcome.wait_failed, classifyWindowsMultiWaitResult(win_wait_failed, true));
 }
 
 test "runChildBounded terminates and reaps boundedly on WAIT_FAILED and abnormal wait results" {
@@ -3511,25 +3568,64 @@ test "sync subprocess admission cap returns HTTP 503 when saturated" {
     try std.testing.expect(std.mem.indexOf(u8, cand_reply.body, "ServerBusy") != null);
 }
 
+test "runChildBoundedWithCancel interrupts long timeout wait immediately on cancelScan" {
+    const cancel_id = scanId();
+    try registerRunningScan(cancel_id, null);
+    const id_text = try std.fmt.allocPrint(u.a, "{d}", .{cancel_id});
+    defer u.a.free(id_text);
+
+    const Canceller = struct {
+        id_text: []const u8,
+        fn run(self: *@This()) void {
+            std.time.sleep(100 * std.time.ns_per_ms);
+            if (cancelScan(self.id_text) catch null) |status| u.a.free(status);
+        }
+    };
+    var canceller = Canceller{ .id_text = id_text };
+    const cancel_thread = try std.Thread.spawn(.{}, Canceller.run, .{&canceller});
+    defer cancel_thread.join();
+
+    const argv: []const []const u8 = if (builtin.os.tag == .windows)
+        &.{ "ping.exe", "-n", "30", "127.0.0.1" }
+    else
+        &.{ "/bin/sleep", "30" };
+
+    const start_ms = std.time.milliTimestamp();
+    const result = runChildBoundedWithCancel(u.a, argv, 64 * 1024, scan_timeout_ms, cancel_id);
+    const elapsed_ms = std.time.milliTimestamp() - start_ms;
+    try std.testing.expectError(error.ChildCancelled, result);
+    try std.testing.expect(elapsed_ms < 3000);
+}
+
 test "async scan returns scanId immediately and cancel terminates running child without modifying sofa-libraries.json" {
-    if (builtin.os.tag == .windows) return;
     defer shutdown();
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const home = try tmp.dir.realpathAlloc(u.a, ".");
-    defer u.a.free(home);
+    const raw_home = try tmp.dir.realpathAlloc(u.a, ".");
+    defer u.a.free(raw_home);
+    const home = if (builtin.os.tag == .windows and std.mem.startsWith(u8, raw_home, "\\\\?\\"))
+        raw_home[4..]
+    else
+        raw_home;
     const started_marker = try u.join(&.{ home, "child-started.txt" });
     defer u.a.free(started_marker);
     const libraries_path = try u.join(&.{ home, "sofa-libraries.json" });
     defer u.a.free(libraries_path);
 
-    const script_body = try u.fmt(
-        "#!/bin/sh\necho $$ > \"{s}\"\nexec /bin/sleep 30\n",
-        .{started_marker},
-    );
+    const script_body = if (builtin.os.tag == .windows)
+        try u.fmt(
+            "@echo off\r\necho started > \"{s}\"\r\nping.exe -n 30 127.0.0.1 > nul\r\n",
+            .{started_marker},
+        )
+    else
+        try u.fmt(
+            "#!/bin/sh\necho $$ > \"{s}\"\nexec /bin/sleep 30\n",
+            .{started_marker},
+        );
     defer u.a.free(script_body);
-    const script_path = try writeMockScript(tmp.dir, "mock-slow-inspect.sh", script_body);
+    const script_name = if (builtin.os.tag == .windows) "mock-slow-inspect.cmd" else "mock-slow-inspect.sh";
+    const script_path = try writeMockScript(tmp.dir, script_name, script_body);
     defer u.a.free(script_path);
 
     test_inspect_executable_override = script_path;
@@ -3551,7 +3647,7 @@ test "async scan returns scanId immediately and cancel terminates running child 
     // Wait until the child subprocess is actually running.
     var started = false;
     var wait_iter: usize = 0;
-    while (wait_iter < 100) : (wait_iter += 1) {
+    while (wait_iter < 200) : (wait_iter += 1) {
         if (u.exists(started_marker)) {
             started = true;
             break;
@@ -3571,7 +3667,7 @@ test "async scan returns scanId immediately and cancel terminates running child 
     // Wait for child handle to clear (proving child exited and was reaped).
     var child_exited = false;
     var reap_iter: usize = 0;
-    while (reap_iter < 100) : (reap_iter += 1) {
+    while (reap_iter < 200) : (reap_iter += 1) {
         scan_mutex.lock();
         const active = if (findScanSlotLocked(id)) |slot| scan_states[slot].?.active_child != null else false;
         scan_mutex.unlock();
@@ -3583,7 +3679,7 @@ test "async scan returns scanId immediately and cancel terminates running child 
     }
     const cancel_elapsed_ms = std.time.milliTimestamp() - cancel_t0;
     try std.testing.expect(child_exited);
-    try std.testing.expect(cancel_elapsed_ms < 500);
+    try std.testing.expect(cancel_elapsed_ms < (if (builtin.os.tag == .windows) @as(i64, 2000) else @as(i64, 500)));
 
     // Status remains cancelled and sofa-libraries.json was never written.
     const status_path = try u.fmt("/api/web/binaural/libraries/scan/{d}", .{id});
