@@ -373,11 +373,25 @@ function createFakeDom() {
       this.checked = false;
       this.hidden = false;
       this.open = false;
+      this.parentNode = null;
+      this.focused = false;
     }
     setAttribute(key, value) { this.attrs[key] = String(value); }
     getAttribute(key) { return this.attrs[key] ?? null; }
+    removeAttribute(key) { delete this.attrs[key]; }
+    focus() { this.focused = true; }
+    remove() {
+      if (!this.parentNode) return;
+      this.parentNode.children = this.parentNode.children.filter(child => child !== this);
+      this.parentNode = null;
+    }
     append(...nodes) {
-      for (const node of nodes) if (node) this.children.push(node);
+      for (const node of nodes) {
+        if (node) {
+          node.parentNode = this;
+          this.children.push(node);
+        }
+      }
     }
     replaceChildren(...nodes) {
       this.children = [];
@@ -596,6 +610,72 @@ function createFakeDom() {
     assert.match(dom.container.querySelector('[data-sofa-library-status-text]')?.textContent ?? '', /Scan cancelled/);
 
     console.log('SOFA panel revision sync, 409 recovery, inline delete guard, busy locks, and scan cancel tests passed');
+  } finally {
+    dom.restore();
+  }
+}
+
+// Unified scan runner error semantics: scan() rethrows timeouts/failures while rescanLibrary() returns null
+{
+  const dom = createFakeDom();
+  try {
+    let nextScanError = null;
+    let nextRescanError = null;
+    const sonicomLib = {id: 'sonicom', name: 'SONICOM', revision: 4, enabled: true, results: []};
+    const errorPanel = new SofaLibraryPanel({
+      container: dom.container,
+      scanTimeoutMs: 15000,
+      client: {
+        libraries: async () => ({revision: 4, libraries: [sonicomLib]}),
+        scan: async () => { throw nextScanError; },
+        rescan: async () => { throw nextRescanError; },
+      },
+    });
+    await errorPanel.refresh(true);
+
+    // 1. scan() rethrows RequestTimeout and exposes localized timeout status
+    const scanTimeoutError = Object.assign(new Error('Request timed out'), {code: 'RequestTimeout', timeoutMs: 15000});
+    nextScanError = scanTimeoutError;
+    await assert.rejects(() => errorPanel.scan('D:/slow-sofa-pack', 'Slow Pack'), err => err === scanTimeoutError);
+    assert.equal(errorPanel.busyAction, null);
+    assert.equal(errorPanel.activeScanController, null);
+    assert.equal(errorPanel.error, null);
+    assert.equal(errorPanel.statusTone, 'error');
+    assert.equal(dom.container.querySelector('[data-sofa-library-status]')?.dataset.tone, 'error');
+    assert.match(dom.container.querySelector('[data-sofa-library-status-text]')?.textContent ?? '', /Scan timed out after 15s/);
+
+    // 2. scan() rethrows non-abort failure errors and records panel error
+    const scanFailureError = new Error('Disk read failed');
+    nextScanError = scanFailureError;
+    await assert.rejects(() => errorPanel.scan('D:/broken-sofa-pack', 'Broken Pack'), err => err === scanFailureError);
+    assert.equal(errorPanel.busyAction, null);
+    assert.equal(errorPanel.activeScanController, null);
+    assert.equal(errorPanel.error, scanFailureError);
+    assert.match(dom.container.children.find(node => node.className === 'sofa-library-error')?.textContent ?? '', /Disk read failed/);
+
+    // 3. rescanLibrary() returns null on RequestTimeout and exposes localized timeout status
+    const rescanTimeoutError = Object.assign(new Error('Request timed out'), {code: 'RequestTimeout', timeoutMs: 15000});
+    nextRescanError = rescanTimeoutError;
+    const timeoutResult = await errorPanel.rescanLibrary(sonicomLib);
+    assert.equal(timeoutResult, null);
+    assert.equal(errorPanel.busyAction, null);
+    assert.equal(errorPanel.activeScanController, null);
+    assert.equal(errorPanel.error, null);
+    assert.equal(errorPanel.statusTone, 'error');
+    assert.equal(dom.container.querySelector('[data-sofa-library-status]')?.dataset.tone, 'error');
+    assert.match(dom.container.querySelector('[data-sofa-library-status-text]')?.textContent ?? '', /Scan timed out after 15s/);
+
+    // 4. rescanLibrary() returns null on non-abort failure errors and records panel error
+    const rescanFailureError = new Error('Permission denied');
+    nextRescanError = rescanFailureError;
+    const failureResult = await errorPanel.rescanLibrary(sonicomLib);
+    assert.equal(failureResult, null);
+    assert.equal(errorPanel.busyAction, null);
+    assert.equal(errorPanel.activeScanController, null);
+    assert.equal(errorPanel.error, rescanFailureError);
+    assert.match(dom.container.children.find(node => node.className === 'sofa-library-error')?.textContent ?? '', /Permission denied/);
+
+    console.log('SOFA panel scan vs rescanLibrary timeout and failure semantics tests passed');
   } finally {
     dom.restore();
   }
@@ -1035,4 +1115,539 @@ assert.match(
   /@media\s*\(max-width:\s*640px\)\s*\{[\s\S]*\.sofa-library-import\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)[\s\S]*\.sofa-library-controls\s*\{[^}]*flex-wrap:\s*wrap/s,
   'Expected @media (max-width: 640px) rule constraining .sofa-library-import and wrapping .sofa-library-controls',
 );
+hasRuleWithProps(sofaWizardCss, '\\.sofa-library-empty\\s*', [/min-width:\s*0/, /grid-template-columns:\s*minmax\(0,\s*1fr\)/, /var\(--bg-well\)/, /var\(--border-control\)/]);
+hasRuleWithProps(sofaWizardCss, '\\.sofa-library-badge\\s*', [/var\(--bg-well\)/, /var\(--border-control\)/, /var\(--ink-secondary\)/]);
+hasRuleWithProps(sofaWizardCss, "\\.sofa-library-row\\[data-enabled='false'\\] button\\[data-sofa-library-action='toggle'\\]", [/var\(--accent\)/]);
+hasRuleWithProps(sofaWizardCss, "\\.sofa-library-import input\\[aria-invalid='true'\\]", [/var\(--danger\)/]);
 console.log('SOFA library mobile overflow DOM and CSS regression tests passed');
+
+// Full state cues, empty state, empty-path validation, post-scan summaries, and download concurrency lock (EN & ZH)
+{
+  const prevLocale = getLanguage();
+  try {
+    for (const locale of ['en', 'zh']) {
+      setLanguage(locale);
+      const dom = createFakeDom();
+      try {
+        // 1. Empty state card with and without catalog packs, plus quick-start actions
+        const emptyClient = {
+          libraries: async () => ({revision: 1, libraries: []}),
+          catalog: async () => ({
+            defaultRoot: 'D:/sofas',
+            packs: [{id: 'sadie2-v2-2-human-48k', name: 'SADIE II', subjectCount: 18, sampleRateHz: 48000, approxSizeMb: 170, license: 'Apache-2.0', commercialSafe: true}],
+          }),
+          scan: async () => { throw new Error('scan should not be called'); },
+        };
+        const emptyPanel = new SofaLibraryPanel({container: dom.container, client: emptyClient});
+        await emptyPanel.refresh(true);
+        const emptyCard = dom.container.querySelector('[data-sofa-library-empty="true"]');
+        assert.ok(emptyCard, `${locale}: empty state card must render when libraries is empty`);
+        const focusPathBtn = emptyCard.querySelector('[data-sofa-library-action="focus-path"]');
+        const openCatalogBtn = emptyCard.querySelector('[data-sofa-library-action="open-catalog"]');
+        assert.ok(focusPathBtn && openCatalogBtn, `${locale}: both empty-state quick-start actions must render when catalog packs exist`);
+        focusPathBtn.dispatch('click');
+        assert.equal(dom.container.querySelector('[data-sofa-library-input="path"]').focused, true, `${locale}: focus-path action must focus path input`);
+        openCatalogBtn.dispatch('click');
+        assert.equal(emptyPanel.catalogOpen, true, `${locale}: open-catalog action must open catalog disclosure`);
+        assert.equal(dom.container.querySelector('[data-sofa-catalog="true"]').open, true);
+        assert.equal(dom.container.querySelector('[data-sofa-catalog-summary="true"]').focused, true);
+
+        // Omit catalog button when no catalog packs are available, and omit empty card when error is set
+        emptyPanel.catalogPacks = [];
+        emptyPanel.render();
+        assert.ok(dom.container.querySelector('[data-sofa-library-empty="true"]'));
+        assert.equal(dom.container.querySelector('[data-sofa-library-action="open-catalog"]'), null);
+        emptyPanel.error = new Error('Offline');
+        emptyPanel.render();
+        assert.equal(dom.container.querySelector('[data-sofa-library-empty="true"]'), null, `${locale}: empty state must not render when error is present`);
+        emptyPanel.error = null;
+        emptyPanel.render();
+
+        // 2. Empty and whitespace path submits show inline validation, set aria-invalid, focus path input, and clear on input
+        let emptyScanCalls = 0;
+        emptyClient.scan = async () => { emptyScanCalls += 1; return {library: {id: 'never'}}; };
+        const form = dom.container.querySelector('[data-sofa-library-form="true"]');
+        const pathInput = dom.container.querySelector('[data-sofa-library-input="path"]');
+        pathInput.value = '   ';
+        form.dispatch('submit');
+        assert.equal(emptyScanCalls, 0, `${locale}: whitespace submit must not call client.scan()`);
+        assert.ok(emptyPanel.pathValidationError.length > 0, `${locale}: pathValidationError must be populated`);
+        const invalidatedPath = dom.container.querySelector('[data-sofa-library-input="path"]');
+        assert.equal(invalidatedPath.getAttribute('aria-invalid'), 'true');
+        assert.equal(invalidatedPath.focused, true);
+        const pathErrNode = dom.container.querySelector('[data-sofa-library-path-error="true"]');
+        assert.ok(pathErrNode && pathErrNode.textContent === emptyPanel.pathValidationError);
+        invalidatedPath.value = 'D:/sofas/kemar';
+        invalidatedPath.dispatch('input');
+        assert.equal(emptyPanel.pathValidationError, '');
+        assert.equal(invalidatedPath.getAttribute('aria-invalid'), null);
+        assert.equal(dom.container.querySelector('[data-sofa-library-path-error="true"]'), null);
+
+        // 3. Disabled library row cues, blocked Use profile & wizard, setProfile guard, Rescan/Remove preserved, and re-enable recovery
+        const kemarHead = {path: 'D:/heads/kemar_48k.sofa', role: 'human_hrtf', duplicate: false};
+        const activeHead = {path: 'D:/heads/p0203.sofa', role: 'human_hrtf', duplicate: false};
+        const rejectedHead = {path: 'D:/heads/bad.sofa', role: 'rejected', reason: 'UnsupportedSOFAConvention'};
+        const activeRoom = {path: 'D:/rooms/hall.sofa', role: 'room_brir', duplicate: false};
+        let libRevision = 10;
+        let libs = [
+          {id: 'lib-active', name: 'Active Pack', revision: 10, enabled: true, results: [activeHead, activeRoom, rejectedHead]},
+          {id: 'lib-kemar', name: 'KEMAR Reference', revision: 10, enabled: false, results: [kemarHead]},
+        ];
+        let wizardCalls = 0;
+        let configChanges = 0;
+        const cfg = {binaural: {mode: 'hybrid', sofaFile: 'D:/heads/current.sofa', brirFile: 'D:/rooms/current.sofa'}};
+        let scanCalls = 0;
+        let rescanCalls = 0;
+        let updateCalls = 0;
+        let refreshCalls = 0;
+        let releaseDownload = null;
+        const fullClient = {
+          libraries: async () => {
+            refreshCalls += 1;
+            return {revision: libRevision, libraries: libs.map(l => ({...l, results: l.results.slice()}))};
+          },
+          catalog: async () => ({
+            defaultRoot: 'D:/sofas',
+            packs: [{id: 'sadie2-v2-2-human-48k', name: 'SADIE II', subjectCount: 18, sampleRateHz: 48000, approxSizeMb: 170, license: 'Apache-2.0', commercialSafe: true}],
+          }),
+          update: async (id, patch) => {
+            updateCalls += 1;
+            libRevision += 1;
+            libs = libs.map(item => (item.id === id ? {...item, enabled: patch.enabled, revision: libRevision} : {...item, revision: libRevision}));
+            return {revision: libRevision, library: libs.find(item => item.id === id)};
+          },
+          scan: async () => {
+            scanCalls += 1;
+            libRevision += 1;
+            const scanned = {
+              id: 'lib-scanned',
+              name: 'Scanned Pack',
+              revision: libRevision,
+              enabled: true,
+              results: [
+                {path: 'D:/new/h1.sofa', role: 'human_hrtf', duplicate: false},
+                {path: 'D:/new/h2.sofa', role: 'rejected', reason: 'bad'},
+                {path: 'D:/new/r1.sofa', role: 'room_brir', duplicate: false},
+              ],
+            };
+            libs = [...libs, scanned];
+            return {revision: libRevision, library: scanned};
+          },
+          rescan: async id => {
+            rescanCalls += 1;
+            libRevision += 1;
+            libs = libs.map(item => (item.id === id ? {
+              ...item,
+              revision: libRevision,
+              results: [
+                kemarHead,
+                {path: 'D:/heads/kemar_dup.sofa', role: 'human_hrtf', duplicate: true},
+                {path: 'D:/rooms/kemar_room.sofa', role: 'room_brir', duplicate: false},
+              ],
+            } : item));
+            return {revision: libRevision, library: libs.find(item => item.id === id)};
+          },
+          startCatalogDownload: async () => ({downloadId: 'dl-lock-1', status: 'downloading'}),
+          waitCatalogDownload: async () => new Promise(resolve => {
+            releaseDownload = () => resolve({downloadId: 'dl-lock-1', status: 'complete', completed: 1, total: 1});
+          }),
+          cancelCatalogDownload: async () => ({downloadId: 'dl-lock-1', status: 'cancelled'}),
+        };
+
+        const fullPanel = new SofaLibraryPanel({
+          container: dom.container,
+          client: fullClient,
+          getConfig: () => cfg,
+          onChange: () => { configChanges += 1; },
+          onStartWizard: () => { wizardCalls += 1; },
+        });
+        await fullPanel.refresh(true);
+
+        const activeRow = dom.container.querySelector('[data-library-id="lib-active"]');
+        const kemarRow = dom.container.querySelector('[data-library-id="lib-kemar"]');
+        assert.equal(activeRow.dataset.enabled, 'true');
+        assert.equal(kemarRow.dataset.enabled, 'false');
+        assert.equal(activeRow.querySelector('[data-sofa-library-badge="disabled"]'), null);
+        const disabledBadge = kemarRow.querySelector('[data-sofa-library-badge="disabled"]');
+        assert.ok(disabledBadge && disabledBadge.textContent === (locale === 'zh' ? '已禁用' : 'Disabled'));
+        assert.ok(kemarRow.querySelector('[data-sofa-library-disabled-hint="true"]'));
+        assert.equal(kemarRow.querySelector('[data-sofa-library-action="rescan"]').disabled, false, `${locale}: Rescan remains enabled on disabled library`);
+        assert.equal(kemarRow.querySelector('[data-sofa-library-action="remove"]').disabled, false, `${locale}: Remove remains enabled on disabled library`);
+
+        const kemarUse = kemarRow.querySelector('[data-sofa-library-action="use"]');
+        const kemarWiz = kemarRow.querySelector('[data-sofa-library-action="wizard"]');
+        assert.equal(kemarUse.disabled, true);
+        assert.equal(kemarUse.getAttribute('aria-disabled'), 'true');
+        assert.ok((kemarUse.getAttribute('title') ?? '').length > 0);
+        assert.equal(kemarWiz.disabled, true);
+        assert.equal(kemarWiz.getAttribute('aria-disabled'), 'true');
+        assert.ok((kemarWiz.getAttribute('title') ?? '').length > 0);
+
+        kemarUse.dispatch('click');
+        kemarWiz.dispatch('click');
+        assert.equal(wizardCalls, 0);
+        assert.equal(configChanges, 0);
+        assert.equal(fullPanel.setProfile(kemarHead), false, `${locale}: direct setProfile() on disabled library entry must return false`);
+        assert.equal(cfg.binaural.sofaFile, 'D:/heads/current.sofa');
+        assert.equal(configChanges, 0);
+
+        // Re-enable KEMAR Reference and verify controls recover immediately
+        kemarRow.querySelector('[data-sofa-library-action="toggle"]').dispatch('click');
+        await new Promise(resolve => setTimeout(resolve, 10));
+        const reenabledKemar = dom.container.querySelector('[data-library-id="lib-kemar"]');
+        assert.equal(reenabledKemar.dataset.enabled, 'true');
+        assert.equal(reenabledKemar.querySelector('[data-sofa-library-badge="disabled"]'), null);
+        assert.equal(reenabledKemar.querySelector('[data-sofa-library-action="use"]').disabled, false);
+        assert.equal(reenabledKemar.querySelector('[data-sofa-library-action="wizard"]').disabled, false);
+        assert.equal(fullPanel.setProfile(kemarHead), true);
+        assert.equal(cfg.binaural.sofaFile, 'D:/heads/kemar_48k.sofa');
+
+        // 4. Completed scan() and rescanLibrary() leave persistent summary banners with accepted/rejected counts
+        await fullPanel.scan('D:/new-pack', 'Scanned Pack');
+        const scanStatus = dom.container.querySelector('[data-sofa-library-status-text="true"]')?.textContent ?? '';
+        assert.equal(fullPanel.statusText, scanStatus);
+        if (locale === 'zh') {
+          assert.equal(scanStatus, '扫描完成：头部接受 1，拒绝 1。房间接受 1，拒绝 0。');
+        } else {
+          assert.equal(scanStatus, 'Scan complete: Head accepted 1, rejected 1. Room accepted 1, rejected 0.');
+        }
+
+        await fullPanel.rescanLibrary(libs.find(item => item.id === 'lib-kemar'));
+        const rescanStatus = dom.container.querySelector('[data-sofa-library-status-text="true"]')?.textContent ?? '';
+        assert.equal(fullPanel.statusText, rescanStatus);
+        if (locale === 'zh') {
+          assert.equal(rescanStatus, '扫描完成：头部接受 1，拒绝 1。房间接受 1，拒绝 0。');
+        } else {
+          assert.equal(rescanStatus, 'Scan complete: Head accepted 1, rejected 1. Room accepted 1, rejected 0.');
+        }
+
+        // 5. Active catalog download locks all local controls, shows busy status, and guards local mutations
+        const scanBefore = scanCalls;
+        const rescanBefore = rescanCalls;
+        const updateBefore = updateCalls;
+        const refreshBefore = refreshCalls;
+        const pendingDownload = fullPanel.downloadSelectedCatalog({
+          packIds: ['sadie2-v2-2-human-48k'],
+          acknowledgeLicense: true,
+          intervalMs: 1,
+        });
+        assert.equal(fullPanel.downloadActive, true);
+        assert.equal(dom.container.querySelector('[data-sofa-library-input="path"]').disabled, true);
+        assert.equal(dom.container.querySelector('[data-sofa-library-input="name"]').disabled, true);
+        assert.equal(dom.container.querySelector('[data-sofa-library-action="scan"]').disabled, true);
+        assert.equal(dom.container.querySelector('[data-sofa-library-action="refresh"]').disabled, true);
+        const lockedRow = dom.container.querySelector('[data-library-id="lib-kemar"]');
+        assert.equal(lockedRow.querySelector('[data-sofa-library-action="toggle"]').disabled, true);
+        assert.equal(lockedRow.querySelector('[data-sofa-library-action="rescan"]').disabled, true);
+        assert.equal(lockedRow.querySelector('[data-sofa-library-action="remove"]').disabled, true);
+        const busyText = dom.container.querySelector('[data-sofa-library-status-text="true"]')?.textContent ?? '';
+        assert.ok(busyText.length > 0 && busyText !== rescanStatus, `${locale}: status bar must show download busy message`);
+
+        assert.equal(await fullPanel.scan('D:/blocked'), null);
+        assert.equal(await fullPanel.rescanLibrary(libs[0]), null);
+        await fullPanel.runRefresh();
+        assert.equal(await fullPanel.runAction('toggle', libs[0], () => fullClient.update(libs[0].id, {enabled: false, revision: libRevision})), null);
+        dom.container.querySelector('[data-sofa-library-input="path"]').value = 'D:/blocked';
+        dom.container.querySelector('[data-sofa-library-form="true"]').dispatch('submit');
+        assert.equal(scanCalls, scanBefore);
+        assert.equal(rescanCalls, rescanBefore);
+        assert.equal(updateCalls, updateBefore);
+        assert.equal(refreshCalls, refreshBefore);
+
+        releaseDownload();
+        await pendingDownload;
+        assert.equal(fullPanel.downloadActive, false);
+        assert.equal(dom.container.querySelector('[data-sofa-library-input="path"]').disabled, false);
+        assert.equal(dom.container.querySelector('[data-sofa-library-action="scan"]').disabled, false);
+        assert.equal(dom.container.querySelector('[data-sofa-library-action="refresh"]').disabled, false);
+      } finally {
+        dom.restore();
+      }
+    }
+  } finally {
+    setLanguage(prevLocale);
+  }
+}
+console.log('SOFA library disabled state, empty state, validation, scan summary, and download lock tests passed (en & zh)');
+
+// Regression: async scan() and rescanLibrary() polling (scanUntilDone & scanStatus fallback), cancellation, failure, and timeout
+{
+  const prevLocale = getLanguage();
+  setLanguage('en');
+  const dom = createFakeDom();
+  try {
+    let manifestRev = 1;
+    let manifestLibs = [
+      {
+        id: 'lib-existing',
+        name: 'Existing Pack',
+        revision: 1,
+        enabled: true,
+        results: [{path: 'D:/old/h1.sofa', role: 'human_hrtf', duplicate: false}],
+      },
+    ];
+    let libraryFetchCount = 0;
+    const cancelCalls = [];
+    const pollCounts = new Map();
+    let releaseScanPoll = null;
+    let releaseRescanPoll = null;
+    let cancelScanPollStarted = null;
+    let cancelRescanPollStarted = null;
+
+    const asyncClient = new SofaLibraryClient({
+      base: '/api/web/binaural',
+      fetchImpl: async (url, options = {}) => {
+        if (url === '/api/web/binaural/libraries') {
+          libraryFetchCount += 1;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              revision: manifestRev,
+              libraries: manifestLibs.map(lib => ({...lib, results: lib.results.slice()})),
+            }),
+          };
+        }
+        if (url === '/api/web/binaural/libraries/scan' && options.method === 'POST') {
+          const body = JSON.parse(options.body);
+          if (body.name === 'Async Complete') {
+            return {ok: true, status: 202, json: async () => ({scanId: 'scan-async-1', status: 'running'})};
+          }
+          if (body.name === 'Async Cancel') {
+            return {ok: true, status: 202, json: async () => ({scanId: 'scan-cancel-1', status: 'running'})};
+          }
+          if (body.name === 'Server Cancelled') {
+            return {ok: true, status: 202, json: async () => ({scanId: 'scan-srv-cancel', status: 'running'})};
+          }
+          if (body.name === 'Server Failed') {
+            return {ok: true, status: 202, json: async () => ({scanId: 'scan-srv-fail', status: 'running'})};
+          }
+          if (body.name === 'Async Timeout') {
+            return {ok: true, status: 202, json: async () => ({scanId: 'scan-timeout-1', status: 'running'})};
+          }
+        }
+        if (url === '/api/web/binaural/libraries/lib-existing/rescan' && options.method === 'POST') {
+          const rescanAttempt = (pollCounts.get('rescan-starts') ?? 0) + 1;
+          pollCounts.set('rescan-starts', rescanAttempt);
+          if (rescanAttempt === 1) {
+            return {ok: true, status: 202, json: async () => ({scanId: 'rescan-async-1', status: 'running'})};
+          }
+          if (rescanAttempt === 2) {
+            return {ok: true, status: 202, json: async () => ({scanId: 'rescan-cancel-1', status: 'running'})};
+          }
+          return {ok: true, status: 202, json: async () => ({scanId: 'rescan-fail-1', status: 'running'})};
+        }
+        const cancelMatch = url.match(/\/libraries\/scan\/([^/]+)\/cancel$/);
+        if (cancelMatch && options.method === 'POST') {
+          cancelCalls.push(decodeURIComponent(cancelMatch[1]));
+          return {ok: true, status: 200, json: async () => ({scanId: decodeURIComponent(cancelMatch[1]), status: 'cancelled'})};
+        }
+        const statusMatch = url.match(/\/libraries\/scan\/([^/]+)$/);
+        if (statusMatch) {
+          const id = decodeURIComponent(statusMatch[1]);
+          const count = (pollCounts.get(id) ?? 0) + 1;
+          pollCounts.set(id, count);
+          if (id === 'scan-async-1') {
+            if (count === 1) {
+              await new Promise(resolve => { releaseScanPoll = resolve; });
+              return {ok: true, status: 200, json: async () => ({scanId: id, status: 'running'})};
+            }
+            manifestRev = 2;
+            const newLib = {
+              id: 'lib-async-new',
+              name: 'Async Complete',
+              revision: 2,
+              enabled: true,
+              results: [
+                {path: 'D:/async/h1.sofa', role: 'human_hrtf', duplicate: false},
+                {path: 'D:/async/h2.sofa', role: 'human_hrtf', duplicate: false},
+                {path: 'D:/async/h3.sofa', role: 'rejected', reason: 'bad'},
+                {path: 'D:/async/r1.sofa', role: 'room_brir', duplicate: false},
+              ],
+            };
+            manifestLibs = [...manifestLibs, newLib];
+            return {ok: true, status: 200, json: async () => ({scanId: id, status: 'complete', results: newLib.results, summary: {}})};
+          }
+          if (id === 'rescan-async-1') {
+            if (count === 1) {
+              await new Promise(resolve => { releaseRescanPoll = resolve; });
+              return {ok: true, status: 200, json: async () => ({scanId: id, status: 'running'})};
+            }
+            manifestRev = 3;
+            const updatedResults = [
+              {path: 'D:/old/h1.sofa', role: 'human_hrtf', duplicate: false},
+              {path: 'D:/old/h2.sofa', role: 'human_hrtf', duplicate: false},
+              {path: 'D:/old/r1.sofa', role: 'room_brir', duplicate: false},
+              {path: 'D:/old/r2.sofa', role: 'room_brir', duplicate: true},
+            ];
+            manifestLibs = manifestLibs.map(lib => (lib.id === 'lib-existing' ? {...lib, revision: 3, results: updatedResults} : lib));
+            return {ok: true, status: 200, json: async () => ({scanId: id, status: 'complete', results: updatedResults, summary: {}})};
+          }
+          if (id === 'scan-cancel-1') {
+            cancelScanPollStarted?.();
+            return {ok: true, status: 200, json: async () => ({scanId: id, status: 'running'})};
+          }
+          if (id === 'rescan-cancel-1') {
+            cancelRescanPollStarted?.();
+            return {ok: true, status: 200, json: async () => ({scanId: id, status: 'running'})};
+          }
+          if (id === 'scan-srv-cancel') {
+            return {ok: true, status: 200, json: async () => ({scanId: id, status: 'cancelled'})};
+          }
+          if (id === 'scan-srv-fail' || id === 'rescan-fail-1') {
+            return {ok: true, status: 200, json: async () => ({scanId: id, status: 'failed', error: 'BinauralInspectFailed'})};
+          }
+          if (id === 'scan-timeout-1') {
+            return {ok: true, status: 200, json: async () => ({scanId: id, status: 'running'})};
+          }
+        }
+        return {ok: true, status: 200, json: async () => ({})};
+      },
+    });
+
+    const asyncPanel = new SofaLibraryPanel({
+      container: dom.container,
+      client: asyncClient,
+      scanPollIntervalMs: 5,
+    });
+    await asyncPanel.refresh(true);
+    assert.equal(libraryFetchCount, 1);
+
+    // 1. Async scan(): waits for scanUntilDone polling before refreshing manifest and showing completion summary
+    const scanPromise = asyncPanel.scan('D:/async', 'Async Complete');
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(asyncPanel.busyAction?.kind, 'scan');
+    assert.equal(asyncPanel.activeScanId, 'scan-async-1');
+    assert.equal(libraryFetchCount, 1, 'Manifest must NOT be refreshed while scan is still running');
+    assert.ok(dom.container.querySelector('[data-sofa-library-action="cancel-scan"]'));
+    releaseScanPoll();
+    const scanOutcome = await scanPromise;
+    assert.equal(scanOutcome.status, 'complete');
+    assert.equal(pollCounts.get('scan-async-1'), 2);
+    assert.equal(libraryFetchCount, 2, 'Manifest must be refreshed once scan reaches complete');
+    assert.equal(asyncPanel.busyAction, null);
+    assert.equal(asyncPanel.activeScanId, null);
+    assert.equal(asyncPanel.libraries.some(lib => lib.id === 'lib-async-new'), true);
+    assert.equal(asyncPanel.statusText, 'Scan complete: Head accepted 2, rejected 1. Room accepted 1, rejected 0.');
+    assert.equal(asyncClient.activeScans.has('scan-async-1'), false);
+
+    // 2. Async rescanLibrary(): waits for scanUntilDone polling before refreshing manifest and summarizing updated counts
+    const existingLib = asyncPanel.libraries.find(lib => lib.id === 'lib-existing');
+    const rescanPromise = asyncPanel.rescanLibrary(existingLib);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(asyncPanel.busyAction?.kind, 'rescan');
+    assert.equal(asyncPanel.activeScanId, 'rescan-async-1');
+    assert.equal(libraryFetchCount, 2, 'Manifest must NOT be refreshed while rescan is still running');
+    releaseRescanPoll();
+    const rescanOutcome = await rescanPromise;
+    assert.equal(rescanOutcome.status, 'complete');
+    assert.equal(pollCounts.get('rescan-async-1'), 2);
+    assert.equal(libraryFetchCount, 3, 'Manifest must be refreshed once rescan completes');
+    assert.equal(asyncPanel.statusText, 'Scan complete: Head accepted 2, rejected 0. Room accepted 1, rejected 1.');
+    assert.equal(asyncClient.activeScans.has('rescan-async-1'), false);
+
+    // 3. Cancel during async scan() polling calls POST /cancel, skips manifest refresh, preserves draftPath, shows Scan cancelled
+    const scanPollReady = new Promise(resolve => { cancelScanPollStarted = resolve; });
+    const cancellingScan = asyncPanel.scan('D:/cancel-me', 'Async Cancel');
+    await scanPollReady;
+    const cancelBtn1 = dom.container.querySelector('[data-sofa-library-action="cancel-scan"]');
+    assert.ok(cancelBtn1 && !cancelBtn1.disabled);
+    cancelBtn1.dispatch('click');
+    const cancelledScanResult = await cancellingScan;
+    assert.equal(cancelledScanResult.cancelled, true);
+    assert.deepEqual(cancelCalls, ['scan-cancel-1']);
+    assert.equal(libraryFetchCount, 3, 'Cancelled scan must not refresh stale manifest as completed');
+    assert.equal(asyncPanel.error, null);
+    assert.equal(asyncPanel.busyAction, null);
+    assert.equal(asyncPanel.draftPath, 'D:/cancel-me');
+    assert.match(asyncPanel.statusText, /Scan cancelled/);
+
+    // 4. Cancel during async rescanLibrary() polling calls POST /cancel and shows Scan cancelled
+    const rescanPollReady = new Promise(resolve => { cancelRescanPollStarted = resolve; });
+    const cancellingRescan = asyncPanel.rescanLibrary(existingLib);
+    await rescanPollReady;
+    const cancelBtn2 = dom.container.querySelector('[data-sofa-library-action="cancel-scan"]');
+    assert.ok(cancelBtn2 && !cancelBtn2.disabled);
+    cancelBtn2.dispatch('click');
+    const cancelledRescanResult = await cancellingRescan;
+    assert.equal(cancelledRescanResult.cancelled, true);
+    assert.deepEqual(cancelCalls, ['scan-cancel-1', 'rescan-cancel-1']);
+    assert.equal(libraryFetchCount, 3);
+    assert.equal(asyncPanel.error, null);
+    assert.equal(asyncPanel.busyAction, null);
+    assert.match(asyncPanel.statusText, /Scan cancelled/);
+
+    // 5. Server-side cancelled and failed terminal statuses are handled cleanly (never reported as Scan complete)
+    const srvCancelResult = await asyncPanel.scan('D:/srv-cancel', 'Server Cancelled');
+    assert.equal(srvCancelResult.cancelled, true);
+    assert.equal(asyncPanel.error, null);
+    assert.equal(asyncPanel.draftPath, 'D:/srv-cancel');
+    assert.match(asyncPanel.statusText, /Scan cancelled/);
+    assert.equal(libraryFetchCount, 3);
+
+    await assert.rejects(
+      () => asyncPanel.scan('D:/srv-fail', 'Server Failed'),
+      error => error?.code === 'BinauralInspectFailed',
+    );
+    assert.equal(asyncPanel.error?.code, 'BinauralInspectFailed');
+    assert.equal(asyncPanel.draftPath, 'D:/srv-fail');
+    assert.doesNotMatch(asyncPanel.statusText, /Scan complete/);
+
+    const failedRescan = await asyncPanel.rescanLibrary(existingLib);
+    assert.equal(failedRescan, null);
+    assert.equal(asyncPanel.error?.code, 'BinauralInspectFailed');
+    assert.doesNotMatch(asyncPanel.statusText, /Scan complete/);
+
+    // 6. Timeout during async polling cancels the scan and reports timeout
+    const timeoutPanel = new SofaLibraryPanel({
+      container: dom.container,
+      client: asyncClient,
+      scanTimeoutMs: 35,
+      scanPollIntervalMs: 10,
+    });
+    await assert.rejects(
+      () => timeoutPanel.scan('D:/timeout-pack', 'Async Timeout'),
+      error => error?.name === 'TimeoutError' && error?.code === 'RequestTimeout',
+    );
+    assert.equal(cancelCalls.includes('scan-timeout-1'), true);
+    assert.equal(timeoutPanel.statusTone, 'error');
+    assert.match(timeoutPanel.statusText, /timed out/i);
+
+    // 7. Fallback scanStatus + cancel loop when a custom client omits scanUntilDone
+    let fallbackPolls = 0;
+    const fallbackCancels = [];
+    const fallbackClient = {
+      libraries: async () => ({revision: 1, libraries: []}),
+      scan: async (_inputs, opts) => ({scanId: opts.name === 'cancel' ? 'fb-cancel' : 'fb-ok', status: 'running'}),
+      scanStatus: async id => {
+        fallbackPolls += 1;
+        if (id === 'fb-ok' && fallbackPolls >= 2) {
+          return {scanId: id, status: 'complete', results: [{path: 'D:/fb/h.sofa', role: 'human_hrtf', duplicate: false}]};
+        }
+        return {scanId: id, status: 'running'};
+      },
+      cancel: async id => {
+        fallbackCancels.push(id);
+        return {scanId: id, status: 'cancelled'};
+      },
+    };
+    const fallbackPanel = new SofaLibraryPanel({container: dom.container, client: fallbackClient, scanPollIntervalMs: 5});
+    const fbDone = await fallbackPanel.scan('D:/fb', 'ok');
+    assert.equal(fbDone.status, 'complete');
+    assert.equal(fallbackPolls, 2);
+    assert.equal(fallbackPanel.statusText, 'Scan complete: Head accepted 1, rejected 0. Room accepted 0, rejected 0.');
+
+    const fbCancelPromise = fallbackPanel.scan('D:/fb-cancel', 'cancel');
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(fallbackPanel.cancelActiveScan(), true);
+    const fbCancelled = await fbCancelPromise;
+    assert.equal(fbCancelled.cancelled, true);
+    assert.deepEqual(fallbackCancels, ['fb-cancel']);
+    assert.match(fallbackPanel.statusText, /Scan cancelled/);
+
+    console.log('SOFA panel async scan/rescan polling, cancellation, failure, and timeout regression tests passed');
+  } finally {
+    dom.restore();
+    setLanguage(prevLocale);
+  }
+}
