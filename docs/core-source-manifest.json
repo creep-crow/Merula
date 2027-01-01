@@ -3471,7 +3471,7 @@
     },
     {
       "path": "modules/media-foundation/src/recovery_test.cpp",
-      "sha256": "c5ae9eaf5cd538a5cb6806f764f08f52565ea4b85970a738ab3263201be6816b"
+      "sha256": "ca5cf9e53ca4d538a04b90f960447ca3247e79ee55d5aa78ba3dd2bc08bf0a8c"
     },
     {
       "path": "modules/media-foundation/src/registration.h",
@@ -3495,11 +3495,11 @@
     },
     {
       "path": "modules/media-foundation/src/spatial_submit.h",
-      "sha256": "1b65260bc58945d95666d3a3bea90354267d3e2f0110c2bc9f03bfab15e669b2"
+      "sha256": "3885e6dbfe86b8ed5acaf85f3d3ed22253dd8b9e5cafc2094bddb824855994dc"
     },
     {
       "path": "modules/media-foundation/src/spatial_submit_run.h",
-      "sha256": "4b203c90372c7a721618f731ffae9f1fcb9182af2ed7f16b3d6bb15590e176db"
+      "sha256": "007f28b6d2548077344c548f74a288456eb7ae29e4bef21a916f56b0e07b601c"
     },
     {
       "path": "modules/media-foundation/src/spatial_test.cpp",

@@ -8,6 +8,8 @@ inline void SpatialSubmitter::run() {
   static constexpr UINT64 kUnderrunHoldMax = 960;
   HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED), hr = co;
   IMFPresentationClock *clock = nullptr;
+  ClockStateSink *clockSink = nullptr;
+  bool clockSinkRegistered = false;
   IMFRateControl *rateControl = nullptr;
   IMMDeviceEnumerator *enumerator = nullptr;
   IMMDevice *device = nullptr;
@@ -117,6 +119,20 @@ inline void SpatialSubmitter::run() {
     marshaledClock = nullptr;
     hr = CoGetInterfaceAndReleaseStream(
         transfer, __uuidof(IMFPresentationClock), (void **)&clock);
+  }
+  if (SUCCEEDED(hr)) {
+    clockSink = new (std::nothrow) ClockStateSink(controlEvent);
+    if (clockSink && clockSink->valid()) {
+      if (SUCCEEDED(clock->AddClockStateSink(clockSink))) {
+        clockSinkRegistered = true;
+      } else {
+        clockSink->Release();
+        clockSink = nullptr;
+      }
+    } else if (clockSink) {
+      clockSink->Release();
+      clockSink = nullptr;
+    }
   }
   if (SUCCEEDED(hr))
     clock->QueryInterface(IID_PPV_ARGS(&rateControl));
@@ -240,8 +256,14 @@ inline void SpatialSubmitter::run() {
       haveCursor = false;
       underrunHeld = 0;
       HANDLE waits[]{stopEvent, controlEvent};
-      if (WaitForMultipleObjects(2, waits, FALSE, 5) == WAIT_OBJECT_0)
+      DWORD waitTimeout = clockSinkRegistered ? INFINITE : 5;
+      DWORD waited = WaitForMultipleObjects(2, waits, FALSE, waitTimeout);
+      if (waited == WAIT_OBJECT_0)
         break;
+      if (waited == WAIT_FAILED) {
+        hr = HRESULT_FROM_WIN32(GetLastError());
+        break;
+      }
       continue;
     }
     if (!streamRunning) {
@@ -676,6 +698,12 @@ inline void SpatialSubmitter::run() {
     enumerator->Release();
   if (rateControl)
     rateControl->Release();
+  if (clockSink) {
+    if (clock && clockSinkRegistered)
+      clock->RemoveClockStateSink(clockSink);
+    clockSink->Release();
+    clockSink = nullptr;
+  }
   if (clock)
     clock->Release();
   if (audioEvent)

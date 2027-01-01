@@ -11,6 +11,7 @@
 #include <functional>
 #include <memory>
 #include <mmdeviceapi.h>
+#include <new>
 #include <spatialaudioclient.h>
 #include <string>
 #include <thread>
@@ -28,6 +29,67 @@ struct SpatialSubmitter {
     UINT32 drcEventCount = 0;
     UINT64 start = 0, generation = 0;
     UINT32 event = 0;
+  };
+  struct ClockStateSink final : IMFClockStateSink {
+    std::atomic<LONG> refs{1};
+    HANDLE event = nullptr;
+    explicit ClockStateSink(HANDLE sourceEvent) {
+      if (sourceEvent) {
+        HANDLE current = GetCurrentProcess();
+        if (!DuplicateHandle(current, sourceEvent, current, &event, 0, FALSE,
+                             DUPLICATE_SAME_ACCESS))
+          event = nullptr;
+      }
+    }
+    ~ClockStateSink() {
+      if (event)
+        CloseHandle(event);
+    }
+    bool valid() const { return event != nullptr; }
+    void signal() const {
+      if (event)
+        SetEvent(event);
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override {
+      if (!out)
+        return E_POINTER;
+      *out = nullptr;
+      if (iid == __uuidof(IUnknown) || iid == __uuidof(IMFClockStateSink)) {
+        *out = static_cast<IMFClockStateSink *>(this);
+        AddRef();
+        return S_OK;
+      }
+      return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override {
+      return ULONG(refs.fetch_add(1, std::memory_order_relaxed) + 1);
+    }
+    ULONG STDMETHODCALLTYPE Release() override {
+      LONG n = refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
+      if (n == 0)
+        delete this;
+      return ULONG(n);
+    }
+    HRESULT STDMETHODCALLTYPE OnClockStart(MFTIME, LONGLONG) override {
+      signal();
+      return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnClockStop(MFTIME) override {
+      signal();
+      return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnClockPause(MFTIME) override {
+      signal();
+      return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnClockRestart(MFTIME) override {
+      signal();
+      return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnClockSetRate(MFTIME, float) override {
+      signal();
+      return S_OK;
+    }
   };
   static constexpr UINT64 maxSamples = 96000;
   static constexpr size_t maxFrames = 8192;
