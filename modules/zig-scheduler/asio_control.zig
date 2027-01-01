@@ -66,10 +66,13 @@ pub const Backend = struct {
     prime_fn: *const @TypeOf(c.nsp_asio_prime) = undefined,
     service_fn: *const @TypeOf(c.nsp_asio_service) = undefined,
     service_wait_fn: ?*const @TypeOf(c.nsp_asio_service_wait) = null,
+    signal_wake_fn: ?*const @TypeOf(c.nsp_asio_signal_wake) = null,
     finish_fn: *const @TypeOf(c.nsp_asio_finish_input) = undefined,
     stats_fn: *const @TypeOf(c.nsp_asio_get_stats) = undefined,
     device_frames_fn: ?*const @TypeOf(c.nsp_asio_get_device_frames) = null,
     hold_fn: *const @TypeOf(c.nsp_asio_hold) = undefined,
+    wake_mutex: std.Thread.Mutex = .{},
+    wake_handle: c.nsp_asio_handle = null,
     stream: ?*Stream = null,
     limits: Config = .{},
     timer: ?std.time.Timer = null,
@@ -131,6 +134,7 @@ pub const Backend = struct {
         }
         self.error_fn = dll.lookup(*const @TypeOf(c.nsp_asio_last_error), "nsp_asio_last_error") orelse return error.MissingAsioExport;
         self.service_wait_fn = dll.lookup(*const @TypeOf(c.nsp_asio_service_wait), "nsp_asio_service_wait");
+        self.signal_wake_fn = dll.lookup(*const @TypeOf(c.nsp_asio_signal_wake), "nsp_asio_signal_wake");
         if (config.stream != null) {
             inline for (.{ .{ "submit_fn", "submit" }, .{ "prime_fn", "prime" }, .{ "service_fn", "service" }, .{ "finish_fn", "finish_input" }, .{ "stats_fn", "get_stats" }, .{ "hold_fn", "hold" } }) |names| {
                 @field(self, names[0]) = dll.lookup(*const @TypeOf(@field(c, "nsp_asio_" ++ names[1])), "nsp_asio_" ++ names[1]) orelse return error.MissingAsioExport;
@@ -149,8 +153,16 @@ pub const Backend = struct {
         self.device_frames_fn = dll.lookup(*const @TypeOf(c.nsp_asio_get_device_frames), "nsp_asio_get_device_frames");
         input.flags = try nativeFlags(&config, self.device_frames_fn != null);
         try self.check(self.open_fn(&input, &self.handle));
+        {
+            self.wake_mutex.lock();
+            defer self.wake_mutex.unlock();
+            self.wake_handle = self.handle;
+        }
         self.dll = dll;
         self.stream = config.stream;
+        if (config.stream) |stream| {
+            if (self.signal_wake_fn != null) stream.setWakeCallback(wakeStream, self);
+        }
         self.limits = config;
         self.next_frame = 0;
         self.rebuffers = 0;
@@ -168,11 +180,29 @@ pub const Backend = struct {
     pub fn stop(self: *Backend) !void {
         if (self.handle != null) try self.check(self.stop_fn(self.handle));
     }
+    fn wakeStream(context: ?*anyopaque) void {
+        const self: *Backend = @ptrCast(@alignCast(context orelse return));
+        self.signalWake();
+    }
+    pub fn signalWake(self: *Backend) void {
+        self.wake_mutex.lock();
+        defer self.wake_mutex.unlock();
+        const signal = self.signal_wake_fn orelse return;
+        const handle = self.wake_handle orelse return;
+        _ = signal(handle);
+    }
     pub fn close(self: *Backend) !void {
+        if (self.stream) |stream| stream.setWakeCallback(null, null);
+        {
+            self.wake_mutex.lock();
+            defer self.wake_mutex.unlock();
+            self.wake_handle = null;
+        }
         if (self.handle != null) try self.check(self.close_fn(&self.handle));
         if (self.dll) |*dll| dll.close();
         self.dll = null;
         self.service_wait_fn = null;
+        self.signal_wake_fn = null;
         self.stream = null;
     }
     pub fn usesCallbackWait(self: *const Backend) bool {
@@ -192,10 +222,12 @@ pub const Backend = struct {
         const previous = stream.snapshot();
         if (previous.failure) |err| return err;
         // Service/get_stats ALWAYS stay on the lifecycle owner thread.
-        // Newer drivers block here until a callback/message or the short
-        // timeout. Old DLLs retain the original non-blocking service call.
+        // Newer drivers block here until a callback/message/wake event or
+        // timeout. Old DLLs without signal_wake keep the 1 ms polling wait,
+        // and pre-wait DLLs retain the original non-blocking service call.
+        const wait_ms: u32 = if (self.signal_wake_fn != null) 50 else 1;
         if (self.service_wait_fn) |wait| {
-            try self.check(wait(self.handle, 1));
+            try self.check(wait(self.handle, wait_ms));
         } else {
             try self.check(self.service_fn(self.handle));
         }
@@ -218,19 +250,25 @@ pub const Backend = struct {
         // full, but continue servicing callbacks, resets and status. A callback
         // between service (discard) and stats can lower the reported depth
         // before storage is freed, so also bound it by the previous reading.
+        var submitted_any = false;
         if (@max(previous.buffered_source_frames, stats.buffered_source_frames) < source_high_water) {
             for (0..submit_budget) |_| {
                 const lease = stream.popLease() orelse break;
                 defer stream.releaseLease(lease);
                 try self.check(self.submit_fn(self.handle, self.next_frame, lease.pcm, lease.frames));
                 self.next_frame += lease.frames;
+                submitted_any = true;
             }
         }
+        var finished_now = false;
         if (stream.ended() and !self.device_eof) {
             try self.check(self.finish_fn(self.handle));
             self.device_eof = true;
+            finished_now = true;
         }
-        try self.check(self.stats_fn(self.handle, &stats));
+        if (submitted_any or finished_now) {
+            try self.check(self.stats_fn(self.handle, &stats));
+        }
         const timing = stream.timing();
         // Device minimum covers ring/SRC needs. Reserve the next 480-frame
         // source delivery too, so a packet-paced 10 ms producer need not

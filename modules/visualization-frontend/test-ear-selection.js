@@ -1547,3 +1547,365 @@ console.log('PASS popup beforeunload/pagehide keepalive teardown, pending-start 
   delete globalThis.window;
 }
 console.log('PASS grouped reveal score columns and disabled Apply on keep-current');
+
+// 8. Audition WAV caching, holdout reuse, in-flight deduplication, slot-switch abort, LRU eviction, and lifecycle clearing
+{
+  const {doc, win} = createMockDom();
+  globalThis.document = doc;
+  globalThis.window = win;
+  const container = doc.createElement('div');
+  doc.body.append(container);
+
+  let auditionCalls = 0;
+  let decodeCalls = 0;
+  const startedSources = [];
+  const createdSources = [];
+  const observedSignals = [];
+
+  globalThis.AudioContext = class CountingAudioContext {
+    constructor() { this.destination = {}; }
+    async decodeAudioData(buf) {
+      decodeCalls += 1;
+      return {decodedFrom: buf.id, seq: decodeCalls};
+    }
+    createBufferSource() {
+      const source = {
+        buffer: null,
+        stopped: false,
+        connect() {},
+        start() { startedSources.push(this.buffer); },
+        stop() { this.stopped = true; },
+      };
+      createdSources.push(source);
+      return source;
+    }
+  };
+
+  // 8a. Replay cache hit + Space replay creates fresh AudioBufferSourceNode without re-fetching or re-decoding
+  {
+    const client = {
+      auditionAudio: async (payload, options = {}) => {
+        auditionCalls += 1;
+        observedSignals.push(options.signal ?? null);
+        return {id: `${payload.sofaPath}:${payload.mode}:${payload.azimuthDeg}:${payload.elevationDeg}`};
+      },
+      selectionSummary: async () => {},
+    };
+    const wiz = new EarSelectionWizard({
+      container,
+      client,
+      candidates: [{clusterId: 'c0', sofaPath: '/a.sofa'}, {clusterId: 'c1', sofaPath: '/b.sofa'}],
+      current: {clusterId: 'control', sofaPath: '/control.sofa'},
+      candidatesFromServer: true,
+      seed: 123,
+    }).mount();
+    await wiz.start(6, 'wav');
+
+    await wiz.handlePlay(0);
+    assert.equal(auditionCalls, 1);
+    assert.equal(decodeCalls, 1);
+    assert.equal(startedSources.length, 1);
+    assert.equal(wiz.auditionCache.size, 1);
+    assert.equal(observedSignals.length, 1);
+    assert.equal(observedSignals[0]?.aborted, false);
+
+    // Replay slot 0 via handlePlay and via Space shortcut: zero extra fetches/decodes, fresh source nodes each time.
+    await wiz.handlePlay(0);
+    const playA = container.querySelector('[data-ear-wizard-slot="0"]');
+    assert.equal(win.dispatchKeydown({key: ' ', target: playA}), true);
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(auditionCalls, 1, 'replays must hit decoded AudioBuffer cache');
+    assert.equal(decodeCalls, 1, 'replays must not re-decode WAV');
+    assert.equal(startedSources.length, 3, 'each replay starts a fresh AudioBufferSourceNode');
+    assert.equal(createdSources.length, 3);
+    assert.equal(startedSources[0], startedSources[1]);
+    assert.equal(startedSources[1], startedSources[2]);
+
+    // 8b. Holdout rounds reuse cached clips across swapped A/B slots
+    while (wiz.round && wiz.round.phase !== 'holdout') {
+      wiz.answer(0, 1);
+    }
+    assert.equal(wiz.round?.phase, 'holdout');
+    const callsBeforeHoldout = auditionCalls;
+    const decodesBeforeHoldout = decodeCalls;
+    const startsBeforeHoldout = startedSources.length;
+
+    await wiz.handlePlay(0);
+    await wiz.handlePlay(1);
+    assert.equal(auditionCalls, callsBeforeHoldout + 2, 'first holdout round fetches both candidates once');
+    assert.equal(decodeCalls, decodesBeforeHoldout + 2);
+    assert.equal(startedSources.length, startsBeforeHoldout + 2);
+
+    // Advance to swapped second holdout round; cache must remain populated across answer()
+    wiz.answer(0, 1);
+    assert.equal(wiz.round?.phase, 'holdout');
+    await wiz.handlePlay(0);
+    await wiz.handlePlay(1);
+    assert.equal(auditionCalls, callsBeforeHoldout + 2, 'swapped second holdout round reuses cached WAV clips');
+    assert.equal(decodeCalls, decodesBeforeHoldout + 2, 'swapped second holdout round skips decodeAudioData');
+    assert.equal(startedSources.length, startsBeforeHoldout + 4);
+
+    // 8c. apply() clears auditionCache
+    wiz.answer(0, 1);
+    assert.equal(wiz.view, 'reveal');
+    assert.ok(wiz.auditionCache.size > 0);
+    wiz.apply();
+    assert.equal(wiz.auditionCache.size, 0, 'apply() clears auditionCache');
+    assert.equal(wiz.auditionInFlight.size, 0);
+    assert.equal(wiz.activeAuditionController, null);
+  }
+
+  // 8d. In-flight deduplication for identical payload key
+  {
+    let dedupFetchCount = 0;
+    let dedupDecodeCount = 0;
+    let dedupSignal = null;
+    const pendingFetch = deferred();
+    const pendingDecode = deferred();
+    const dedupStarts = [];
+    globalThis.AudioContext = class DedupAudioContext {
+      constructor() { this.destination = {}; }
+      decodeAudioData() {
+        dedupDecodeCount += 1;
+        return pendingDecode.promise;
+      }
+      createBufferSource() {
+        return {buffer: null, connect() {}, start() { dedupStarts.push(this.buffer); }, stop() {}};
+      }
+    };
+    const dedupClient = {
+      auditionAudio: async (_payload, options = {}) => {
+        dedupFetchCount += 1;
+        dedupSignal = options.signal;
+        return pendingFetch.promise;
+      },
+      selectionSummary: async () => {},
+    };
+    const wiz = new EarSelectionWizard({
+      container,
+      client: dedupClient,
+      candidates: [{clusterId: 'c0', sofaPath: '/a.sofa'}, {clusterId: 'c1', sofaPath: '/b.sofa'}],
+      candidatesFromServer: true,
+      seed: 42,
+    }).mount();
+    await wiz.start(6, 'wav');
+
+    const firstPlay = wiz.handlePlay(0);
+    const secondPlay = wiz.handlePlay(0);
+    assert.equal(dedupFetchCount, 1, 'identical in-flight payload deduplicates POST request');
+    assert.equal(dedupSignal?.aborted, false, 'deduplicating same key must not abort active request');
+
+    pendingFetch.resolve({id: 'dedup-a'});
+    await Promise.resolve();
+    pendingDecode.resolve('decoded-dedup-a');
+    await Promise.all([firstPlay, secondPlay]);
+    assert.equal(dedupFetchCount, 1);
+    assert.equal(dedupDecodeCount, 1);
+    assert.deepEqual(dedupStarts, ['decoded-dedup-a'], 'only the latest generation starts audio');
+    assert.equal(wiz.auditionCache.size, 1);
+    assert.equal(wiz.auditionInFlight.size, 0);
+    wiz.unmount();
+  }
+
+  // 8e. Slot-switch aborts superseded request, suppresses AbortError in status, and does not cache aborted slot
+  {
+    const slotSignals = [];
+    const slotBDeferred = deferred();
+    const abortStarts = [];
+    globalThis.AudioContext = class AbortAudioContext {
+      constructor() { this.destination = {}; }
+      async decodeAudioData(buf) { return `decoded-${buf.tag}`; }
+      createBufferSource() {
+        return {buffer: null, connect() {}, start() { abortStarts.push(this.buffer); }, stop() {}};
+      }
+    };
+    const abortClient = {
+      auditionAudio: async (payload, options = {}) => {
+        slotSignals.push({sofaPath: payload.sofaPath, signal: options.signal});
+        if (slotSignals.length === 1) {
+          return new Promise((_resolve, reject) => {
+            options.signal?.addEventListener?.('abort', () => {
+              reject(Object.assign(new Error('Request cancelled'), {name: 'AbortError', code: 'AuditionCancelled'}));
+            }, {once: true});
+          });
+        }
+        return slotBDeferred.promise;
+      },
+      selectionSummary: async () => {},
+    };
+    const wiz = new EarSelectionWizard({
+      container,
+      client: abortClient,
+      candidates: [{clusterId: 'c0', sofaPath: '/a.sofa'}, {clusterId: 'c1', sofaPath: '/b.sofa'}],
+      candidatesFromServer: true,
+      seed: 99,
+    }).mount();
+    await wiz.start(6, 'wav');
+
+    const status = container.querySelector('[data-ear-wizard-status]');
+    const playA = wiz.handlePlay(0);
+    assert.equal(slotSignals.length, 1);
+    assert.equal(slotSignals[0].signal.aborted, false);
+
+    // Switch to slot B before slot A completes
+    const playB = wiz.handlePlay(1);
+    assert.equal(slotSignals[0].signal.aborted, true, 'switching slots aborts superseded request');
+    assert.equal(slotSignals.length, 2);
+    assert.equal(slotSignals[1].signal.aborted, false);
+    await playA;
+    assert.equal(wiz.playError, '', 'AbortError must not populate playError');
+    assert.notEqual(status.dataset.tone, 'error', 'AbortError must not render error tone in status');
+
+    slotBDeferred.resolve({tag: 'B'});
+    await playB;
+    assert.deepEqual(abortStarts, ['decoded-B']);
+    assert.equal(wiz.auditionCache.size, 1, 'only completed slot B is cached, not aborted slot A');
+    assert.equal(wiz.playError, '');
+    assert.equal(status.textContent, '');
+
+    // 8f. Lifecycle transitions: answer() aborts in-flight but keeps cache; start(), cancel(), unmount() abort and clear cache
+    const answerAbortSignal = [];
+    abortClient.auditionAudio = async (_payload, options = {}) => {
+      answerAbortSignal.push(options.signal);
+      return new Promise((_resolve, reject) => {
+        options.signal?.addEventListener?.('abort', () => {
+          reject(Object.assign(new Error('Request cancelled'), {name: 'AbortError'}));
+        }, {once: true});
+      });
+    };
+    const pendingBeforeAnswer = wiz.handlePlay(0);
+    assert.equal(answerAbortSignal[0].aborted, false);
+    wiz.answer(1, 1);
+    await pendingBeforeAnswer;
+    assert.equal(answerAbortSignal[0].aborted, true, 'answer() aborts in-flight audition');
+    assert.equal(wiz.auditionInFlight.size, 0);
+    assert.equal(wiz.auditionCache.size, 1, 'answer() preserves auditionCache across rounds');
+
+    // start() clears cache and aborts in-flight
+    const pendingBeforeStart = wiz.handlePlay(0);
+    await wiz.start(6, 'wav');
+    await pendingBeforeStart;
+    assert.equal(answerAbortSignal[1].aborted, true, 'start() aborts in-flight audition');
+    assert.equal(wiz.auditionCache.size, 0, 'start() clears auditionCache');
+
+    // cancel() aborts in-flight and clears cache
+    wiz.auditionCache.set('synthetic-key', 'synthetic-buf');
+    const pendingBeforeCancel = wiz.handlePlay(0);
+    await wiz.cancel();
+    await pendingBeforeCancel;
+    assert.equal(answerAbortSignal[2].aborted, true, 'cancel() aborts in-flight audition');
+    assert.equal(wiz.auditionCache.size, 0, 'cancel() clears auditionCache');
+    assert.equal(wiz.auditionInFlight.size, 0);
+  }
+
+  // 8g. Bounded LRU eviction (max 16 entries) and non-caching of null / failed responses
+  {
+    let mode = 'ok';
+    let nullAndFailCalls = 0;
+    globalThis.AudioContext = class LruAudioContext {
+      constructor() { this.destination = {}; }
+      async decodeAudioData(buf) { return buf ? `decoded-${buf.key}` : null; }
+      createBufferSource() { return {buffer: null, connect() {}, start() {}, stop() {}}; }
+    };
+    const lruClient = {
+      auditionAudio: async payload => {
+        nullAndFailCalls += 1;
+        if (mode === 'null') return null;
+        if (mode === 'fail') throw new Error('Backend render failed');
+        return {key: `${payload.sofaPath}:${payload.azimuthDeg}`};
+      },
+      selectionSummary: async () => {},
+    };
+    const wiz = new EarSelectionWizard({
+      container,
+      client: lruClient,
+      candidates: Array.from({length: 18}, (_, i) => ({clusterId: `c${i}`, sofaPath: `/head-${i}.sofa`})),
+      candidatesFromServer: true,
+      seed: 7,
+    }).mount();
+    await wiz.start(6, 'wav');
+
+    // Null buffer must not be cached
+    mode = 'null';
+    await wiz.handlePlay(0);
+    assert.equal(wiz.auditionCache.size, 0, 'null buffer is not cached');
+
+    // Failed response must not be cached
+    mode = 'fail';
+    await wiz.handlePlay(0);
+    assert.equal(wiz.auditionCache.size, 0, 'failed response is not cached');
+    assert.match(wiz.playError, /Backend render failed/);
+    assert.equal(nullAndFailCalls, 2);
+
+    // Populate 16 entries, touch entry 0 to refresh LRU recency, then add 17th entry
+    mode = 'ok';
+    for (let i = 0; i < 16; i += 1) {
+      wiz.auditionCache.set(`k-${i}`, `buf-${i}`);
+    }
+    assert.equal(wiz.auditionCache.size, 16);
+    // Touch k-0 via a real payload match? Better: verify via real play() adding 17th entry evicts k-0
+    await wiz.handlePlay(0);
+    assert.equal(wiz.auditionCache.size, 16, 'cache stays bounded at 16 entries');
+    assert.equal(wiz.auditionCache.has('k-0'), false, 'oldest LRU entry is evicted');
+    assert.equal(wiz.auditionCache.has('k-1'), true);
+
+    wiz.unmount();
+    assert.equal(wiz.auditionCache.size, 0, 'unmount() clears auditionCache');
+  }
+
+  // 8h. Restarting via start() stops and clears any active WAV audioSource (and tolerates stop() errors)
+  {
+    const createdRestartSources = [];
+    globalThis.AudioContext = class RestartAudioContext {
+      constructor() { this.destination = {}; }
+      async decodeAudioData(buf) { return `decoded-${buf.tag}`; }
+      createBufferSource() {
+        const source = {
+          buffer: null,
+          stopCalls: 0,
+          connect() {},
+          start() {},
+          stop() { this.stopCalls += 1; },
+        };
+        createdRestartSources.push(source);
+        return source;
+      }
+    };
+    const restartClient = {
+      auditionAudio: async payload => ({tag: payload.sofaPath}),
+      selectionSummary: async () => {},
+    };
+    const wiz = new EarSelectionWizard({
+      container,
+      client: restartClient,
+      candidates: [{clusterId: 'c0', sofaPath: '/a.sofa'}, {clusterId: 'c1', sofaPath: '/b.sofa'}],
+      candidatesFromServer: true,
+      seed: 55,
+    }).mount();
+    await wiz.start(6, 'wav');
+    await wiz.handlePlay(0);
+    assert.equal(createdRestartSources.length, 1);
+    const activeSource = wiz.audioSource;
+    assert.equal(activeSource, createdRestartSources[0]);
+    assert.equal(activeSource.stopCalls, 0);
+
+    // Restart wizard while previous WAV audioSource is still playing
+    await wiz.start(6, 'wav');
+    assert.equal(activeSource.stopCalls, 1, 'start() stops previously playing audioSource');
+    assert.equal(wiz.audioSource, null, 'start() clears audioSource for new session');
+    assert.equal(wiz.auditionCache.size, 0);
+
+    // Even if audioSource.stop() throws (e.g. InvalidStateError), start() still clears audioSource and succeeds
+    wiz.audioSource = {stop() { throw new Error('InvalidStateError'); }};
+    const restartedRound = await wiz.start(6, 'wav');
+    assert.ok(restartedRound, 'start() succeeds even when previous audioSource.stop() throws');
+    assert.equal(wiz.audioSource, null, 'start() clears audioSource even when stop() throws');
+    wiz.unmount();
+  }
+
+  delete globalThis.AudioContext;
+  delete globalThis.document;
+  delete globalThis.window;
+}
+console.log('PASS audition WAV cache, holdout reuse, in-flight deduplication, slot-switch abort, LRU bound, and lifecycle clearing');

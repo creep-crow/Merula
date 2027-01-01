@@ -49,6 +49,8 @@ function randomSessionSeed(previousSeed = null) {
   return seed;
 }
 
+const AUDITION_CACHE_MAX_ENTRIES = 16;
+
 export class EarSelectionWizard {
   constructor({container, client = new SofaLibraryClient(), candidates = [], current = null, baseline = current, onApply = () => {}, onCancel = () => {}, config = null, candidatesFromServer = false, seed = null} = {}) {
     this.container = container;
@@ -71,6 +73,9 @@ export class EarSelectionWizard {
     this.previewPending = false;
     this.audioContext = null;
     this.audioSource = null;
+    this.auditionCache = new Map();
+    this.auditionInFlight = new Map();
+    this.activeAuditionController = null;
     this.previewGeneration = 0;
     this.previewNotice = '';
     this.previewNoticeTone = 'info';
@@ -113,6 +118,44 @@ export class EarSelectionWizard {
     this.render();
     return this;
   }
+  #getCachedAudition(key) {
+    if (!this.auditionCache.has(key)) return null;
+    const decoded = this.auditionCache.get(key);
+    this.auditionCache.delete(key);
+    this.auditionCache.set(key, decoded);
+    return decoded;
+  }
+  #setCachedAudition(key, decoded) {
+    if (!decoded) return;
+    if (this.auditionCache.has(key)) this.auditionCache.delete(key);
+    this.auditionCache.set(key, decoded);
+    while (this.auditionCache.size > AUDITION_CACHE_MAX_ENTRIES) {
+      const oldestKey = this.auditionCache.keys().next().value;
+      this.auditionCache.delete(oldestKey);
+    }
+  }
+  #startDecodedAudio(decoded) {
+    const AudioCtor = globalThis.AudioContext ?? globalThis.webkitAudioContext;
+    if (!this.audioContext && typeof AudioCtor === 'function') {
+      this.audioContext = new AudioCtor();
+    }
+    if (!decoded || !this.audioContext) return;
+    this.audioSource?.stop?.();
+    this.audioSource = this.audioContext.createBufferSource();
+    this.audioSource.buffer = decoded;
+    this.audioSource.connect(this.audioContext.destination);
+    this.audioSource.start();
+  }
+  #clearAuditionState({clearCache = false} = {}) {
+    const controller = this.activeAuditionController;
+    this.activeAuditionController = null;
+    try { controller?.abort?.(); } catch { /* ignore abort errors */ }
+    const source = this.audioSource;
+    this.audioSource = null;
+    try { source?.stop?.(); } catch { /* ignore audio stop errors */ }
+    this.auditionInFlight.clear();
+    if (clearCache) this.auditionCache.clear();
+  }
   unmount() {
     if (this.keyHandler) this.eventWindow?.removeEventListener?.('keydown', this.keyHandler);
     this.keyHandler = null;
@@ -120,8 +163,7 @@ export class EarSelectionWizard {
     this.mounted = false;
     this.playBusy = null;
     this.previewGeneration += 1;
-    this.audioSource?.stop?.();
-    this.audioSource = null;
+    this.#clearAuditionState({clearCache: true});
     try { void this.audioContext?.close?.()?.catch?.(() => {}); } catch { /* ignore audio context close errors */ }
     this.audioContext = null;
     this.container?.setAttribute?.('hidden', '');
@@ -154,6 +196,7 @@ export class EarSelectionWizard {
   }
   async start(rounds = 7, auditionMode = 'wav', lockHptf = false, seed = null) {
     const generation = ++this.previewGeneration;
+    this.#clearAuditionState({clearCache: true});
     const wasMounted = this.mounted;
     const isStale = () => generation !== this.previewGeneration || (wasMounted && !this.mounted);
     this.selectedRounds = [6, 7, 8].includes(Number(rounds)) ? Number(rounds) : 7;
@@ -275,19 +318,51 @@ export class EarSelectionWizard {
         ...(binaural.headRadiusMm !== undefined ? {headRadiusMm: binaural.headRadiusMm} : {}),
         ...(this.lockHptf && this.config?.outputProcessing?.headphoneCalibration?.firFile ? {hptf: {firFile: this.config.outputProcessing.headphoneCalibration.firFile, digest: this.config.outputProcessing.headphoneCalibration.digest ?? ''}} : {}),
       };
-      const buffer = await this.client.auditionAudio(payload);
-      if (generation !== this.previewGeneration || !this.mounted) return false;
-      const AudioCtor = globalThis.AudioContext ?? globalThis.webkitAudioContext;
-      if (typeof AudioCtor === 'function' && buffer) {
-        this.audioContext ??= new AudioCtor();
-        const decoded = await this.audioContext.decodeAudioData(buffer.slice ? buffer.slice(0) : buffer);
+      const cacheKey = JSON.stringify(payload);
+      if (this.auditionCache.has(cacheKey)) {
+        this.#clearAuditionState({clearCache: false});
         if (generation !== this.previewGeneration || !this.mounted) return false;
-        this.audioSource?.stop?.();
-        this.audioSource = this.audioContext.createBufferSource();
-        this.audioSource.buffer = decoded;
-        this.audioSource.connect(this.audioContext.destination);
-        this.audioSource.start();
+        const cached = this.#getCachedAudition(cacheKey);
+        this.#startDecodedAudio(cached);
+        return true;
       }
+      let entry = this.auditionInFlight.get(cacheKey);
+      if (!entry) {
+        this.#clearAuditionState({clearCache: false});
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        this.activeAuditionController = controller;
+        const requestEntry = {controller, promise: null};
+        const isActiveRequest = () => (
+          this.mounted
+          && !controller?.signal?.aborted
+          && this.auditionInFlight.get(cacheKey) === requestEntry
+        );
+        requestEntry.promise = (async () => {
+          try {
+            const buffer = await this.client.auditionAudio(payload, controller ? {signal: controller.signal} : {});
+            if (!buffer || !isActiveRequest()) return null;
+            const AudioCtor = globalThis.AudioContext ?? globalThis.webkitAudioContext;
+            if (typeof AudioCtor !== 'function') return null;
+            this.audioContext ??= new AudioCtor();
+            const decoded = await this.audioContext.decodeAudioData(buffer.slice ? buffer.slice(0) : buffer);
+            if (!decoded || !isActiveRequest()) return null;
+            this.#setCachedAudition(cacheKey, decoded);
+            return decoded;
+          } finally {
+            if (this.auditionInFlight.get(cacheKey) === requestEntry) {
+              this.auditionInFlight.delete(cacheKey);
+            }
+            if (this.activeAuditionController === controller) {
+              this.activeAuditionController = null;
+            }
+          }
+        })();
+        this.auditionInFlight.set(cacheKey, requestEntry);
+        entry = requestEntry;
+      }
+      const decoded = await entry.promise;
+      if (generation !== this.previewGeneration || !this.mounted) return false;
+      if (decoded) this.#startDecodedAudio(decoded);
       return true;
     }
     return false;
@@ -300,7 +375,7 @@ export class EarSelectionWizard {
     this.syncPlayControls();
     try { await this.play(slot, generation); }
     catch (error) {
-      if (generation === this.previewGeneration) this.playError = errorText(error);
+      if (error?.name !== 'AbortError' && generation === this.previewGeneration) this.playError = errorText(error);
     }
     finally {
       if (this.playBusy?.generation === generation) this.playBusy = null;
@@ -327,10 +402,9 @@ export class EarSelectionWizard {
   answer(slot, score = 1, perceivedDirection = null) {
     if (!this.selection) return null;
     this.previewGeneration += 1;
+    this.#clearAuditionState({clearCache: false});
     this.playBusy = null;
     this.playError = '';
-    this.audioSource?.stop?.();
-    this.audioSource = null;
     const result = this.selection.answer(slot, {score, perceivedDirection});
     if (result.done) { this.view = 'reveal'; this.render(); void this.submitTelemetry(); }
     else { this.round = result.round; this.render(); }
@@ -341,9 +415,8 @@ export class EarSelectionWizard {
   }
   async cancel({keepalive = false} = {}) {
     this.previewGeneration += 1;
+    this.#clearAuditionState({clearCache: true});
     this.playBusy = null;
-    this.audioSource?.stop?.();
-    this.audioSource = null;
     const previewId = (this.livePreview || this.previewPending) ? this.previewId : null;
     this.livePreview = false;
     this.previewPending = false;
@@ -365,6 +438,7 @@ export class EarSelectionWizard {
   apply() {
     const winner = this.selection?.winner;
     if (this.selection?.decision === 'select-candidate' && winner) this.onApply(winner);
+    this.#clearAuditionState({clearCache: true});
     this.livePreview = false;
     this.previewId = null;
     this.view = 'setup';
