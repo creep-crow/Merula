@@ -51,11 +51,13 @@ fn invalid(reason: &str) -> BinauralError {
 pub(crate) fn refine(
     directions: &mut Vec<[f32; 3]>,
     kernels: &mut Vec<Kernel>,
+    intrinsic_delays: &mut Vec<f32>,
     mesh: &Mesh,
     radius: f32,
 ) -> Result<Refinement, BinauralError> {
     let measured = directions.len();
     if measured != kernels.len()
+        || measured != intrinsic_delays.len()
         || measured != mesh.areas().len()
         || !(0.070..=0.110).contains(&radius)
     {
@@ -111,7 +113,7 @@ pub(crate) fn refine(
     let mut additions = vec![Kernel::default(); targets.len()];
     let itd: Vec<_> = kernels
         .iter()
-        .zip(crate::dtf::intrinsic_delay(kernels)?)
+        .zip(intrinsic_delays.iter().copied())
         .map(|(k, inherent)| [k.itd + inherent])
         .collect();
     let model = fit.solve(&itd);
@@ -141,7 +143,7 @@ pub(crate) fn refine(
     // The new minimum-phase filters carry part of the low-frequency lag.
     // Restore the target total ITD once, outside the two filters.
     let inherent = crate::dtf::intrinsic_delay(&additions)?;
-    for (k, lag) in additions.iter_mut().zip(inherent) {
+    for (k, &lag) in additions.iter_mut().zip(&inherent) {
         k.itd -= lag;
         let total = k.itd + lag;
         if [0.070, 0.110]
@@ -168,6 +170,7 @@ pub(crate) fn refine(
     report.added = targets.len();
     directions.extend(targets.iter().map(|t| t.direction));
     kernels.extend(additions);
+    intrinsic_delays.extend(inherent);
     Ok(report)
 }
 
@@ -624,13 +627,22 @@ mod tests {
         ] {
             let mesh = Mesh::build(&dirs).unwrap();
             let mut kernels: Vec<_> = dirs.iter().copied().map(flat_ears).collect();
+            let mut intrinsic = crate::dtf::intrinsic_delay(&kernels).unwrap();
+            let original_intrinsic = intrinsic.clone();
             let count = dirs.len();
-            let info = refine(&mut dirs, &mut kernels, &mesh, 0.0875).unwrap();
+            let info = refine(&mut dirs, &mut kernels, &mut intrinsic, &mesh, 0.0875).unwrap();
             assert!(info.reason.is_some_and(|r| r.contains(reason)), "{info:?}");
             assert_eq!(
-                (info.added, info.order, dirs.len(), kernels.len()),
-                (0, None, count, count)
+                (
+                    info.added,
+                    info.order,
+                    dirs.len(),
+                    kernels.len(),
+                    intrinsic.len()
+                ),
+                (0, None, count, count, count)
             );
+            assert_eq!(intrinsic, original_intrinsic);
         }
     }
 
@@ -653,11 +665,21 @@ mod tests {
             })
             .collect();
         assert!(kernels.iter().all(|k| k.itd.abs() < 64.));
-        let info = refine(&mut directions, &mut kernels, &input, 0.0875).unwrap();
+        let mut intrinsic = crate::dtf::intrinsic_delay(&kernels).unwrap();
+        let original_intrinsic = intrinsic.clone();
+        let info = refine(
+            &mut directions,
+            &mut kernels,
+            &mut intrinsic,
+            &input,
+            0.0875,
+        )
+        .unwrap();
         assert!(info.reason.is_some_and(|s| s.contains("ITD")), "{info:?}");
         assert_eq!((info.added, info.extrapolated, info.order), (0, 0, None));
         assert_eq!(directions, grid(45));
         assert_eq!(kernels.len(), directions.len());
+        assert_eq!(intrinsic, original_intrinsic);
     }
 
     #[test]
@@ -734,9 +756,13 @@ mod tests {
         let mut dirs = grid(45);
         let original = dirs.clone();
         let mut kernels: Vec<_> = dirs.iter().copied().map(flat_ears).collect();
+        let mut intrinsic = crate::dtf::intrinsic_delay(&kernels).unwrap();
         let mesh = Mesh::build(&dirs).unwrap();
-        assert!(refine(&mut dirs, &mut kernels, &mesh, f32::NAN).is_err());
-        let info = refine(&mut dirs, &mut kernels, &mesh, 0.0875).unwrap();
+        let mut short_intrinsic = intrinsic[..intrinsic.len() - 1].to_vec();
+        assert!(refine(&mut dirs, &mut kernels, &mut short_intrinsic, &mesh, 0.0875).is_err());
+        assert!(refine(&mut dirs, &mut kernels, &mut intrinsic, &mesh, f32::NAN).is_err());
+        let info = refine(&mut dirs, &mut kernels, &mut intrinsic, &mesh, 0.0875).unwrap();
+        assert_eq!(intrinsic.len(), dirs.len());
         assert!(info.added > 0 && info.extrapolated == 0);
         assert_eq!(&dirs[..original.len()], original);
         for (&p, k) in original.iter().zip(&kernels) {
@@ -811,7 +837,16 @@ mod tests {
         let mut directions: Vec<_> = grid(30).into_iter().filter(|p| p[2] >= 0.).collect();
         let input = Mesh::build(&directions).unwrap();
         let mut kernels: Vec<_> = directions.iter().copied().map(flat_ears).collect();
-        let info = refine(&mut directions, &mut kernels, &input, 0.0875).unwrap();
+        let mut intrinsic = crate::dtf::intrinsic_delay(&kernels).unwrap();
+        let info = refine(
+            &mut directions,
+            &mut kernels,
+            &mut intrinsic,
+            &input,
+            0.0875,
+        )
+        .unwrap();
+        assert_eq!(intrinsic.len(), directions.len());
         assert!(info.extrapolated > 0 && info.max_extrapolation_rad <= MAX_DISTANCE);
         let min_z = -MAX_DISTANCE.sin() - 1e-5;
         assert!(directions.iter().all(|p| p[2] >= min_z));
@@ -901,11 +936,12 @@ mod tests {
             for (&id, &w) in train.iter().zip(input.areas()) {
                 area[id] = w;
             }
-            let measured = crate::dtf::prepare(all, &area, &raw.ir, raw.taps, &raw.delays)
-                .unwrap()
-                .0;
+            let (measured, measured_inherent, _) =
+                crate::dtf::prepare(all, &area, &raw.ir, raw.taps, &raw.delays).unwrap();
             let mut table: Vec<_> = train.iter().map(|&i| measured[i]).collect();
-            let info = refine(&mut dirs, &mut table, &input, raw.radius).unwrap();
+            let mut inherent: Vec<_> = train.iter().map(|&i| measured_inherent[i]).collect();
+            let info = refine(&mut dirs, &mut table, &mut inherent, &input, raw.radius).unwrap();
+            assert_eq!(inherent.len(), dirs.len());
             assert!(info.added > 0, "{label} {case} {info:?}");
             if case == "cap" {
                 assert!(
