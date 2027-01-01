@@ -13,11 +13,15 @@ def build_upgrade_request(
     origin="http://127.0.0.1:8865",
     host=None,
     key=None,
+    extensions=None,
 ):
     if host is None:
         host = f"127.0.0.1:{port}"
     if key is None:
         key = base64.b64encode(os.urandom(16)).decode("ascii")
+    extra = (
+        f"Sec-WebSocket-Extensions: {extensions}\r\n" if extensions is not None else ""
+    )
     return (
         f"GET {path} HTTP/1.1\r\n"
         f"Host: {host}\r\n"
@@ -25,7 +29,8 @@ def build_upgrade_request(
         f"Upgrade: websocket\r\n"
         f"Connection: Upgrade\r\n"
         f"Sec-WebSocket-Version: 13\r\n"
-        f"Sec-WebSocket-Key: {key}\r\n\r\n"
+        f"Sec-WebSocket-Key: {key}\r\n"
+        f"{extra}\r\n"
     ).encode("ascii")
 
 
@@ -42,10 +47,10 @@ def read_upgrade_response(sock, *, error_cls=AssertionError):
     return raw
 
 
-def mask_frame(opcode, body, mask=b"abcd"):
+def mask_frame(opcode, body, mask=b"abcd", *, rsv=0):
     if len(mask) != 4:
         raise ValueError("WebSocket mask must be 4 bytes")
-    head = bytes([0x80 | (opcode & 0x0F)])
+    head = bytes([0x80 | (rsv & 0x70) | (opcode & 0x0F)])
     length = len(body)
     if length < 126:
         head += bytes([0x80 | length])
@@ -67,7 +72,7 @@ def recv_exact(sock, size, *, error_cls=AssertionError):
     return bytes(data)
 
 
-def read_frame(sock, *, error_cls=AssertionError):
+def read_raw_frame(sock, *, error_cls=AssertionError):
     first, second = recv_exact(sock, 2, error_cls=error_cls)
     size = second & 0x7F
     if size == 126:
@@ -80,6 +85,11 @@ def read_frame(sock, *, error_cls=AssertionError):
         payload = bytes(value ^ mask[i % 4] for i, value in enumerate(payload))
     else:
         payload = recv_exact(sock, size, error_cls=error_cls)
+    return first, payload
+
+
+def read_frame(sock, *, error_cls=AssertionError):
+    first, payload = read_raw_frame(sock, error_cls=error_cls)
     return first & 0x0F, payload
 
 
