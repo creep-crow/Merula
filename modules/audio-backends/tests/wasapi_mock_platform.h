@@ -174,16 +174,38 @@ inline int mockIidForPtr(T**) noexcept {
 
 namespace wasapi_mock {
 
+enum class EventKind {
+  Unknown = 0,
+  Device,
+  InputReady,
+  RenderReady,
+  Stop,
+  Drain,
+  InputSpace,
+};
+
 struct MockEvent {
   std::mutex mu;
   std::condition_variable cv;
   bool manualReset = false;
   bool signaled = false;
   bool isDeviceEvent = false;
+  EventKind kind = EventKind::Unknown;
 };
+
+inline void tagEvent(HANDLE h, EventKind kind) noexcept {
+  if (!h) return;
+  static_cast<MockEvent*>(h)->kind = kind;
+}
 
 inline thread_local bool g_inActiveRenderPeriod = false;
 inline thread_local uint64_t g_periodWakeSteadyNs = 0;
+inline thread_local bool g_isRenderThread = false;
+inline thread_local const std::atomic<uint64_t>* g_renderThreadClockSeq = nullptr;
+inline thread_local bool g_inReleaseCycle = false;
+inline thread_local bool g_getPositionCalledThisRelease = false;
+inline thread_local uint64_t g_clockSeqAtReleaseBuffer = 0;
+inline thread_local uint64_t g_signalsThisRelease = 0;
 inline std::atomic<uint64_t> g_rtAllocCount{0};
 
 inline uint64_t steadyNowNs() noexcept {
@@ -235,6 +257,22 @@ struct MockConfig {
   std::atomic<uint64_t> resamplerPublishedBlocks{0};
   std::atomic<uint64_t> resamplerConsumedBlocks{0};
   std::atomic<uint64_t> resamplerIdleConsumedBlocks{0};
+  std::atomic<bool> resamplerExited{false};
+  std::atomic<uint64_t> getCurrentPaddingCalls{0};
+  std::atomic<uint64_t> audioClockGetPositionCalls{0};
+  std::atomic<uint64_t> deviceWaitTimeouts{0};
+  std::atomic<DWORD> lastDeviceWaitTimeoutMs{0};
+  std::atomic<uint64_t> inputReadyWaitCalls{0};
+  std::atomic<uint64_t> inputReadyWaitTimeouts{0};
+  std::atomic<DWORD> lastInputReadyWaitTimeoutMs{0};
+  std::atomic<uint64_t> renderReadyWaitCalls{0};
+  std::atomic<uint64_t> renderReadyWaitTimeouts{0};
+  std::atomic<DWORD> lastRenderReadyWaitTimeoutMs{0};
+  std::atomic<uint64_t> renderThreadInputReadySignals{0};
+  std::atomic<uint64_t> renderThreadInputReadyOddClockSeqSignals{0};
+  std::atomic<uint64_t> renderThreadInputReadyPreClockSignals{0};
+  std::atomic<uint64_t> renderThreadInputReadyPreSeqlockSignals{0};
+  std::atomic<uint64_t> renderThreadMaxInputReadySignalsPerRelease{0};
 
   std::mutex simMu;
   std::condition_variable simCv;
@@ -289,6 +327,22 @@ struct MockConfig {
     resamplerPublishedBlocks.store(0);
     resamplerConsumedBlocks.store(0);
     resamplerIdleConsumedBlocks.store(0);
+    resamplerExited.store(false);
+    getCurrentPaddingCalls.store(0);
+    audioClockGetPositionCalls.store(0);
+    deviceWaitTimeouts.store(0);
+    lastDeviceWaitTimeoutMs.store(0);
+    inputReadyWaitCalls.store(0);
+    inputReadyWaitTimeouts.store(0);
+    lastInputReadyWaitTimeoutMs.store(0);
+    renderReadyWaitCalls.store(0);
+    renderReadyWaitTimeouts.store(0);
+    lastRenderReadyWaitTimeoutMs.store(0);
+    renderThreadInputReadySignals.store(0);
+    renderThreadInputReadyOddClockSeqSignals.store(0);
+    renderThreadInputReadyPreClockSignals.store(0);
+    renderThreadInputReadyPreSeqlockSignals.store(0);
+    renderThreadMaxInputReadySignalsPerRelease.store(0);
     g_rtAllocCount.store(0);
     std::lock_guard<std::mutex> lock(captureMu);
     capturedPcm.clear();
@@ -344,6 +398,10 @@ inline void notifyResamplerIdle() {
   }
 }
 
+inline void notifyResamplerExited() {
+  config().resamplerExited.store(true, std::memory_order_release);
+}
+
 struct MockAudioClock : IAudioClock {
   UINT32 rate = 48000;
   explicit MockAudioClock(UINT32 r) : rate(r) {}
@@ -355,6 +413,13 @@ struct MockAudioClock : IAudioClock {
   HRESULT GetPosition(UINT64* pos, UINT64* qpcPos) override {
     if (!pos || !qpcPos) return E_POINTER;
     auto& cfg = config();
+    cfg.audioClockGetPositionCalls.fetch_add(1, std::memory_order_relaxed);
+    if (g_isRenderThread && g_inReleaseCycle) {
+      if (g_signalsThisRelease > 0) {
+        cfg.renderThreadInputReadyPreClockSignals.fetch_add(1, std::memory_order_relaxed);
+      }
+      g_getPositionCalledThisRelease = true;
+    }
     *pos = cfg.devPlayedFrames.load(std::memory_order_acquire);
     const uint64_t ns = cfg.fastSimMode ? cfg.simQpcNs.load(std::memory_order_acquire) : steadyNowNs();
     *qpcPos = ns / 100ULL;
@@ -396,6 +461,14 @@ struct MockAudioRenderClient : IAudioRenderClient {
     HRESULT injected = cfg.injectReleaseBufferError.exchange(S_OK);
     if (FAILED(injected)) return injected;
     cfg.releaseBufferCalls.fetch_add(1, std::memory_order_release);
+    if (g_isRenderThread) {
+      g_inReleaseCycle = true;
+      g_getPositionCalledThisRelease = false;
+      g_signalsThisRelease = 0;
+      g_clockSeqAtReleaseBuffer = g_renderThreadClockSeq
+          ? g_renderThreadClockSeq->load(std::memory_order_acquire)
+          : 0;
+    }
     cfg.totalWrittenFrames.fetch_add(numFramesWritten, std::memory_order_release);
     if (cfg.capturePcm && numFramesWritten > 0) {
       std::lock_guard<std::mutex> lock(cfg.captureMu);
@@ -504,7 +577,10 @@ struct MockAudioClient : IAudioClient {
 
   HRESULT SetEventHandle(HANDLE eventHandle) override {
     event = static_cast<MockEvent*>(eventHandle);
-    if (event) event->isDeviceEvent = true;
+    if (event) {
+      event->isDeviceEvent = true;
+      event->kind = EventKind::Device;
+    }
     return S_OK;
   }
 
@@ -534,6 +610,7 @@ struct MockAudioClient : IAudioClient {
 
   HRESULT GetCurrentPadding(UINT32* pNumPaddingFrames) override {
     auto& cfg = config();
+    cfg.getCurrentPaddingCalls.fetch_add(1, std::memory_order_relaxed);
     HRESULT injected = cfg.injectPaddingError.exchange(S_OK);
     if (FAILED(injected)) {
       g_inActiveRenderPeriod = false;
@@ -605,12 +682,32 @@ inline HANDLE CreateEventW(void*, BOOL manualReset, BOOL initialState, const wch
 inline BOOL SetEvent(HANDLE h) {
   if (!h) return FALSE;
   auto* ev = static_cast<wasapi_mock::MockEvent*>(h);
+  auto& cfg = wasapi_mock::config();
+  if (wasapi_mock::g_isRenderThread && ev->kind == wasapi_mock::EventKind::InputReady) {
+    cfg.renderThreadInputReadySignals.fetch_add(1, std::memory_order_relaxed);
+    if (wasapi_mock::g_inReleaseCycle) {
+      const uint64_t count = ++wasapi_mock::g_signalsThisRelease;
+      uint64_t prevMax = cfg.renderThreadMaxInputReadySignalsPerRelease.load(std::memory_order_relaxed);
+      while (count > prevMax &&
+             !cfg.renderThreadMaxInputReadySignalsPerRelease.compare_exchange_weak(
+                 prevMax, count, std::memory_order_relaxed)) {
+      }
+      if (wasapi_mock::g_renderThreadClockSeq) {
+        const uint64_t seq = wasapi_mock::g_renderThreadClockSeq->load(std::memory_order_acquire);
+        if ((seq & 1ULL) != 0) {
+          cfg.renderThreadInputReadyOddClockSeqSignals.fetch_add(1, std::memory_order_relaxed);
+        } else if (wasapi_mock::g_getPositionCalledThisRelease &&
+                   seq < wasapi_mock::g_clockSeqAtReleaseBuffer + 2ULL) {
+          cfg.renderThreadInputReadyPreSeqlockSignals.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    }
+  }
   {
     std::lock_guard<std::mutex> lock(ev->mu);
     ev->signaled = true;
   }
   ev->cv.notify_all();
-  auto& cfg = wasapi_mock::config();
   if (ev->manualReset && cfg.fastSimMode) {
     {
       std::lock_guard<std::mutex> simLock(cfg.simMu);
@@ -649,8 +746,17 @@ inline DWORD WaitForMultipleObjects(DWORD count, const HANDLE* handles, BOOL, DW
   // Special handling for the WASAPI device period event.
   if (otherEv && otherEv->isDeviceEvent) {
     auto& cfg = wasapi_mock::config();
+    if (wasapi_mock::g_isRenderThread) {
+      wasapi_mock::g_inReleaseCycle = false;
+      wasapi_mock::g_getPositionCalledThisRelease = false;
+      wasapi_mock::g_signalsThisRelease = 0;
+    }
+    cfg.lastDeviceWaitTimeoutMs.store(timeoutMs, std::memory_order_release);
     if (WaitForSingleObject(handles[0], 0) == WAIT_OBJECT_0) return WAIT_OBJECT_0;
-    if (cfg.forceExclusiveTimeout.exchange(false, std::memory_order_acq_rel)) return WAIT_TIMEOUT;
+    if (cfg.forceExclusiveTimeout.exchange(false, std::memory_order_acq_rel)) {
+      cfg.deviceWaitTimeouts.fetch_add(1, std::memory_order_release);
+      return WAIT_TIMEOUT;
+    }
 
     const double effectiveRate = static_cast<double>(cfg.sampleRate) * (1.0 + cfg.skewPpm * 1e-6);
     const double periodNsDouble = static_cast<double>(cfg.periodFrames) * 1e9 / effectiveRate;
@@ -670,9 +776,13 @@ inline DWORD WaitForMultipleObjects(DWORD count, const HANDLE* handles, BOOL, DW
         cfg.simCv.wait_for(lock, std::chrono::milliseconds(timeoutMs), waitPred);
       }
       if (WaitForSingleObject(handles[0], 0) == WAIT_OBJECT_0) return WAIT_OBJECT_0;
-      if (cfg.forceExclusiveTimeout.exchange(false, std::memory_order_acq_rel)) return WAIT_TIMEOUT;
+      if (cfg.forceExclusiveTimeout.exchange(false, std::memory_order_acq_rel)) {
+        cfg.deviceWaitTimeouts.fetch_add(1, std::memory_order_release);
+        return WAIT_TIMEOUT;
+      }
       if (cfg.simPeriodsCompleted.load(std::memory_order_acquire) >=
           cfg.simPeriodBudget.load(std::memory_order_acquire)) {
+        cfg.deviceWaitTimeouts.fetch_add(1, std::memory_order_release);
         return WAIT_TIMEOUT;
       }
       cfg.simQpcNs.fetch_add(periodNs, std::memory_order_release);
@@ -695,12 +805,32 @@ inline DWORD WaitForMultipleObjects(DWORD count, const HANDLE* handles, BOOL, DW
     return WAIT_OBJECT_0 + 1;
   }
 
+  auto& cfg = wasapi_mock::config();
+  if (otherEv) {
+    if (otherEv->kind == wasapi_mock::EventKind::InputReady) {
+      cfg.inputReadyWaitCalls.fetch_add(1, std::memory_order_release);
+      cfg.lastInputReadyWaitTimeoutMs.store(timeoutMs, std::memory_order_release);
+    } else if (otherEv->kind == wasapi_mock::EventKind::RenderReady) {
+      cfg.renderReadyWaitCalls.fetch_add(1, std::memory_order_release);
+      cfg.lastRenderReadyWaitTimeoutMs.store(timeoutMs, std::memory_order_release);
+    }
+  }
+
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
   while (true) {
     if (WaitForSingleObject(handles[0], 0) == WAIT_OBJECT_0) return WAIT_OBJECT_0;
     if (otherEv && WaitForSingleObject(handles[1], 0) == WAIT_OBJECT_0) return WAIT_OBJECT_0 + 1;
     const auto now = std::chrono::steady_clock::now();
-    if (now >= deadline) return WAIT_TIMEOUT;
+    if (now >= deadline) {
+      if (otherEv) {
+        if (otherEv->kind == wasapi_mock::EventKind::InputReady) {
+          cfg.inputReadyWaitTimeouts.fetch_add(1, std::memory_order_release);
+        } else if (otherEv->kind == wasapi_mock::EventKind::RenderReady) {
+          cfg.renderReadyWaitTimeouts.fetch_add(1, std::memory_order_release);
+        }
+      }
+      return WAIT_TIMEOUT;
+    }
     const auto slice = (std::min)(std::chrono::milliseconds(1),
                                   std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now));
     std::unique_lock<std::mutex> lock(otherEv ? otherEv->mu : stopEv->mu);
