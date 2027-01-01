@@ -1715,3 +1715,230 @@ console.log('SOFA library disabled state, empty state, validation, scan summary,
     setLanguage(prevLocale);
   }
 }
+
+// Regression & DOM-allocation benchmark: persistent shell, O(1) single-field patching, batched async renders, and shell recovery
+{
+  const prevLocale = getLanguage();
+  setLanguage('en');
+  const dom = createFakeDom();
+  let createElementCount = 0;
+  const rawCreateElement = globalThis.document.createElement;
+  globalThis.document.createElement = tag => {
+    createElementCount += 1;
+    return rawCreateElement(tag);
+  };
+  const resetCreates = () => { createElementCount = 0; };
+  try {
+    const makeEntries = (prefix, count) => Array.from({length: count}, (_, idx) => ({
+      path: `D:/sofas/${prefix}/subj_${String(idx).padStart(3, '0')}.sofa`,
+      role: idx === count - 1 ? 'room_brir' : 'human_hrtf',
+      duplicate: false,
+    }));
+    let benchRevision = 1;
+    let benchLibraries = Array.from({length: 6}, (_, libIdx) => ({
+      id: `lib-${libIdx}`,
+      name: `Collection ${libIdx}`,
+      revision: benchRevision,
+      enabled: true,
+      results: makeEntries(`lib_${libIdx}`, 25),
+    }));
+    const benchCatalog = [
+      {id: 'sonicom-chinese-east-asian-48k', name: 'Extended SONICOM (Chinese & East Asian 48 kHz)', region: 'Chinese / East Asian', subjectCount: 51, sampleRateHz: 48000, approxSizeMb: 137, license: 'Research / mixed', commercialSafe: false, recommendedForChinese: true},
+      {id: 'sadie2-v2-2-human-48k', name: 'SADIE II v2-2 (18 Human 48 kHz)', region: 'UK', subjectCount: 18, sampleRateHz: 48000, approxSizeMb: 170, license: 'Apache-2.0', commercialSafe: true, recommendedForChinese: false},
+      {id: 'riec-east-asian-human-48k', name: 'RIEC (103 Japanese Human 48 kHz)', region: 'East Asian', subjectCount: 103, sampleRateHz: 48000, approxSizeMb: 472, license: 'Non-profit academic', commercialSafe: false, recommendedForChinese: true},
+      {id: 'hutubs-measured-44k', name: 'HUTUBS (96 Subjects Measured 44.1 kHz)', region: 'Germany', subjectCount: 96, sampleRateHz: 44100, approxSizeMb: 180, license: 'CC BY 4.0', commercialSafe: true, recommendedForChinese: false},
+    ];
+    const benchConfig = {binaural: {mode: 'hybrid', sofaFile: null, brirFile: null}};
+    const benchClient = {
+      libraries: async () => ({
+        revision: benchRevision,
+        libraries: benchLibraries.map(lib => ({...lib, results: lib.results.slice()})),
+      }),
+      catalog: async () => ({defaultRoot: 'D:/sofas', packs: benchCatalog.map(p => ({...p}))}),
+      update: async (id, patch) => {
+        benchRevision += 1;
+        benchLibraries = benchLibraries.map(lib => (lib.id === id ? {...lib, enabled: patch.enabled, revision: benchRevision} : {...lib, revision: benchRevision}));
+        return {revision: benchRevision, library: benchLibraries.find(lib => lib.id === id)};
+      },
+      remove: async id => {
+        benchRevision += 1;
+        benchLibraries = benchLibraries.filter(lib => lib.id !== id).map(lib => ({...lib, revision: benchRevision}));
+        return {revision: benchRevision, removedId: id};
+      },
+      scan: async () => {
+        benchRevision += 1;
+        const added = {id: 'lib-6', name: 'Collection 6', revision: benchRevision, enabled: true, results: makeEntries('lib_6', 25)};
+        benchLibraries = [...benchLibraries, added];
+        return {revision: benchRevision, status: 'complete', library: added};
+      },
+      rescan: async id => {
+        benchRevision += 1;
+        benchLibraries = benchLibraries.map(lib => (lib.id === id
+          ? {...lib, revision: benchRevision, results: [...lib.results, {path: 'D:/sofas/rescan_extra.sofa', role: 'human_hrtf', duplicate: false}]}
+          : {...lib, revision: benchRevision}));
+        return {revision: benchRevision, status: 'complete', library: benchLibraries.find(lib => lib.id === id)};
+      },
+      startCatalogDownload: async () => ({downloadId: 'dl-bench-1', status: 'downloading'}),
+      waitCatalogDownload: async () => ({downloadId: 'dl-bench-1', status: 'complete', completed: 1, total: 1}),
+    };
+
+    resetCreates();
+    const benchPanel = new SofaLibraryPanel({
+      container: dom.container,
+      client: benchClient,
+      getConfig: () => benchConfig,
+    });
+    await benchPanel.refresh(true);
+    const singleFullRenderCreates = createElementCount;
+    assert.ok(singleFullRenderCreates >= 450, `Expected large multi-library render to allocate >= 450 nodes, got ${singleFullRenderCreates}`);
+
+    const origForm = dom.container.querySelector('[data-sofa-library-form="true"]');
+    const origPathInput = dom.container.querySelector('[data-sofa-library-input="path"]');
+    const origCatalog = dom.container.querySelector('[data-sofa-catalog="true"]');
+    const origCatalogRow = dom.container.querySelector('[data-catalog-pack-id="sonicom-chinese-east-asian-48k"]');
+    const origRows = new Map(benchLibraries.map(lib => [lib.id, dom.container.querySelector(`[data-library-id="${lib.id}"]`)]));
+    const assertRowsPreserved = label => {
+      for (const [id, node] of origRows.entries()) {
+        assert.equal(dom.container.querySelector(`[data-library-id="${id}"]`), node, `${label}: library row ${id} must be preserved in place`);
+      }
+      assert.equal(dom.container.querySelector('[data-sofa-library-form="true"]'), origForm, `${label}: form node must be preserved`);
+      assert.equal(dom.container.querySelector('[data-sofa-library-input="path"]'), origPathInput, `${label}: path input must be preserved`);
+      assert.equal(dom.container.querySelector('[data-catalog-pack-id="sonicom-chinese-east-asian-48k"]'), origCatalogRow, `${label}: catalog row must be preserved`);
+    };
+
+    // 1. Single-field interactions preserve existing row nodes and allocate O(1) elements
+    resetCreates();
+    assert.equal(benchPanel.setProfile(benchLibraries[0].results[24], benchLibraries[0]), false);
+    assert.ok(dom.container.querySelector('[data-sofa-library-notice="true"]'));
+    assert.equal(createElementCount, 0, 'setProfile mismatch notice must allocate 0 elements');
+    assertRowsPreserved('setProfile mismatch');
+
+    resetCreates();
+    assert.equal(benchPanel.setProfile(benchLibraries[0].results[0], benchLibraries[0]), true);
+    assert.equal(dom.container.querySelector('[data-sofa-library-notice="true"]'), null);
+    assert.equal(createElementCount, 0, 'setProfile accept must allocate 0 elements');
+    assertRowsPreserved('setProfile accept');
+
+    resetCreates();
+    origPathInput.value = '   ';
+    origForm.dispatch('submit');
+    assert.equal(origPathInput.getAttribute('aria-invalid'), 'true');
+    assert.equal(origPathInput.focused, true);
+    assert.ok(dom.container.querySelector('[data-sofa-library-path-error="true"]'));
+    assert.equal(createElementCount, 0, 'empty-path validation must allocate 0 elements');
+    assertRowsPreserved('empty-path validation');
+
+    resetCreates();
+    origPathInput.value = 'D:/sofas/new';
+    origPathInput.dispatch('input');
+    assert.equal(origPathInput.getAttribute('aria-invalid'), null);
+    assert.equal(dom.container.querySelector('[data-sofa-library-path-error="true"]'), null);
+    assert.equal(createElementCount, 0, 'clearing path validation must allocate 0 elements');
+    assertRowsPreserved('clear path validation');
+
+    resetCreates();
+    origRows.get('lib-0').querySelector('[data-sofa-library-action="remove"]').dispatch('click');
+    assert.ok(origRows.get('lib-0').querySelector('[data-sofa-remove-confirm="lib-0"]'));
+    const confirmOpenCreates = createElementCount;
+    assert.ok(confirmOpenCreates <= 6, `inline remove confirm must allocate O(1) elements, got ${confirmOpenCreates}`);
+    assertRowsPreserved('open inline remove confirm');
+
+    resetCreates();
+    origRows.get('lib-0').querySelector('[data-sofa-library-action="cancel-remove"]').dispatch('click');
+    assert.equal(origRows.get('lib-0').querySelector('[data-sofa-remove-confirm="lib-0"]'), null);
+    assert.equal(createElementCount, 0, 'cancel inline remove confirm must allocate 0 elements');
+    assertRowsPreserved('cancel inline remove confirm');
+
+    resetCreates();
+    await benchPanel.downloadSelectedCatalog({packIds: [], acknowledgeLicense: true});
+    assert.equal(createElementCount, 0, 'catalog empty selection guard must allocate 0 elements');
+    await benchPanel.downloadSelectedCatalog({packIds: ['sadie2-v2-2-human-48k'], acknowledgeLicense: false});
+    assert.equal(createElementCount, 0, 'catalog unacked license guard must allocate 0 elements');
+    assertRowsPreserved('catalog validation guards');
+
+    // Empty-state open-catalog button patches disclosure.open in place without rebuilding
+    const emptyHost = rawCreateElement('div');
+    const emptyOpenPanel = new SofaLibraryPanel({
+      container: emptyHost,
+      client: {
+        libraries: async () => ({revision: 1, libraries: []}),
+        catalog: async () => ({defaultRoot: 'D:/sofas', packs: benchCatalog}),
+      },
+    });
+    await emptyOpenPanel.refresh(true);
+    const emptyOpenCatalogBtn = emptyHost.querySelector('[data-sofa-library-action="open-catalog"]');
+    const emptyCatalogDisclosure = emptyHost.querySelector('[data-sofa-catalog="true"]');
+    resetCreates();
+    emptyOpenCatalogBtn.dispatch('click');
+    assert.equal(emptyCatalogDisclosure.open, true);
+    assert.equal(emptyHost.querySelector('[data-sofa-catalog-summary="true"]').focused, true);
+    assert.equal(createElementCount, 0, 'open-catalog button must allocate 0 elements');
+
+    // 2. Async actions run at most one list reconciliation (instead of 3 full O(P + L * E) rebuilds)
+    resetCreates();
+    await benchPanel.runRefresh();
+    const runRefreshCreates = createElementCount;
+    assert.equal(runRefreshCreates, 0, `unchanged runRefresh() should allocate 0 elements, got ${runRefreshCreates}`);
+    assertRowsPreserved('unchanged runRefresh');
+
+    resetCreates();
+    await benchPanel.runAction('toggle', benchLibraries[0], () => benchClient.update('lib-0', {enabled: false, revision: benchRevision}));
+    const toggleCreates = createElementCount;
+    assert.ok(toggleCreates < singleFullRenderCreates, `toggle should run <= 1 list reconciliation (< ${singleFullRenderCreates}), got ${toggleCreates}`);
+    assert.equal(dom.container.querySelector('[data-sofa-library-form="true"]'), origForm);
+    assert.equal(dom.container.querySelector('[data-sofa-catalog="true"]'), origCatalog);
+    assert.equal(dom.container.querySelector('[data-catalog-pack-id="sonicom-chinese-east-asian-48k"]'), origCatalogRow);
+
+    resetCreates();
+    await benchPanel.rescanLibrary(benchLibraries[0]);
+    const rescanCreates = createElementCount;
+    assert.ok(rescanCreates <= singleFullRenderCreates + 10, `rescan should run <= 1 list reconciliation, got ${rescanCreates}`);
+    assert.equal(dom.container.querySelector('[data-sofa-library-form="true"]'), origForm);
+
+    resetCreates();
+    await benchPanel.scan('D:/sofas/lib_6', 'Collection 6');
+    const scanCreates = createElementCount;
+    assert.ok(scanCreates < singleFullRenderCreates * 1.35, `scan should run <= 1 list reconciliation (vs 3x=${singleFullRenderCreates * 3}), got ${scanCreates}`);
+    assert.equal(dom.container.querySelector('[data-sofa-library-form="true"]'), origForm);
+
+    resetCreates();
+    await benchPanel.downloadSelectedCatalog({packIds: ['sadie2-v2-2-human-48k'], acknowledgeLicense: true, intervalMs: 1});
+    const downloadCreates = createElementCount;
+    assert.equal(downloadCreates, 0, `downloadSelectedCatalog with unchanged catalog/list should allocate 0 elements, got ${downloadCreates}`);
+    assert.equal(dom.container.querySelector('[data-sofa-library-form="true"]'), origForm);
+
+    resetCreates();
+    await benchPanel.runAction('remove', benchLibraries.find(l => l.id === 'lib-6'), () => benchClient.remove('lib-6'));
+    const removeCreates = createElementCount;
+    assert.ok(removeCreates < singleFullRenderCreates, `remove should run <= 1 list reconciliation, got ${removeCreates}`);
+    assert.equal(dom.container.querySelector('[data-sofa-library-form="true"]'), origForm);
+
+    // 3. Edge cases: external container clear, container swap, and locale switching
+    dom.container.replaceChildren();
+    benchPanel.render();
+    assert.equal(dom.container.querySelectorAll('[data-library-id]').length, 6, 'external container clear must re-initialize shell');
+    const swappedContainer = rawCreateElement('div');
+    benchPanel.container = swappedContainer;
+    benchPanel.render();
+    assert.equal(swappedContainer.querySelectorAll('[data-library-id]').length, 6, 'container swap must mount shell into new container');
+    const swappedForm = swappedContainer.querySelector('[data-sofa-library-form="true"]');
+    setLanguage('zh');
+    benchPanel.render();
+    assert.equal(swappedContainer.querySelector('[data-sofa-library-form="true"]'), swappedForm, 'locale switch must keep shell mounted');
+    assert.equal(swappedContainer.querySelector('[data-sofa-library-action="scan"]').textContent, t('config.sofaLibrary.scan', {}, 'zh'));
+    const zhSonicomRow = swappedContainer.querySelector('[data-catalog-pack-id="sonicom-chinese-east-asian-48k"]');
+    const collectText = node => [node?.textContent ?? '', ...(node?.children ?? []).map(collectText)].join(' ');
+    assert.ok(collectText(zhSonicomRow).includes('扩展 SONICOM'), 'locale switch must localize catalog pack name to zh');
+    setLanguage('en');
+    benchPanel.render();
+    assert.equal(swappedContainer.querySelector('[data-sofa-library-action="scan"]').textContent, t('config.sofaLibrary.scan', {}, 'en'));
+
+    console.log(
+      `SOFA panel in-place DOM patching & batching benchmark passed (singleFull=${singleFullRenderCreates}, legacyAsync3x~=${singleFullRenderCreates * 3}, confirmOpen=${confirmOpenCreates}, runRefresh=${runRefreshCreates}, toggle=${toggleCreates}, rescan=${rescanCreates}, scan=${scanCreates}, download=${downloadCreates}, remove=${removeCreates})`,
+    );
+  } finally {
+    globalThis.document.createElement = rawCreateElement;
+    dom.restore();
+    setLanguage(prevLocale);
+  }
+}
