@@ -75,6 +75,9 @@ impl std::error::Error for PacketSourceError {}
 /// `remove` signals flow pause (empty channel list), format reconfiguration, expiration, or teardown.
 pub trait PacketSource: Send + 'static {
   fn poll(&mut self) {}
+  fn wake_notifier(&self) -> Option<Arc<tokio::sync::Notify>> {
+    None
+  }
   fn prepare(&mut self, flow: usize, timestamp: u64, frames: usize, channels: &[Option<usize>],
              bytes_per_sample: usize, payload: &mut [u8]) -> Result<bool, PacketSourceError>;
   fn commit(&mut self, flow: usize);

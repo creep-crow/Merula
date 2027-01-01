@@ -135,7 +135,15 @@ impl Config {
         Ok(c)
     }
 }
-struct NativeSource(Adapter);
+struct NativeSource {
+    adapter: Adapter,
+    wake: Option<Arc<tokio::sync::Notify>>,
+}
+impl NativeSource {
+    fn new(adapter: Adapter, wake: Option<Arc<tokio::sync::Notify>>) -> Self {
+        Self { adapter, wake }
+    }
+}
 #[cfg(test)]
 mod config_tests {
     use super::*;
@@ -213,7 +221,10 @@ mod config_tests {
 }
 impl PacketSource for NativeSource {
     fn poll(&mut self) {
-        self.0.poll();
+        self.adapter.poll();
+    }
+    fn wake_notifier(&self) -> Option<Arc<tokio::sync::Notify>> {
+        self.wake.clone()
     }
     fn prepare(
         &mut self,
@@ -224,7 +235,7 @@ impl PacketSource for NativeSource {
         bytes: usize,
         payload: &mut [u8],
     ) -> Result<bool, PacketSourceError> {
-        self.0
+        self.adapter
             .prepare(flow, timestamp, frames, channels, bytes, payload)
             .map_err(|err| match err {
                 PrepareError::Recoverable(msg) => PacketSourceError::Recoverable(msg),
@@ -234,10 +245,10 @@ impl PacketSource for NativeSource {
             })
     }
     fn commit(&mut self, flow: usize) {
-        self.0.commit(flow);
+        self.adapter.commit(flow);
     }
     fn remove(&mut self, flow: usize) {
-        self.0.remove(flow);
+        self.adapter.remove(flow);
     }
 }
 struct Runtime {
@@ -253,6 +264,9 @@ impl Runtime {
         let key = config.clone();
         let (tx, rx) = mpsc::sync_channel(32);
         let metrics = Arc::new(Metrics::default());
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let wake_cb = wake.clone();
+        metrics.set_wake(Arc::new(move || wake_cb.notify_one()));
         let source = Adapter::new(channels, 32, config.prebuffer_frames, rx, metrics.clone())?;
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
@@ -300,7 +314,7 @@ impl Runtime {
                         settings.make_rx_channels(0);
                         let mut server = DeviceServer::start(settings).await;
                         server
-                            .transmit_packet_source(Box::new(NativeSource(source)))
+                            .transmit_packet_source(Box::new(NativeSource::new(source, Some(wake))))
                             .await;
                         let _ = ready_tx.send(());
                         while !worker_stop.load(Ordering::Acquire) {
@@ -342,7 +356,10 @@ impl Runtime {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             match self.publisher.tx.try_send(Message::Finish) {
-                Ok(()) => break,
+                Ok(()) => {
+                    self.publisher.metrics.notify_wake();
+                    break;
+                }
                 Err(mpsc::TrySendError::Full(_)) if Instant::now() < deadline => {
                     thread::sleep(Duration::from_millis(2))
                 }
@@ -759,7 +776,7 @@ mod loopback_recovery_tests {
             let mut harness = LoopbackTransmitterHarness::new(
                 SAMPLE_RATE,
                 CHANNELS,
-                Box::new(NativeSource(adapter)),
+                Box::new(NativeSource::new(adapter, None)),
             );
             let unicast_peer = bind_loopback_peer();
             let multicast_peer = bind_loopback_peer();
@@ -887,7 +904,7 @@ mod loopback_recovery_tests {
             let mut harness = LoopbackTransmitterHarness::new(
                 SAMPLE_RATE,
                 CHANNELS,
-                Box::new(NativeSource(adapter)),
+                Box::new(NativeSource::new(adapter, None)),
             );
             let unicast_peer = bind_loopback_peer();
             let multicast_peer = bind_loopback_peer();
@@ -1007,7 +1024,7 @@ mod loopback_recovery_tests {
             let mut harness = LoopbackTransmitterHarness::new(
                 SAMPLE_RATE,
                 CHANNELS,
-                Box::new(NativeSource(adapter)),
+                Box::new(NativeSource::new(adapter, None)),
             );
             let peer0 = bind_loopback_peer();
             peer0
@@ -1121,7 +1138,7 @@ mod loopback_recovery_tests {
             let mut harness = LoopbackTransmitterHarness::new(
                 SAMPLE_RATE,
                 CHANNELS,
-                Box::new(NativeSource(adapter)),
+                Box::new(NativeSource::new(adapter, None)),
             );
             let bad_peer = bind_loopback_peer();
             bad_peer
@@ -1225,7 +1242,7 @@ mod loopback_recovery_tests {
             let mut harness = LoopbackTransmitterHarness::new(
                 SAMPLE_RATE,
                 CHANNELS,
-                Box::new(NativeSource(adapter)),
+                Box::new(NativeSource::new(adapter, None)),
             );
             let paused_peer = bind_loopback_peer();
             paused_peer
@@ -1426,7 +1443,7 @@ mod loopback_recovery_tests {
                 let mut harness = LoopbackTransmitterHarness::new(
                     SAMPLE_RATE,
                     TEST_CHANNELS,
-                    Box::new(NativeSource(adapter)),
+                    Box::new(NativeSource::new(adapter, None)),
                 );
                 let peer = bind_loopback_peer();
                 let flow_idx = harness
@@ -1545,6 +1562,63 @@ mod loopback_recovery_tests {
                 harness.remove_all_flows();
                 assert_eq!(count_returned_blocks(&free_rx), pool_blocks);
             }
+        });
+    }
+
+    #[test]
+    fn native_source_wake_notifier_fires_on_producer_enqueues() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (tx, rx) = mpsc::sync_channel(8);
+            let metrics = Arc::new(Metrics::default());
+            let wake = Arc::new(tokio::sync::Notify::new());
+            let wake_cb = wake.clone();
+            metrics.set_wake(Arc::new(move || wake_cb.notify_one()));
+            let adapter = Adapter::new(CHANNELS, 32, 64, rx, metrics.clone()).unwrap();
+            let mut source = NativeSource::new(adapter, Some(wake));
+            let notifier = source
+                .wake_notifier()
+                .expect("wake notifier must be present");
+
+            let publisher = Publisher {
+                tx: tx.clone(),
+                metrics: metrics.clone(),
+            };
+            publisher.send_reset().unwrap();
+            tokio::time::timeout(Duration::from_millis(50), notifier.notified())
+                .await
+                .expect("send_reset must notify wake_notifier");
+            source.poll();
+
+            let (_free_tx, free_rx) = make_pool();
+            let blk = free_rx.try_pop().unwrap();
+            publisher.publish(0, 64, false, blk).unwrap();
+            tokio::time::timeout(Duration::from_millis(50), notifier.notified())
+                .await
+                .expect("publish must notify wake_notifier");
+            source.poll();
+
+            let router = super::super::output_route::Router::new(Publisher {
+                tx,
+                metrics: metrics.clone(),
+            });
+            router.select(Some(0)).unwrap();
+            tokio::time::timeout(Duration::from_millis(50), notifier.notified())
+                .await
+                .expect("Router::select must notify wake_notifier");
+            source.poll();
+
+            let blk = free_rx.try_pop().unwrap();
+            router.publish(0, 0, 64, false, blk).unwrap();
+            tokio::time::timeout(Duration::from_millis(50), notifier.notified())
+                .await
+                .expect("Router::publish must notify wake_notifier");
+            source.poll();
+
+            drop(source);
         });
     }
 }

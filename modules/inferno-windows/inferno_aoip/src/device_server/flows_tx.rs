@@ -1697,6 +1697,8 @@ impl<P: ProxyToSamplesBuffer> FlowsTransmitterInternal<P> {
     let mut next_keepalive_poll = Instant::now();
     let mut next_diagnostic_report = Instant::now() + Duration::from_secs(1);
     let mut reported_clock_missing = false;
+    let source_wake_notifier =
+      self.packet_source.as_ref().and_then(|source| source.wake_notifier());
     loop {
       if self.commands_receiver.is_closed() {
         return;
@@ -1763,9 +1765,19 @@ impl<P: ProxyToSamplesBuffer> FlowsTransmitterInternal<P> {
         continue;
       };
 
+      let idle_sleep = if self
+        .flows
+        .iter()
+        .flatten()
+        .any(|flow| !flow.expired.load(Ordering::Relaxed) && flow.expires.is_some())
+      {
+        Duration::from_secs(1)
+      } else {
+        Duration::from_secs(20)
+      };
       let sleep_duration = sleep_until
         .and_then(|ts| self.clock.system_clock_duration_from_until(now as Clock, ts, sample_rate as u64))
-        .unwrap_or(if self.packet_source.is_some() { Duration::from_millis(2) } else { Duration::from_secs(20) })
+        .unwrap_or(idle_sleep)
         .max(MIN_SLEEP);
 
       let command = if sleep_duration < SELECT_THRESHOLD {
@@ -1803,6 +1815,14 @@ impl<P: ProxyToSamplesBuffer> FlowsTransmitterInternal<P> {
         select! {
           recv_opt = self.commands_receiver.recv() => {
             recv_opt.unwrap_or(Command::Shutdown)
+          },
+          _ = async {
+            match source_wake_notifier.as_ref() {
+              Some(notify) => notify.notified().await,
+              None => std::future::pending::<()>().await,
+            }
+          } => {
+            Command::NoOp
           },
           _ = tokio::time::sleep(sleep_duration) => {
             if let Some(now) = self.now() {
@@ -2021,6 +2041,205 @@ mod keepalive_tests {
     let (mut flow, _peer, now) = flow();
     flow.poll_keepalives(now + Duration::from_secs(5));
     assert!(flow.expired.load(Ordering::Relaxed));
+  }
+}
+
+#[cfg(test)]
+mod idle_select_tests {
+  use super::*;
+  use crate::device_server::{AtomicSample, PacketSource, PacketSourceError};
+  use crate::media_clock::test_monotonic_overlay;
+  use crate::ring_buffer::OwnedBuffer;
+
+  struct CountingSource {
+    polls: Arc<AtomicUsize>,
+    prepares: Arc<AtomicUsize>,
+    wake: Arc<tokio::sync::Notify>,
+  }
+
+  impl PacketSource for CountingSource {
+    fn poll(&mut self) {
+      self.polls.fetch_add(1, Ordering::SeqCst);
+    }
+    fn wake_notifier(&self) -> Option<Arc<tokio::sync::Notify>> {
+      Some(self.wake.clone())
+    }
+    fn prepare(
+      &mut self,
+      _flow: usize,
+      _timestamp: u64,
+      _frames: usize,
+      _channels: &[Option<usize>],
+      _bytes_per_sample: usize,
+      _payload: &mut [u8],
+    ) -> Result<bool, PacketSourceError> {
+      self.prepares.fetch_add(1, Ordering::SeqCst);
+      Ok(false)
+    }
+    fn commit(&mut self, _flow: usize) {}
+    fn remove(&mut self, _flow: usize) {}
+  }
+
+  fn make_idle_internal(
+    source: CountingSource,
+  ) -> (
+    FlowsTransmitterInternal<OwnedBuffer<AtomicSample>>,
+    mpsc::Sender<Command>,
+    crate::util::real_time_box_channel::RealTimeBoxSender<Option<ClockOverlay>>,
+  ) {
+    let (cmd_tx, cmd_rx) = mpsc::channel(16);
+    let (clock_tx, clock_rx) =
+      crate::util::real_time_box_channel::channel(Box::new(Some(test_monotonic_overlay())));
+    let internal = FlowsTransmitterInternal {
+      commands_receiver: cmd_rx,
+      clock_recv: clock_rx,
+      sample_rate: 48000,
+      flows: (0..MAX_FLOWS).map(|_| None).collect_vec(),
+      clock: MediaClock::new(false),
+      channels_sources: vec![],
+      packet_source: Some(Box::new(source)),
+      send_latency_samples: 0,
+      max_lag_samples: 192,
+      timestamp_shift: 0,
+      tx_source_bit_depth: 32,
+      current_timestamp: Arc::new(AtomicUsize::new(0)),
+      on_transfer: None,
+      diagnostics: TxDiagnostics::default(),
+    };
+    (internal, cmd_tx, clock_tx)
+  }
+
+  #[test]
+  fn idle_standby_parks_in_select_and_wakes_immediately_on_source_and_commands() {
+    let polls = Arc::new(AtomicUsize::new(0));
+    let prepares = Arc::new(AtomicUsize::new(0));
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let (mut internal, cmd_tx, _clock_tx) = make_idle_internal(CountingSource {
+      polls: polls.clone(),
+      prepares: prepares.clone(),
+      wake: wake.clone(),
+    });
+
+    let tx_thread = std::thread::spawn(move || {
+      let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+      rt.block_on(internal.run(None));
+    });
+
+    // Give the TX thread a brief moment to enter idle select.
+    std::thread::sleep(Duration::from_millis(20));
+    let polls_before = polls.load(Ordering::SeqCst);
+
+    // Over 200 ms of idle standby, the loop must stay parked instead of polling at 500 Hz (~100 polls).
+    std::thread::sleep(Duration::from_millis(200));
+    let polls_after_idle = polls.load(Ordering::SeqCst);
+    assert!(
+      polls_after_idle <= 2 && polls_after_idle.saturating_sub(polls_before) == 0,
+      "expected idle TX loop to stay parked (polls_before={polls_before}, polls_after_idle={polls_after_idle})"
+    );
+
+    // Signaling the source Notify must wake the loop immediately and invoke poll().
+    let wake_start = Instant::now();
+    wake.notify_one();
+    while polls.load(Ordering::SeqCst) == polls_after_idle {
+      assert!(
+        wake_start.elapsed() < Duration::from_millis(10),
+        "source wake_notifier did not wake idle TX loop within 10 ms"
+      );
+      std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // Sending Command::AddFlow must wake the loop within 10 ms.
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.connect(peer.local_addr().unwrap()).unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let polls_before_cmd = polls.load(Ordering::SeqCst);
+    let add_start = Instant::now();
+    cmd_tx
+      .blocking_send(Command::AddFlow {
+        index: 0,
+        socket,
+        channel_indices: vec![Some(0)],
+        fpp: 32,
+        bytes_per_sample: 3,
+        needs_keepalives: false,
+        expired: Arc::new(AtomicBool::new(false)),
+      })
+      .unwrap();
+    while polls.load(Ordering::SeqCst) == polls_before_cmd {
+      assert!(
+        add_start.elapsed() < Duration::from_millis(10),
+        "Command::AddFlow did not wake idle TX loop within 10 ms"
+      );
+      std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // Pause the flow (empty channel list) so the loop returns to idle standby before testing Shutdown latency.
+    cmd_tx
+      .blocking_send(Command::SetChannels { index: 0, channel_indices: vec![] })
+      .unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+
+    // Sending Command::Shutdown while parked must wake and exit within 10 ms.
+    let shutdown_start = Instant::now();
+    cmd_tx.blocking_send(Command::Shutdown).unwrap();
+    tx_thread.join().unwrap();
+    assert!(
+      shutdown_start.elapsed() < Duration::from_millis(10),
+      "Command::Shutdown took {:?} (expected < 10 ms)",
+      shutdown_start.elapsed()
+    );
+  }
+
+  #[test]
+  fn paused_flow_with_keepalive_renews_while_idle() {
+    let polls = Arc::new(AtomicUsize::new(0));
+    let prepares = Arc::new(AtomicUsize::new(0));
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let (mut internal, cmd_tx, _clock_tx) = make_idle_internal(CountingSource {
+      polls: polls.clone(),
+      prepares: prepares.clone(),
+      wake: wake.clone(),
+    });
+
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.connect(peer.local_addr().unwrap()).unwrap();
+    peer.connect(socket.local_addr().unwrap()).unwrap();
+    socket.set_nonblocking(true).unwrap();
+
+    let expired = Arc::new(AtomicBool::new(false));
+    let now = Instant::now();
+    // Start with a paused unicast flow whose keepalive would expire in 1500 ms unless renewed.
+    internal.flows[0] = Some(Flow {
+      socket,
+      channel_indices: vec![],
+      next_ts: 0,
+      fpp: 32,
+      bytes_per_sample: 3,
+      expires: Some(now + Duration::from_millis(1500)),
+      expired: expired.clone(),
+    });
+
+    let tx_thread = std::thread::spawn(move || {
+      let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+      rt.block_on(internal.run(None));
+    });
+
+    // Wait briefly so the loop enters the 1 s capped idle select, then send a keepalive packet.
+    std::thread::sleep(Duration::from_millis(100));
+    peer.send(b"KEEPALIVE").unwrap();
+
+    // Sleep past the original 1500 ms expiration deadline; the 1 s idle wakeup must have
+    // polled keepalives and renewed expiration by KEEPALIVE_TIMEOUT_SECONDS (4 s).
+    std::thread::sleep(Duration::from_millis(1600));
+    assert!(
+      !expired.load(Ordering::Acquire),
+      "paused flow with keepalive expired despite receiving keepalive while idle"
+    );
+
+    cmd_tx.blocking_send(Command::Shutdown).unwrap();
+    tx_thread.join().unwrap();
   }
 }
 

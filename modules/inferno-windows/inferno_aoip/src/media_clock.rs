@@ -24,6 +24,27 @@ pub struct MediaClock {
   overlay: Option<ClockOverlay>,
 }
 
+#[cfg(test)]
+pub(crate) fn test_monotonic_overlay() -> ClockOverlay {
+  #[cfg(unix)]
+  {
+    #[cfg(target_os = "macos")]
+    const CLOCK_MONOTONIC: i64 = 6;
+    #[cfg(not(target_os = "macos"))]
+    const CLOCK_MONOTONIC: i64 = 1;
+    ClockOverlay {
+      clock_id: CLOCK_MONOTONIC,
+      last_sync: 0,
+      shift: 0,
+      freq_scale: 0.0,
+    }
+  }
+  #[cfg(windows)]
+  {
+    ClockOverlay::test_monotonic()
+  }
+}
+
 #[cfg(unix)]
 #[inline(always)]
 fn timestamp_to_clock_value(ts: clock_steering::Timestamp) -> FineClock {

@@ -31,6 +31,20 @@ impl ClockOverlay {
     id[..6].copy_from_slice(&self.master_uuid);
     Some(id)
   }
+  #[cfg(test)]
+  pub(crate) fn test_monotonic() -> Self {
+    let local_ns = LocalClock::new().unwrap().now_ns();
+    Self {
+      freq_scale: 0.0,
+      mapping: Mapping {
+        local_ns,
+        remote_ns: 1_000_000_000,
+        rate_ppb: 0,
+        valid_until_ns: local_ns.saturating_add(60_000_000_000),
+      },
+      master_uuid: [0; 6],
+    }
+  }
 }
 
 pub struct ClockReceiver {

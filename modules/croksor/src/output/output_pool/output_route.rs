@@ -49,6 +49,7 @@ impl Router {
             .try_send(Message::SelectEpoch { epoch })
             .map_err(|_| "Output route handoff busy")?;
         self.publisher.metrics.on_reset_enqueued();
+        self.publisher.metrics.notify_wake();
         s.epoch = epoch;
         s.selected = source;
         s.base.fill(None);
