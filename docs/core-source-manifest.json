@@ -4024,7 +4024,7 @@
     },
     {
       "path": "modules/visualization-frontend/configuration.css",
-      "sha256": "23876fc757103b1d3ffdc33a570a3f869c0f6db5f221cc1d529e6ad4345d519e"
+      "sha256": "c6faf4b6c3658f86960069db1f8753093c4809e30bffeb0a92ed0835d77a8e2a"
     },
     {
       "path": "modules/visualization-frontend/configuration.html",
@@ -4246,7 +4246,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-contrast.js",
-      "sha256": "d251eb4df962877160d85051a1968ce97df14de7824f85a9404cafea6d289fe1"
+      "sha256": "f91d26281dbdd379a4b8cf2f5b15d00c438306585d56d94d1ae31d0d1cac1002"
     },
     {
       "path": "modules/visualization-frontend/test-data.js",
@@ -4367,7 +4367,7 @@
     },
     {
       "path": "modules/visualization-frontend/tokens.css",
-      "sha256": "f10afc519aa01f71a256b4c61f421289c69cd189ac228004abaac40ec7a9a5ed"
+      "sha256": "184834c880eb24aa6e9488c67409945ad116ad7be70d012ce556b198c9508bd2"
     },
     {
       "path": "modules/visualization-frontend/transient-visual.js",
