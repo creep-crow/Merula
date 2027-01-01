@@ -177,6 +177,32 @@ struct MockClock final : IMFPresentationClock {
   std::atomic<LONG> refs{1};
   std::atomic<MFCLOCK_STATE> state{MFCLOCK_STATE_RUNNING};
   std::atomic<LONGLONG> time100ns{0};
+  std::atomic<UINT64> getStateCalls{0};
+  std::atomic<bool> failAddSink{false};
+  std::atomic<UINT32> addSinkCalls{0};
+  std::atomic<UINT32> removeSinkCalls{0};
+  std::mutex sinkLock;
+  std::vector<IMFClockStateSink *> sinks;
+
+  ~MockClock() {
+    std::vector<IMFClockStateSink *> remaining;
+    {
+      std::lock_guard g(sinkLock);
+      remaining.swap(sinks);
+    }
+    for (auto *s : remaining)
+      s->Release();
+  }
+  std::vector<IMFClockStateSink *> snapshotSinks() {
+    std::vector<IMFClockStateSink *> copy;
+    std::lock_guard g(sinkLock);
+    copy.reserve(sinks.size());
+    for (auto *s : sinks) {
+      s->AddRef();
+      copy.push_back(s);
+    }
+    return copy;
+  }
 
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override {
     if (!out)
@@ -212,6 +238,7 @@ struct MockClock final : IMFPresentationClock {
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE GetState(DWORD, MFCLOCK_STATE *s) override {
+    getStateCalls.fetch_add(1, std::memory_order_relaxed);
     *s = state.load();
     return S_OK;
   }
@@ -229,23 +256,66 @@ struct MockClock final : IMFPresentationClock {
     *t = time100ns.load();
     return S_OK;
   }
-  HRESULT STDMETHODCALLTYPE AddClockStateSink(IMFClockStateSink *) override {
+  HRESULT STDMETHODCALLTYPE
+  AddClockStateSink(IMFClockStateSink *sink) override {
+    addSinkCalls.fetch_add(1, std::memory_order_relaxed);
+    if (!sink)
+      return E_POINTER;
+    if (failAddSink.load(std::memory_order_acquire))
+      return E_NOTIMPL;
+    std::lock_guard g(sinkLock);
+    if (std::find(sinks.begin(), sinks.end(), sink) == sinks.end()) {
+      sink->AddRef();
+      sinks.push_back(sink);
+    }
     return S_OK;
   }
-  HRESULT STDMETHODCALLTYPE RemoveClockStateSink(IMFClockStateSink *) override {
+  HRESULT STDMETHODCALLTYPE
+  RemoveClockStateSink(IMFClockStateSink *sink) override {
+    removeSinkCalls.fetch_add(1, std::memory_order_relaxed);
+    if (!sink)
+      return E_POINTER;
+    IMFClockStateSink *removed = nullptr;
+    {
+      std::lock_guard g(sinkLock);
+      auto it = std::find(sinks.begin(), sinks.end(), sink);
+      if (it != sinks.end()) {
+        removed = *it;
+        sinks.erase(it);
+      }
+    }
+    if (removed)
+      removed->Release();
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE Start(LONGLONG t) override {
     time100ns.store(t);
     state.store(MFCLOCK_STATE_RUNNING);
+    auto copy = snapshotSinks();
+    for (auto *s : copy) {
+      s->OnClockStart(t, t);
+      s->Release();
+    }
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE Stop() override {
     state.store(MFCLOCK_STATE_STOPPED);
+    LONGLONG t = time100ns.load();
+    auto copy = snapshotSinks();
+    for (auto *s : copy) {
+      s->OnClockStop(t);
+      s->Release();
+    }
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE Pause() override {
     state.store(MFCLOCK_STATE_PAUSED);
+    LONGLONG t = time100ns.load();
+    auto copy = snapshotSinks();
+    for (auto *s : copy) {
+      s->OnClockPause(t);
+      s->Release();
+    }
     return S_OK;
   }
 };
@@ -2797,6 +2867,146 @@ static void testDecodeErrorFlushesSpatialAndSetsDiscontinuity() {
   puts("{\"test\":\"decodeErrorFlushesSpatialAndSetsDiscontinuity\",\"passed\":true}");
 }
 
+static void testPausedClockStateSinkIdleAndResume() {
+  // Part 1: Event-driven paused wait when AddClockStateSink succeeds.
+  UINT64 sinkPausedGetStateCalls = 0;
+  UINT64 sinkStoppedGetStateCalls = 0;
+  long long sinkResumeMs = 0;
+  {
+    Decoder decoder;
+    auto *decCtx = new MockDecoderContext();
+    wireMockDecoder(decoder, decCtx);
+
+    MockAudioHarness harness;
+    auto signal = std::make_shared<ProgressSignal>();
+    auto submit = std::make_unique<SpatialSubmitter>(decoder, signal);
+    submit->createEnumerator = [&](IMMDeviceEnumerator **out) -> HRESULT {
+      *out = new MockDeviceEnumerator(&harness);
+      return S_OK;
+    };
+
+    auto *clock = new MockClock();
+    assert(SUCCEEDED(submit->bind(clock, L"mock-endpoint", 0)));
+    assert(clock->addSinkCalls.load() == 1);
+
+    auto pushFrame = [&](UINT64 idx) {
+      LONGLONG pts = LONGLONG(idx * kFrameSamples) * 10000000LL / kRate;
+      assert(mockPush(decoder.context, nullptr, 0, pts) == 0);
+      NspFrame view{};
+      assert(mockFront(decoder.context, &view) == 1);
+      assert(submit->enqueue(view) == S_OK);
+    };
+    for (UINT64 i = 0; i < 6; i++)
+      pushFrame(i);
+
+    clock->time100ns.store(0);
+    harness.triggerCycle();
+    assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
+
+    // Pause clock and let worker settle into the event-driven wait.
+    assert(SUCCEEDED(clock->Pause()));
+    Sleep(20);
+    UINT64 beforePause = clock->getStateCalls.load(std::memory_order_relaxed);
+    Sleep(100);
+    UINT64 afterPause = clock->getStateCalls.load(std::memory_order_relaxed);
+    sinkPausedGetStateCalls = afterPause - beforePause;
+    assert(sinkPausedGetStateCalls <= 2);
+
+    // Verify immediate resume on Start.
+    auto resumeStart = std::chrono::steady_clock::now();
+    assert(SUCCEEDED(clock->Start(100000LL)));
+    harness.triggerCycle();
+    assert(WaitForSingleObject(harness.cycleDoneEvent, 500) == WAIT_OBJECT_0);
+    sinkResumeMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now() - resumeStart)
+                       .count();
+    assert(sinkResumeMs < 200);
+    assert(submit->error.load() == S_OK);
+
+    // Verify Stop also idles without polling and wakes on Start.
+    assert(SUCCEEDED(clock->Stop()));
+    Sleep(20);
+    UINT64 beforeStop = clock->getStateCalls.load(std::memory_order_relaxed);
+    Sleep(100);
+    UINT64 afterStop = clock->getStateCalls.load(std::memory_order_relaxed);
+    sinkStoppedGetStateCalls = afterStop - beforeStop;
+    assert(sinkStoppedGetStateCalls <= 2);
+
+    assert(SUCCEEDED(clock->Start(200000LL)));
+    harness.triggerCycle();
+    assert(WaitForSingleObject(harness.cycleDoneEvent, 500) == WAIT_OBJECT_0);
+    assert(submit->error.load() == S_OK);
+
+    submit->stop();
+    assert(clock->removeSinkCalls.load() == 1);
+    clock->Release();
+    decoder.close();
+    assert(harness.liveObjects.load() == 0);
+  }
+
+  // Part 2: 5 ms polling fallback when AddClockStateSink fails.
+  UINT64 fallbackPausedGetStateCalls = 0;
+  {
+    Decoder decoder;
+    auto *decCtx = new MockDecoderContext();
+    wireMockDecoder(decoder, decCtx);
+
+    MockAudioHarness harness;
+    auto signal = std::make_shared<ProgressSignal>();
+    auto submit = std::make_unique<SpatialSubmitter>(decoder, signal);
+    submit->createEnumerator = [&](IMMDeviceEnumerator **out) -> HRESULT {
+      *out = new MockDeviceEnumerator(&harness);
+      return S_OK;
+    };
+
+    auto *clock = new MockClock();
+    clock->failAddSink.store(true, std::memory_order_release);
+    assert(SUCCEEDED(submit->bind(clock, L"mock-endpoint", 0)));
+    assert(clock->addSinkCalls.load() == 1);
+    assert(clock->removeSinkCalls.load() == 0);
+
+    for (UINT64 i = 0; i < 4; i++) {
+      LONGLONG pts = LONGLONG(i * kFrameSamples) * 10000000LL / kRate;
+      assert(mockPush(decoder.context, nullptr, 0, pts) == 0);
+      NspFrame view{};
+      assert(mockFront(decoder.context, &view) == 1);
+      assert(submit->enqueue(view) == S_OK);
+    }
+
+    clock->time100ns.store(0);
+    harness.triggerCycle();
+    assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
+
+    assert(SUCCEEDED(clock->Pause()));
+    Sleep(20);
+    UINT64 beforeFallback =
+        clock->getStateCalls.load(std::memory_order_relaxed);
+    Sleep(100);
+    UINT64 afterFallback = clock->getStateCalls.load(std::memory_order_relaxed);
+    fallbackPausedGetStateCalls = afterFallback - beforeFallback;
+    assert(fallbackPausedGetStateCalls >= 3);
+    assert(sinkPausedGetStateCalls < fallbackPausedGetStateCalls);
+
+    assert(SUCCEEDED(clock->Start(100000LL)));
+    harness.triggerCycle();
+    assert(WaitForSingleObject(harness.cycleDoneEvent, 500) == WAIT_OBJECT_0);
+    assert(submit->error.load() == S_OK);
+
+    submit->stop();
+    assert(clock->removeSinkCalls.load() == 0);
+    clock->Release();
+    decoder.close();
+    assert(harness.liveObjects.load() == 0);
+  }
+
+  printf("{\"test\":\"pausedClockStateSinkIdleAndResume\",\"passed\":true,"
+         "\"sinkPausedGetStateCalls\":%llu,\"sinkStoppedGetStateCalls\":%llu,"
+         "\"sinkResumeMs\":%lld,\"fallbackPausedGetStateCalls\":%llu}\n",
+         (unsigned long long)sinkPausedGetStateCalls,
+         (unsigned long long)sinkStoppedGetStateCalls, sinkResumeMs,
+         (unsigned long long)fallbackPausedGetStateCalls);
+}
+
 } // namespace
 
 int main() {
@@ -2815,6 +3025,7 @@ int main() {
   testDeviceRecoveryNewSegmentOpenerSkippedAndPartiallyRendered();
   testDeferredOamdLabelWaitAndBounds();
   testDecodeErrorFlushesSpatialAndSetsDiscontinuity();
+  testPausedClockStateSinkIdleAndResume();
   MFShutdown();
   CoUninitialize();
   puts("{\"allRecoveryTestsPassed\":true}");
