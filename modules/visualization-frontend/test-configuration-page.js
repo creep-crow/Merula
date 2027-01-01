@@ -100,7 +100,7 @@ const compilePosts=[];
 let compileResponse={ok:true,source:'model-5128',firFile:'D:/compiled/fixture.wav',digest:'a'.repeat(64),reference:'Fixture FR'};
 let compileNextError=null;
 const l1CompilePosts=[];
-let l1CompileResponse={ok:true,result:{firFile:'D:/compiled/personal-l1.wav',digest:'1'.repeat(64),sealLeakLeft:'ok',sealLeakRight:'ok',loo:{meanLeftRmsDb:0.42,meanRightRmsDb:0.38},gainRangeDb:{minDb:-4.5,maxDb:3.2}}};
+let l1CompileResponse={ok:true,firFile:'D:/compiled/personal-l1.wav',digest:'1'.repeat(64),sealLeakLeft:false,sealLeakRight:false,loo:{meanLeftRmsDb:0.421987,meanRightRmsDb:0.381234},gainRangeDb:{minDb:-4.512345,maxDb:3.219876}};
 let l1CompileNextError=null;
 let holdNextL1Compile=null;
 const previewRequests=[];
@@ -2168,24 +2168,45 @@ try{
   assert.equal(l1Panel().hidden,true,'Compiling FR curve to model-5128 hides Personal L1 immediately');
   assert.equal(l1Panel().open,false,'Personal L1 collapses after FR compile switches away from personal');
   assert.equal(frPanel().open,true,'FR compiler stays open after compiling');
-  // Personal L1 layout, empty-input validation, live compiling status, and staleness guards.
+  // Personal L1 layout, 5-per-ear validation, live counters, structured HTTP 400 errors, and localized summary card.
   calSource.value='personal';calSource.listeners.change();
   assert.equal(l1Panel().querySelectorAll('.personal-l1-column').length,2,'Personal L1 renders dedicated Left and Right columns');
+  assert.equal(l1Panel().querySelector('[data-l1-note="true"]')?.textContent,t('config.l1.requirement'));
   const l1LeftInputs=l1Panel().querySelectorAll('[data-l1-measurement="left"]');
   const l1RightInputs=l1Panel().querySelectorAll('[data-l1-measurement="right"]');
+  const l1LeftCount=l1Panel().querySelector('[data-l1-count="left"]');
+  const l1RightCount=l1Panel().querySelector('[data-l1-count="right"]');
   const l1Compile=l1Panel().querySelector('[data-l1-compile="true"]');
   const l1Result=l1Panel().querySelector('[data-l1-result="true"]');
   assert.equal(l1LeftInputs.length,5);assert.equal(l1RightInputs.length,5);
+  assert.equal(l1LeftCount.textContent,'0/5');assert.equal(l1RightCount.textContent,'0/5');
   const l1PostsBefore=l1CompilePosts.length;
   await l1Compile.listeners.click();
   assert.equal(l1CompilePosts.length,l1PostsBefore,'Empty Personal L1 inputs block network request');
   assert.equal(l1Result.textContent,t('config.l1.filesRequired'));
   assert.equal(l1Result.dataset.tone,'error');
-  l1LeftInputs[0].value='D:/meas/left1.wav';
+  assert.equal(l1LeftInputs[0].attrs['aria-invalid'],'true','Empty left slot is marked aria-invalid');
+  assert.equal(l1RightInputs[0].attrs['aria-invalid'],'true','Empty right slot is marked aria-invalid');
+  // Filling 2 per ear updates counters to 2/5 and still blocks submission.
+  for(let i=0;i<2;i++){
+   l1LeftInputs[i].value=`D:/meas/left${i+1}.wav`;l1LeftInputs[i].listeners.input?.();
+   l1RightInputs[i].value=`D:/meas/right${i+1}.wav`;l1RightInputs[i].listeners.input?.();
+  }
+  assert.equal(l1LeftCount.textContent,'2/5');
+  assert.equal(l1RightCount.textContent,'2/5');
+  assert.equal(l1LeftInputs[0].attrs['aria-invalid'],undefined,'Filled left slot clears aria-invalid on input');
   await l1Compile.listeners.click();
-  assert.equal(l1CompilePosts.length,l1PostsBefore,'Missing right measurement blocks Personal L1 request');
+  assert.equal(l1CompilePosts.length,l1PostsBefore,'Fewer than 5 paths per ear blocks Personal L1 request');
+  assert.equal(l1Result.textContent,t('config.l1.filesRequired'));
   assert.equal(l1Result.dataset.tone,'error');
-  l1RightInputs[0].value='D:/meas/right1.wav';
+  assert.equal(l1LeftInputs[2].attrs['aria-invalid'],'true','Remaining empty left slots are highlighted');
+  assert.equal(l1RightInputs[4].attrs['aria-invalid'],'true','Remaining empty right slots are highlighted');
+  // Fill all 5 per ear -> counters reach 5/5 and submission proceeds.
+  for(let i=2;i<5;i++){
+   l1LeftInputs[i].value=`D:/meas/left${i+1}.wav`;l1LeftInputs[i].listeners.input?.();
+   l1RightInputs[i].value=`D:/meas/right${i+1}.wav`;l1RightInputs[i].listeners.input?.();
+  }
+  assert.equal(l1LeftCount.textContent,'5/5');assert.equal(l1RightCount.textContent,'5/5');
   let releaseL1;
   holdNextL1Compile=new Promise(resolve=>{releaseL1=resolve;});
   const staleFirBefore=input('outputProcessing.headphoneCalibration.firFile').value;
@@ -2199,13 +2220,58 @@ try{
   await staleCompilePromise;
   assert.equal(l1Compile.disabled,false);
   assert.equal(input('outputProcessing.headphoneCalibration.firFile').value,staleFirBefore,'Stale Personal L1 response does not overwrite calibration after profile switch');
-  // Successful Personal L1 compilation when no profile switch/reload occurs.
+  // Structured HTTP 400 validation error displays localized guidance + CLI detail instead of outage text.
+  l1CompileNextError={status:400,body:{ok:false,error:'InvalidMeasurements',detail:'left_reseat_3.csv: non-monotonic frequencies'}};
+  await l1Compile.listeners.click();
+  assert.equal(l1Result.dataset.tone,'error');
+  assert.ok(l1Result.textContent.includes(t('config.err.InvalidMeasurements')),'Displays localized guidance for structured error code');
+  assert.ok(l1Result.textContent.includes('left_reseat_3.csv: non-monotonic frequencies'),'Displays specific CLI validation detail');
+  // Successful Personal L1 compilation renders localized badges and rounded dB values without raw booleans or 6-decimal floats.
   await l1Compile.listeners.click();
   assert.equal(input('outputProcessing.headphoneCalibration.source').value,'personal');
   assert.equal(input('outputProcessing.headphoneCalibration.firFile').value,'D:/compiled/personal-l1.wav');
   assert.equal(input('outputProcessing.headphoneCalibration.digest').value,'1'.repeat(64));
   assert.equal(l1Result.dataset.tone,'live');
-  assert.match(l1Result.textContent,/LOO RMS L 0\.42 dB/);
+  const sealLeftBadge=l1Result.querySelector('[data-l1-seal="left"]');
+  const sealRightBadge=l1Result.querySelector('[data-l1-seal="right"]');
+  const looSummary=l1Result.querySelector('[data-l1-loo="true"]');
+  const gainSummary=l1Result.querySelector('[data-l1-gain="true"]');
+  assert.equal(sealLeftBadge?.dataset.sealState,'ok');
+  assert.equal(sealLeftBadge?.textContent,'Left: OK');
+  assert.equal(sealRightBadge?.dataset.sealState,'ok');
+  assert.equal(sealRightBadge?.textContent,'Right: OK');
+  assert.equal(looSummary?.textContent,'L 0.42 dB · R 0.38 dB');
+  assert.equal(gainSummary?.textContent,'-4.5 to +3.2 dB');
+  const collectNodeText=node=>[node?.textContent,...(node?.children??[]).map(collectNodeText)].filter(Boolean).join(' ');
+  const renderedL1Summary=collectNodeText(l1Result);
+  assert.ok(!/\bfalse\b|\btrue\b/i.test(renderedL1Summary),'Personal L1 summary must not leak raw boolean values');
+  assert.ok(!/-4\.512345|3\.219876/.test(renderedL1Summary),'Personal L1 summary must not leak 6-decimal floats');
+  // Seal leak detected renders warning badge without raw true.
+  const savedL1Response=structuredClone(l1CompileResponse);
+  l1CompileResponse={...savedL1Response,sealLeakLeft:true,sealLeakRight:false};
+  await l1Compile.listeners.click();
+  assert.equal(l1Result.querySelector('[data-l1-seal="left"]')?.dataset.sealState,'leak');
+  assert.equal(l1Result.querySelector('[data-l1-seal="left"]')?.textContent,'Left: Leak detected');
+  // Chinese localization: seal-leak badges, rounded dB metrics, and five-per-ear validation message without raw booleans.
+  const savedLang=getLanguage();
+  try{
+   setLanguage('zh');
+   await l1Compile.listeners.click();
+   assert.equal(l1Result.querySelector('[data-l1-seal="left"]')?.textContent,'左耳：检测到泄漏');
+   assert.equal(l1Result.querySelector('[data-l1-seal="right"]')?.textContent,'右耳：正常');
+   assert.equal(l1Result.querySelector('[data-l1-loo="true"]')?.textContent,'左 0.42 dB · 右 0.38 dB');
+   assert.equal(l1Result.querySelector('[data-l1-gain="true"]')?.textContent,'-4.5 至 +3.2 dB');
+   assert.ok(!/\bfalse\b|\btrue\b/i.test(collectNodeText(l1Result)),'Chinese Personal L1 summary must not leak raw booleans');
+   const savedSlot=l1LeftInputs[4].value;
+   l1LeftInputs[4].value='';l1LeftInputs[4].listeners.input?.();
+   await l1Compile.listeners.click();
+   assert.equal(l1Result.textContent,t('config.l1.filesRequired'));
+   assert.ok(l1Result.textContent.includes('5'),'Chinese filesRequired states five paths per ear');
+   l1LeftInputs[4].value=savedSlot;l1LeftInputs[4].listeners.input?.();
+  }finally{
+   setLanguage(savedLang);
+   l1CompileResponse=savedL1Response;
+  }
   // Personal L1 error localization: known backend codes resolve via formatBinauralError(), unknown CamelCase falls back to config.l1.failed.
   l1CompileNextError={status:504,body:{error:'CalibrationCompilerTimeout'}};
   await l1Compile.listeners.click();

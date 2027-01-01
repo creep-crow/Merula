@@ -4,7 +4,7 @@ param(
  [string]$LlvmBin='',
  [string]$RustBin='work/rust/rustup/toolchains/1.97.1-x86_64-pc-windows-gnullvm/bin',
  [string]$CargoHome='work/rust/cargo',
- [string]$MinHookDirectory='work/minhook',
+ [string]$MinHookDirectory='',
  [ValidateSet('x86_64-pc-windows-gnullvm','x86_64-pc-windows-msvc')][string]$RustTarget='x86_64-pc-windows-gnullvm',
  [string]$TargetDirectory='build/media-foundation'
 )
@@ -30,17 +30,9 @@ try {
  Copy-Item "$llvm/libunwind.dll" $out
  & "$llvm/clang++.exe" -std=c++20 -shared -O2 @warningFlags -static-libstdc++ -static-libgcc -Wno-dll-attribute-on-redeclaration modules/media-foundation/src/mft.cpp -o "$out/NspDolbyMft.dll" -lmf -lmfplat -lmfuuid -lole32 -ladvapi32 -luuid -lavrt
  if($LASTEXITCODE){throw 'MFT build failed'}
- $mh=(Resolve-Path -LiteralPath $MinHookDirectory).Path
- if((git -C $mh rev-parse HEAD) -ne 'c3fcafdc10146beb5919319d0683e44e3c30d537'){throw 'MinHook revision mismatch'}
- $mhObjDir=Join-Path $out 'minhook-obj'
- New-Item -ItemType Directory -Force $mhObjDir | Out-Null
- $mhObjs=@()
- foreach($src in @('hook.c','buffer.c','trampoline.c','hde/hde64.c')){
-  $obj=Join-Path $mhObjDir (([IO.Path]::GetFileNameWithoutExtension($src))+'.o')
-  & "$llvm/clang.exe" -O2 -I "$mh/include" -c "$mh/src/$src" -o $obj
-  if($LASTEXITCODE){throw "MinHook object build failed: $src"}
-  $mhObjs+=$obj
- }
+ . "$root/tools/MinHookSource.ps1"
+ $mh=Resolve-MinHookDirectory -Root $root -MinHookDirectory $MinHookDirectory
+ $mhObjs=Build-MinHookObjects -MinHookDirectory $mh -OutputDirectory $out -Clang (Join-Path $llvm 'clang.exe')
  & "$llvm/clang++.exe" -std=c++20 -shared -O2 @warningFlags -static-libstdc++ -static-libgcc -Wno-deprecated -isystem "$mh/include" modules/media-foundation/src/route.cpp @mhObjs -o "$out/NspMftRoute.dll" -lmf -lmfplat -lmfuuid -lole32 -ladvapi32 -luuid -lavrt
  if($LASTEXITCODE){throw 'Route DLL build failed'}
  & "$llvm/clang++.exe" -std=c++20 -O2 @warningFlags -municode -static-libstdc++ -static-libgcc modules/media-foundation/src/route_control.cpp -o "$out/MerulaMftRouteControl.exe" -lmfplat -ladvapi32 -lole32 -lbcrypt
