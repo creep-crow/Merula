@@ -78,12 +78,6 @@ const SubprocessLimiter = struct {
         defer self.mutex.unlock();
         if (self.active > 0) self.active -= 1;
     }
-
-    fn currentActive(self: *SubprocessLimiter) usize {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        return self.active;
-    }
 };
 
 const ScanState = struct {
@@ -793,30 +787,6 @@ fn dispatchInspect(
     return null;
 }
 
-const FinalizedScan = struct {
-    revision: u64,
-    parsed: std.json.Parsed(u.Value),
-
-    fn deinit(self: *FinalizedScan) void {
-        self.parsed.deinit();
-        self.* = undefined;
-    }
-};
-
-fn persistAndRememberScan(libraries_path: []const u8, scan_id: u64, metadata: []const u8) !FinalizedScan {
-    var parsed = try u.parse(metadata);
-    errdefer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidLibraryPatch;
-    const revision = try upsertLibrary(libraries_path, &parsed.value);
-    const results = try u.json(u.field(parsed.value, "results"));
-    defer u.a.free(results);
-    const summary = try u.json(u.field(parsed.value, "summary"));
-    defer u.a.free(summary);
-    try rememberScan(scan_id, "complete", results, summary);
-    try parsed.value.object.put("revision", .{ .integer = @intCast(revision) });
-    return .{ .revision = revision, .parsed = parsed };
-}
-
 fn readOrEmpty(path: []const u8, field_name: []const u8) ![]u8 {
     const bytes = u.read(path) catch |err| switch (err) {
         error.FileNotFound => return u.fmt("{{\"revision\":0,\"{s}\":[]}}", .{field_name}),
@@ -876,20 +846,6 @@ fn writeLocked(path: []const u8, bytes: []const u8) !void {
     var guard = try FileWriteGuard.acquire(path);
     defer guard.release();
     try writeUnlockedAtomic(path, bytes);
-}
-
-fn writeTempRequestFile(path: []const u8, bytes: []const u8) !void {
-    if (builtin.os.tag == .windows) {
-        try u.writeAtomicNoSync(path, bytes);
-    } else {
-        try writeAtomicPosix(path, bytes);
-    }
-}
-
-fn writeJsonLocked(path: []const u8, value: anytype) !void {
-    const bytes = try u.json(value);
-    defer u.a.free(bytes);
-    try writeLocked(path, bytes);
 }
 
 fn scanId() u64 {
@@ -2154,12 +2110,6 @@ fn runChildBoundedWithCancel(
         .stderr = stderr_collector.output,
         .term = term,
     };
-}
-
-fn isCompileFrRoute(path: []const u8) bool {
-    const prefix = "/api/web/binaural/";
-    return std.mem.startsWith(u8, path, prefix) and
-        std.mem.eql(u8, path[prefix.len..], "calibration/compile-fr");
 }
 
 fn compileOutputDir(ctx: RequestContext) ![]u8 {
@@ -3466,11 +3416,7 @@ test "SOFA route prefix matching stays exact" {
     try std.testing.expect(!std.mem.startsWith(u8, "/api/web/other/libraries", "/api/web/binaural/"));
 }
 
-test "compile FR route and output directory helpers stay scoped" {
-    try std.testing.expect(isCompileFrRoute("/api/web/binaural/calibration/compile-fr"));
-    try std.testing.expect(!isCompileFrRoute("/api/web/binaural/calibration/compile-fr/extra"));
-    try std.testing.expect(!isCompileFrRoute("/api/web/other/calibration/compile-fr"));
-
+test "compile FR output directory helper stays scoped" {
     const output_dir = try compileOutputDir(.{ .home = "compile-fr-test-home", .root = "root" });
     defer u.a.free(output_dir);
     try std.testing.expect(std.mem.endsWith(u8, output_dir, "headphone-calibrations"));
@@ -4924,46 +4870,4 @@ test "classifyInspectFailure maps timeout, default 502, custom error code, and s
     try std.testing.expectEqual(@as(u16, 502), scan_fail.status_code);
     try std.testing.expectEqualStrings("BinauralInspectFailed", scan_fail.error_code);
     try std.testing.expect(scan_fail.remember_failed_scan);
-}
-
-test "persistAndRememberScan persists library before marking scan complete" {
-    var temp = std.testing.tmpDir(.{});
-    defer temp.cleanup();
-    const home = try temp.dir.realpathAlloc(u.a, ".");
-    defer u.a.free(home);
-    const path = try u.join(&.{ home, "sofa-libraries.json" });
-    defer u.a.free(path);
-
-    const failed_scan_id = scanId();
-    try std.testing.expectError(
-        error.InvalidLibraryPatch,
-        persistAndRememberScan(path, failed_scan_id, "{\"results\":[],\"summary\":{}}"),
-    );
-    var failed_id_buf: [32]u8 = undefined;
-    const failed_id_text = try std.fmt.bufPrint(&failed_id_buf, "{d}", .{failed_scan_id});
-    try std.testing.expect((try knownScan(failed_id_text)) == null);
-
-    const ok_scan_id = scanId();
-    var finalized = try persistAndRememberScan(
-        path,
-        ok_scan_id,
-        "{\"id\":\"lib-scan\",\"name\":\"Scan Lib\",\"enabled\":true,\"results\":[{\"file\":\"a.sofa\"}],\"summary\":{\"count\":1}}",
-    );
-    defer finalized.deinit();
-    try std.testing.expectEqual(@as(u64, 1), finalized.revision);
-    try std.testing.expectEqual(@as(u64, 1), try u.number(u.field(finalized.parsed.value, "revision")));
-
-    var ok_id_buf: [32]u8 = undefined;
-    const ok_id_text = try std.fmt.bufPrint(&ok_id_buf, "{d}", .{ok_scan_id});
-    var state = (try knownScan(ok_id_text)) orelse unreachable;
-    defer state.deinit();
-    try std.testing.expectEqualStrings("complete", state.status);
-    try std.testing.expectEqualStrings("[{\"file\":\"a.sofa\"}]", state.results);
-    try std.testing.expectEqualStrings("{\"count\":1}", state.summary);
-
-    const saved = try u.read(path);
-    defer u.a.free(saved);
-    var doc = try u.parse(saved);
-    defer doc.deinit();
-    try std.testing.expectEqual(@as(u64, 1), try u.number(u.field(doc.value, "revision")));
 }
