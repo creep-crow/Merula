@@ -749,7 +749,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/brir.rs",
-      "sha256": "1440a52ad79b569ef75b7c65dfebff41aa9446846b0bfbf911e26865ae9d0c1b"
+      "sha256": "8775e2d10eee02120e5ab4d2e2616e79014179b4eab69e102235af46b7615743"
     },
     {
       "path": "modules/binaural-renderer/src/brir/projection.rs",
@@ -1113,7 +1113,7 @@
     },
     {
       "path": "modules/binaural-renderer/tests/phase2_brir_scene.rs",
-      "sha256": "9de664f527aae4e29471a23976a1514079fc93732622bdc884e2458d4774dcbe"
+      "sha256": "1dffd0c4ceb6ce7e29ab14bbc745a95e622bdfc9bb2fba8df555d3dc865c655e"
     },
     {
       "path": "modules/binaural-renderer/tests/phase2_early.rs",

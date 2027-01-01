@@ -16,10 +16,7 @@ use crate::{
     valid_pcm,
 };
 use projection::{Pan, Projection};
-use std::{
-    collections::HashMap,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use std::collections::HashMap;
 
 fn invalid(reason: impl std::fmt::Display) -> BinauralError {
     BinauralError::BrirLoadFailed(reason.to_string())
@@ -49,7 +46,51 @@ pub const T_MIX_FRAMES: usize = 2_400;
 /// [`Nupols`] convolver on the calling thread. [`LateTailMode::Background`] is
 /// intentionally retained as a source-compatibility alias for
 /// [`LateTailMode::Synchronous`]: no background worker thread is spawned, no
-/// hold-frame smearing occurs, and [`BrirRoom::late_overruns`] remains `0`.
+/// hold-frame smearing occurs, and [`BrirRoom::late_overruns`] always returns
+/// `0`.
+///
+/// ```
+/// use nsp_binaural::{
+///     HeadPose, ObjectSlice, SceneFrame,
+///     brir::{BrirRoom, LateTailMode, T_MIX_FRAMES},
+///     brir_profile::{BrirEmitter, PreparedBrir},
+/// };
+///
+/// let make_room = || {
+///     let mut left = vec![0.0_f32; T_MIX_FRAMES + 240];
+///     let mut right = vec![0.0_f32; T_MIX_FRAMES + 240];
+///     left[0] = 1.0;
+///     left[T_MIX_FRAMES + 60] = 0.25;
+///     right[T_MIX_FRAMES + 60] = -0.25;
+///     let emitters = vec![
+///         BrirEmitter { direction: [-1.0, 0.0, 0.0], ir: [left, right], measurement: 0, emitter: 0 },
+///         BrirEmitter { direction: [1.0, 0.0, 0.0], ir: [vec![0.0], vec![1.0]], measurement: 0, emitter: 1 },
+///     ];
+///     BrirRoom::new(PreparedBrir::from_emitters(emitters, None).unwrap(), 120).unwrap()
+/// };
+///
+/// let mut sync_room = make_room();
+/// let mut bg_room = make_room();
+/// bg_room.set_late_mode(LateTailMode::Background);
+/// assert_eq!(bg_room.late_mode(), LateTailMode::Background);
+///
+/// let pose = HeadPose::default();
+/// let mut impulse = [0.0_f32; 120];
+/// impulse[0] = 1.0;
+/// let silence = [0.0_f32; 120];
+/// let mut out_sync = [[0.0_f32; 2]; 120];
+/// let mut out_bg = [[0.0_f32; 2]; 120];
+///
+/// for block in 0..((T_MIX_FRAMES + 240) / 120) {
+///     let pcm = if block == 0 { &impulse[..] } else { &silence[..] };
+///     let obj = [ObjectSlice { slot_id: 0, generation: 1, gain: 1.0, raw_xyz_m: [-1.0, 0.0, 0.0], pcm }];
+///     let scene = SceneFrame { frames: 120, seq: block as u64, discontinuity: false, objects: &obj, beds: &[], lfe: None };
+///     assert!(sync_room.process_scene(&scene, &pose, &mut out_sync));
+///     assert!(bg_room.process_scene(&scene, &pose, &mut out_bg));
+///     assert_eq!(out_bg, out_sync);
+/// }
+/// assert_eq!(bg_room.late_overruns(), 0);
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LateTailMode {
     /// Deterministic synchronous processing on the calling thread (default).
@@ -171,7 +212,6 @@ pub struct BrirRoom {
     onset: usize,
     compensation: BrirCompensation,
     late_mode: LateTailMode,
-    late_overruns: AtomicU64,
 }
 
 impl BrirRoom {
@@ -206,7 +246,6 @@ impl BrirRoom {
             onset,
             compensation,
             late_mode: LateTailMode::Synchronous,
-            late_overruns: AtomicU64::new(0),
         })
     }
 
@@ -232,7 +271,7 @@ impl BrirRoom {
     /// Count of late-tail worker overruns. Always `0` under the unified
     /// synchronous `Nupols` convolver.
     pub fn late_overruns(&self) -> u64 {
-        self.late_overruns.load(Ordering::Relaxed)
+        0
     }
 
     pub const fn t_mix_frames(&self) -> usize {
