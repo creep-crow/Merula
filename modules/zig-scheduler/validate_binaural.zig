@@ -13,6 +13,13 @@ pub const Diagnostic = struct {
     expected: ?[]const u8 = null,
 };
 
+pub const DescribeOptions = struct {
+    include_cross_field_expected: bool = true,
+    gate_raw_fallback_on_binaural_error: bool = false,
+    check_non_object_output_processing: bool = true,
+    preparsed: bool = false,
+};
+
 fn allowedRate(rate: u64) bool {
     for (rates) |candidate| if (candidate == rate) return true;
     return false;
@@ -61,15 +68,28 @@ pub fn writeInspectorFailure(writer: anytype, stdout: []const u8, stderr: []cons
     }
 }
 
-pub fn describeValidationError(allocator: std.mem.Allocator, err: anyerror, bytes: []const u8) Diagnostic {
+pub fn describeBinauralError(
+    allocator: std.mem.Allocator,
+    err: anyerror,
+    bytes: ?[]const u8,
+    parsed_cfg: ?*const playback.Config,
+    options: DescribeOptions,
+) ?Diagnostic {
     const code = @errorName(err);
     if (err == error.DuplicateField) return .{ .code = code, .field = null, .expected = "Unique keys in every JSON object" };
     if (err == error.InvalidBinauralSampleRate) return .{ .code = code, .field = "sampleRate", .expected = "44100 | 48000 | 88200 | 96000 | 176400 | 192000" };
     if (err == error.InvalidBinauralRenderer) return .{ .code = code, .field = "renderer", .expected = "binaural" };
 
-    var parsed_cfg: ?std.json.Parsed(playback.Config) = playback.parseProjected(allocator, bytes) catch null;
-    if (parsed_cfg == null) {
-        const trimmed = if (std.mem.startsWith(u8, bytes, "\xef\xbb\xbf")) bytes[3..] else bytes;
+    var owned_parsed_cfg: ?std.json.Parsed(playback.Config) = if (parsed_cfg == null and !options.preparsed)
+        if (bytes) |raw_bytes| playback.parseProjected(allocator, raw_bytes) catch null else null
+    else
+        null;
+    defer if (owned_parsed_cfg) |*p| p.deinit();
+    const cfg: ?*const playback.Config = if (parsed_cfg) |p| p else if (owned_parsed_cfg) |*p| &p.value else null;
+
+    if (cfg == null and bytes != null and (!options.gate_raw_fallback_on_binaural_error or err == error.InvalidBinauralConfig)) {
+        const raw_bytes = bytes.?;
+        const trimmed = if (std.mem.startsWith(u8, raw_bytes, "\xef\xbb\xbf")) raw_bytes[3..] else raw_bytes;
         var raw = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch null;
         defer if (raw) |*p| p.deinit();
         if (raw) |p| {
@@ -79,7 +99,7 @@ pub fn describeValidationError(allocator: std.mem.Allocator, err: anyerror, byte
                     return .{ .code = @errorName(issue.err), .field = issue.field, .expected = issue.expected };
             }
             const raw_processing = u.field(p.value, "outputProcessing");
-            if (raw_processing != .null and raw_processing != .object) {
+            if (options.check_non_object_output_processing and raw_processing != .null and raw_processing != .object) {
                 return .{ .code = code, .field = "outputProcessing", .expected = "object or null" };
             }
             if (raw_processing == .object) {
@@ -91,16 +111,15 @@ pub fn describeValidationError(allocator: std.mem.Allocator, err: anyerror, byte
             }
         }
     }
-    defer if (parsed_cfg) |*p| p.deinit();
 
     if (err == error.InvalidBinauralConfig or err == error.BinauralBrirRequired or err == error.ExternalTrackerUnavailable or err == error.InvalidDesktopPlaybackPath) {
-        if (parsed_cfg) |p| {
-            if (p.value.outputProcessing) |processing| if (processing.headphoneCalibration) |calibration| {
+        if (cfg) |p| {
+            if (p.outputProcessing) |processing| if (processing.headphoneCalibration) |calibration| {
                 if (calibration.validationIssue()) |issue| if (issue.err == err)
                     return .{ .code = code, .field = issue.field, .expected = issue.expected };
             };
-            if (p.value.binaural) |params| {
-                if (params.validationIssue(p.value.binauralEnabled())) |issue| {
+            if (p.binaural) |params| {
+                if (params.validationIssue(p.binauralEnabled())) |issue| {
                     if (issue.err == err) return .{ .code = code, .field = issue.field, .expected = issue.expected };
                 }
             }
@@ -108,25 +127,61 @@ pub fn describeValidationError(allocator: std.mem.Allocator, err: anyerror, byte
         if (err != error.InvalidDesktopPlaybackPath) return .{ .code = code, .field = "binaural", .expected = "Valid binaural settings" };
     }
     if (err == error.BinauralConflictsWithLsac) {
-        if (parsed_cfg) |p| {
-            if (p.value.notebookFilterFile != null) return .{ .code = code, .field = "notebookFilterFile", .expected = "null when renderer is binaural" };
-            if (p.value.notebookVirtualBass != null) return .{ .code = code, .field = "notebookVirtualBass", .expected = "null when renderer is binaural" };
+        if (cfg) |p| {
+            if (p.notebookFilterFile != null) return .{
+                .code = code,
+                .field = "notebookFilterFile",
+                .expected = if (options.include_cross_field_expected) "null when renderer is binaural" else null,
+            };
+            if (p.notebookVirtualBass != null) return .{
+                .code = code,
+                .field = "notebookVirtualBass",
+                .expected = if (options.include_cross_field_expected) "null when renderer is binaural" else null,
+            };
         }
-        return .{ .code = code, .field = "lsac.enabled", .expected = "false when renderer is binaural" };
+        return .{
+            .code = code,
+            .field = "lsac.enabled",
+            .expected = if (options.include_cross_field_expected) "false when renderer is binaural" else null,
+        };
     }
     if (err == error.BinauralRequiresStereo) {
-        if (parsed_cfg) |p| {
-            if (std.mem.eql(u8, p.value.outputBackend, "aoip")) return .{ .code = code, .field = "outputBackend", .expected = "asio | wasapi" };
-            if (!std.mem.eql(u8, p.value.outputLayout, "7.1.4")) return .{ .code = code, .field = "outputLayout", .expected = "7.1.4" };
+        if (cfg) |p| {
+            if (std.mem.eql(u8, p.outputBackend, "aoip")) return .{
+                .code = code,
+                .field = "outputBackend",
+                .expected = if (options.include_cross_field_expected) "asio | wasapi" else null,
+            };
+            if (!std.mem.eql(u8, p.outputLayout, "7.1.4")) return .{
+                .code = code,
+                .field = "outputLayout",
+                .expected = if (options.include_cross_field_expected) "7.1.4" else null,
+            };
         }
-        return .{ .code = code, .field = "channelOrder", .expected = "olr | custom" };
+        return .{
+            .code = code,
+            .field = "channelOrder",
+            .expected = if (options.include_cross_field_expected) "olr | custom" else null,
+        };
     }
-    if (err == error.LoudnessRequiresWasapi) return .{ .code = code, .field = "outputProcessing.loudness", .expected = "null when outputBackend is not wasapi" };
+    if (err == error.LoudnessRequiresWasapi) return .{
+        .code = code,
+        .field = "outputProcessing.loudness",
+        .expected = if (options.include_cross_field_expected) "null when outputBackend is not wasapi" else null,
+    };
     if (err == error.BinauralRequiresStereoDsp) {
-        const field = if (parsed_cfg) |p| p.value.invalidStereoDspField() else null;
-        return .{ .code = code, .field = field, .expected = "Only L and R channel entries" };
+        const field = if (cfg) |p| p.invalidStereoDspField() else null;
+        return .{
+            .code = code,
+            .field = field,
+            .expected = if (options.include_cross_field_expected) "Only L and R channel entries" else null,
+        };
     }
-    return .{ .code = code };
+    return null;
+}
+
+pub fn describeValidationError(allocator: std.mem.Allocator, err: anyerror, bytes: []const u8) Diagnostic {
+    return describeBinauralError(allocator, err, bytes, null, .{}) orelse .{ .code = @errorName(err) };
 }
 
 pub fn resolveInspectExecutable(override: ?[]const u8, root: []const u8) ![]u8 {
@@ -337,4 +392,112 @@ test "writeInspectorFailure forwards non-empty stderr and stdout" {
     defer empty.deinit();
     writeInspectorFailure(empty.writer(), "", "\n");
     try std.testing.expectEqual(@as(usize, 0), empty.items.len);
+}
+
+test "describeBinauralError distinguishes CLI and HTTP expected hints and options" {
+    const http_options = DescribeOptions{
+        .include_cross_field_expected = false,
+        .gate_raw_fallback_on_binaural_error = true,
+        .check_non_object_output_processing = false,
+    };
+
+    const lsac_json = "{\"renderer\":\"binaural\",\"outputBackend\":\"asio\",\"driver\":\"asio:test\",\"lsac\":{\"enabled\":true,\"filterFile\":\"C:/studio/filter.nbf\"}}";
+    const cli_lsac = describeBinauralError(std.testing.allocator, error.BinauralConflictsWithLsac, lsac_json, null, .{}).?;
+    try std.testing.expectEqualStrings("lsac.enabled", cli_lsac.field.?);
+    try std.testing.expectEqualStrings("false when renderer is binaural", cli_lsac.expected.?);
+    const http_lsac = describeBinauralError(std.testing.allocator, error.BinauralConflictsWithLsac, lsac_json, null, http_options).?;
+    try std.testing.expectEqualStrings("lsac.enabled", http_lsac.field.?);
+    try std.testing.expect(http_lsac.expected == null);
+
+    const aoip_json = "{\"renderer\":\"binaural\",\"outputBackend\":\"aoip\"}";
+    const cli_stereo = describeBinauralError(std.testing.allocator, error.BinauralRequiresStereo, aoip_json, null, .{}).?;
+    try std.testing.expectEqualStrings("outputBackend", cli_stereo.field.?);
+    try std.testing.expectEqualStrings("asio | wasapi", cli_stereo.expected.?);
+    const http_stereo = describeBinauralError(std.testing.allocator, error.BinauralRequiresStereo, aoip_json, null, http_options).?;
+    try std.testing.expectEqualStrings("outputBackend", http_stereo.field.?);
+    try std.testing.expect(http_stereo.expected == null);
+
+    const cli_loudness = describeBinauralError(std.testing.allocator, error.LoudnessRequiresWasapi, null, null, .{}).?;
+    try std.testing.expectEqualStrings("outputProcessing.loudness", cli_loudness.field.?);
+    try std.testing.expectEqualStrings("null when outputBackend is not wasapi", cli_loudness.expected.?);
+    const http_loudness = describeBinauralError(std.testing.allocator, error.LoudnessRequiresWasapi, null, null, http_options).?;
+    try std.testing.expectEqualStrings("outputProcessing.loudness", http_loudness.field.?);
+    try std.testing.expect(http_loudness.expected == null);
+
+    const eq_json = "{\"renderer\":\"binaural\",\"outputBackend\":\"asio\",\"driver\":\"asio:test\",\"outputProcessing\":{\"eq\":{\"channelBands\":{\"Ls\":[]}}}}";
+    var parsed_eq = try playback.parseProjected(std.testing.allocator, eq_json);
+    defer parsed_eq.deinit();
+    const cli_dsp = describeBinauralError(std.testing.allocator, error.BinauralRequiresStereoDsp, eq_json, &parsed_eq.value, .{ .preparsed = true }).?;
+    try std.testing.expectEqualStrings("outputProcessing.eq.channelBands.Ls", cli_dsp.field.?);
+    try std.testing.expectEqualStrings("Only L and R channel entries", cli_dsp.expected.?);
+    const http_dsp = describeBinauralError(std.testing.allocator, error.BinauralRequiresStereoDsp, eq_json, &parsed_eq.value, .{
+        .include_cross_field_expected = false,
+        .gate_raw_fallback_on_binaural_error = true,
+        .check_non_object_output_processing = false,
+        .preparsed = true,
+    }).?;
+    try std.testing.expectEqualStrings("outputProcessing.eq.channelBands.Ls", http_dsp.field.?);
+    try std.testing.expect(http_dsp.expected == null);
+
+    const bom_bad_processing = "\xef\xbb\xbf{\"renderer\":\"binaural\",\"outputProcessing\":123}";
+    const cli_bad_processing = describeBinauralError(std.testing.allocator, error.InvalidBinauralConfig, bom_bad_processing, null, .{}).?;
+    try std.testing.expectEqualStrings("outputProcessing", cli_bad_processing.field.?);
+    try std.testing.expectEqualStrings("object or null", cli_bad_processing.expected.?);
+    const http_bad_processing = describeBinauralError(std.testing.allocator, error.InvalidBinauralConfig, bom_bad_processing, null, http_options).?;
+    try std.testing.expectEqualStrings("binaural", http_bad_processing.field.?);
+
+    const non_binaural_path_json = "{\"renderer\":\"binaural\",\"outputBackend\":\"asio\",\"driver\":\"asio:test\",\"outputProcessing\":{\"convolution\":{\"globalFile\":\"relative.wav\"}}}";
+    try std.testing.expect(describeBinauralError(std.testing.allocator, error.InvalidDesktopPlaybackPath, non_binaural_path_json, null, http_options) == null);
+    try std.testing.expect(describeBinauralError(std.testing.allocator, error.InvalidStereoGainDb, non_binaural_path_json, null, http_options) == null);
+
+    const dup_diag = describeBinauralError(std.testing.allocator, error.DuplicateField, null, null, http_options).?;
+    try std.testing.expectEqualStrings("DuplicateField", dup_diag.code);
+    try std.testing.expect(dup_diag.field == null);
+    try std.testing.expectEqualStrings("Unique keys in every JSON object", dup_diag.expected.?);
+
+    const rate_diag = describeBinauralError(std.testing.allocator, error.InvalidBinauralSampleRate, null, null, http_options).?;
+    try std.testing.expectEqualStrings("sampleRate", rate_diag.field.?);
+    try std.testing.expectEqualStrings("44100 | 48000 | 88200 | 96000 | 176400 | 192000", rate_diag.expected.?);
+
+    const renderer_diag = describeValidationError(std.testing.allocator, error.InvalidBinauralRenderer, "{}");
+    try std.testing.expectEqualStrings("renderer", renderer_diag.field.?);
+    try std.testing.expectEqualStrings("binaural", renderer_diag.expected.?);
+
+    const notebook_json = "{\"renderer\":\"binaural\",\"notebookFilterFile\":\"C:/studio/old.nbf\"}";
+    const cli_nb = describeBinauralError(std.testing.allocator, error.BinauralConflictsWithLsac, notebook_json, null, .{}).?;
+    try std.testing.expectEqualStrings("notebookFilterFile", cli_nb.field.?);
+    try std.testing.expectEqualStrings("null when renderer is binaural", cli_nb.expected.?);
+    const http_nb = describeBinauralError(std.testing.allocator, error.BinauralConflictsWithLsac, notebook_json, null, http_options).?;
+    try std.testing.expectEqualStrings("notebookFilterFile", http_nb.field.?);
+    try std.testing.expect(http_nb.expected == null);
+
+    const vb_json = "{\"renderer\":\"binaural\",\"notebookVirtualBass\":{}}";
+    const http_vb = describeBinauralError(std.testing.allocator, error.BinauralConflictsWithLsac, vb_json, null, http_options).?;
+    try std.testing.expectEqualStrings("notebookVirtualBass", http_vb.field.?);
+    try std.testing.expect(http_vb.expected == null);
+
+    const layout_json = "{\"renderer\":\"binaural\",\"outputBackend\":\"wasapi\",\"outputLayout\":\"5.1.4\"}";
+    const cli_layout = describeBinauralError(std.testing.allocator, error.BinauralRequiresStereo, layout_json, null, .{}).?;
+    try std.testing.expectEqualStrings("outputLayout", cli_layout.field.?);
+    try std.testing.expectEqualStrings("7.1.4", cli_layout.expected.?);
+    const http_layout = describeBinauralError(std.testing.allocator, error.BinauralRequiresStereo, layout_json, null, http_options).?;
+    try std.testing.expectEqualStrings("outputLayout", http_layout.field.?);
+    try std.testing.expect(http_layout.expected == null);
+
+    const order_json = "{\"renderer\":\"binaural\",\"outputBackend\":\"wasapi\",\"outputLayout\":\"7.1.4\",\"channelOrder\":\"dvs-speakers\"}";
+    const cli_order = describeBinauralError(std.testing.allocator, error.BinauralRequiresStereo, order_json, null, .{}).?;
+    try std.testing.expectEqualStrings("channelOrder", cli_order.field.?);
+    try std.testing.expectEqualStrings("olr | custom", cli_order.expected.?);
+    const http_order = describeBinauralError(std.testing.allocator, error.BinauralRequiresStereo, order_json, null, http_options).?;
+    try std.testing.expectEqualStrings("channelOrder", http_order.field.?);
+    try std.testing.expect(http_order.expected == null);
+
+    const raw_gated_json = "{\"renderer\":\"binaural\",\"binaural\":{\"decoder\":1}}";
+    const cli_raw = describeBinauralError(std.testing.allocator, error.InvalidDesktopPlaybackPath, raw_gated_json, null, .{}).?;
+    try std.testing.expectEqualStrings("binaural.decoder", cli_raw.field.?);
+    try std.testing.expect(describeBinauralError(std.testing.allocator, error.InvalidDesktopPlaybackPath, raw_gated_json, null, http_options) == null);
+
+    const null_bytes_diag = describeBinauralError(std.testing.allocator, error.InvalidBinauralConfig, null, null, http_options).?;
+    try std.testing.expectEqualStrings("binaural", null_bytes_diag.field.?);
+    try std.testing.expectEqualStrings("Valid binaural settings", null_bytes_diag.expected.?);
 }

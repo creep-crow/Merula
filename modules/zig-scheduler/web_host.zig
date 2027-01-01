@@ -14,6 +14,7 @@ const presets = @import("presets.zig");
 const http_request = @import("http_request.zig");
 const module_guard = @import("module_guard.zig");
 const sofa_library_web = @import("sofa_library_web.zig");
+const validate_binaural = @import("validate_binaural.zig");
 const SocketIO = @import("socket_io.zig").SocketIO;
 const c = @cImport({
     @cDefine("_WIN32_WINNT", "0x0A00");
@@ -226,11 +227,7 @@ fn formDefaults(ctx: Context, allocator: std.mem.Allocator) !FormDefaults {
         },
     };
 }
-const ValidationErrorDetail = struct {
-    code: []const u8,
-    field: ?[]const u8 = null,
-    expected: ?[]const u8 = null,
-};
+const ValidationErrorDetail = validate_binaural.Diagnostic;
 fn validIpv4(text: []const u8, allow_loopback: bool) bool {
     var parts = std.mem.splitScalar(u8, text, '.');
     var octets: [4]u8 = undefined;
@@ -249,59 +246,18 @@ fn validAbsPath(path: []const u8) bool {
 }
 fn describePlaybackError(allocator: std.mem.Allocator, err: anyerror, bytes: ?[]const u8) ValidationErrorDetail {
     const code = @errorName(err);
-    if (err == error.DuplicateField) return .{ .code = code, .field = null, .expected = "Unique keys in every JSON object" };
-    if (err == error.InvalidBinauralSampleRate) return .{ .code = code, .field = "sampleRate", .expected = "44100 | 48000 | 88200 | 96000 | 176400 | 192000" };
-    var parsed_cfg: ?std.json.Parsed(playback.Config) = if (bytes) |raw| playback.parseProjected(allocator, raw) catch null else null;
-    if (err == error.InvalidBinauralConfig and parsed_cfg == null and bytes != null) {
-        var raw = u.parse(bytes.?) catch null;
-        defer if (raw) |*p| p.deinit();
-        if (raw) |p| {
-            const raw_binaural = u.field(p.value, "binaural");
-            if (raw_binaural != .null) {
-                if (@import("binaural.zig").Settings.jsonIssue(raw_binaural)) |issue|
-                    return .{ .code = code, .field = issue.field, .expected = issue.expected };
-            }
-            if (u.field(p.value, "outputProcessing") == .object) {
-                if (@import("binaural.zig").HeadphoneCalibration.jsonIssue(u.field(u.field(p.value, "outputProcessing"), "headphoneCalibration"))) |issue|
-                    return .{ .code = code, .field = issue.field, .expected = issue.expected };
-            }
-        }
-    }
+    var parsed_cfg: ?std.json.Parsed(playback.Config) = if (bytes != null and err != error.DuplicateField and err != error.InvalidBinauralSampleRate and err != error.InvalidBinauralRenderer)
+        playback.parseProjected(allocator, bytes.?) catch null
+    else
+        null;
     defer if (parsed_cfg) |*p| p.deinit();
-
-    if (err == error.InvalidBinauralConfig or err == error.BinauralBrirRequired or err == error.ExternalTrackerUnavailable or err == error.InvalidDesktopPlaybackPath) {
-        if (parsed_cfg) |p| {
-            if (p.value.outputProcessing) |processing| if (processing.headphoneCalibration) |calibration| {
-                if (calibration.validationIssue()) |issue| if (issue.err == err)
-                    return .{ .code = code, .field = issue.field, .expected = issue.expected };
-            };
-            if (p.value.binaural) |params| {
-                if (params.validationIssue(p.value.binauralEnabled())) |issue| {
-                    if (issue.err == err) return .{ .code = code, .field = issue.field, .expected = issue.expected };
-                }
-            }
-        }
-        if (err != error.InvalidDesktopPlaybackPath) return .{ .code = code, .field = "binaural", .expected = "Valid binaural settings" };
-    }
-    if (err == error.BinauralConflictsWithLsac) {
-        if (parsed_cfg) |p| {
-            if (p.value.notebookFilterFile != null) return .{ .code = code, .field = "notebookFilterFile" };
-            if (p.value.notebookVirtualBass != null) return .{ .code = code, .field = "notebookVirtualBass" };
-        }
-        return .{ .code = code, .field = "lsac.enabled" };
-    }
-    if (err == error.BinauralRequiresStereo) {
-        if (parsed_cfg) |p| {
-            if (std.mem.eql(u8, p.value.outputBackend, "aoip")) return .{ .code = code, .field = "outputBackend" };
-            if (!std.mem.eql(u8, p.value.outputLayout, "7.1.4")) return .{ .code = code, .field = "outputLayout" };
-        }
-        return .{ .code = code, .field = "channelOrder" };
-    }
-    if (err == error.LoudnessRequiresWasapi) return .{ .code = code, .field = "outputProcessing.loudness" };
-    if (err == error.BinauralRequiresStereoDsp) {
-        const field = if (parsed_cfg) |p| p.value.invalidStereoDspField() else null;
-        return .{ .code = code, .field = field };
-    }
+    const cfg_ptr: ?*const playback.Config = if (parsed_cfg) |*p| &p.value else null;
+    if (validate_binaural.describeBinauralError(allocator, err, bytes, cfg_ptr, .{
+        .include_cross_field_expected = false,
+        .gate_raw_fallback_on_binaural_error = true,
+        .check_non_object_output_processing = false,
+        .preparsed = true,
+    })) |detail| return detail;
     if (err == error.InvalidLoudnessProfile) {
         const field = if (parsed_cfg != null and parsed_cfg.?.value.lsacEnabled() and parsed_cfg.?.value.lsac != null) "lsac.loudness" else "outputProcessing.loudness";
         return .{ .code = code, .field = field };
