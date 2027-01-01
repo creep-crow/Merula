@@ -3916,7 +3916,7 @@
     },
     {
       "path": "modules/visualization-frontend/app.js",
-      "sha256": "0c885d18209b788184276614a10c9a17c69c16b150ba88ad128ef634be946dd1"
+      "sha256": "1d494985f2d1ae0739342557cacede3b5c4e3b8a16c7a92f1099c71fb74fc404"
     },
     {
       "path": "modules/visualization-frontend/assets/README.md",
@@ -4226,7 +4226,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-binaspect-view.js",
-      "sha256": "28f21b3107adfb703daa08146548852512d0a9a37b914a28cabfa9826ecd0e09"
+      "sha256": "948acc0e13208343d03b655c10bf46473e353e7a48af2f7727f809677c94d2d2"
     },
     {
       "path": "modules/visualization-frontend/test-calibration.js",
