@@ -413,7 +413,7 @@
     },
     {
       "path": "modules/audio-backends/src/asio_backend.cpp",
-      "sha256": "707cafa86a261ad1b108f35f660f6b9b9d917768db814888ff51dc413b66b776"
+      "sha256": "92767825c3b9b6ea105002a8f44a3c98021cf951818a4a40db6e3155ad8bc3d5"
     },
     {
       "path": "modules/audio-backends/src/asio_backend.h",
@@ -505,11 +505,11 @@
     },
     {
       "path": "modules/audio-backends/src/sinc_resampler.cpp",
-      "sha256": "23ff68005919b0c2ae5cd8032de11bd619d07aa0d524c599b783b9170ad741dd"
+      "sha256": "c447ce18b30556d684e0e184ef22ff8952d6c6b6d5fb490303e099e0e8d918d3"
     },
     {
       "path": "modules/audio-backends/src/sinc_resampler.h",
-      "sha256": "bda61eec1fdf3ece7fbf010017e689413996cdfb60bd0b0f5258d5114ca54fb7"
+      "sha256": "621b9b9caa69aea37d53424bbdcef64d2ae50f8381425785644271b353ffb9ff"
     },
     {
       "path": "modules/audio-backends/src/sinc_resampler_avx2.cpp",
@@ -573,7 +573,7 @@
     },
     {
       "path": "modules/audio-backends/tests/asio_c_api_tests.cpp",
-      "sha256": "5ba5d70cea4f2290dd455efe2918ece606c3d8af1a2b5210ddf4f5c1fe6d9cb4"
+      "sha256": "61a9a9b3b3b3a6c10de04bc7208ed263b9d38a6b8302a9315cfd4a0470f06ec9"
     },
     {
       "path": "modules/audio-backends/tests/asio_c_header_test.c",
@@ -593,7 +593,7 @@
     },
     {
       "path": "modules/audio-backends/tests/asio_runtime_tests.cpp",
-      "sha256": "58620354f3795967cee5d490e72012c1878748aff315f1de245f232f192512b4"
+      "sha256": "108233335a8decee2c7c9b125025bca4f1594d35f198b1c5ba61b84ad4ad001b"
     },
     {
       "path": "modules/audio-backends/tests/asio_test_driver.h",
@@ -609,7 +609,7 @@
     },
     {
       "path": "modules/audio-backends/tests/sinc_resampler_tests.cpp",
-      "sha256": "9782281d2a29222d88e6244f5b696133a629117b6323c2f39d9d25f872e54441"
+      "sha256": "bc91455280fa71c4db24e652df1366c3eacced0f07cb0c671e662c786688ba4e"
     },
     {
       "path": "modules/audio-backends/tests/spatial_endpoint_guard_tests.cpp",
@@ -965,7 +965,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/sofa_library.rs",
-      "sha256": "9eb4a527603029c8c753e98e3024878a0eb2f0eae9415aca6a9e273fec408047"
+      "sha256": "d178ef9f15a673bc38672cc09fcf5393fb320e0debb99874f9a29ed1addc4ab1"
     },
     {
       "path": "modules/binaural-renderer/src/solver.rs",
