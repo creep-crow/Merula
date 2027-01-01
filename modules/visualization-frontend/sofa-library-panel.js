@@ -40,9 +40,15 @@ const CATALOG_PHASE_KEYS = {
   cancelled: 'config.sofaLibrary.catalogPhase.cancelled',
   failed: 'config.sofaLibrary.catalogPhase.failed',
 };
+const TERMINAL_SCAN_STATUSES = new Set(['complete', 'completed', 'done', 'cancelled', 'error', 'failed']);
+function isPendingScanResult(result) {
+  if (!result || result.scanId === undefined || result.scanId === null || result.scanId === '') return false;
+  const status = String(result.status ?? '').toLowerCase();
+  return Boolean(status) && !TERMINAL_SCAN_STATUSES.has(status);
+}
 
 export class SofaLibraryPanel {
-  constructor({container, client = new SofaLibraryClient(), getConfig = () => ({}), onChange = () => {}, onStartWizard = () => {}, onLibrariesChanged = () => {}, loadLibraries = null, scanTimeoutMs = null} = {}) {
+  constructor({container, client = new SofaLibraryClient(), getConfig = () => ({}), onChange = () => {}, onStartWizard = () => {}, onLibrariesChanged = () => {}, loadLibraries = null, scanTimeoutMs = null, scanPollIntervalMs = 250} = {}) {
     this.container = container;
     this.client = client;
     this.getConfig = getConfig;
@@ -51,6 +57,7 @@ export class SofaLibraryPanel {
     this.onLibrariesChanged = onLibrariesChanged;
     this.loadLibraries = typeof loadLibraries === 'function' ? loadLibraries : null;
     this.scanTimeoutMs = Number.isFinite(Number(scanTimeoutMs)) && Number(scanTimeoutMs) > 0 ? Number(scanTimeoutMs) : null;
+    this.scanPollIntervalMs = Number.isFinite(Number(scanPollIntervalMs)) && Number(scanPollIntervalMs) >= 0 ? Number(scanPollIntervalMs) : 250;
     this.libraries = [];
     this.manifestRevision = null;
     this.error = null;
@@ -60,6 +67,7 @@ export class SofaLibraryPanel {
     this.busyAction = null;
     this.pendingRemoveId = null;
     this.activeScanController = null;
+    this.activeScanId = null;
     this.scanElapsedSeconds = 0;
     this.scanTimer = null;
     this.draftPath = '';
@@ -296,6 +304,73 @@ export class SofaLibraryPanel {
       this.render();
     }
   }
+  async awaitScanResult(initialResult, controller) {
+    if (!isPendingScanResult(initialResult)) return initialResult;
+    const scanId = initialResult.scanId;
+    this.activeScanId = scanId;
+    const signal = controller?.signal;
+    const pollTimeoutMs = this.scanTimeoutMs ?? this.client?.scanTimeoutMs ?? 0;
+    if (typeof this.client?.scanUntilDone === 'function') {
+      return await this.client.scanUntilDone(scanId, {
+        ...(signal ? {signal} : {}),
+        intervalMs: this.scanPollIntervalMs,
+        ...(pollTimeoutMs > 0 ? {timeoutMs: pollTimeoutMs} : {}),
+      });
+    }
+    if (typeof this.client?.scanStatus === 'function') {
+      const deadline = pollTimeoutMs > 0 ? Date.now() + pollTimeoutMs : 0;
+      const makeAbortError = () => Object.assign(new Error('Scan cancelled'), {name: 'AbortError', code: 'ScanCancelled'});
+      const makeTimeoutError = () => Object.assign(
+        new Error(`Request timed out after ${Math.max(1, Math.round(pollTimeoutMs / 1000))}s`),
+        {name: 'TimeoutError', code: 'RequestTimeout', timedOut: true, timeoutMs: pollTimeoutMs},
+      );
+      const cancelAndThrow = async error => {
+        if (typeof this.client?.cancel === 'function') {
+          await this.client.cancel(scanId).catch(() => {});
+        }
+        throw error;
+      };
+      const sleep = ms => new Promise((resolve, reject) => {
+        if (signal?.aborted) {
+          reject(makeAbortError());
+          return;
+        }
+        const onAbort = () => {
+          clearTimeout(timer);
+          reject(makeAbortError());
+        };
+        const timer = setTimeout(() => {
+          signal?.removeEventListener?.('abort', onAbort);
+          resolve();
+        }, ms);
+        signal?.addEventListener?.('abort', onAbort, {once: true});
+      });
+      while (true) {
+        if (signal?.aborted) return cancelAndThrow(makeAbortError());
+        if (deadline > 0 && Date.now() >= deadline) return cancelAndThrow(makeTimeoutError());
+        let state;
+        try {
+          state = await this.client.scanStatus(scanId, signal ? {signal} : undefined);
+        } catch (error) {
+          if (error?.name === 'AbortError' || signal?.aborted) return cancelAndThrow(makeAbortError());
+          if (error?.name === 'TimeoutError' || error?.code === 'RequestTimeout') return cancelAndThrow(error);
+          throw error;
+        }
+        const status = String(state?.status ?? '').toLowerCase();
+        if (TERMINAL_SCAN_STATUSES.has(status)) return state;
+        if (signal?.aborted) return cancelAndThrow(makeAbortError());
+        if (deadline > 0 && Date.now() >= deadline) return cancelAndThrow(makeTimeoutError());
+        const waitMs = deadline > 0 ? Math.min(this.scanPollIntervalMs, Math.max(1, deadline - Date.now())) : this.scanPollIntervalMs;
+        try {
+          await sleep(waitMs);
+        } catch (error) {
+          if (error?.name === 'AbortError' || signal?.aborted) return cancelAndThrow(makeAbortError());
+          throw error;
+        }
+      }
+    }
+    return initialResult;
+  }
   async scan(input, name = '', enabled = true) {
     if (this.busyAction || this.downloadActive) return null;
     const raw = String(input ?? '').trim();
@@ -308,6 +383,7 @@ export class SofaLibraryPanel {
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
     this.busyAction = {kind: 'scan', libraryId: null, label: cleanName || trimmed};
     this.activeScanController = controller;
+    this.activeScanId = null;
     this.pendingRemoveId = null;
     this.error = null;
     this.statusText = '';
@@ -322,16 +398,38 @@ export class SofaLibraryPanel {
         ...(controller ? {signal: controller.signal} : {}),
         ...(this.scanTimeoutMs !== null ? {timeoutMs: this.scanTimeoutMs} : {}),
       };
-      const result = await this.client.scan([{path: trimmed, kind: isFile ? 'file' : 'directory'}], scanOptions);
+      const initialResult = await this.client.scan([{path: trimmed, kind: isFile ? 'file' : 'directory'}], scanOptions);
+      if (initialResult?.scanId !== undefined && initialResult?.scanId !== null && initialResult?.scanId !== '') {
+        this.activeScanId = initialResult.scanId;
+      }
+      const result = await this.awaitScanResult(initialResult, controller);
+      const finalStatus = String(result?.status ?? '').toLowerCase();
+      if (finalStatus === 'cancelled' || controller?.signal?.aborted) {
+        this.error = null;
+        this.statusText = t('config.sofaLibrary.scanCancelled');
+        this.statusTone = 'live';
+        return {...(result && typeof result === 'object' ? result : {}), cancelled: true};
+      }
+      if (finalStatus === 'failed' || finalStatus === 'error') {
+        const code = result?.error || 'BinauralInspectFailed';
+        throw Object.assign(new Error(code), {code, status: result?.status, body: result});
+      }
+      this.syncManifestRevision(initialResult);
       this.syncManifestRevision(result);
-      if (result?.library) this.libraries = [...this.libraries.filter(item => item.id !== result.library.id), result.library];
+      const completedLibrary = result?.library ?? initialResult?.library ?? null;
+      if (completedLibrary) {
+        this.libraries = [...this.libraries.filter(item => item.id !== completedLibrary.id), completedLibrary];
+      }
       this.draftPath = '';
       this.draftName = '';
       await this.refresh(true);
-      const refreshedLib = result?.library?.id
-        ? this.libraries.find(item => item.id === result.library.id)
-        : null;
-      const summarySource = refreshedLib ?? result?.library ?? {results: result?.results ?? []};
+      const targetId = result?.library?.id ?? result?.libraryId ?? initialResult?.library?.id ?? initialResult?.libraryId ?? null;
+      const refreshedLib = targetId ? this.libraries.find(item => item.id === targetId) : null;
+      const summarySource = refreshedLib
+        ?? result?.library
+        ?? (Array.isArray(result?.results) ? {results: result.results} : null)
+        ?? initialResult?.library
+        ?? {results: initialResult?.results ?? []};
       this.statusText = t('config.sofaLibrary.scanCompleteSummary', this.summarizeLibraryCounts(summarySource));
       this.statusTone = 'live';
       return result;
@@ -354,6 +452,7 @@ export class SofaLibraryPanel {
     } finally {
       this.stopScanTimer();
       this.activeScanController = null;
+      this.activeScanId = null;
       this.busyAction = null;
       this.render();
     }
@@ -363,6 +462,7 @@ export class SofaLibraryPanel {
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
     this.busyAction = {kind: 'rescan', libraryId: library.id, label: library.name ?? library.id};
     this.activeScanController = controller;
+    this.activeScanId = null;
     this.pendingRemoveId = null;
     this.error = null;
     this.statusText = '';
@@ -374,12 +474,32 @@ export class SofaLibraryPanel {
         ...(controller ? {signal: controller.signal} : {}),
         ...(this.scanTimeoutMs !== null ? {timeoutMs: this.scanTimeoutMs} : {}),
       };
-      const result = await this.client.rescan(library.id, rescanOptions);
+      const initialResult = await this.client.rescan(library.id, rescanOptions);
+      if (initialResult?.scanId !== undefined && initialResult?.scanId !== null && initialResult?.scanId !== '') {
+        this.activeScanId = initialResult.scanId;
+      }
+      const result = await this.awaitScanResult(initialResult, controller);
+      const finalStatus = String(result?.status ?? '').toLowerCase();
+      if (finalStatus === 'cancelled' || controller?.signal?.aborted) {
+        this.error = null;
+        this.statusText = t('config.sofaLibrary.scanCancelled');
+        this.statusTone = 'live';
+        return {...(result && typeof result === 'object' ? result : {}), cancelled: true};
+      }
+      if (finalStatus === 'failed' || finalStatus === 'error') {
+        const code = result?.error || 'BinauralInspectFailed';
+        throw Object.assign(new Error(code), {code, status: result?.status, body: result});
+      }
+      this.syncManifestRevision(initialResult);
       this.syncManifestRevision(result);
       await this.refresh(true);
-      const targetId = result?.library?.id ?? library.id;
+      const targetId = result?.library?.id ?? result?.libraryId ?? initialResult?.library?.id ?? initialResult?.libraryId ?? library.id;
       const refreshedLib = this.libraries.find(item => item.id === targetId);
-      const summarySource = refreshedLib ?? result?.library ?? library;
+      const summarySource = refreshedLib
+        ?? result?.library
+        ?? (Array.isArray(result?.results) ? {results: result.results} : null)
+        ?? initialResult?.library
+        ?? library;
       this.statusText = t('config.sofaLibrary.scanCompleteSummary', this.summarizeLibraryCounts(summarySource));
       this.statusTone = 'live';
       return result;
@@ -402,6 +522,7 @@ export class SofaLibraryPanel {
     } finally {
       this.stopScanTimer();
       this.activeScanController = null;
+      this.activeScanId = null;
       this.busyAction = null;
       this.render();
     }

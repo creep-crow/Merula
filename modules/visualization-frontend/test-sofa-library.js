@@ -1041,3 +1041,285 @@ console.log('SOFA library mobile overflow DOM and CSS regression tests passed');
   }
 }
 console.log('SOFA library disabled state, empty state, validation, scan summary, and download lock tests passed (en & zh)');
+
+// Regression: async scan() and rescanLibrary() polling (scanUntilDone & scanStatus fallback), cancellation, failure, and timeout
+{
+  const prevLocale = getLanguage();
+  setLanguage('en');
+  const dom = createFakeDom();
+  try {
+    let manifestRev = 1;
+    let manifestLibs = [
+      {
+        id: 'lib-existing',
+        name: 'Existing Pack',
+        revision: 1,
+        enabled: true,
+        results: [{path: 'D:/old/h1.sofa', role: 'human_hrtf', duplicate: false}],
+      },
+    ];
+    let libraryFetchCount = 0;
+    const cancelCalls = [];
+    const pollCounts = new Map();
+    let releaseScanPoll = null;
+    let releaseRescanPoll = null;
+    let cancelScanPollStarted = null;
+    let cancelRescanPollStarted = null;
+
+    const asyncClient = new SofaLibraryClient({
+      base: '/api/web/binaural',
+      fetchImpl: async (url, options = {}) => {
+        if (url === '/api/web/binaural/libraries') {
+          libraryFetchCount += 1;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              revision: manifestRev,
+              libraries: manifestLibs.map(lib => ({...lib, results: lib.results.slice()})),
+            }),
+          };
+        }
+        if (url === '/api/web/binaural/libraries/scan' && options.method === 'POST') {
+          const body = JSON.parse(options.body);
+          if (body.name === 'Async Complete') {
+            return {ok: true, status: 202, json: async () => ({scanId: 'scan-async-1', status: 'running'})};
+          }
+          if (body.name === 'Async Cancel') {
+            return {ok: true, status: 202, json: async () => ({scanId: 'scan-cancel-1', status: 'running'})};
+          }
+          if (body.name === 'Server Cancelled') {
+            return {ok: true, status: 202, json: async () => ({scanId: 'scan-srv-cancel', status: 'running'})};
+          }
+          if (body.name === 'Server Failed') {
+            return {ok: true, status: 202, json: async () => ({scanId: 'scan-srv-fail', status: 'running'})};
+          }
+          if (body.name === 'Async Timeout') {
+            return {ok: true, status: 202, json: async () => ({scanId: 'scan-timeout-1', status: 'running'})};
+          }
+        }
+        if (url === '/api/web/binaural/libraries/lib-existing/rescan' && options.method === 'POST') {
+          const rescanAttempt = (pollCounts.get('rescan-starts') ?? 0) + 1;
+          pollCounts.set('rescan-starts', rescanAttempt);
+          if (rescanAttempt === 1) {
+            return {ok: true, status: 202, json: async () => ({scanId: 'rescan-async-1', status: 'running'})};
+          }
+          if (rescanAttempt === 2) {
+            return {ok: true, status: 202, json: async () => ({scanId: 'rescan-cancel-1', status: 'running'})};
+          }
+          return {ok: true, status: 202, json: async () => ({scanId: 'rescan-fail-1', status: 'running'})};
+        }
+        const cancelMatch = url.match(/\/libraries\/scan\/([^/]+)\/cancel$/);
+        if (cancelMatch && options.method === 'POST') {
+          cancelCalls.push(decodeURIComponent(cancelMatch[1]));
+          return {ok: true, status: 200, json: async () => ({scanId: decodeURIComponent(cancelMatch[1]), status: 'cancelled'})};
+        }
+        const statusMatch = url.match(/\/libraries\/scan\/([^/]+)$/);
+        if (statusMatch) {
+          const id = decodeURIComponent(statusMatch[1]);
+          const count = (pollCounts.get(id) ?? 0) + 1;
+          pollCounts.set(id, count);
+          if (id === 'scan-async-1') {
+            if (count === 1) {
+              await new Promise(resolve => { releaseScanPoll = resolve; });
+              return {ok: true, status: 200, json: async () => ({scanId: id, status: 'running'})};
+            }
+            manifestRev = 2;
+            const newLib = {
+              id: 'lib-async-new',
+              name: 'Async Complete',
+              revision: 2,
+              enabled: true,
+              results: [
+                {path: 'D:/async/h1.sofa', role: 'human_hrtf', duplicate: false},
+                {path: 'D:/async/h2.sofa', role: 'human_hrtf', duplicate: false},
+                {path: 'D:/async/h3.sofa', role: 'rejected', reason: 'bad'},
+                {path: 'D:/async/r1.sofa', role: 'room_brir', duplicate: false},
+              ],
+            };
+            manifestLibs = [...manifestLibs, newLib];
+            return {ok: true, status: 200, json: async () => ({scanId: id, status: 'complete', results: newLib.results, summary: {}})};
+          }
+          if (id === 'rescan-async-1') {
+            if (count === 1) {
+              await new Promise(resolve => { releaseRescanPoll = resolve; });
+              return {ok: true, status: 200, json: async () => ({scanId: id, status: 'running'})};
+            }
+            manifestRev = 3;
+            const updatedResults = [
+              {path: 'D:/old/h1.sofa', role: 'human_hrtf', duplicate: false},
+              {path: 'D:/old/h2.sofa', role: 'human_hrtf', duplicate: false},
+              {path: 'D:/old/r1.sofa', role: 'room_brir', duplicate: false},
+              {path: 'D:/old/r2.sofa', role: 'room_brir', duplicate: true},
+            ];
+            manifestLibs = manifestLibs.map(lib => (lib.id === 'lib-existing' ? {...lib, revision: 3, results: updatedResults} : lib));
+            return {ok: true, status: 200, json: async () => ({scanId: id, status: 'complete', results: updatedResults, summary: {}})};
+          }
+          if (id === 'scan-cancel-1') {
+            cancelScanPollStarted?.();
+            return {ok: true, status: 200, json: async () => ({scanId: id, status: 'running'})};
+          }
+          if (id === 'rescan-cancel-1') {
+            cancelRescanPollStarted?.();
+            return {ok: true, status: 200, json: async () => ({scanId: id, status: 'running'})};
+          }
+          if (id === 'scan-srv-cancel') {
+            return {ok: true, status: 200, json: async () => ({scanId: id, status: 'cancelled'})};
+          }
+          if (id === 'scan-srv-fail' || id === 'rescan-fail-1') {
+            return {ok: true, status: 200, json: async () => ({scanId: id, status: 'failed', error: 'BinauralInspectFailed'})};
+          }
+          if (id === 'scan-timeout-1') {
+            return {ok: true, status: 200, json: async () => ({scanId: id, status: 'running'})};
+          }
+        }
+        return {ok: true, status: 200, json: async () => ({})};
+      },
+    });
+
+    const asyncPanel = new SofaLibraryPanel({
+      container: dom.container,
+      client: asyncClient,
+      scanPollIntervalMs: 5,
+    });
+    await asyncPanel.refresh(true);
+    assert.equal(libraryFetchCount, 1);
+
+    // 1. Async scan(): waits for scanUntilDone polling before refreshing manifest and showing completion summary
+    const scanPromise = asyncPanel.scan('D:/async', 'Async Complete');
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(asyncPanel.busyAction?.kind, 'scan');
+    assert.equal(asyncPanel.activeScanId, 'scan-async-1');
+    assert.equal(libraryFetchCount, 1, 'Manifest must NOT be refreshed while scan is still running');
+    assert.ok(dom.container.querySelector('[data-sofa-library-action="cancel-scan"]'));
+    releaseScanPoll();
+    const scanOutcome = await scanPromise;
+    assert.equal(scanOutcome.status, 'complete');
+    assert.equal(pollCounts.get('scan-async-1'), 2);
+    assert.equal(libraryFetchCount, 2, 'Manifest must be refreshed once scan reaches complete');
+    assert.equal(asyncPanel.busyAction, null);
+    assert.equal(asyncPanel.activeScanId, null);
+    assert.equal(asyncPanel.libraries.some(lib => lib.id === 'lib-async-new'), true);
+    assert.equal(asyncPanel.statusText, 'Scan complete: Head accepted 2, rejected 1. Room accepted 1, rejected 0.');
+    assert.equal(asyncClient.activeScans.has('scan-async-1'), false);
+
+    // 2. Async rescanLibrary(): waits for scanUntilDone polling before refreshing manifest and summarizing updated counts
+    const existingLib = asyncPanel.libraries.find(lib => lib.id === 'lib-existing');
+    const rescanPromise = asyncPanel.rescanLibrary(existingLib);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(asyncPanel.busyAction?.kind, 'rescan');
+    assert.equal(asyncPanel.activeScanId, 'rescan-async-1');
+    assert.equal(libraryFetchCount, 2, 'Manifest must NOT be refreshed while rescan is still running');
+    releaseRescanPoll();
+    const rescanOutcome = await rescanPromise;
+    assert.equal(rescanOutcome.status, 'complete');
+    assert.equal(pollCounts.get('rescan-async-1'), 2);
+    assert.equal(libraryFetchCount, 3, 'Manifest must be refreshed once rescan completes');
+    assert.equal(asyncPanel.statusText, 'Scan complete: Head accepted 2, rejected 0. Room accepted 1, rejected 1.');
+    assert.equal(asyncClient.activeScans.has('rescan-async-1'), false);
+
+    // 3. Cancel during async scan() polling calls POST /cancel, skips manifest refresh, preserves draftPath, shows Scan cancelled
+    const scanPollReady = new Promise(resolve => { cancelScanPollStarted = resolve; });
+    const cancellingScan = asyncPanel.scan('D:/cancel-me', 'Async Cancel');
+    await scanPollReady;
+    const cancelBtn1 = dom.container.querySelector('[data-sofa-library-action="cancel-scan"]');
+    assert.ok(cancelBtn1 && !cancelBtn1.disabled);
+    cancelBtn1.dispatch('click');
+    const cancelledScanResult = await cancellingScan;
+    assert.equal(cancelledScanResult.cancelled, true);
+    assert.deepEqual(cancelCalls, ['scan-cancel-1']);
+    assert.equal(libraryFetchCount, 3, 'Cancelled scan must not refresh stale manifest as completed');
+    assert.equal(asyncPanel.error, null);
+    assert.equal(asyncPanel.busyAction, null);
+    assert.equal(asyncPanel.draftPath, 'D:/cancel-me');
+    assert.match(asyncPanel.statusText, /Scan cancelled/);
+
+    // 4. Cancel during async rescanLibrary() polling calls POST /cancel and shows Scan cancelled
+    const rescanPollReady = new Promise(resolve => { cancelRescanPollStarted = resolve; });
+    const cancellingRescan = asyncPanel.rescanLibrary(existingLib);
+    await rescanPollReady;
+    const cancelBtn2 = dom.container.querySelector('[data-sofa-library-action="cancel-scan"]');
+    assert.ok(cancelBtn2 && !cancelBtn2.disabled);
+    cancelBtn2.dispatch('click');
+    const cancelledRescanResult = await cancellingRescan;
+    assert.equal(cancelledRescanResult.cancelled, true);
+    assert.deepEqual(cancelCalls, ['scan-cancel-1', 'rescan-cancel-1']);
+    assert.equal(libraryFetchCount, 3);
+    assert.equal(asyncPanel.error, null);
+    assert.equal(asyncPanel.busyAction, null);
+    assert.match(asyncPanel.statusText, /Scan cancelled/);
+
+    // 5. Server-side cancelled and failed terminal statuses are handled cleanly (never reported as Scan complete)
+    const srvCancelResult = await asyncPanel.scan('D:/srv-cancel', 'Server Cancelled');
+    assert.equal(srvCancelResult.cancelled, true);
+    assert.equal(asyncPanel.error, null);
+    assert.equal(asyncPanel.draftPath, 'D:/srv-cancel');
+    assert.match(asyncPanel.statusText, /Scan cancelled/);
+    assert.equal(libraryFetchCount, 3);
+
+    await assert.rejects(
+      () => asyncPanel.scan('D:/srv-fail', 'Server Failed'),
+      error => error?.code === 'BinauralInspectFailed',
+    );
+    assert.equal(asyncPanel.error?.code, 'BinauralInspectFailed');
+    assert.equal(asyncPanel.draftPath, 'D:/srv-fail');
+    assert.doesNotMatch(asyncPanel.statusText, /Scan complete/);
+
+    const failedRescan = await asyncPanel.rescanLibrary(existingLib);
+    assert.equal(failedRescan, null);
+    assert.equal(asyncPanel.error?.code, 'BinauralInspectFailed');
+    assert.doesNotMatch(asyncPanel.statusText, /Scan complete/);
+
+    // 6. Timeout during async polling cancels the scan and reports timeout
+    const timeoutPanel = new SofaLibraryPanel({
+      container: dom.container,
+      client: asyncClient,
+      scanTimeoutMs: 35,
+      scanPollIntervalMs: 10,
+    });
+    await assert.rejects(
+      () => timeoutPanel.scan('D:/timeout-pack', 'Async Timeout'),
+      error => error?.name === 'TimeoutError' && error?.code === 'RequestTimeout',
+    );
+    assert.equal(cancelCalls.includes('scan-timeout-1'), true);
+    assert.equal(timeoutPanel.statusTone, 'error');
+    assert.match(timeoutPanel.statusText, /timed out/i);
+
+    // 7. Fallback scanStatus + cancel loop when a custom client omits scanUntilDone
+    let fallbackPolls = 0;
+    const fallbackCancels = [];
+    const fallbackClient = {
+      libraries: async () => ({revision: 1, libraries: []}),
+      scan: async (_inputs, opts) => ({scanId: opts.name === 'cancel' ? 'fb-cancel' : 'fb-ok', status: 'running'}),
+      scanStatus: async id => {
+        fallbackPolls += 1;
+        if (id === 'fb-ok' && fallbackPolls >= 2) {
+          return {scanId: id, status: 'complete', results: [{path: 'D:/fb/h.sofa', role: 'human_hrtf', duplicate: false}]};
+        }
+        return {scanId: id, status: 'running'};
+      },
+      cancel: async id => {
+        fallbackCancels.push(id);
+        return {scanId: id, status: 'cancelled'};
+      },
+    };
+    const fallbackPanel = new SofaLibraryPanel({container: dom.container, client: fallbackClient, scanPollIntervalMs: 5});
+    const fbDone = await fallbackPanel.scan('D:/fb', 'ok');
+    assert.equal(fbDone.status, 'complete');
+    assert.equal(fallbackPolls, 2);
+    assert.equal(fallbackPanel.statusText, 'Scan complete: Head accepted 1, rejected 0. Room accepted 0, rejected 0.');
+
+    const fbCancelPromise = fallbackPanel.scan('D:/fb-cancel', 'cancel');
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(fallbackPanel.cancelActiveScan(), true);
+    const fbCancelled = await fbCancelPromise;
+    assert.equal(fbCancelled.cancelled, true);
+    assert.deepEqual(fallbackCancels, ['fb-cancel']);
+    assert.match(fallbackPanel.statusText, /Scan cancelled/);
+
+    console.log('SOFA panel async scan/rescan polling, cancellation, failure, and timeout regression tests passed');
+  } finally {
+    dom.restore();
+    setLanguage(prevLocale);
+  }
+}
