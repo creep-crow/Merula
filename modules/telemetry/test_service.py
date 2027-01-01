@@ -1,5 +1,4 @@
 # Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
-import base64
 from contextlib import ExitStack
 import copy
 import importlib.util
@@ -29,6 +28,7 @@ from ws_test_client import (
     mask_frame,
     read_frame,
     read_json_frame,
+    read_raw_frame,
     read_upgrade_response,
 )
 
@@ -1215,6 +1215,49 @@ def ws_message(sock):
     return read_json_frame(sock, error_cls=AssertionError)
 
 
+def connect_websocket(port, *, extensions=None, timeout=2):
+    sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+    try:
+        sock.settimeout(timeout)
+        sock.sendall(build_upgrade_request(port, extensions=extensions))
+        raw = read_upgrade_response(sock, error_cls=AssertionError)
+        lines = raw.decode("iso-8859-1").split("\r\n")
+        headers = {}
+        for line in lines[1:]:
+            if ":" in line:
+                key, value = line.split(":", 1)
+                headers[key.strip().lower()] = value.strip()
+        return sock, lines[0], headers
+    except BaseException:
+        sock.close()
+        raise
+
+
+def open_websocket_subscriber(port, *, extensions=None, binaspect=False, timeout=2):
+    sock, _, _ = connect_websocket(port, extensions=extensions, timeout=timeout)
+    try:
+        payload = dict(
+            schemaVersion="0.3.0",
+            messageType="subscribe",
+            routeId="native-route",
+            mode="both",
+            publishRateHz=10,
+            bands=["all"],
+        )
+        if binaspect:
+            payload["binaspect"] = True
+        sock.sendall(mask_frame(1, json.dumps(payload).encode()))
+        first_byte, negotiated = read_raw_frame(sock, error_cls=AssertionError)
+        if first_byte != 0x81:
+            raise AssertionError(f"Unexpected frame byte: {first_byte:#x}")
+        if json.loads(negotiated)["messageType"] != "negotiated":
+            raise AssertionError("Negotiation failed")
+        return sock
+    except BaseException:
+        sock.close()
+        raise
+
+
 class ServiceTests(unittest.TestCase):
     def test_abandoned_frontend_handshakes_release_all_connection_slots(self):
         # Browser preconnect, incomplete headers and upgrade-without-subscribe.
@@ -2364,7 +2407,12 @@ class ServiceTests(unittest.TestCase):
     def test_host_and_sec_fetch_site_validation(self):
         def send_raw(port, raw_request):
             with socket.create_connection(("127.0.0.1", port), timeout=2) as sock:
-                sock.sendall(raw_request.encode("ascii"))
+                payload = (
+                    raw_request
+                    if isinstance(raw_request, bytes)
+                    else raw_request.encode("ascii")
+                )
+                sock.sendall(payload)
                 raw = bytearray()
                 while b"\r\n\r\n" not in raw:
                     chunk = sock.recv(4096)
@@ -2446,16 +2494,13 @@ class ServiceTests(unittest.TestCase):
                     self.assertEqual(body, {"error": "host-denied"})
 
                 # WebSocket upgrade with non-loopback Host is denied before upgrade.
-                key = base64.b64encode(os.urandom(16)).decode()
                 status, _, body = send_raw(
                     port,
-                    f"GET /v1/telemetry HTTP/1.1\r\n"
-                    f"Host: rebind.example:{port}\r\n"
-                    f"Origin: http://127.0.0.1:8767\r\n"
-                    f"Upgrade: websocket\r\n"
-                    f"Connection: Upgrade\r\n"
-                    f"Sec-WebSocket-Version: 13\r\n"
-                    f"Sec-WebSocket-Key: {key}\r\n\r\n",
+                    build_upgrade_request(
+                        port,
+                        host=f"rebind.example:{port}",
+                        origin="http://127.0.0.1:8767",
+                    ),
                 )
                 self.assertEqual(status, 403)
                 self.assertEqual(body, {"error": "host-denied"})
@@ -2535,67 +2580,6 @@ class ServiceTests(unittest.TestCase):
                 worker.join(timeout=5)
 
     def test_permessage_deflate_negotiation_wire_budget_and_guardrails(self):
-        def mask_frame(opcode, body, rsv=0, mask=b"abcd"):
-            head = bytes([0x80 | rsv | opcode])
-            if len(body) < 126:
-                head += bytes([0x80 | len(body)])
-            else:
-                head += b"\xfe" + struct.pack("!H", len(body))
-            return head + mask + bytes(v ^ mask[i % 4] for i, v in enumerate(body))
-
-        def read_raw_frame(sock):
-            def exact(n):
-                data = b""
-                while len(data) < n:
-                    chunk = sock.recv(n - len(data))
-                    if not chunk:
-                        raise AssertionError("WebSocket closed")
-                    data += chunk
-                return data
-
-            a, b = exact(2)
-            size = b & 127
-            if size == 126:
-                size = struct.unpack("!H", exact(2))[0]
-            elif size == 127:
-                size = struct.unpack("!Q", exact(8))[0]
-            return a, exact(size)
-
-        def connect_ws(port, extensions=None):
-            sock = socket.create_connection(("127.0.0.1", port), timeout=2)
-            key = base64.b64encode(os.urandom(16)).decode()
-            extra = (
-                f"Sec-WebSocket-Extensions: {extensions}\r\n"
-                if extensions is not None
-                else ""
-            )
-            sock.sendall(
-                (
-                    f"GET /v1/telemetry HTTP/1.1\r\n"
-                    f"Host: 127.0.0.1:{port}\r\n"
-                    f"Origin: http://127.0.0.1:8865\r\n"
-                    f"Upgrade: websocket\r\n"
-                    f"Connection: Upgrade\r\n"
-                    f"Sec-WebSocket-Version: 13\r\n"
-                    f"Sec-WebSocket-Key: {key}\r\n"
-                    f"{extra}\r\n"
-                ).encode()
-            )
-            raw = b""
-            while not raw.endswith(b"\r\n\r\n"):
-                chunk = sock.recv(1)
-                if not chunk:
-                    sock.close()
-                    raise AssertionError("Upgrade closed")
-                raw += chunk
-            lines = raw.decode("iso-8859-1").split("\r\n")
-            headers = {}
-            for line in lines[1:]:
-                if ":" in line:
-                    k, v = line.split(":", 1)
-                    headers[k.strip().lower()] = v.strip()
-            return sock, lines[0], headers
-
         subscribe_bytes = json.dumps(
             dict(
                 schemaVersion="0.3.0",
@@ -2650,8 +2634,8 @@ class ServiceTests(unittest.TestCase):
             # 1. Handshake negotiation, compressed client subscribe, Ping/Pong/Close
             # control frames uncompressed, and 140-object + 160-object wire budget.
             with ExitStack() as stack:
-                sock, status_line, headers = connect_ws(
-                    port, "permessage-deflate; client_max_window_bits"
+                sock, status_line, headers = connect_websocket(
+                    port, extensions="permessage-deflate; client_max_window_bits"
                 )
                 stack.enter_context(sock)
                 self.assertIn(" 101 ", status_line)
@@ -2699,8 +2683,8 @@ class ServiceTests(unittest.TestCase):
 
             # 2. Unsupported offer falls back to uncompressed handshake.
             with ExitStack() as stack:
-                sock, status_line, headers = connect_ws(
-                    port, "permessage-deflate; server_max_window_bits=12"
+                sock, status_line, headers = connect_websocket(
+                    port, extensions="permessage-deflate; server_max_window_bits=12"
                 )
                 stack.enter_context(sock)
                 self.assertIn(" 101 ", status_line)
@@ -2748,7 +2732,7 @@ class ServiceTests(unittest.TestCase):
             ]
             for name, ext, bad_frame, after_subscribe in reject_cases:
                 with self.subTest(case=name):
-                    sock, status_line, _ = connect_ws(port, ext)
+                    sock, status_line, _ = connect_websocket(port, extensions=ext)
                     try:
                         self.assertIn(" 101 ", status_line)
                         if after_subscribe:
@@ -2779,66 +2763,6 @@ class ServiceTests(unittest.TestCase):
         def spy_deflate(data):
             deflate_calls.append(len(data))
             return real_deflate(data)
-
-        def read_raw_frame(sock):
-            def exact(n):
-                data = b""
-                while len(data) < n:
-                    chunk = sock.recv(n - len(data))
-                    if not chunk:
-                        raise AssertionError("WebSocket closed")
-                    data += chunk
-                return data
-
-            a, b = exact(2)
-            size = b & 127
-            if size == 126:
-                size = struct.unpack("!H", exact(2))[0]
-            elif size == 127:
-                size = struct.unpack("!Q", exact(8))[0]
-            return a, exact(size)
-
-        def open_subscriber(port, deflate):
-            sock = socket.create_connection(("127.0.0.1", port), timeout=2)
-            key = base64.b64encode(os.urandom(16)).decode()
-            ext = "Sec-WebSocket-Extensions: permessage-deflate\r\n" if deflate else ""
-            sock.sendall(
-                (
-                    f"GET /v1/telemetry HTTP/1.1\r\n"
-                    f"Host: 127.0.0.1:{port}\r\n"
-                    f"Origin: http://127.0.0.1:8865\r\n"
-                    f"Upgrade: websocket\r\n"
-                    f"Connection: Upgrade\r\n"
-                    f"Sec-WebSocket-Version: 13\r\n"
-                    f"Sec-WebSocket-Key: {key}\r\n"
-                    f"{ext}\r\n"
-                ).encode()
-            )
-            raw = b""
-            while not raw.endswith(b"\r\n\r\n"):
-                raw += sock.recv(1)
-            self.assertIn(b" 101 ", raw)
-            body = json.dumps(
-                dict(
-                    schemaVersion="0.3.0",
-                    messageType="subscribe",
-                    routeId="native-route",
-                    mode="both",
-                    publishRateHz=10,
-                    bands=["all"],
-                )
-            ).encode()
-            mask = b"abcd"
-            sock.sendall(
-                b"\x81\xfe"
-                + struct.pack("!H", len(body))
-                + mask
-                + bytes(v ^ mask[i % 4] for i, v in enumerate(body))
-            )
-            fb, neg = read_raw_frame(sock)
-            self.assertEqual(fb, 0x81)
-            self.assertEqual(json.loads(neg)["messageType"], "negotiated")
-            return sock
 
         with (
             mock.patch.object(
@@ -2882,7 +2806,7 @@ class ServiceTests(unittest.TestCase):
                     time.sleep(0.01)
 
                 # Uncompressed subscriber does not trigger deflation.
-                with open_subscriber(port, deflate=False) as plain:
+                with open_websocket_subscriber(port) as plain:
                     fb, raw_payload = read_raw_frame(plain)
                     self.assertEqual(fb, 0x81)
                     self.assertEqual(len(deflate_calls), 0)
@@ -2890,12 +2814,16 @@ class ServiceTests(unittest.TestCase):
 
                 # First compressed subscriber deflates once; second reuses cache.
                 with (
-                    open_subscriber(port, deflate=True) as first,
+                    open_websocket_subscriber(
+                        port, extensions="permessage-deflate"
+                    ) as first,
                 ):
                     fb1, comp1 = read_raw_frame(first)
                     self.assertEqual(fb1, 0xC1)
                     self.assertEqual(len(deflate_calls), 1)
-                    with open_subscriber(port, deflate=True) as second:
+                    with open_websocket_subscriber(
+                        port, extensions="permessage-deflate"
+                    ) as second:
                         fb2, comp2 = read_raw_frame(second)
                         self.assertEqual(fb2, 0xC1)
                         self.assertEqual(comp1, comp2)
@@ -2920,62 +2848,6 @@ class ServiceTests(unittest.TestCase):
         now = [10.0]
         reports = telemetry_service._SignalReports(lambda: now[0])
 
-        def read_raw_frame(sock):
-            def exact(n):
-                data = b""
-                while len(data) < n:
-                    chunk = sock.recv(n - len(data))
-                    if not chunk:
-                        raise AssertionError("WebSocket closed")
-                    data += chunk
-                return data
-
-            a, b = exact(2)
-            size = b & 127
-            if size == 126:
-                size = struct.unpack("!H", exact(2))[0]
-            elif size == 127:
-                size = struct.unpack("!Q", exact(8))[0]
-            return a, exact(size)
-
-        def open_binaspect_subscriber(port, deflate):
-            sock = socket.create_connection(("127.0.0.1", port), timeout=2)
-            sock.settimeout(3.0)
-            key = base64.b64encode(os.urandom(16)).decode()
-            ext = "Sec-WebSocket-Extensions: permessage-deflate\r\n" if deflate else ""
-            sock.sendall(
-                (
-                    f"GET /v1/telemetry HTTP/1.1\r\n"
-                    f"Host: 127.0.0.1:{port}\r\n"
-                    f"Origin: http://127.0.0.1:8865\r\n"
-                    f"Upgrade: websocket\r\n"
-                    f"Connection: Upgrade\r\n"
-                    f"Sec-WebSocket-Version: 13\r\n"
-                    f"Sec-WebSocket-Key: {key}\r\n"
-                    f"{ext}\r\n"
-                ).encode()
-            )
-            raw = b""
-            while not raw.endswith(b"\r\n\r\n"):
-                raw += sock.recv(1)
-            self.assertIn(b" 101 ", raw)
-            body = json.dumps(
-                dict(
-                    schemaVersion="0.3.0",
-                    messageType="subscribe",
-                    routeId="native-route",
-                    mode="both",
-                    publishRateHz=10,
-                    bands=["all"],
-                    binaspect=True,
-                )
-            ).encode()
-            sock.sendall(mask_frame(1, body))
-            fb, neg = read_raw_frame(sock)
-            self.assertEqual(fb, 0x81)
-            self.assertEqual(json.loads(neg)["messageType"], "negotiated")
-            return sock
-
         with mock.patch.object(
             telemetry_service, "_SignalReports", return_value=reports
         ):
@@ -2998,8 +2870,15 @@ class ServiceTests(unittest.TestCase):
                         return reply.read()
 
                 with (
-                    open_binaspect_subscriber(port, deflate=False) as plain,
-                    open_binaspect_subscriber(port, deflate=True) as compressed,
+                    open_websocket_subscriber(
+                        port, binaspect=True, timeout=3.0
+                    ) as plain,
+                    open_websocket_subscriber(
+                        port,
+                        extensions="permessage-deflate",
+                        binaspect=True,
+                        timeout=3.0,
+                    ) as compressed,
                 ):
                     for packet, expected_seq, expected_version, expected_pose in (
                         (_binaspect(1, version=1), 1, 1, (True, False)),
@@ -3066,62 +2945,6 @@ class ServiceTests(unittest.TestCase):
             deflate_calls.append(len(data))
             return real_deflate(data)
 
-        def read_raw_frame(sock):
-            def exact(n):
-                data = b""
-                while len(data) < n:
-                    chunk = sock.recv(n - len(data))
-                    if not chunk:
-                        raise AssertionError("WebSocket closed")
-                    data += chunk
-                return data
-
-            a, b = exact(2)
-            size = b & 127
-            if size == 126:
-                size = struct.unpack("!H", exact(2))[0]
-            elif size == 127:
-                size = struct.unpack("!Q", exact(8))[0]
-            return a, exact(size)
-
-        def open_binaspect_subscriber(port, deflate):
-            sock = socket.create_connection(("127.0.0.1", port), timeout=2)
-            sock.settimeout(3.0)
-            key = base64.b64encode(os.urandom(16)).decode()
-            ext = "Sec-WebSocket-Extensions: permessage-deflate\r\n" if deflate else ""
-            sock.sendall(
-                (
-                    f"GET /v1/telemetry HTTP/1.1\r\n"
-                    f"Host: 127.0.0.1:{port}\r\n"
-                    f"Origin: http://127.0.0.1:8865\r\n"
-                    f"Upgrade: websocket\r\n"
-                    f"Connection: Upgrade\r\n"
-                    f"Sec-WebSocket-Version: 13\r\n"
-                    f"Sec-WebSocket-Key: {key}\r\n"
-                    f"{ext}\r\n"
-                ).encode()
-            )
-            raw = b""
-            while not raw.endswith(b"\r\n\r\n"):
-                raw += sock.recv(1)
-            self.assertIn(b" 101 ", raw)
-            body = json.dumps(
-                dict(
-                    schemaVersion="0.3.0",
-                    messageType="subscribe",
-                    routeId="native-route",
-                    mode="both",
-                    publishRateHz=10,
-                    bands=["all"],
-                    binaspect=True,
-                )
-            ).encode()
-            sock.sendall(mask_frame(1, body))
-            fb, neg = read_raw_frame(sock)
-            self.assertEqual(fb, 0x81)
-            self.assertEqual(json.loads(neg)["messageType"], "negotiated")
-            return sock
-
         with (
             mock.patch.object(
                 telemetry_service, "_SignalReports", return_value=reports
@@ -3156,7 +2979,9 @@ class ServiceTests(unittest.TestCase):
                     time.sleep(0.01)
 
                 # Uncompressed subscriber encodes once and does not deflate.
-                with open_binaspect_subscriber(port, deflate=False) as plain:
+                with open_websocket_subscriber(
+                    port, binaspect=True, timeout=3.0
+                ) as plain:
                     fb_plain, raw_plain = read_raw_frame(plain)
                     self.assertEqual(fb_plain, 0x81)
                     self.assertEqual(len(binaspect_encode_calls), 1)
@@ -3171,7 +2996,12 @@ class ServiceTests(unittest.TestCase):
                     self.assertEqual(len(deflate_calls), 0)
 
                     # First compressed subscriber deflates once; second reuses both caches.
-                    with open_binaspect_subscriber(port, deflate=True) as first:
+                    with open_websocket_subscriber(
+                        port,
+                        extensions="permessage-deflate",
+                        binaspect=True,
+                        timeout=3.0,
+                    ) as first:
                         fb1, comp1 = read_raw_frame(first)
                         self.assertEqual(fb1, 0xC1)
                         self.assertEqual(len(binaspect_encode_calls), 1)
@@ -3179,7 +3009,12 @@ class ServiceTests(unittest.TestCase):
                         self.assertEqual(
                             telemetry_service.inflate_payload(comp1, 65536), raw_plain
                         )
-                        with open_binaspect_subscriber(port, deflate=True) as second:
+                        with open_websocket_subscriber(
+                            port,
+                            extensions="permessage-deflate",
+                            binaspect=True,
+                            timeout=3.0,
+                        ) as second:
                             fb2, comp2 = read_raw_frame(second)
                             self.assertEqual(fb2, 0xC1)
                             self.assertEqual(comp1, comp2)
