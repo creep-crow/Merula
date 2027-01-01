@@ -55,8 +55,8 @@ export class SofaLibraryPanel {
     this.statusTone = 'live';
     this.busyAction = null;
     this.pendingRemoveId = null;
-    this.activeScanController = null;
     this.activeScanId = null;
+    this.activeScanController = null;
     this.scanElapsedSeconds = 0;
     this.scanTimer = null;
     this.draftPath = '';
@@ -336,25 +336,31 @@ export class SofaLibraryPanel {
       });
       while (true) {
         if (signal?.aborted) return cancelAndThrow(makeAbortError());
-        if (deadline > 0 && Date.now() >= deadline) return cancelAndThrow(makeTimeoutError());
+        const remainingMs = deadline > 0 ? deadline - Date.now() : 0;
+        if (deadline > 0 && remainingMs <= 0) return cancelAndThrow(makeTimeoutError());
         let state;
         try {
-          state = await this.client.scanStatus(scanId, signal ? {signal} : undefined);
+          state = await this.client.scanStatus(scanId, {
+            ...(signal ? {signal} : {}),
+            ...(deadline > 0 ? {timeoutMs: remainingMs} : {}),
+          });
         } catch (error) {
           if (error?.name === 'AbortError' || signal?.aborted) return cancelAndThrow(makeAbortError());
-          if (error?.name === 'TimeoutError' || error?.code === 'RequestTimeout') return cancelAndThrow(error);
+          if (error?.name === 'TimeoutError' || error?.code === 'RequestTimeout') return cancelAndThrow(makeTimeoutError());
           throw error;
         }
         const status = String(state?.status ?? '').toLowerCase();
         if (TERMINAL_SCAN_STATUSES.has(status)) return state;
         if (signal?.aborted) return cancelAndThrow(makeAbortError());
         if (deadline > 0 && Date.now() >= deadline) return cancelAndThrow(makeTimeoutError());
-        const waitMs = deadline > 0 ? Math.min(this.scanPollIntervalMs, Math.max(1, deadline - Date.now())) : this.scanPollIntervalMs;
-        try {
-          await sleep(waitMs);
-        } catch (error) {
-          if (error?.name === 'AbortError' || signal?.aborted) return cancelAndThrow(makeAbortError());
-          throw error;
+        const waitMs = deadline > 0 ? Math.min(this.scanPollIntervalMs, Math.max(0, deadline - Date.now())) : this.scanPollIntervalMs;
+        if (waitMs > 0) {
+          try {
+            await sleep(waitMs);
+          } catch (error) {
+            if (error?.name === 'AbortError' || signal?.aborted) return cancelAndThrow(makeAbortError());
+            throw error;
+          }
         }
       }
     }
