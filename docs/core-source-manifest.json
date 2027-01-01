@@ -3911,7 +3911,7 @@
     },
     {
       "path": "modules/telemetry/test_soundscape.py",
-      "sha256": "752c00fb2f78e8e564439618d78bafc62453b87bdc6a8077a6ea6ec14917b9a4"
+      "sha256": "f52ddaf85f3a6ca1df46e7baf86d1629ed88f9808edfcabdc5aa3e43e079e95f"
     },
     {
       "path": "modules/telemetry/transport.py",
@@ -3923,11 +3923,11 @@
     },
     {
       "path": "modules/visualization-contract/contract.py",
-      "sha256": "65e4a35a417e30c3409d4e02156c0e21ca1cc016e792d18ddd8ccaa51b67d031"
+      "sha256": "4bcfe7c2f2f539e9317c75594b50e5acb931aa33492e4b07876beb947c4c7f34"
     },
     {
       "path": "modules/visualization-contract/fixtures.py",
-      "sha256": "4598f07022b46bb9ca1b2f170569c843103464f916c014b6c022e5a8bd019b90"
+      "sha256": "65e9132aa0378f10797a994af0a07cdf9439d9b9b7ea565dd6e58987fb10b421"
     },
     {
       "path": "modules/visualization-contract/measure_payload.py",
@@ -3939,7 +3939,7 @@
     },
     {
       "path": "modules/visualization-contract/test_contract.py",
-      "sha256": "db9e37f385cdec76646017406b408597460df58446076b24127d5aa18cb01fad"
+      "sha256": "03e5dc59920117cd1dc142d9a50e5acc20abeb7495a58935e7fbfede057e4420"
     },
     {
       "path": "modules/visualization-frontend/README.md",
