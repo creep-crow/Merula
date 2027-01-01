@@ -397,13 +397,15 @@
     flex-shrink: 0;
   }
   .btn-fault-recover {
-    background: var(--clip-border);
-    border-color: var(--clip-border);
-    color: #ffffff;
+    background: var(--fault-action-bg);
+    border-color: var(--fault-action-bg);
+    color: var(--fault-action-ink);
     font-weight: 600;
+    --focus-color: var(--fault-action-ink);
   }
   .btn-fault-recover:hover:not(:disabled) {
-    filter: brightness(1.08);
+    background: var(--fault-action-hover);
+    border-color: var(--fault-action-hover);
   }
   .btn-fault-log {
     background: var(--bg-raised);
