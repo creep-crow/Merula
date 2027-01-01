@@ -1533,12 +1533,6 @@ extern "C" NSP_WASAPI_EXPORT HRESULT nsp_wasapi_last_open_error() {
   return lastOpenError.load(std::memory_order_acquire);
 }
 
-extern "C" NSP_WASAPI_EXPORT int nsp_wasapi_process(void*, UINT32 op, float*, UINT32 capacity, UINT32 channels, UINT32* frames) {
-  if (!frames || channels != 2) return -1;
-  *frames = op == 0 ? capacity : 0;
-  return 0;
-}
-
 extern "C" NSP_WASAPI_EXPORT int nsp_wasapi_publish(void* context, UINT64 first, const float* pcm, UINT32 frames, UINT32 channels, UINT32, void* token, Release release) {
   auto* p = static_cast<WasapiPool*>(context);
   if (!p || !pcm || !release || !token || channels != 2 || !frames || frames > kMaxBlockFrames ||
