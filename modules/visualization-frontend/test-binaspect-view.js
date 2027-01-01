@@ -436,6 +436,25 @@ function makeSample(overrides = {}) {
     await pollEntry.fn();
     assert.equal(rowsContainer.children[8].children[1].textContent, 'Active');
 
+    // Same sequence with changed pose status updates both #binaspectPreview and open #binaspectView
+    // without rewriting histogram bars.
+    const poseTransitions = [
+      {flags: 1, label: 'Measured', state: 'measured'},
+      {flags: 2, label: 'Stale', state: 'stale'},
+      {flags: 0, label: 'Synthetic', state: 'synthetic'},
+      {flags: 1, label: 'Measured', state: 'measured'},
+    ];
+    for (const transition of poseTransitions) {
+      styleWrites = 0;
+      qsaCalls = 0;
+      ws.onmessage?.({data: JSON.stringify(makeSample({sequence: 250, flags: transition.flags}))});
+      assert.equal(preview.textContent, transition.label);
+      assert.equal(rowsContainer.children[3].children[1].textContent, transition.label);
+      assert.equal(rowsContainer.children[3].children[1].dataset.state, transition.state);
+      assert.equal(styleWrites, 0, `same-sequence pose transition to ${transition.state} triggers zero bar style writes`);
+      assert.equal(qsaCalls, 0);
+    }
+
     // HTTP fallback sample without a valid integer sequence still updates open panel on change.
     const fallbackSample = makeSample({sequence: undefined, flags: 1, peakWidthUs: 333.3});
     fallbackSample.itdHist = [...fallbackSample.itdHist];
