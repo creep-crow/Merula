@@ -893,14 +893,27 @@ def test_binaural_library_routes(host_executable, root):
             )
             assert code == 200, payload
             scan = json.loads(payload)
-            assert scan["status"] == "complete", scan
-            assert isinstance(scan.get("revision"), int) and scan["revision"] >= 1, scan
-            code, payload, _ = request(
-                "GET",
-                f"/api/web/binaural/libraries/scan/{scan['scanId']}",
-                headers=headers,
+            assert scan["status"] == "running", scan
+            polled = None
+            for _ in range(100):
+                code, payload, _ = request(
+                    "GET",
+                    f"/api/web/binaural/libraries/scan/{scan['scanId']}",
+                    headers=headers,
+                )
+                assert code == 200, payload
+                polled = json.loads(payload)
+                assert polled["scanId"] == scan["scanId"], polled
+                if polled["status"] != "running":
+                    break
+                time.sleep(0.05)
+            assert polled is not None and polled["status"] == "complete", polled
+            assert (
+                isinstance(polled.get("revision"), int) and polled["revision"] >= 1
+            ), polled
+            assert polled.get("library", {}).get("revision") == polled["revision"], (
+                polled
             )
-            assert code == 200 and json.loads(payload)["scanId"] == scan["scanId"]
             libraries = json.loads(
                 request("GET", "/api/web/binaural/libraries", headers=headers)[1]
             )
@@ -921,7 +934,25 @@ def test_binaural_library_routes(host_executable, root):
                 headers,
             )
             assert code == 200, payload
-            rescan_body = json.loads(payload)
+            rescan = json.loads(payload)
+            assert rescan["status"] == "running", rescan
+            rescan_polled = None
+            for _ in range(100):
+                code, payload, _ = request(
+                    "GET",
+                    f"/api/web/binaural/libraries/scan/{rescan['scanId']}",
+                    headers=headers,
+                )
+                assert code == 200, payload
+                rescan_polled = json.loads(payload)
+                assert rescan_polled["scanId"] == rescan["scanId"], rescan_polled
+                if rescan_polled["status"] != "running":
+                    break
+                time.sleep(0.05)
+            assert (
+                rescan_polled is not None and rescan_polled["status"] == "complete"
+            ), rescan_polled
+            rescan_body = rescan_polled
             rescanned = rescan_body["library"]
             assert (
                 rescanned["id"] == library_id
