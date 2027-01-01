@@ -13,4 +13,5 @@ struct PcmDescriptor {
 };
 struct PcmSlot {volatile LONG ready;PcmDescriptor descriptor;float pcm[PCM_MAX_FRAMES*PCM_MAX_CHANNELS];};
 struct PcmRing {uint32_t magic,version,slots,slotBytes;PcmSlot blocks[PCM_SLOTS];};
-static inline uint64_t pcm_qpc_ns(){LARGE_INTEGER q,h;QueryPerformanceCounter(&q);QueryPerformanceFrequency(&h);return q.QuadPart/h.QuadPart*1000000000ULL+q.QuadPart%h.QuadPart*1000000000ULL/h.QuadPart;}
+inline uint64_t pcm_qpc_frequency(){static const uint64_t freq=[]()->uint64_t{LARGE_INTEGER h{};QueryPerformanceFrequency(&h);return h.QuadPart>0?static_cast<uint64_t>(h.QuadPart):1ULL;}();return freq;}
+static inline uint64_t pcm_qpc_ns(){LARGE_INTEGER q{};QueryPerformanceCounter(&q);const uint64_t count=static_cast<uint64_t>(q.QuadPart),freq=pcm_qpc_frequency();return count/freq*1000000000ULL+count%freq*1000000000ULL/freq;}
