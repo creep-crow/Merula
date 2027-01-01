@@ -84,6 +84,7 @@ const formats=[
 const errorGuidance={
  CalibrationCompilerUnavailable:{key:'config.err.CalibrationCompilerUnavailable'},
  CalibrationCompilerProtocolError:{key:'config.err.CalibrationCompilerProtocolError'},
+ CalibrationCompilerTimeout:{key:'config.err.CalibrationCompilerTimeout'},
  CalibrationCompileFailed:{key:'config.err.CalibrationCompileFailed'},
  HptfUnsupported:{field:'outputProcessing.headphoneCalibration',key:'config.err.HptfUnsupported'},
  HptfFirRequired:{field:'outputProcessing.headphoneCalibration.firFile',key:'config.err.HptfFirRequired'},
@@ -4107,36 +4108,104 @@ function renderPersonalL1Compiler(container){
  const panel=document.createElement('details');panel.className='config-subdisclosure personal-l1-compiler';panel.dataset.section='personal-l1';
  const summary=document.createElement('summary');summary.textContent=t('config.l1.title');panel.append(summary);
  const body=document.createElement('div');body.className='subdisclosure-body personal-l1-body';panel.append(body);
+ const note=document.createElement('p');note.className='personal-l1-note';note.dataset.l1Note='true';note.textContent=t('config.l1.requirement');body.append(note);
  const columns=document.createElement('div');columns.className='personal-l1-columns';body.append(columns);
- const left=[];const right=[];
+ const left=[];const right=[];const counters={};
+ const syncSideCount=side=>{
+  const inputs=side==='left'?left:right;
+  const filled=inputs.filter(input=>input.value.trim().length>0).length;
+  const counter=counters[side];
+  if(counter){
+   counter.textContent=t('config.l1.slotCount',{count:filled});
+   counter.dataset.complete=filled===5?'true':'false';
+  }
+ };
  for(const side of ['left','right']){
   const column=document.createElement('div');column.className='personal-l1-column';column.dataset.l1Side=side;
-  const heading=document.createElement('p');heading.className='personal-l1-heading';heading.textContent=t(side==='left'?'config.l1.left':'config.l1.right');column.append(heading);
+  const heading=document.createElement('div');heading.className='personal-l1-heading';
+  const headingLabel=document.createElement('span');headingLabel.className='personal-l1-heading-label';headingLabel.textContent=t(side==='left'?'config.l1.left':'config.l1.right');
+  const counter=document.createElement('span');counter.className='personal-l1-count';counter.dataset.l1Count=side;counter.setAttribute('aria-live','polite');
+  counters[side]=counter;
+  heading.append(headingLabel,counter);column.append(heading);
   for(let i=0;i<5;i++){
    const row=document.createElement('label');row.className='config-field';const title=document.createElement('span');title.textContent=t('config.l1.measurement',{index:i+1});
-   const input=document.createElement('input');input.type='text';input.dataset.l1Measurement=side;input.dataset.l1Index=String(i);input.placeholder=t('config.l1.pathPlaceholder');row.append(title,input);column.append(row);(side==='left'?left:right).push(input);
+   const input=document.createElement('input');input.type='text';input.dataset.l1Measurement=side;input.dataset.l1Index=String(i);input.placeholder=t('config.l1.pathPlaceholder');
+   const onSlotChange=()=>{
+    if(input.value.trim())input.removeAttribute('aria-invalid');
+    syncSideCount(side);
+   };
+   input.addEventListener('input',onSlotChange);
+   input.addEventListener('change',onSlotChange);
+   row.append(title,input);column.append(row);(side==='left'?left:right).push(input);
   }
+  syncSideCount(side);
   columns.append(column);
  }
  const actions=document.createElement('div');actions.className='personal-l1-actions';
  const sensitivity=document.createElement('select');sensitivity.dataset.l1Sensitivity='true';
  for(const [value,key] of [['conservative','config.l1.sensitivity.conservative'],['nominal','config.l1.sensitivity.nominal'],['sensitive','config.l1.sensitivity.sensitive']]){const option=document.createElement('option');option.value=value;option.textContent=t(key);sensitivity.append(option);}
+ sensitivity.value='nominal';
  const sensitivityRow=document.createElement('label');sensitivityRow.className='config-field personal-l1-sensitivity';const sensitivityTitle=document.createElement('span');sensitivityTitle.textContent=t('config.l1.sensitivityLabel');sensitivityRow.append(sensitivityTitle,sensitivity);actions.append(sensitivityRow);
  const compile=document.createElement('button');compile.type='button';compile.className='personal-l1-compile';compile.dataset.l1Compile='true';compile.textContent=t('config.l1.compile');actions.append(compile);
  body.append(actions);
- const result=document.createElement('p');result.className='personal-l1-status';result.dataset.l1Result='true';result.setAttribute('aria-live','polite');result.setAttribute('role','status');body.append(result);
+ const result=document.createElement('div');result.className='personal-l1-status';result.dataset.l1Result='true';result.setAttribute('aria-live','polite');result.setAttribute('role','status');body.append(result);
+ const setStatusText=(text,tone)=>{
+  result.replaceChildren?.();
+  result.textContent=text;
+  result.dataset.tone=tone;
+ };
+ const formatSealState=value=>{
+  if(value===false||value==='ok')return {state:'ok',label:t('config.l1.sealOk')};
+  if(value===true||value==='leak')return {state:'leak',label:t('config.l1.sealLeakDetected')};
+  return {state:'unknown',label:t('common.unavailable')};
+ };
+ const formatGainDb=value=>{
+  const numericValue=Number(value);
+  if(!Number.isFinite(numericValue))return t('common.unavailable');
+  const normalized=Math.abs(numericValue)<0.05?0:numericValue;
+  return normalized>0?`+${normalized.toFixed(1)}`:normalized.toFixed(1);
+ };
+ const renderCompiledSummary=compiled=>{
+  const unavailable=t('common.unavailable');
+  const formatRms=value=>Number.isFinite(Number(value))?Number(value).toFixed(2):unavailable;
+  const leftSeal=formatSealState(compiled?.sealLeakLeft);
+  const rightSeal=formatSealState(compiled?.sealLeakRight);
+  const titleEl=document.createElement('div');titleEl.className='personal-l1-result-title';titleEl.textContent=t('config.l1.compiledTitle');
+  const metricsEl=document.createElement('div');metricsEl.className='personal-l1-result-metrics';
+  const sealGroup=document.createElement('div');sealGroup.className='personal-l1-metric';
+  const sealLabel=document.createElement('span');sealLabel.className='personal-l1-metric-label';sealLabel.textContent=t('config.l1.sealLeakLabel');
+  const leftBadge=document.createElement('span');leftBadge.className='personal-l1-badge';leftBadge.dataset.l1Seal='left';leftBadge.dataset.sealState=leftSeal.state;leftBadge.textContent=t('config.l1.sealLeft',{state:leftSeal.label});
+  const rightBadge=document.createElement('span');rightBadge.className='personal-l1-badge';rightBadge.dataset.l1Seal='right';rightBadge.dataset.sealState=rightSeal.state;rightBadge.textContent=t('config.l1.sealRight',{state:rightSeal.label});
+  sealGroup.append(sealLabel,leftBadge,rightBadge);
+  const looGroup=document.createElement('div');looGroup.className='personal-l1-metric';
+  const looLabel=document.createElement('span');looLabel.className='personal-l1-metric-label';looLabel.textContent=t('config.l1.looRmsLabel');
+  const looValue=document.createElement('span');looValue.className='personal-l1-metric-value';looValue.dataset.l1Loo='true';looValue.textContent=t('config.l1.looRmsValue',{left:formatRms(compiled?.loo?.meanLeftRmsDb),right:formatRms(compiled?.loo?.meanRightRmsDb)});
+  looGroup.append(looLabel,looValue);
+  const gainGroup=document.createElement('div');gainGroup.className='personal-l1-metric';
+  const gainLabel=document.createElement('span');gainLabel.className='personal-l1-metric-label';gainLabel.textContent=t('config.l1.gainRangeLabel');
+  const gainValue=document.createElement('span');gainValue.className='personal-l1-metric-value';gainValue.dataset.l1Gain='true';gainValue.textContent=t('config.l1.gainRangeValue',{min:formatGainDb(compiled?.gainRangeDb?.minDb),max:formatGainDb(compiled?.gainRangeDb?.maxDb)});
+  gainGroup.append(gainLabel,gainValue);
+  metricsEl.append(sealGroup,looGroup,gainGroup);
+  result.textContent='';
+  result.replaceChildren(titleEl,metricsEl);
+  result.dataset.tone='live';
+ };
  compile.addEventListener('click',async()=>{
+  syncSideCount('left');syncSideCount('right');
   const leftFiles=left.map(input=>input.value.trim()).filter(Boolean);
   const rightFiles=right.map(input=>input.value.trim()).filter(Boolean);
-  if(!leftFiles.length||!rightFiles.length){
-   result.textContent=t('config.l1.filesRequired');
-   result.dataset.tone='error';
+  if(leftFiles.length!==5||rightFiles.length!==5){
+   for(const input of [...left,...right]){
+    if(!input.value.trim())input.setAttribute('aria-invalid','true');
+    else input.removeAttribute('aria-invalid');
+   }
+   setStatusText(t('config.l1.filesRequired'),'error');
    return;
   }
+  for(const input of [...left,...right])input.removeAttribute('aria-invalid');
   const startLoaded=loaded,startId=id,startDrafts=rendererDrafts,startProfile=rendererDrafts.profile;
   compile.disabled=true;
-  result.textContent=t('config.l1.compiling');
-  result.dataset.tone='live';
+  setStatusText(t('config.l1.compiling'),'live');
   try{
    const payload={sensitivity:sensitivity.value,leftFiles,rightFiles};
    const response=await getBinauralClient().compilePersonalL1(payload);
@@ -4147,15 +4216,14 @@ function renderPersonalL1Compiler(container){
    if(sourceControl){sourceControl.value='personal';sourceControl._fieldEdited=true;if(typeof globalThis.Event==='function'){sourceControl.dispatchEvent?.(new Event('input',{bubbles:true}));sourceControl.dispatchEvent?.(new Event('change',{bubbles:true}));}}
    if(fir){fir.value=working.outputProcessing.headphoneCalibration.firFile;fir._fieldEdited=true;if(typeof globalThis.Event==='function'){fir.dispatchEvent?.(new Event('input',{bubbles:true}));fir.dispatchEvent?.(new Event('change',{bubbles:true}));}}
    if(digest){digest.value=working.outputProcessing.headphoneCalibration.digest;digest._fieldEdited=true;if(typeof globalThis.Event==='function'){digest.dispatchEvent?.(new Event('input',{bubbles:true}));digest.dispatchEvent?.(new Event('change',{bubbles:true}));}}
-   const unavailable=t('common.unavailable');
-   const formatRms=value=>Number.isFinite(Number(value))?Number(value).toFixed(2):unavailable;
-   result.textContent=t('config.l1.result',{sealLeft:compiled?.sealLeakLeft??unavailable,sealRight:compiled?.sealLeakRight??unavailable,left:formatRms(compiled?.loo?.meanLeftRmsDb),right:formatRms(compiled?.loo?.meanRightRmsDb),min:compiled?.gainRangeDb?.minDb??unavailable,max:compiled?.gainRangeDb?.maxDb??unavailable});
-   result.dataset.tone='live';
+   renderCompiledSummary(compiled);
    markDirty();
   }catch(error){
    if(loaded!==startLoaded||id!==startId||rendererDrafts!==startDrafts||rendererDrafts.profile!==startProfile)return;
-   result.textContent=formatBinauralError(error,{fallbackKey:'config.l1.failed'});
-   result.dataset.tone='error';
+   const guidance=formatBinauralError(error,{fallbackKey:'config.l1.failed'});
+   const detail=typeof error?.body?.detail==='string'?error.body.detail.trim():'';
+   const message=detail&&detail!==guidance?t('config.l1.errorWithDetail',{message:guidance,detail}):guidance;
+   setStatusText(message,'error');
   }
   finally{compile.disabled=false;}
  });

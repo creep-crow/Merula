@@ -751,7 +751,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/bin/merula_binaural_inspect.rs",
-      "sha256": "16efccd7c6a8d312b28c6b1c9292662a6ffbfb0c2a3bc9cf9ddcb2850b72f941"
+      "sha256": "a0c361e25145c3be5cf0ec224cd449f3a04495a566f2801e06d138b3bde42a56"
     },
     {
       "path": "modules/binaural-renderer/src/brir.rs",
@@ -4059,7 +4059,7 @@
     },
     {
       "path": "modules/visualization-frontend/configuration.css",
-      "sha256": "c6faf4b6c3658f86960069db1f8753093c4809e30bffeb0a92ed0835d77a8e2a"
+      "sha256": "f6ce929038363bbe6617aa299d249df1fe299d65618cbffdba8945af2eb2ef3f"
     },
     {
       "path": "modules/visualization-frontend/configuration.html",
@@ -4067,7 +4067,7 @@
     },
     {
       "path": "modules/visualization-frontend/configuration.js",
-      "sha256": "64be8a0105d9ff2cbe5fc409473928706fd5aec7d9c860adc59c1a32cdb87cbd"
+      "sha256": "d2301829b35e1b2ee17100d2ccaba6b70c5db621e62b5efc18444d20ca2ef4c2"
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -4115,7 +4115,7 @@
     },
     {
       "path": "modules/visualization-frontend/i18n-messages.js",
-      "sha256": "d04b90c1daba007e1630b3a2b970ff2c2bbfc48a0dcdc8c017c9e4b6713df863"
+      "sha256": "86f4acb5de7927e683b905a963fbcfe0327401cc360e893be722ece50a3ca0ca"
     },
     {
       "path": "modules/visualization-frontend/i18n.js",
@@ -4275,7 +4275,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-configuration-page.js",
-      "sha256": "afb25fcec5325e75666a7236447cef1248a7fbd04f581a283067a5d4ca4e3da0"
+      "sha256": "3911fbef01b6f426ab5c05ce8b904bd976184135780d1d7a4c063de0621d3c5e"
     },
     {
       "path": "modules/visualization-frontend/test-configuration.js",
@@ -4299,7 +4299,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-i18n.js",
-      "sha256": "f83b73986a4f5210e90312183e721cb6ad025e067d91a33ddf67167ceb87c3b9"
+      "sha256": "f8f46b4ecafe719f54070ec6feb0a65ab97da88a077904f787dc89d465f2a2f4"
     },
     {
       "path": "modules/visualization-frontend/test-live-default-ui.js",
@@ -4351,7 +4351,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-sofa-library.js",
-      "sha256": "7ba593424a5488a80350adbea87db9235e361fcf40aa6c1018fcea678bcdce40"
+      "sha256": "c21daab09c02df34214139b052906336940cd8d0d4a90599771a418296850e90"
     },
     {
       "path": "modules/visualization-frontend/test-spatial-pattern.js",
@@ -4719,7 +4719,7 @@
     },
     {
       "path": "modules/zig-scheduler/sofa_library_web.zig",
-      "sha256": "a74972765e047321bd6b194df211f29cae2bef30707f43930a62b2d252950d10"
+      "sha256": "6af98ed9c8905c073ab51a342e65261d17deb2a6500d8b56fd2f8a012f736fe7"
     },
     {
       "path": "modules/zig-scheduler/stop_proof.zig",
@@ -5158,5 +5158,5 @@
       "sha256": "9bbc0a87a7c53e20d46a73bdaf2c6c7e62da208569e5fecb134e813c71bdafba"
     }
   ],
-  "file_count": 1276
+  "file_count": 1285
 }

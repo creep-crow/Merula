@@ -673,8 +673,14 @@
   }
   .personal-l1-body {
     display: grid;
-    gap: 14px;
+    gap: 12px;
     min-width: 0;
+  }
+  .personal-l1-note {
+    margin: 0;
+    font-size: var(--text-micro);
+    color: var(--text-muted);
+    line-height: 1.45;
   }
   .personal-l1-columns {
     display: grid;
@@ -684,15 +690,32 @@
   }
   .personal-l1-column {
     display: grid;
-    gap: 10px;
+    gap: 8px;
     align-content: start;
     min-width: 0;
   }
   .personal-l1-heading {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
     margin: 0;
     font-size: var(--text-sm);
     font-weight: 600;
     color: var(--ink-primary);
+  }
+  .personal-l1-count {
+    font-size: var(--text-micro);
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-muted);
+  }
+  .personal-l1-count[data-complete="true"] {
+    color: var(--ink-live);
+  }
+  .personal-l1-compiler input[aria-invalid="true"] {
+    border-color: var(--clip-border);
+    background: var(--clip-surface);
   }
   .personal-l1-actions {
     display: flex;
@@ -735,10 +758,60 @@
   .fr-compiler-shelf-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px 12px; grid-column: 1 / -1; }
   .fr-compiler-shelf-grid input { min-width: 0; }
   .fr-compiler-compile { justify-self: start; min-height: var(--ctl-h); padding-inline: 14px; }
-  .fr-compiler-status, .personal-l1-status { margin: 0; padding: 9px 10px; white-space: pre-line; overflow-wrap: anywhere; color: var(--ink-secondary); background: var(--bg-well); border-inline-start: 2px solid var(--border-control); }
+  .fr-compiler-status, .personal-l1-status { margin: 0; padding: 10px 12px; white-space: pre-line; overflow-wrap: anywhere; color: var(--ink-secondary); background: var(--bg-well); border: 1px solid var(--border-hairline); border-inline-start: 2px solid var(--border-control); border-radius: var(--radius-ctl); }
   .fr-compiler-status:empty, .personal-l1-status:empty { display: none; }
   .fr-compiler-status[data-tone="error"], .personal-l1-status[data-tone="error"] { color: var(--clip-text); border-inline-start-color: var(--clip-text); }
   .fr-compiler-status[data-tone="live"], .personal-l1-status[data-tone="live"] { color: var(--ink-live); border-inline-start-color: var(--status-live); }
+  .personal-l1-result-title {
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--ink-primary);
+    margin-bottom: 6px;
+  }
+  .personal-l1-result-metrics {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 20px;
+    font-size: var(--text-micro);
+    color: var(--ink-secondary);
+  }
+  .personal-l1-metric {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+  .personal-l1-metric-label {
+    color: var(--text-muted);
+  }
+  .personal-l1-metric-value {
+    color: var(--ink-primary);
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+  .personal-l1-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 8px;
+    border-radius: 999px;
+    font-size: 0.7rem;
+    font-weight: 600;
+    line-height: 1.5;
+    border: 1px solid var(--border-control);
+    color: var(--ink-secondary);
+    background: var(--bg-raised);
+  }
+  .personal-l1-badge[data-seal-state="ok"] {
+    color: var(--ink-live);
+    border-color: color-mix(in srgb, var(--status-live) 40%, transparent);
+    background: color-mix(in srgb, var(--status-live) 14%, transparent);
+  }
+  .personal-l1-badge[data-seal-state="leak"] {
+    color: var(--clip-text);
+    border-color: color-mix(in srgb, var(--clip-border) 55%, transparent);
+    background: var(--clip-badge-bg);
+  }
   .endpoint-picker-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px; }
   .unit-toolbar { gap: 8px 18px; }
   fieldset > .unit-toolbar { padding: 0 var(--section-pad) 10px; }
@@ -982,7 +1055,7 @@
     .config-tabs button[aria-pressed="true"] { border-bottom-color: Highlight; }
     .first-run-setup, .first-run-header, .first-run-step, .first-run-backend { border-color: ButtonBorder; }
     .first-run-step[data-state="active"], .first-run-backend button[aria-pressed="true"] { border-color: Highlight; }
-    .config-dock, #confirmAction, .config-disclosure > summary, .config-subdisclosure, .room-dims-group, .config-field[data-protocol], .fr-compiler, .fr-compiler-status, .personal-l1-status { border-color: ButtonBorder; }
+    .config-dock, #confirmAction, .config-disclosure > summary, .config-subdisclosure, .room-dims-group, .config-field[data-protocol], .fr-compiler, .fr-compiler-status, .personal-l1-status, .personal-l1-badge { border-color: ButtonBorder; }
     .configuration [aria-invalid="true"] { border-color: Mark; outline: 2px solid Mark; }
     .configuration :focus-visible, .configuration [aria-invalid="true"]:focus-visible {
       outline: 2px solid Highlight;
