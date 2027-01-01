@@ -2156,7 +2156,9 @@ fn classifyPersonalL1Response(exit_code: ?u8, stdout: []const u8) CompileRespons
             .unavailable;
     }
     if (exit_code) |code| switch (code) {
-        0 => return if (u.field(parsed.value, "firFile") == .string and
+        0 => return if (u.field(parsed.value, "ok") == .bool and
+            u.field(parsed.value, "ok").bool and
+            u.field(parsed.value, "firFile") == .string and
             u.field(parsed.value, "digest") == .string)
             .success
         else
@@ -4448,7 +4450,10 @@ test "compile personal L1 output path uses platform-native join without hardcode
 }
 
 test "compile personal L1 response classification maps exit codes 2 and 20 to HTTP 400" {
-    try std.testing.expectEqual(.success, classifyPersonalL1Response(0, " {\"firFile\":\"/tmp/l1.wav\",\"digest\":\"abc\",\"taps\":2048}\n"));
+    try std.testing.expectEqual(.success, classifyPersonalL1Response(0, " {\"ok\":true,\"firFile\":\"/tmp/l1.wav\",\"digest\":\"abc\",\"taps\":2048}\n"));
+    try std.testing.expectEqual(.protocol_error, classifyPersonalL1Response(0, "{\"ok\":false,\"firFile\":\"/tmp/l1.wav\",\"digest\":\"abc\"}"));
+    try std.testing.expectEqual(.protocol_error, classifyPersonalL1Response(0, "{\"firFile\":\"/tmp/l1.wav\",\"digest\":\"abc\",\"taps\":2048}"));
+    try std.testing.expectEqual(.protocol_error, classifyPersonalL1Response(0, "{\"ok\":true}"));
     try std.testing.expectEqual(.protocol_error, classifyPersonalL1Response(0, "{\"ok\":false}"));
     try std.testing.expectEqual(.protocol_error, classifyPersonalL1Response(0, "not-json"));
     try std.testing.expectEqual(.rejected_json, classifyPersonalL1Response(2, "{\"ok\":false,\"error\":\"InvalidRequest\",\"detail\":\"too large\"}"));

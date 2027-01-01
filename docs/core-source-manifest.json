@@ -4697,7 +4697,7 @@
     },
     {
       "path": "modules/zig-scheduler/sofa_library_web.zig",
-      "sha256": "c1cd303a042ef832689bfb16e45c39ce0884e616c1f575e53c2b7864dbb42858"
+      "sha256": "6af98ed9c8905c073ab51a342e65261d17deb2a6500d8b56fd2f8a012f736fe7"
     },
     {
       "path": "modules/zig-scheduler/stop_proof.zig",
