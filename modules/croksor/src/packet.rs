@@ -1060,6 +1060,8 @@ struct Pipeline {
     trace: Arc<OnceLock<PcmTrace>>,
     render_wake: Option<Arc<crate::render_wake::RenderWake>>,
     primary_request: Arc<AtomicUsize>,
+    #[cfg(test)]
+    after_jit_active_check_hook: Arc<Mutex<Option<AfterJitCheckHook>>>,
 }
 struct InputHandle {
     pipeline: usize,
@@ -1142,14 +1144,12 @@ fn record_unified_upmix_stats(
 type AfterJitCheckHook = Box<dyn FnMut(u64, bool) + Send>;
 
 #[cfg(test)]
-static AFTER_JIT_ACTIVE_CHECK_HOOK: std::sync::OnceLock<Mutex<Option<AfterJitCheckHook>>> =
-    std::sync::OnceLock::new();
-
-#[cfg(test)]
-fn run_after_jit_active_check_hook(sequence: u64, jit_direct: bool) {
-    if let Some(slot) = AFTER_JIT_ACTIVE_CHECK_HOOK.get()
-        && let Some(hook) = slot.lock().unwrap().as_mut()
-    {
+fn run_after_jit_active_check_hook(
+    slot: &Mutex<Option<AfterJitCheckHook>>,
+    sequence: u64,
+    jit_direct: bool,
+) {
+    if let Some(hook) = slot.lock().unwrap().as_mut() {
         hook(sequence, jit_direct);
     }
 }
@@ -1448,6 +1448,11 @@ impl Pipeline {
         let trace = Arc::new(OnceLock::<PcmTrace>::new());
         let writer_trace = trace.clone();
         let render_trace = trace.clone();
+        #[cfg(test)]
+        let after_jit_active_check_hook: Arc<Mutex<Option<AfterJitCheckHook>>> =
+            Arc::new(Mutex::new(None));
+        #[cfg(test)]
+        let worker_after_jit_active_check_hook = Arc::clone(&after_jit_active_check_hook);
         // Rust's thread entry keeps the captured closure and its result live
         // above every render call. Allocate the large state before spawning
         // so neither a full Backend nor an Ingress sits on that hot stack.
@@ -1718,7 +1723,11 @@ impl Pipeline {
                     let pool_begin = unified.then(Instant::now);
                     let jit_direct = engine.is_binaural_jit_active();
                     #[cfg(test)]
-                    run_after_jit_active_check_hook(sequence, jit_direct);
+                    run_after_jit_active_check_hook(
+                        &worker_after_jit_active_check_hook,
+                        sequence,
+                        jit_direct,
+                    );
                     let mut out = if jit_direct {
                         None
                     } else {
@@ -2082,6 +2091,8 @@ impl Pipeline {
             trace,
             render_wake,
             primary_request,
+            #[cfg(test)]
+            after_jit_active_check_hook,
         })
     }
     // Consuming Backend by value needs space for the largest variant. Keep
@@ -5266,12 +5277,12 @@ mod source_lease_tests {
             prediction_us: u32,
         }
 
-        struct HookGuard;
+        struct HookGuard {
+            slot: Arc<Mutex<Option<AfterJitCheckHook>>>,
+        }
         impl Drop for HookGuard {
             fn drop(&mut self) {
-                if let Some(slot) = AFTER_JIT_ACTIVE_CHECK_HOOK.get() {
-                    *slot.lock().unwrap() = None;
-                }
+                *self.slot.lock().unwrap() = None;
             }
         }
 
@@ -5392,12 +5403,11 @@ mod source_lease_tests {
         };
         assert_eq!(bound, 0);
 
+        let hook_slot =
+            Arc::clone(&unsafe { &*raw.cast::<Pipeline>() }.after_jit_active_check_hook);
         let hook_events = Arc::new(Mutex::new(Vec::<(u64, bool, Option<u32>)>::new()));
         let hook_events_cb = Arc::clone(&hook_events);
-        *AFTER_JIT_ACTIVE_CHECK_HOOK
-            .get_or_init(|| Mutex::new(None))
-            .lock()
-            .unwrap() = Some(Box::new(move |seq, jit_direct| {
+        *hook_slot.lock().unwrap() = Some(Box::new(move |seq, jit_direct| {
             let switched_to = match seq {
                 1 => {
                     commit_mode(raw_addr, 1);
@@ -5414,7 +5424,7 @@ mod source_lease_tests {
                 .unwrap()
                 .push((seq, jit_direct, switched_to));
         }));
-        let hook_guard = HookGuard;
+        let hook_guard = HookGuard { slot: hook_slot };
 
         let data = make_bed_packet(0.125);
         let recv_frames = |target_frames: u64| -> Vec<u32> {
