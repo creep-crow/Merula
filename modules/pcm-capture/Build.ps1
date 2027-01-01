@@ -4,11 +4,7 @@ $ErrorActionPreference='Stop';$root=(Resolve-Path "$PSScriptRoot/../..").Path
 $out=if([IO.Path]::IsPathRooted($TargetDirectory)){$TargetDirectory}else{Join-Path $root $TargetDirectory}
 $llvm=& "$root/tools/Resolve-LlvmBin.ps1" -Root $root -LlvmBin $LlvmBin -Tool 'clang++.exe'
 $warningFlags=& "$root/tools/Get-NativeWarningFlags.ps1"
-$table=if([IO.Path]::IsPathRooted($Table)){$Table}else{Join-Path $root $Table}
-if(-not $Python){$command=Get-Command python -ErrorAction SilentlyContinue;if($command){$Python=$command.Source}}
-if(-not $Python -or -not(Test-Path -LiteralPath $Python)){throw 'Python is required to generate profile.generated.h; pass -Python'}
-& $Python (Join-Path $root 'tools/capture-profile/gen_pcm_header.py') --table $table --out "$PSScriptRoot/profile.generated.h"
-if($LASTEXITCODE){throw 'PCM profile generation failed'}
+& "$root/tools/Invoke-PcmProfileCodegen.ps1" -Root $root -Python $Python -Table $Table -OutFile "$PSScriptRoot/profile.generated.h"
 New-Item -ItemType Directory -Force $out|Out-Null
 & "$llvm/clang++.exe" -std=c++20 -O2 @warningFlags -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -shared "$PSScriptRoot/pcm_capture.cpp" -lole32 -luuid -lavrt -static-libstdc++ -static-libgcc -o "$out/NSP.PcmCapture.dll"
 if($LASTEXITCODE){throw 'PCM capture build failed'}

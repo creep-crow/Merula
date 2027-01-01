@@ -51,6 +51,12 @@ try {
  if (Test-ShouldRun 'Core') {
   & powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/Test-ResolveLlvmBin.ps1
   if($LASTEXITCODE){throw 'LLVM toolchain resolver regression tests failed'}
+  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/Test-InvokePcmProfileCodegen.ps1 -Python $Python
+  if($LASTEXITCODE){throw 'PCM profile codegen helper regression tests failed'}
+  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File modules/semantic-separator/Test-StageOpenVinoRuntime.ps1
+  if($LASTEXITCODE){throw 'OpenVINO runtime staging helper regression tests failed'}
+  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File modules/native-capture/Test-BuildCaptureFixtures.ps1
+  if($LASTEXITCODE){throw 'Capture fixture build helper regression tests failed'}
   & powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/ci/Test-PrepareWindows.ps1
   if($LASTEXITCODE){throw 'Windows toolchain preparation cleanup regression tests failed'}
   & powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/ci/Test-InstallLayoutStage.ps1 -Python $Python

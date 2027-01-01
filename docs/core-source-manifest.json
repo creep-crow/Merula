@@ -29,7 +29,7 @@
     },
     {
       "path": "AGENTS.md",
-      "sha256": "c69b24df3e04fde5d2e3877e263074b2871cf6e58508989225d5c8444246b6f3"
+      "sha256": "22116de1c77765ea476a0c6f02c761b1c2a11db02e7f00e54b94504aa0527838"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -1214,7 +1214,7 @@
     },
     {
       "path": "modules/browser-identity/Build-Backend.ps1",
-      "sha256": "1f180e221c63c6672c5bff144e1b1561e81a153cef14a28bc6452e39049d2fe1"
+      "sha256": "97a377bdbacbbea4eb6db320b2a7fad6b2480419733538e1dc9462cc89f91723"
     },
     {
       "path": "modules/browser-identity/Deploy.ps1",
@@ -3509,16 +3509,22 @@
       "sha256": "77c3c3cb80ac2b05ed83fb8e49d3c662b593b7b534979ba56d71233d7a8a783c"
     },
     {
+      "path": "modules/native-capture/Build-CaptureFixtures.ps1",
+      "sha256": "b703a0adf7fe4013af012960ab7339d8176fe54d589ef9f3130d878e0d27d02b",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+    },
+    {
       "path": "modules/native-capture/Build-CaptureScheduler.ps1",
       "sha256": "db3bc02b1a58be00cbb085cbd147e87b82825be69a241af09e81094c51e29f62"
     },
     {
       "path": "modules/native-capture/Build-NativeCapture.ps1",
-      "sha256": "e5cadbb1e2fce29a9e1fe1092e6ca5e275736670638d7db0e7f27449ddfbbe06"
+      "sha256": "ebaa45dc70b153f30cfb7051f52c7ab60a01da9f4a3764b7deded6447940201b"
     },
     {
       "path": "modules/native-capture/Build-NativeHook.ps1",
-      "sha256": "62ae5a3161d00158b1fb75e257891e37340b8e8feec44879d4249b9442b441ac"
+      "sha256": "e70184c793bbc537382b0683e62b83a4441e48beb1e2e1fc483159008c4cf5e0"
     },
     {
       "path": "modules/native-capture/Build-NativeSend.ps1",
@@ -3553,6 +3559,12 @@
       "sha256": "d35e7ddacbaf29c3cfa52dd43503e8afe86a775a19cfbf6ef124c71411471c53"
     },
     {
+      "path": "modules/native-capture/Test-BuildCaptureFixtures.ps1",
+      "sha256": "2058f519072cbe61dc41dc840bc02814f11abc8c7557c6ae01cbbb7b8f466583",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+    },
+    {
       "path": "modules/native-capture/profiles/capture-profiles.json",
       "sha256": "b701de9572b67b19858a7fe350de76065842b7902f2709a2ebe90a0316498fcc"
     },
@@ -3578,7 +3590,7 @@
     },
     {
       "path": "modules/pcm-capture/Build.ps1",
-      "sha256": "0e2c9bb8bec762135322dd77dda4634a7607a51ad4214059f9567c918c0a41d8"
+      "sha256": "8b36e702b0e4ac4bc068fe1339a1d5c04a0dc8997f4c0f23c0fcadaf942941d6"
     },
     {
       "path": "modules/pcm-capture/browser_identity_reader.h",
@@ -3760,15 +3772,27 @@
     },
     {
       "path": "modules/semantic-separator/Build-DeadlineProbe.ps1",
-      "sha256": "dea4fdcf1a2fc9e61d4259273e058a7593f1af86242b27867ef166e5e3e95ec4"
+      "sha256": "faf24ed24d70a082d896a63f3817187c67e899541094fb7a3bf1e94b873fb4b9"
     },
     {
       "path": "modules/semantic-separator/Build-JointLive.ps1",
-      "sha256": "d84c17366a0167b7876ec208cf7e1a37a958dbb59f623449c23dbdda5b5c9b3e"
+      "sha256": "687e0c9f661a976705a5f4b4ee5e6e94a49068eaafdd6c3dbd47a388914d7e24"
     },
     {
       "path": "modules/semantic-separator/README.md",
       "sha256": "4bac23362c999e32eaf806684184f72e1b015ec40dd9506ef0455dd2f4ab4234"
+    },
+    {
+      "path": "modules/semantic-separator/Stage-OpenVinoRuntime.ps1",
+      "sha256": "6228e4a32d8062b583a563869a1bf9e92198ebaf1d2eb94b2dfd2a0cb493fd10",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+    },
+    {
+      "path": "modules/semantic-separator/Test-StageOpenVinoRuntime.ps1",
+      "sha256": "40ec79bc722b6ffc546ae0c9a68697e6f1966076d60c3b638d2039dc1887464b",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "modules/semantic-separator/joint_deadline_probe.cpp",
@@ -4742,6 +4766,12 @@
       "sha256": "6c6bc2b1314b456d7bd0b069d61eb5b818e387fd16614870e6a22a4f126e288a"
     },
     {
+      "path": "tools/Invoke-PcmProfileCodegen.ps1",
+      "sha256": "28044867e56cb9a208f39c86ea67e38c744ea9a94c9c6409747cf92d8d095ba5",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+    },
+    {
       "path": "tools/Merula-PathGuard.ps1",
       "sha256": "fdf43ef22e3c6a8f9dbbe76e2d3ef84f786f76a8e7451643443c9e00553dd8e7"
     },
@@ -4756,6 +4786,12 @@
     {
       "path": "tools/Test-DownloadSofaCatalog.ps1",
       "sha256": "841af21fb6fc67c79b0ca565d10dfaa82b16f1ec84505d89fbdc5586a90c9b0a"
+    },
+    {
+      "path": "tools/Test-InvokePcmProfileCodegen.ps1",
+      "sha256": "c0f910de3a6c0de839f4b374040498d6b4f314ae6bc7a48df3ecf9983923ce2d",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "tools/Test-ResolveLlvmBin.ps1",
@@ -4893,7 +4929,7 @@
     },
     {
       "path": "tools/ci/Test-Candidate.ps1",
-      "sha256": "690ffa9ca7db44052b03a679840bbb6ed5ddc5bb8f355c3e62e82ed382be76f1"
+      "sha256": "a77b2c7cba008eed9880ff6cd4eeb1d01084a4eebd41dd4a7274c61bc95acc8f"
     },
     {
       "path": "tools/ci/Test-InstallLayoutStage.ps1",
