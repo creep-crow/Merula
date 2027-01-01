@@ -3,9 +3,9 @@
   "renderer": "roar",
   "mode": "olr",
   "outputLayout": "7.1.4",
-  "bridgeDll": "C:\\NSP\\nsp_croksor.dll",
+  "bridgeDll": "C:\\Merula\\nsp_croksor.dll",
   "wasapi": {
-    "dllPath": "C:\\NSP\\NSP.WasapiOutput.dll",
+    "dllPath": "C:\\Merula\\NSP.WasapiOutput.dll",
     "endpointId": "{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}",
     "mode": "shared",
     "periodFrames": 480
@@ -27,7 +27,7 @@
   },
   "lsac": {
     "enabled": true,
-    "filterFile": "C:/NSP/Measured-7.1.4-to-stereo.nbf"
+    "filterFile": "C:\\Merula\\Measured-7.1.4-to-stereo.nbf"
   },
   "mediaFoundation": {
     "enabled": false

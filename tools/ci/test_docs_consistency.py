@@ -14,10 +14,16 @@ DOC_FILES = [
     ROOT / "README.zh-CN.md",
     ROOT / "AGENTS.md",
     *sorted((ROOT / "docs").glob("*.md")),
+    ROOT / "modules" / "binaural-renderer" / "README.md",
+    ROOT / "modules" / "binaural-renderer" / "README.zh-CN.md",
 ]
 BILINGUAL_PAIRS = [
     (ROOT / "README.md", ROOT / "README.zh-CN.md"),
     (ROOT / "docs" / "user-guide.md", ROOT / "docs" / "user-guide.zh-CN.md"),
+    (
+        ROOT / "modules" / "binaural-renderer" / "README.md",
+        ROOT / "modules" / "binaural-renderer" / "README.zh-CN.md",
+    ),
 ]
 
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
@@ -140,6 +146,50 @@ def extract_core_script_entrypoints(candidate_text: str) -> list[str]:
         core_body,
     )
     return sorted(set(ps_scripts + py_scripts))
+
+
+def _decode_js_single_quoted(raw: str) -> str:
+    """Decode common JS single-quoted string escapes including \\uXXXX."""
+    decoded = re.sub(
+        r"\\u([0-9a-fA-F]{4})",
+        lambda match: chr(int(match.group(1), 16)),
+        raw,
+    )
+    return (
+        decoded.replace(r"\'", "'")
+        .replace(r"\"", '"')
+        .replace(r"\n", "\n")
+        .replace(r"\t", "\t")
+        .replace(r"\\", "\\")
+    )
+
+
+def extract_i18n_messages(i18n_text: str) -> tuple[dict[str, str], dict[str, str]]:
+    """Extract EN and ZH message dictionaries from modules/visualization-frontend/i18n-messages.js."""
+    en_match = re.search(
+        r"const\s+en\s*=\s*Object\.freeze\(\{(.*?)\n\}\);",
+        i18n_text,
+        re.DOTALL,
+    )
+    zh_match = re.search(
+        r"const\s+zh\s*=\s*Object\.freeze\(\{(.*?)\n\}\);",
+        i18n_text,
+        re.DOTALL,
+    )
+    if en_match is None or zh_match is None:
+        raise ValueError("Could not locate en/zh message tables in i18n-messages.js")
+
+    entry_re = re.compile(r"^\s*'([^']+)'\s*:\s*'((?:\\.|[^'\\])*)'\s*,?\s*$")
+
+    def parse_block(block: str) -> dict[str, str]:
+        result: dict[str, str] = {}
+        for line in block.splitlines():
+            match = entry_re.match(line)
+            if match:
+                result[match.group(1)] = _decode_js_single_quoted(match.group(2))
+        return result
+
+    return parse_block(en_match.group(1)), parse_block(zh_match.group(1))
 
 
 def extract_workflow_job_ids(workflow_text: str) -> list[str]:
@@ -571,6 +621,11 @@ trailing-top-level:
             ),
             (
                 "modules/binaural-renderer/README.md",
+                r"\|\s*Device sample rate\s*\|([^\n]+)\|",
+                khz_tokens,
+            ),
+            (
+                "modules/binaural-renderer/README.zh-CN.md",
                 r"\|\s*设备采样率\s*\|([^\n]+)\|",
                 khz_tokens,
             ),
@@ -609,6 +664,187 @@ trailing-top-level:
                     section,
                     f"{rel_path} binaural sample-rate documentation is missing '{token}'",
                 )
+
+    def test_bilingual_entry_point_language_links(self) -> None:
+        readme_en_links = extract_relative_links(ROOT / "README.md")
+        readme_zh_links = extract_relative_links(ROOT / "README.zh-CN.md")
+        guide_en_links = extract_relative_links(ROOT / "docs" / "user-guide.md")
+        guide_zh_links = extract_relative_links(ROOT / "docs" / "user-guide.zh-CN.md")
+        renderer_en_path = ROOT / "modules" / "binaural-renderer" / "README.md"
+        renderer_zh_path = ROOT / "modules" / "binaural-renderer" / "README.zh-CN.md"
+        renderer_en_links = extract_relative_links(renderer_en_path)
+        renderer_zh_links = extract_relative_links(renderer_zh_path)
+
+        self.assertIn("modules/binaural-renderer/README.md", readme_en_links)
+        self.assertNotIn("modules/binaural-renderer/README.zh-CN.md", readme_en_links)
+        self.assertIn("modules/binaural-renderer/README.zh-CN.md", readme_zh_links)
+        self.assertNotIn("modules/binaural-renderer/README.md", readme_zh_links)
+
+        self.assertIn("../modules/binaural-renderer/README.md", guide_en_links)
+        self.assertNotIn("../modules/binaural-renderer/README.zh-CN.md", guide_en_links)
+        self.assertIn("../modules/binaural-renderer/README.zh-CN.md", guide_zh_links)
+        self.assertNotIn("../modules/binaural-renderer/README.md", guide_zh_links)
+
+        self.assertIn("README.zh-CN.md", renderer_en_links)
+        self.assertIn(
+            "../../docs/user-guide.md#head-tracking-and-windows-spatial-sound",
+            renderer_en_links,
+        )
+        self.assertIn("README.md", renderer_zh_links)
+        self.assertIn(
+            "../../docs/user-guide.zh-CN.md#头部追踪与重复空间化",
+            renderer_zh_links,
+        )
+
+        for _, heading_text, _ in extract_headings(renderer_en_path):
+            self.assertNotRegex(
+                heading_text,
+                r"[\u4e00-\u9fff]",
+                f"English renderer README heading contains CJK characters: {heading_text}",
+            )
+
+    def test_binaural_ui_labels_and_storage_docs_parity(self) -> None:
+        i18n_text = (
+            ROOT / "modules" / "visualization-frontend" / "i18n-messages.js"
+        ).read_text(encoding="utf-8")
+        en_msgs, zh_msgs = extract_i18n_messages(i18n_text)
+        guide_en = (ROOT / "docs" / "user-guide.md").read_text(encoding="utf-8")
+        guide_zh = (ROOT / "docs" / "user-guide.zh-CN.md").read_text(encoding="utf-8")
+
+        required_i18n_keys = (
+            "config.sofaLibrary.startWizard",
+            "config.l1.title",
+            "config.l1.left",
+            "config.l1.right",
+            "config.l1.sensitivityLabel",
+            "config.l1.sensitivity.conservative",
+            "config.l1.sensitivity.nominal",
+            "config.l1.sensitivity.sensitive",
+            "config.l1.compile",
+            "app.binaspect.tap.binauralOutput",
+            "app.binaspect.tap.postHptf",
+            "app.binaspect.tap.preBinaural",
+            "app.binaspect.tap.postBinaural",
+            "app.binaspect.tap.preHptf",
+            "app.binaspect.tap.postOutputProcessing",
+            "app.binaspect.tap.renderReady",
+            "app.binaspect.tap.deviceOutput",
+            "app.binaspect.tap.analysisOutput",
+        )
+        for key in required_i18n_keys:
+            self.assertIn(key, en_msgs, f"Missing EN i18n key: {key}")
+            self.assertIn(key, zh_msgs, f"Missing ZH i18n key: {key}")
+            self.assertIn(
+                en_msgs[key],
+                guide_en,
+                f"docs/user-guide.md is missing EN UI label for '{key}': {en_msgs[key]}",
+            )
+            self.assertIn(
+                zh_msgs[key],
+                guide_zh,
+                f"docs/user-guide.zh-CN.md is missing ZH UI label for '{key}': {zh_msgs[key]}",
+            )
+
+        for rel_path, text in (
+            ("docs/user-guide.md", guide_en),
+            ("docs/user-guide.zh-CN.md", guide_zh),
+        ):
+            self.assertIn(
+                r"%LOCALAPPDATA%\Merula\sofa-libraries.json",
+                text,
+                f"{rel_path} must document sofa-libraries.json persistence",
+            )
+            self.assertNotIn(
+                "binaural.sofaLibrary",
+                text,
+                f"{rel_path} still references stale binaural.sofaLibrary persistence",
+            )
+            self.assertNotIn(
+                "#signalPathRecenter",
+                text,
+                f"{rel_path} exposes raw DOM ID #signalPathRecenter",
+            )
+            self.assertNotIn(
+                "#binaspectPanel",
+                text,
+                f"{rel_path} exposes raw DOM ID #binaspectPanel",
+            )
+            self.assertIsNone(
+                re.search(r"`#[a-z][A-Za-z0-9]*[A-Z][A-Za-z0-9]*`", text),
+                f"{rel_path} exposes a raw camelCase DOM ID selector",
+            )
+
+        raw_tap_enums = (
+            "binaural-output",
+            "post-binaural-pre-hptf",
+            "post-hptf",
+            "pre-binaural",
+            "post-binaural",
+            "pre-hptf",
+            "post-output-processing",
+            "render-ready",
+            "device-output",
+            "analysis-output",
+        )
+        for rel_path, heading, text in (
+            ("docs/user-guide.md", r"### Observatory Binaspect panel", guide_en),
+            (
+                "docs/user-guide.zh-CN.md",
+                r"### 声航 Binaspect 双耳分析面板",
+                guide_zh,
+            ),
+        ):
+            match = re.search(rf"{heading}\n+(.*?)(?:\n## |\n### |\Z)", text, re.DOTALL)
+            self.assertIsNotNone(
+                match, f"Could not locate Binaspect section in {rel_path}"
+            )
+            assert match is not None
+            section = match.group(1)
+            for raw_enum in raw_tap_enums:
+                self.assertNotIn(
+                    raw_enum,
+                    section,
+                    f"{rel_path} Binaspect section exposes raw tap-point enum '{raw_enum}'",
+                )
+
+    def test_no_legacy_nsp_runtime_references_in_user_docs(self) -> None:
+        legacy_path_re = re.compile(r"(?i)C:[/\\]+NSP\b")
+        wasapi_example = (
+            ROOT / "modules" / "zig-scheduler" / "playback.wasapi.example.json"
+        ).read_text(encoding="utf-8")
+        self.assertIsNone(
+            legacy_path_re.search(wasapi_example),
+            "modules/zig-scheduler/playback.wasapi.example.json still contains a legacy C:\\NSP path",
+        )
+
+        user_docs = (
+            "README.md",
+            "README.zh-CN.md",
+            "docs/user-guide.md",
+            "docs/user-guide.zh-CN.md",
+            "docs/capture-compatibility.md",
+            "docs/runtime-details.md",
+            "modules/binaural-renderer/README.md",
+            "modules/binaural-renderer/README.zh-CN.md",
+        )
+        historical_attribution_re = re.compile(
+            r"(?i)\blegacy\s+NSP\b|旧版\s*NSP|NativeSpatialPipe"
+        )
+        for rel_path in user_docs:
+            text = (ROOT / rel_path).read_text(encoding="utf-8")
+            self.assertIsNone(
+                legacy_path_re.search(text),
+                f"{rel_path} still contains a legacy C:\\NSP path",
+            )
+            for line_no, line in enumerate(iter_non_code_lines(text), start=1):
+                prose = INLINE_CODE_RE.sub("", line)
+                if re.search(
+                    r"\bNSP\b", prose
+                ) and not historical_attribution_re.search(prose):
+                    self.fail(
+                        f"{rel_path} contains an active legacy NSP runtime reference "
+                        f"(non-code line {line_no}): {line.strip()}"
+                    )
 
 
 if __name__ == "__main__":
