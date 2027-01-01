@@ -2,7 +2,7 @@
 """Separate service process: raw UDP ingress, metering, read-only HTTP/WebSocket."""
 
 import base64
-from collections import deque
+from collections import OrderedDict, deque
 import hashlib
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -829,6 +829,29 @@ class _BinaspectCache:
             return deflated
 
 
+class _HistoryCache:
+    """Bounded version-keyed cache for encoded HTTP history payloads."""
+
+    def __init__(self, max_entries=8):
+        self._lock = threading.Lock()
+        self._entries = OrderedDict()
+        self._max_entries = max_entries
+
+    def get(self, key):
+        with self._lock:
+            body = self._entries.get(key)
+            if body is not None:
+                self._entries.move_to_end(key)
+            return body
+
+    def put(self, key, body):
+        with self._lock:
+            self._entries[key] = body
+            self._entries.move_to_end(key)
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
+
+
 def _device_status(report, backend, *, binaural=False):
     """Keep device clocks and source counters separate, including during a reset."""
 
@@ -1335,6 +1358,7 @@ def run(
     origins = set(allowed_origins)
     encoded_key = encoded_body = compressed_body = None
     binaspect_cache = _BinaspectCache(engine.route, debug=debug)
+    history_cache = _HistoryCache()
 
     def snapshot_key(snapshot):
         return (
@@ -1497,11 +1521,36 @@ def run(
                         raise ValueError()
                     window = int(args.get("window", ["600"])[0])
                     band = args.get("band", ["all"])[0]
+                    history_snapshot = None
                     with lock:
-                        history_snapshot = engine.snapshot_history(window, band)
-                    value = engine.build_history(history_snapshot)
-                    if debug:
-                        contract.validate(value)
+                        if (
+                            type(window) is int
+                            and window in (600, 3600)
+                            and band == "all"
+                        ):
+                            raw_body = history_cache.get(
+                                engine.history_cache_key(window, band)
+                            )
+                        if raw_body is None:
+                            history_snapshot = engine.snapshot_history(window, band)
+                    if raw_body is None:
+                        value = engine.build_history(history_snapshot)
+                        if debug:
+                            contract.validate(value)
+                        raw_body = encode(value)
+                        history_cache.put(
+                            (
+                                history_snapshot["epoch"],
+                                history_snapshot["origin"],
+                                history_snapshot["base"],
+                                history_snapshot["last_end"],
+                                history_snapshot["window"],
+                                history_snapshot["band"],
+                                history_snapshot["start"],
+                                history_snapshot["request_end"],
+                            ),
+                            raw_body,
+                        )
                 else:
                     with lock:
                         if path.path == "/v1/capabilities":

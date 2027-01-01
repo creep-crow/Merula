@@ -2051,6 +2051,139 @@ class ServiceTests(unittest.TestCase):
                         child.close()
                         worker.join(timeout=5)
 
+    def test_http_history_cache_hits_and_invalidates_on_state_or_clock_changes(self):
+        from soundscape import SoundscapeEngine
+
+        parent, child = multiprocessing.Pipe()
+        secret = b"C" * 32
+        clock_offset = [0.0]
+        snapshot_calls = []
+        build_calls = []
+        real_snapshot_history = SoundscapeEngine.snapshot_history
+        real_build_history = SoundscapeEngine.build_history
+        real_us = SoundscapeEngine.us
+
+        def spy_snapshot_history(engine_self, window=600, band="all"):
+            snapshot_calls.append((window, band))
+            return real_snapshot_history(engine_self, window=window, band=band)
+
+        def spy_build_history(engine_self, snapshot):
+            build_calls.append((snapshot["window"], snapshot["band"]))
+            return real_build_history(engine_self, snapshot)
+
+        def shifted_us(engine_self):
+            return real_us(engine_self) + int(clock_offset[0] * 1_000_000)
+
+        with (
+            mock.patch.object(
+                SoundscapeEngine,
+                "snapshot_history",
+                autospec=True,
+                side_effect=spy_snapshot_history,
+            ),
+            mock.patch.object(
+                SoundscapeEngine,
+                "build_history",
+                autospec=True,
+                side_effect=spy_build_history,
+            ),
+            mock.patch.object(
+                SoundscapeEngine,
+                "us",
+                autospec=True,
+                side_effect=shifted_us,
+            ),
+        ):
+            worker = threading.Thread(
+                target=telemetry_service.run,
+                args=(child, secret, ("http://127.0.0.1:8865",), False, 0),
+                daemon=True,
+            )
+            worker.start()
+            udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                self.assertTrue(parent.poll(5), "Telemetry thread startup timeout")
+                info = parent.recv()
+                self.assertNotIn("error", info)
+
+                def wait_received(expected):
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline:
+                        parent.send("status")
+                        self.assertTrue(parent.poll(2))
+                        if parent.recv()["receivedBlocks"] >= expected:
+                            return
+                        time.sleep(0.01)
+                    self.fail(f"Timed out waiting for {expected} received blocks")
+
+                def fetch_raw(query):
+                    url = info["url"] + "/v1/routes/native-route/history?" + query
+                    with urlopen(url, timeout=2) as response:
+                        self.assertEqual(response.status, 200)
+                        return response.read()
+
+                # 1. Ingest block 0; two identical window=600 queries hit cache on 2nd.
+                udp.sendto(secret + block(seq=0, epoch=1), info["udp"])
+                wait_received(1)
+
+                body_600_a = fetch_raw("window=600&band=all")
+                body_600_b = fetch_raw("window=600&band=all")
+                self.assertEqual(body_600_a, body_600_b)
+                self.assertEqual(len(snapshot_calls), 1)
+                self.assertEqual(len(build_calls), 1)
+                self.assertEqual(
+                    json.loads(body_600_a)["coverage"]["validSamples"], 480
+                )
+
+                # 2. Distinct window=3600 misses once, then hits cache.
+                body_3600_a = fetch_raw("window=3600&band=all")
+                body_3600_b = fetch_raw("window=3600&band=all")
+                self.assertEqual(body_3600_a, body_3600_b)
+                self.assertEqual(len(snapshot_calls), 2)
+                self.assertEqual(len(build_calls), 2)
+
+                # 3. New block in same epoch invalidates cache immediately.
+                udp.sendto(secret + block(seq=1, epoch=1), info["udp"])
+                wait_received(2)
+
+                body_600_c = fetch_raw("window=600&band=all")
+                self.assertEqual(len(snapshot_calls), 3)
+                self.assertEqual(len(build_calls), 3)
+                self.assertEqual(
+                    json.loads(body_600_c)["coverage"]["validSamples"], 960
+                )
+
+                # 4. Epoch rollover invalidates cache immediately.
+                udp.sendto(secret + block(seq=0, epoch=3), info["udp"])
+                wait_received(3)
+
+                body_600_d = fetch_raw("window=600&band=all")
+                parsed_d = json.loads(body_600_d)
+                self.assertEqual(len(snapshot_calls), 4)
+                self.assertEqual(len(build_calls), 4)
+                self.assertEqual(parsed_d["streamEpoch"], 3)
+                self.assertEqual(parsed_d["coverage"]["validSamples"], 480)
+
+                # 5. Clock-driven window shift past all retained buckets invalidates cache.
+                clock_offset[0] = 1200.0
+                body_600_stale = fetch_raw("window=600&band=all")
+                parsed_stale = json.loads(body_600_stale)
+                self.assertEqual(len(snapshot_calls), 5)
+                self.assertEqual(len(build_calls), 5)
+                self.assertIsNone(parsed_stale["actualRangeUs"])
+                self.assertEqual(parsed_stale["coverage"]["validSamples"], 0)
+            finally:
+                udp.close()
+                try:
+                    parent.send("stop")
+                    if parent.poll(2):
+                        parent.recv()
+                except OSError:
+                    pass
+                parent.close()
+                child.close()
+                worker.join(timeout=5)
+
     def test_coalesced_subscribe_and_ping_replies_promptly(self):
         subscribe_body = json.dumps(
             dict(

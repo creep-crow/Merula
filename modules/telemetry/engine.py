@@ -323,27 +323,73 @@ class Engine:
         contract.validate(message)
         self.publish_snapshot(pending, message)
 
-    def snapshot_history(self, window=600, band="all"):
+    def _history_window(self, window=600, band="all"):
         if type(window) is not int or window not in (600, 3600) or band != "all":
             raise ValueError("Unsupported history query")
-        buckets = list(self.buckets.values())
-        if buckets:
-            last_bucket = buckets[-1]
-            buckets[-1] = dict(
-                first=last_bucket["first"],
-                end=last_bucket["end"],
-                n=last_bucket["n"],
-                energy=list(last_bucket["energy"]),
-                peak=list(last_bucket["peak"]),
-            )
+        now_us = self.us()
+        epoch = self.epoch
+        origin = self.origin
+        base = self.base
+        last_end = self.last_end
+        end = (
+            max((last_end - origin) * 10000, now_us - base) if epoch is not None else 0
+        )
+        start = max(0, end - window * 1000000)
+        request_end = start + window * 1000000
+        return epoch, origin, base, last_end, now_us, start, request_end
+
+    def history_cache_key(self, window=600, band="all"):
+        epoch, origin, base, last_end, _, start, request_end = self._history_window(
+            window, band
+        )
+        return (epoch, origin, base, last_end, window, band, start, request_end)
+
+    def snapshot_history(self, window=600, band="all"):
+        epoch, origin, base, last_end, now_us, start, request_end = (
+            self._history_window(window, band)
+        )
+        min_tag = (start + 999999) // 1000000
+        max_end_seq = origin + request_end // 10000
+
+        if not self.buckets:
+            buckets = []
+        else:
+            oldest_tag = next(iter(self.buckets))
+            _, newest_bucket = next(reversed(self.buckets.items()))
+            if (
+                len(self.buckets) <= window
+                and oldest_tag >= min_tag
+                and newest_bucket["end"] <= max_end_seq
+            ):
+                buckets = list(self.buckets.values())
+            else:
+                buckets = []
+                for tag, bucket in reversed(self.buckets.items()):
+                    if tag < min_tag:
+                        break
+                    if bucket["end"] <= max_end_seq:
+                        buckets.append(bucket)
+                buckets.reverse()
+            if buckets and buckets[-1] is newest_bucket:
+                buckets[-1] = dict(
+                    first=newest_bucket["first"],
+                    end=newest_bucket["end"],
+                    n=newest_bucket["n"],
+                    energy=list(newest_bucket["energy"]),
+                    peak=list(newest_bucket["peak"]),
+                )
         return dict(
-            epoch=self.epoch,
-            origin=self.origin,
-            base=self.base,
-            last_end=self.last_end,
-            now_us=self.us(),
+            epoch=epoch,
+            origin=origin,
+            base=base,
+            last_end=last_end,
+            now_us=now_us,
             window=window,
             band=band,
+            start=start,
+            request_end=request_end,
+            min_tag=min_tag,
+            max_end_seq=max_end_seq,
             buckets=buckets,
         )
 
@@ -357,22 +403,31 @@ class Engine:
         band = snapshot["band"]
         buckets = snapshot["buckets"]
 
-        end = (
-            max((last_end - origin) * 10000, now_us - base) if epoch is not None else 0
-        )
-        start = max(0, end - window * 1000000)
-        request_end = start + window * 1000000
+        if "start" in snapshot and "request_end" in snapshot:
+            start = snapshot["start"]
+            request_end = snapshot["request_end"]
+            min_tag = snapshot.get("min_tag", (start + 999999) // 1000000)
+            max_end_seq = snapshot.get("max_end_seq", origin + request_end // 10000)
+        else:
+            end = (
+                max((last_end - origin) * 10000, now_us - base)
+                if epoch is not None
+                else 0
+            )
+            start = max(0, end - window * 1000000)
+            request_end = start + window * 1000000
+            min_tag = (start + 999999) // 1000000
+            max_end_seq = origin + request_end // 10000
 
         channel_count = self.channel_count
-        min_first_seq = origin + ((start + 999999) // 1000000) * 100
-        max_end_seq = origin + request_end // 10000
+        min_first_seq = origin + min_tag * 100
         n = 0
         min_first = None
         max_end = None
-        energy_flat = []
-        peak_flat = []
-        energy_extend = energy_flat.extend
-        peak_extend = peak_flat.extend
+        energies = []
+        peak_rows = []
+        energies_append = energies.append
+        peak_rows_append = peak_rows.append
 
         for b in buckets:
             b_first = b["first"]
@@ -390,14 +445,12 @@ class Engine:
                     min_first = b_first
                 if b_end > max_end:
                     max_end = b_end
-            energy_extend(b["energy"])
-            peak_extend(b["peak"])
+            energies_append(b["energy"])
+            peak_rows_append(b["peak"])
 
         if min_first is not None:
-            energy = [
-                math.fsum(energy_flat[c::channel_count]) for c in range(channel_count)
-            ]
-            peaks = [max(peak_flat[c::channel_count]) for c in range(channel_count)]
+            energy = list(map(math.fsum, zip(*energies)))
+            peaks = list(map(max, zip(*peak_rows)))
             actual = dict(
                 start=base + (min_first - origin) * 10000,
                 endExclusive=base + (max_end - origin) * 10000,
