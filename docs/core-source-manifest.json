@@ -9,7 +9,7 @@
     },
     {
       "path": ".github/workflows/lint.yml",
-      "sha256": "8ea483430d1a6298a160d8f5c292cebd97becb9d8a9dcae18c7a31e3c42bf748"
+      "sha256": "1c0d1a81da87daecec4a989da911a9846fc6a8e21461dad14ad4fbf74e060163"
     },
     {
       "path": ".github/workflows/windows-build.yml",
@@ -29,7 +29,7 @@
     },
     {
       "path": "AGENTS.md",
-      "sha256": "c69b24df3e04fde5d2e3877e263074b2871cf6e58508989225d5c8444246b6f3"
+      "sha256": "4c4fc7881e7f2ab9f5e7f2c67d0260aacb875d41d5125b8c51cbd275f6524106"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -313,7 +313,7 @@
     },
     {
       "path": "docs/ci.md",
-      "sha256": "2f4e574cf88521226609a74bbdfc7dbf60690359be48a7ff8946e1ac68f311fe"
+      "sha256": "4709155a240b949260d781c6eacce9aba54f546f022333d3e6357b45bcc0dab8"
     },
     {
       "path": "docs/development.md",
@@ -4893,7 +4893,7 @@
     },
     {
       "path": "tools/ci/Test-Candidate.ps1",
-      "sha256": "690ffa9ca7db44052b03a679840bbb6ed5ddc5bb8f355c3e62e82ed382be76f1"
+      "sha256": "d31e1811540fe35028ecab74161b1370a5416b885531be48dfb213c8e7c10e43"
     },
     {
       "path": "tools/ci/Test-InstallLayoutStage.ps1",
@@ -4981,7 +4981,7 @@
     },
     {
       "path": "tools/ci/test_docs_consistency.py",
-      "sha256": "8031fc47923e48f74b0b50e10208be93fe6ffd4b483aa908bba89d3a6054d7a6"
+      "sha256": "74b076d8421d5ab43241dd9e09f76520bef108f359715e8abba2f2b62871df99"
     },
     {
       "path": "tools/ci/test_merula_identity.py",
