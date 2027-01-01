@@ -1775,7 +1775,7 @@
     },
     {
       "path": "modules/fsa-integration/native/final_spatial_audio.c",
-      "sha256": "77ec5d2ec5963f3e2dbd784ce70dcc5ce4b7e812ef154a404eccbd028add5402"
+      "sha256": "72acd8f5ebc83f3dbd9255011572dbfe23b349965c9661d9457636a01e51330c"
     },
     {
       "path": "modules/fsa-integration/native/final_spatial_audio.manifest",

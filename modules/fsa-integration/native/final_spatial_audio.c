@@ -1079,8 +1079,10 @@ static unsigned __stdcall worker(void *unused) {
             if(FAILED(hr) && spatial_policy_hr_needs_rebind(hr)) {
                 /* Audio service/provider teardown can race a display restart.
                    Rebind once and retry the read before surfacing a fault. */
-                if(SUCCEEDED(recreate_spatial_policy(&p)))
+                if(SUCCEEDED(recreate_spatial_policy(&p))) {
+                    InterlockedExchange(&pipeline_requested,3);
                     hr=read_actual(p,&actual,&settings,&cached);
+                }
             }
             if(SUCCEEDED(hr)) {
                 if(have_baseline && !actual_equal(&actual,&settings,&baseline,&baseline_spatial)) {
