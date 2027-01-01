@@ -261,39 +261,47 @@ export class SofaLibraryClient {
       new Error(`Request timed out after ${Math.max(1, Math.round(effectiveTimeoutMs / 1000))}s`),
       {name: 'TimeoutError', code: 'RequestTimeout', timedOut: true, timeoutMs: effectiveTimeoutMs},
     );
-    const cancelAndThrow = async error => {
-      await this.cancel(id).catch(() => {});
-      throw error;
-    };
-    const sleep = ms => new Promise((resolve, reject) => {
-      if (signal?.aborted) {
-        reject(makeAbortError());
+    const waitInterval = ms => new Promise(resolve => {
+      if (!signal) {
+        setTimeout(resolve, ms);
         return;
       }
+      if (signal.aborted) { resolve(); return; }
       const onAbort = () => {
         clearTimeout(timer);
-        reject(makeAbortError());
+        resolve();
       };
       const timer = setTimeout(() => {
-        signal?.removeEventListener?.('abort', onAbort);
+        signal.removeEventListener?.('abort', onAbort);
         resolve();
       }, ms);
-      signal?.addEventListener?.('abort', onAbort, {once: true});
+      signal.addEventListener?.('abort', onAbort, {once: true});
     });
-
     while (true) {
-      if (signal?.aborted) return cancelAndThrow(makeAbortError());
-      if (deadline > 0 && Date.now() >= deadline) return cancelAndThrow(makeTimeoutError());
+      if (signal?.aborted) {
+        await this.cancel(id).catch(() => {});
+        throw makeAbortError();
+      }
+      const remainingMs = deadline > 0 ? deadline - Date.now() : 0;
+      if (deadline > 0 && remainingMs <= 0) {
+        await this.cancel(id).catch(() => {});
+        throw makeTimeoutError();
+      }
       let state;
       try {
-        const remainingMs = deadline > 0 ? Math.max(1, deadline - Date.now()) : undefined;
         state = await this.scanStatus(id, {
           ...(signal ? {signal} : {}),
-          ...(remainingMs !== undefined ? {timeoutMs: remainingMs} : {}),
+          ...(deadline > 0 ? {timeoutMs: remainingMs} : {}),
         });
       } catch (error) {
-        if (error?.name === 'AbortError' || signal?.aborted) return cancelAndThrow(makeAbortError());
-        if (error?.name === 'TimeoutError' || error?.code === 'RequestTimeout') return cancelAndThrow(error);
+        if (signal?.aborted || error?.name === 'AbortError') {
+          await this.cancel(id).catch(() => {});
+          throw makeAbortError();
+        }
+        if (error?.code === 'RequestTimeout' || error?.name === 'TimeoutError') {
+          await this.cancel(id).catch(() => {});
+          throw makeTimeoutError();
+        }
         throw error;
       }
       onProgress?.(state);
@@ -302,15 +310,8 @@ export class SofaLibraryClient {
         this.activeScans.delete(id);
         return state;
       }
-      if (signal?.aborted) return cancelAndThrow(makeAbortError());
-      if (deadline > 0 && Date.now() >= deadline) return cancelAndThrow(makeTimeoutError());
-      const waitMs = deadline > 0 ? Math.min(intervalMs, Math.max(1, deadline - Date.now())) : intervalMs;
-      try {
-        await sleep(waitMs);
-      } catch (error) {
-        if (error?.name === 'AbortError' || signal?.aborted) return cancelAndThrow(makeAbortError());
-        throw error;
-      }
+      const sleepMs = deadline > 0 ? Math.min(intervalMs, Math.max(0, deadline - Date.now())) : intervalMs;
+      if (sleepMs > 0) await waitInterval(sleepMs);
     }
   }
 }
