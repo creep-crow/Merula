@@ -237,11 +237,15 @@ impl Velocity {
         }
         let measured = arc(old.quat_xyzw, new.quat_xyzw).map(|x| x * 1e9 / dt as f64);
         // A sensor jump beyond 540 deg/s is not evidence for extrapolation.
-        // This is also the maximum angular speed represented by the
-        // prediction horizon, so a 15 ms endpoint cannot overshoot a sudden
-        // stop by more than the documented device margin.
-        const MAX_SPEED: f64 = 3. * std::f64::consts::PI;
-        if measured.iter().map(|x| x * x).sum::<f64>() > MAX_SPEED * MAX_SPEED {
+        // `arc` returns quaternion half-angle radians, so 540 deg/s full angle
+        // is 1.5 * PI half-angle rad/s. This is also the maximum angular speed
+        // represented by the prediction horizon, so a 15 ms endpoint cannot
+        // overshoot a sudden stop by more than the documented device margin.
+        const MAX_SPEED: f64 = 1.5 * std::f64::consts::PI;
+        // Allow small f32 quaternion quantization error at 540.0 deg/s across
+        // 500_000..=25_000_000 ns intervals while still rejecting jumps above it.
+        const MAX_MEASURED_SPEED: f64 = MAX_SPEED + 1e-3;
+        if measured.iter().map(|x| x * x).sum::<f64>() > MAX_MEASURED_SPEED * MAX_MEASURED_SPEED {
             self.value = [0.; 3];
             self.initialized = false;
             return;
@@ -272,10 +276,10 @@ impl Velocity {
             const ALPHA: f64 = 0.75;
             self.value =
                 std::array::from_fn(|i| self.value[i] + ALPHA * (measured[i] - self.value[i]));
-            let norm = self.value.iter().map(|x| x * x).sum::<f64>().sqrt();
-            if norm > MAX_SPEED {
-                self.value = self.value.map(|x| x * MAX_SPEED / norm);
-            }
+        }
+        let norm = self.value.iter().map(|x| x * x).sum::<f64>().sqrt();
+        if norm > MAX_SPEED {
+            self.value = self.value.map(|x| x * MAX_SPEED / norm);
         }
     }
 
