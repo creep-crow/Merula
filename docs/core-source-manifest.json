@@ -2793,7 +2793,7 @@
     },
     {
       "path": "modules/lsac-capture/lsac_capture/coverage.py",
-      "sha256": "fb120b9b264493311a865f4f4453616e411950751a230e63af88ea6d9d28fb33"
+      "sha256": "28628ff38a818bf96e7b2ad6ee1228cf13eb64c2d93ba91544522df5eb44eb90"
     },
     {
       "path": "modules/lsac-capture/lsac_capture/direction_validation.py",
@@ -2814,6 +2814,12 @@
     {
       "path": "modules/lsac-capture/lsac_capture/fractional_viewer.html",
       "sha256": "d0c3357ef9b592701a9cb29d5441d909b13784fda0d890ce142b6a4c8535bf0a"
+    },
+    {
+      "path": "modules/lsac-capture/lsac_capture/local_http.py",
+      "sha256": "8f91f7bd45f7c4c06dd15f3238941153a100014eae18e4150af7b11d86f82137",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "modules/lsac-capture/lsac_capture/multisource_model.py",
@@ -2905,7 +2911,7 @@
     },
     {
       "path": "modules/lsac-capture/lsac_capture/sphere_scan.py",
-      "sha256": "0df97aac921867d6b59c8098289aeb129df2cc163827966e3ff7ddc75fc61071"
+      "sha256": "7fa2c6314404abd8ecc745c7458f7f6195512a86226d045c5168649aba9c8abd"
     },
     {
       "path": "modules/lsac-capture/lsac_capture/tap_analysis.py",
@@ -2977,7 +2983,7 @@
     },
     {
       "path": "modules/lsac-capture/tests/test_coverage.py",
-      "sha256": "2575031672c6f7e5c18340e53243853a123b394768efeab30bd4a877235358a5"
+      "sha256": "4587f5d343a9c8b4dd8d8634d357d96837a65a4ca677853b5e9f8caff86f4003"
     },
     {
       "path": "modules/lsac-capture/tests/test_direction_validation.py",
@@ -2990,6 +2996,12 @@
     {
       "path": "modules/lsac-capture/tests/test_field_viewer.py",
       "sha256": "8c6f0571c772eee66a2f865c5091d1168db1f6019453a07e3fc3e7eb7d3135c9"
+    },
+    {
+      "path": "modules/lsac-capture/tests/test_local_http.py",
+      "sha256": "8f112d82e52299e922d29b24b54b694c1f55ed37e4fc1c6d19e4ae3255b34cbe",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "modules/lsac-capture/tests/test_multisource_model.py",
@@ -3045,7 +3057,7 @@
     },
     {
       "path": "modules/lsac-capture/tests/test_sphere_scan.py",
-      "sha256": "2e746880603ce06b45b32a44410ecb0d2d1ed48d177a2afd4d8494c7cdc9e142"
+      "sha256": "cb2d6992b7f6c0dfad58eb6ba2ca02fd17deb14b1d95d0581f394b2b99075e3b"
     },
     {
       "path": "modules/lsac-capture/tests/test_tap_capture_review.py",
