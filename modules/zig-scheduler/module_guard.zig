@@ -772,11 +772,22 @@ const DirectoryOpenError = error{
     NotDirectory,
 };
 
-fn openNonReparseDirectoryHandleWide(wide_ptr: [*:0]const u16, desired_access: u32) DirectoryOpenError!win.HANDLE {
+const RuntimeDirectoryOpenError = std.mem.Allocator.Error || error{
+    InvalidUtf8,
+    UntrustedRuntimePath,
+    ReparsePointRejected,
+    NotDir,
+};
+
+fn openNonReparseDirectoryHandleWithShareMode(
+    wide_ptr: [*:0]const u16,
+    desired_access: u32,
+    share_mode: u32,
+) DirectoryOpenError!win.HANDLE {
     const handle = win.CreateFileW(
         wide_ptr,
         desired_access,
-        win.FILE_SHARE_READ | win.FILE_SHARE_WRITE | win.FILE_SHARE_DELETE,
+        share_mode,
         null,
         win.OPEN_EXISTING,
         win.FILE_FLAG_BACKUP_SEMANTICS | win.FILE_FLAG_OPEN_REPARSE_POINT,
@@ -792,6 +803,14 @@ fn openNonReparseDirectoryHandleWide(wide_ptr: [*:0]const u16, desired_access: u
     return handle;
 }
 
+fn openNonReparseDirectoryHandleWide(wide_ptr: [*:0]const u16, desired_access: u32) DirectoryOpenError!win.HANDLE {
+    return openNonReparseDirectoryHandleWithShareMode(
+        wide_ptr,
+        desired_access,
+        win.FILE_SHARE_READ | win.FILE_SHARE_WRITE | win.FILE_SHARE_DELETE,
+    );
+}
+
 fn openNonReparseDirectoryHandle(
     allocator: std.mem.Allocator,
     lexical_path: []const u8,
@@ -800,6 +819,21 @@ fn openNonReparseDirectoryHandle(
     const wide = try std.unicode.utf8ToUtf16LeAllocZ(allocator, lexical_path);
     defer allocator.free(wide);
     return openNonReparseDirectoryHandleWide(wide.ptr, desired_access);
+}
+
+fn openRuntimeDirectoryHandle(
+    allocator: std.mem.Allocator,
+    lexical_path: []const u8,
+    desired_access: u32,
+    share_mode: u32,
+) RuntimeDirectoryOpenError!win.HANDLE {
+    const wide = try std.unicode.utf8ToUtf16LeAllocZ(allocator, lexical_path);
+    defer allocator.free(wide);
+    return openNonReparseDirectoryHandleWithShareMode(wide.ptr, desired_access, share_mode) catch |err| switch (err) {
+        error.OpenFailed, error.InfoQueryFailed => error.UntrustedRuntimePath,
+        error.ReparsePoint => error.ReparsePointRejected,
+        error.NotDirectory => error.NotDir,
+    };
 }
 
 fn ensureWithinRequiredRootLexical(
@@ -1031,35 +1065,8 @@ pub fn ensureDirNoReparse(allocator: std.mem.Allocator, dir_path: []const u8, re
             }
             const lexical = try canonicalizePosixLexical(allocator, dir_path);
             defer allocator.free(lexical);
-            const open_flags: std.posix.O = .{
-                .ACCMODE = .RDONLY,
-                .DIRECTORY = true,
-                .NOFOLLOW = true,
-                .CLOEXEC = true,
-            };
-            var current_fd = std.posix.open("/", open_flags, 0) catch return error.UntrustedRuntimePath;
-            defer std.posix.close(current_fd);
-            var seg_iter = std.mem.tokenizeScalar(u8, lexical[1..], '/');
-            while (seg_iter.next()) |seg| {
-                const next_fd = std.posix.openat(current_fd, seg, open_flags, 0) catch |err| switch (err) {
-                    error.FileNotFound => blk: {
-                        std.posix.mkdirat(current_fd, seg, 0o755) catch |mk_err| switch (mk_err) {
-                            error.PathAlreadyExists => {},
-                            else => return error.RuntimeDirectoryCreateFailed,
-                        };
-                        break :blk std.posix.openat(current_fd, seg, open_flags, 0) catch |open_err| switch (open_err) {
-                            error.SymLinkLoop => return error.ReparsePointRejected,
-                            error.NotDir => return error.NotDir,
-                            else => return error.UntrustedRuntimePath,
-                        };
-                    },
-                    error.SymLinkLoop => return error.ReparsePointRejected,
-                    error.NotDir => return error.NotDir,
-                    else => return error.UntrustedRuntimePath,
-                };
-                std.posix.close(current_fd);
-                current_fd = next_fd;
-            }
+            const dir_fd = try walkNoSymlinkDirPosix("/", lexical[1..], true);
+            std.posix.close(dir_fd);
             return std.fs.cwd().realpathAlloc(allocator, lexical) catch return error.UntrustedRuntimePath;
         }
         const lexical = try canonicalizeLexical(allocator, dir_path);
@@ -1095,16 +1102,12 @@ pub fn ensureDirNoReparse(allocator: std.mem.Allocator, dir_path: []const u8, re
         pos = next_sep + 1;
     }
 
-    const handle = openNonReparseDirectoryHandle(
+    const handle = try openRuntimeDirectoryHandle(
         allocator,
         lexical,
         win.FILE_READ_ATTRIBUTES,
-    ) catch |err| switch (err) {
-        error.OpenFailed, error.InfoQueryFailed => return error.UntrustedRuntimePath,
-        error.ReparsePoint => return error.ReparsePointRejected,
-        error.NotDirectory => return error.NotDir,
-        else => |e| return e,
-    };
+        win.FILE_SHARE_READ | win.FILE_SHARE_WRITE | win.FILE_SHARE_DELETE,
+    );
     defer _ = win.CloseHandle(handle);
 
     try verifyRuntimeHandleFinalPath(allocator, handle, lexical, required_root);
@@ -1180,16 +1183,12 @@ pub fn openFileNoReparse(
 }
 
 fn resolveNonReparseDirectoryFinalPath(allocator: std.mem.Allocator, lexical_dir: []const u8) ![]u8 {
-    const handle = openNonReparseDirectoryHandle(
+    const handle = try openRuntimeDirectoryHandle(
         allocator,
         lexical_dir,
         win.FILE_READ_ATTRIBUTES,
-    ) catch |err| switch (err) {
-        error.OpenFailed, error.InfoQueryFailed => return error.UntrustedRuntimePath,
-        error.ReparsePoint => return error.ReparsePointRejected,
-        error.NotDirectory => return error.NotDir,
-        else => |e| return e,
-    };
+        win.FILE_SHARE_READ | win.FILE_SHARE_WRITE | win.FILE_SHARE_DELETE,
+    );
     defer _ = win.CloseHandle(handle);
     return finalPathFromHandle(allocator, handle);
 }
@@ -1201,18 +1200,8 @@ fn resolveNonReparseDirectoryFinalPath(allocator: std.mem.Allocator, lexical_dir
 /// so unprivileged user tokens succeed without requiring `READ_CONTROL` or
 /// rejecting hard links.
 pub fn resolveConfinedFileNoReparse(allocator: std.mem.Allocator, root_dir: []const u8, candidate: []const u8) ![]u8 {
-    if (builtin.os.tag != .windows) {
-        if (isPosixAbsolute(root_dir) and isPosixAbsolute(candidate)) {
-            return resolveConfinedFilePosix(allocator, root_dir, candidate);
-        }
-        const lex_root = try canonicalizeLexical(allocator, root_dir);
-        defer allocator.free(lex_root);
-        const lex_cand = try canonicalizeLexical(allocator, candidate);
-        defer allocator.free(lex_cand);
-        if (!isWithinRootLexical(lex_root, lex_cand) or lex_cand.len == lex_root.len) {
-            return error.UntrustedRuntimePath;
-        }
-        return error.UnsupportedPlatform;
+    if (builtin.os.tag != .windows and isPosixAbsolute(root_dir) and isPosixAbsolute(candidate)) {
+        return resolveConfinedFilePosix(allocator, root_dir, candidate);
     }
 
     const lex_root = try canonicalizeLexical(allocator, root_dir);
@@ -1222,6 +1211,7 @@ pub fn resolveConfinedFileNoReparse(allocator: std.mem.Allocator, root_dir: []co
     if (!isWithinRootLexical(lex_root, lex_cand) or lex_cand.len == lex_root.len) {
         return error.UntrustedRuntimePath;
     }
+    if (builtin.os.tag != .windows) return error.UnsupportedPlatform;
 
     const real_root = try resolveNonReparseDirectoryFinalPath(allocator, lex_root);
     defer allocator.free(real_root);
@@ -1325,33 +1315,91 @@ fn classifyOpenDirNoFollowError(dir_fd: std.posix.fd_t, seg: []const u8, err: an
     };
 }
 
-fn resolveConfinedFilePosix(allocator: std.mem.Allocator, root_dir: []const u8, candidate: []const u8) ![]u8 {
-    const lex_root = try canonicalizePosixLexical(allocator, root_dir);
-    defer allocator.free(lex_root);
-    const lex_cand = try canonicalizePosixLexical(allocator, candidate);
-    defer allocator.free(lex_cand);
-    if (lex_cand.len <= 1 or !isWithinRootPosixLexical(lex_root, lex_cand) or lex_cand.len == lex_root.len) {
-        return error.UntrustedRuntimePath;
+const PosixConfinedRoot = struct {
+    allocator: std.mem.Allocator,
+    lex_root: []u8,
+    lex_cand: []u8,
+    real_root: []u8,
+
+    fn init(allocator: std.mem.Allocator, root_dir: []const u8, candidate: []const u8) !PosixConfinedRoot {
+        const lex_root = try canonicalizePosixLexical(allocator, root_dir);
+        errdefer allocator.free(lex_root);
+        const lex_cand = try canonicalizePosixLexical(allocator, candidate);
+        errdefer allocator.free(lex_cand);
+        if (lex_cand.len <= 1 or !isWithinRootPosixLexical(lex_root, lex_cand) or lex_cand.len == lex_root.len) {
+            return error.UntrustedRuntimePath;
+        }
+
+        try verifyNoSymlinkAncestorsPosix(lex_root);
+        const real_root = std.fs.cwd().realpathAlloc(allocator, lex_root) catch return error.UntrustedRuntimePath;
+        errdefer allocator.free(real_root);
+
+        return .{
+            .allocator = allocator,
+            .lex_root = lex_root,
+            .lex_cand = lex_cand,
+            .real_root = real_root,
+        };
     }
 
-    try verifyNoSymlinkAncestorsPosix(lex_root);
-    const real_root = std.fs.cwd().realpathAlloc(allocator, lex_root) catch return error.UntrustedRuntimePath;
-    defer allocator.free(real_root);
+    fn tail(self: *const PosixConfinedRoot) []const u8 {
+        return if (self.lex_root[self.lex_root.len - 1] == '/')
+            self.lex_cand[self.lex_root.len..]
+        else
+            self.lex_cand[self.lex_root.len + 1 ..];
+    }
 
-    const dir_flags: std.posix.O = .{
+    fn deinit(self: *PosixConfinedRoot) void {
+        self.allocator.free(self.real_root);
+        self.allocator.free(self.lex_cand);
+        self.allocator.free(self.lex_root);
+    }
+};
+
+fn walkNoSymlinkDirPosix(base_dir: []const u8, rel_path: []const u8, create_missing: bool) !std.posix.fd_t {
+    const open_flags: std.posix.O = .{
         .ACCMODE = .RDONLY,
         .DIRECTORY = true,
         .NOFOLLOW = true,
         .CLOEXEC = true,
     };
-    var current_fd = std.posix.open(real_root, dir_flags, 0) catch return error.UntrustedRuntimePath;
-    defer std.posix.close(current_fd);
+    var current_fd = std.posix.open(base_dir, open_flags, 0) catch return error.UntrustedRuntimePath;
+    errdefer std.posix.close(current_fd);
 
-    const tail = if (lex_root[lex_root.len - 1] == '/')
-        lex_cand[lex_root.len..]
-    else
-        lex_cand[lex_root.len + 1 ..];
+    var seg_iter = std.mem.tokenizeScalar(u8, rel_path, '/');
+    while (seg_iter.next()) |seg| {
+        const next_fd = std.posix.openat(current_fd, seg, open_flags, 0) catch |err| switch (err) {
+            error.FileNotFound => if (create_missing) blk: {
+                std.posix.mkdirat(current_fd, seg, 0o755) catch |mk_err| switch (mk_err) {
+                    error.PathAlreadyExists => {},
+                    else => return error.RuntimeDirectoryCreateFailed,
+                };
+                break :blk std.posix.openat(current_fd, seg, open_flags, 0) catch |open_err| {
+                    return classifyOpenDirNoFollowError(current_fd, seg, open_err);
+                };
+            } else return error.UntrustedRuntimePath,
+            else => return classifyOpenDirNoFollowError(current_fd, seg, err),
+        };
+        std.posix.close(current_fd);
+        current_fd = next_fd;
+    }
+    return current_fd;
+}
 
+fn verifyPosixDirIdentity(canonical_path: []const u8, expected_st: std.posix.Stat) !void {
+    const live_st = std.posix.fstatat(std.posix.AT.FDCWD, canonical_path, std.posix.AT.SYMLINK_NOFOLLOW) catch {
+        return error.UntrustedRuntimePath;
+    };
+    if (std.posix.S.ISLNK(live_st.mode)) return error.ReparsePointRejected;
+    if (!std.posix.S.ISDIR(live_st.mode)) return error.NotDir;
+    if (live_st.dev != expected_st.dev or live_st.ino != expected_st.ino) return error.UntrustedRuntimePath;
+}
+
+fn resolveConfinedFilePosix(allocator: std.mem.Allocator, root_dir: []const u8, candidate: []const u8) ![]u8 {
+    var confined = try PosixConfinedRoot.init(allocator, root_dir, candidate);
+    defer confined.deinit();
+
+    const tail = confined.tail();
     const last_slash = std.mem.lastIndexOfScalar(u8, tail, '/');
     const dir_tail = if (last_slash) |idx| tail[0..idx] else "";
     const leaf_name = if (last_slash) |idx| tail[idx + 1 ..] else tail;
@@ -1359,14 +1407,8 @@ fn resolveConfinedFilePosix(allocator: std.mem.Allocator, root_dir: []const u8, 
         return error.InvalidDesktopPlaybackPath;
     }
 
-    var seg_iter = std.mem.tokenizeScalar(u8, dir_tail, '/');
-    while (seg_iter.next()) |seg| {
-        const next_fd = std.posix.openat(current_fd, seg, dir_flags, 0) catch |err| {
-            return classifyOpenDirNoFollowError(current_fd, seg, err);
-        };
-        std.posix.close(current_fd);
-        current_fd = next_fd;
-    }
+    const current_fd = try walkNoSymlinkDirPosix(confined.real_root, dir_tail, false);
+    defer std.posix.close(current_fd);
 
     const file_flags: std.posix.O = .{
         .ACCMODE = .RDONLY,
@@ -1383,9 +1425,9 @@ fn resolveConfinedFilePosix(allocator: std.mem.Allocator, root_dir: []const u8, 
     const file_st = std.posix.fstat(file_fd) catch return error.UntrustedRuntimePath;
     if (!std.posix.S.ISREG(file_st.mode)) return error.UntrustedRuntimePath;
 
-    const real_file = std.fs.cwd().realpathAlloc(allocator, lex_cand) catch return error.UntrustedRuntimePath;
+    const real_file = std.fs.cwd().realpathAlloc(allocator, confined.lex_cand) catch return error.UntrustedRuntimePath;
     errdefer allocator.free(real_file);
-    if (real_file.len <= 1 or !isWithinRootPosixLexical(real_root, real_file) or real_file.len == real_root.len) {
+    if (real_file.len <= 1 or !isWithinRootPosixLexical(confined.real_root, real_file) or real_file.len == confined.real_root.len) {
         return error.UntrustedRuntimePath;
     }
 
@@ -1423,33 +1465,7 @@ fn resolvePosixPathForAtomicWrite(allocator: std.mem.Allocator, raw_path: []cons
 }
 
 fn openNoSymlinkDirPosix(dir_path: []const u8, create_missing: bool) !std.posix.fd_t {
-    const open_flags: std.posix.O = .{
-        .ACCMODE = .RDONLY,
-        .DIRECTORY = true,
-        .NOFOLLOW = true,
-        .CLOEXEC = true,
-    };
-    var current_fd = std.posix.open("/", open_flags, 0) catch return error.UntrustedRuntimePath;
-    errdefer std.posix.close(current_fd);
-
-    var seg_iter = std.mem.tokenizeScalar(u8, dir_path[1..], '/');
-    while (seg_iter.next()) |seg| {
-        const next_fd = std.posix.openat(current_fd, seg, open_flags, 0) catch |err| switch (err) {
-            error.FileNotFound => if (create_missing) blk: {
-                std.posix.mkdirat(current_fd, seg, 0o755) catch |mk_err| switch (mk_err) {
-                    error.PathAlreadyExists => {},
-                    else => return error.RuntimeDirectoryCreateFailed,
-                };
-                break :blk std.posix.openat(current_fd, seg, open_flags, 0) catch |open_err| {
-                    return classifyOpenDirNoFollowError(current_fd, seg, open_err);
-                };
-            } else return error.UntrustedRuntimePath,
-            else => return classifyOpenDirNoFollowError(current_fd, seg, err),
-        };
-        std.posix.close(current_fd);
-        current_fd = next_fd;
-    }
-    return current_fd;
+    return walkNoSymlinkDirPosix("/", dir_path[1..], create_missing);
 }
 
 /// Atomically writes `bytes` to `path` on POSIX while confining all directory
@@ -1562,32 +1578,20 @@ pub fn writeAtomicFileConfinedPosix(
 }
 
 fn resolveConfinedDirectoryPosix(allocator: std.mem.Allocator, root_dir: []const u8, candidate: []const u8) ![]u8 {
-    const lex_root = try canonicalizePosixLexical(allocator, root_dir);
-    defer allocator.free(lex_root);
-    const lex_cand = try canonicalizePosixLexical(allocator, candidate);
-    defer allocator.free(lex_cand);
-    if (lex_cand.len <= 1 or !isWithinRootPosixLexical(lex_root, lex_cand) or lex_cand.len == lex_root.len) {
-        return error.UntrustedRuntimePath;
-    }
+    var confined = try PosixConfinedRoot.init(allocator, root_dir, candidate);
+    defer confined.deinit();
 
-    try verifyNoSymlinkAncestorsPosix(lex_root);
-    const real_root = std.fs.cwd().realpathAlloc(allocator, lex_root) catch return error.UntrustedRuntimePath;
-    defer allocator.free(real_root);
-
-    var deepest_real: ?[]u8 = try allocator.dupe(u8, real_root);
+    var deepest_real: ?[]u8 = try allocator.dupe(u8, confined.real_root);
     defer if (deepest_real) |d| allocator.free(d);
 
     var prefix = std.ArrayList(u8).init(allocator);
     defer prefix.deinit();
-    try prefix.appendSlice(lex_root);
+    try prefix.appendSlice(confined.lex_root);
 
     var missing_suffix = std.ArrayList(u8).init(allocator);
     defer missing_suffix.deinit();
 
-    const tail = if (lex_root[lex_root.len - 1] == '/')
-        lex_cand[lex_root.len..]
-    else
-        lex_cand[lex_root.len + 1 ..];
+    const tail = confined.tail();
 
     var missing_seen = false;
     var seg_iter = std.mem.tokenizeScalar(u8, tail, '/');
@@ -1611,7 +1615,7 @@ fn resolveConfinedDirectoryPosix(allocator: std.mem.Allocator, root_dir: []const
             if (!std.posix.S.ISDIR(st.mode)) return error.NotDir;
 
             const seg_real = std.fs.cwd().realpathAlloc(allocator, prefix.items) catch return error.UntrustedRuntimePath;
-            if (!isWithinRootPosixLexical(real_root, seg_real) or seg_real.len == real_root.len) {
+            if (!isWithinRootPosixLexical(confined.real_root, seg_real) or seg_real.len == confined.real_root.len) {
                 allocator.free(seg_real);
                 return error.UntrustedRuntimePath;
             }
@@ -1637,7 +1641,7 @@ fn resolveConfinedDirectoryPosix(allocator: std.mem.Allocator, root_dir: []const
 
     const final_path = try canonicalizePosixLexical(allocator, combined);
     errdefer allocator.free(final_path);
-    if (final_path.len <= 1 or !isWithinRootPosixLexical(real_root, final_path) or final_path.len == real_root.len) {
+    if (final_path.len <= 1 or !isWithinRootPosixLexical(confined.real_root, final_path) or final_path.len == confined.real_root.len) {
         return error.UntrustedRuntimePath;
     }
     return final_path;
@@ -1651,18 +1655,8 @@ fn resolveConfinedDirectoryPosix(allocator: std.mem.Allocator, root_dir: []const
 /// whose canonical final path stays strictly inside the canonical final path of
 /// `root_dir`.
 pub fn resolveConfinedDirectoryNoReparse(allocator: std.mem.Allocator, root_dir: []const u8, candidate: []const u8) ![]u8 {
-    if (builtin.os.tag != .windows) {
-        if (isPosixAbsolute(root_dir) and isPosixAbsolute(candidate)) {
-            return resolveConfinedDirectoryPosix(allocator, root_dir, candidate);
-        }
-        const lex_root = try canonicalizeLexical(allocator, root_dir);
-        defer allocator.free(lex_root);
-        const lex_cand = try canonicalizeLexical(allocator, candidate);
-        defer allocator.free(lex_cand);
-        if (lex_cand.len <= 3 or !isWithinRootLexical(lex_root, lex_cand) or lex_cand.len == lex_root.len) {
-            return error.UntrustedRuntimePath;
-        }
-        return error.UnsupportedPlatform;
+    if (builtin.os.tag != .windows and isPosixAbsolute(root_dir) and isPosixAbsolute(candidate)) {
+        return resolveConfinedDirectoryPosix(allocator, root_dir, candidate);
     }
 
     const lex_root = try canonicalizeLexical(allocator, root_dir);
@@ -1672,6 +1666,7 @@ pub fn resolveConfinedDirectoryNoReparse(allocator: std.mem.Allocator, root_dir:
     if (lex_cand.len <= 3 or !isWithinRootLexical(lex_root, lex_cand) or lex_cand.len == lex_root.len) {
         return error.UntrustedRuntimePath;
     }
+    if (builtin.os.tag != .windows) return error.UnsupportedPlatform;
 
     try verifyNoReparseAncestors(allocator, lex_root);
     const real_root = try resolveNonReparseDirectoryFinalPath(allocator, lex_root);
@@ -1777,14 +1772,7 @@ pub const ConfinedDirPin = struct {
 
     pub fn verifyStillConfined(self: *const ConfinedDirPin, allocator: std.mem.Allocator, root_dir: []const u8) !void {
         if (builtin.os.tag == .windows) {
-            var info: win.BY_HANDLE_FILE_INFORMATION = std.mem.zeroes(win.BY_HANDLE_FILE_INFORMATION);
-            if (win.GetFileInformationByHandle(self.handle, &info) == 0) return error.UntrustedRuntimePath;
-            if ((info.dwFileAttributes & win.FILE_ATTRIBUTE_REPARSE_POINT) != 0) return error.ReparsePointRejected;
-            if ((info.dwFileAttributes & win.FILE_ATTRIBUTE_DIRECTORY) == 0) return error.NotDir;
-
-            const handle_path = try finalPathForRuntimeHandle(allocator, self.handle);
-            defer allocator.free(handle_path);
-            if (!std.ascii.eqlIgnoreCase(handle_path, self.canonical_path)) return error.UntrustedRuntimePath;
+            const info = try self.verifyPinnedWindowsHandle(allocator);
 
             const rechecked = try resolveConfinedDirectoryNoReparse(allocator, root_dir, self.canonical_path);
             defer allocator.free(rechecked);
@@ -1801,18 +1789,23 @@ pub const ConfinedDirPin = struct {
         defer allocator.free(rechecked);
         if (!std.mem.eql(u8, rechecked, self.canonical_path)) return error.UntrustedRuntimePath;
 
-        const live_st = std.posix.fstatat(std.posix.AT.FDCWD, self.canonical_path, std.posix.AT.SYMLINK_NOFOLLOW) catch {
-            return error.UntrustedRuntimePath;
-        };
-        if (std.posix.S.ISLNK(live_st.mode)) return error.ReparsePointRejected;
-        if (!std.posix.S.ISDIR(live_st.mode)) return error.NotDir;
-        if (live_st.dev != pin_st.dev or live_st.ino != pin_st.ino) return error.UntrustedRuntimePath;
+        try verifyPosixDirIdentity(self.canonical_path, pin_st);
     }
 
     /// Re-verifies a Windows directory pin (including when the pinned directory
     /// equals `required_root` or when `required_root` is null).
     pub fn verifyPinnedWindows(self: *const ConfinedDirPin, allocator: std.mem.Allocator, required_root: ?[]const u8) !void {
         if (builtin.os.tag != .windows) return error.UnsupportedPlatform;
+        const info = try self.verifyPinnedWindowsHandle(allocator);
+
+        try verifyRuntimeHandleFinalPath(allocator, self.handle, self.canonical_path, required_root);
+        try verifyPinnedWindowsIdentity(allocator, self.canonical_path, info);
+    }
+
+    fn verifyPinnedWindowsHandle(
+        self: *const ConfinedDirPin,
+        allocator: std.mem.Allocator,
+    ) !win.BY_HANDLE_FILE_INFORMATION {
         var info: win.BY_HANDLE_FILE_INFORMATION = std.mem.zeroes(win.BY_HANDLE_FILE_INFORMATION);
         if (win.GetFileInformationByHandle(self.handle, &info) == 0) return error.UntrustedRuntimePath;
         if ((info.dwFileAttributes & win.FILE_ATTRIBUTE_REPARSE_POINT) != 0) return error.ReparsePointRejected;
@@ -1821,9 +1814,7 @@ pub const ConfinedDirPin = struct {
         const handle_path = try finalPathForRuntimeHandle(allocator, self.handle);
         defer allocator.free(handle_path);
         if (!std.ascii.eqlIgnoreCase(handle_path, self.canonical_path)) return error.UntrustedRuntimePath;
-
-        try verifyRuntimeHandleFinalPath(allocator, self.handle, self.canonical_path, required_root);
-        try verifyPinnedWindowsIdentity(allocator, self.canonical_path, info);
+        return info;
     }
 
     fn verifyPinnedWindowsIdentity(
@@ -1831,15 +1822,12 @@ pub const ConfinedDirPin = struct {
         canonical_path: []const u8,
         pin_info: win.BY_HANDLE_FILE_INFORMATION,
     ) !void {
-        const live_handle = openNonReparseDirectoryHandle(
+        const live_handle = try openRuntimeDirectoryHandle(
             allocator,
             canonical_path,
             win.FILE_READ_ATTRIBUTES,
-        ) catch |err| switch (err) {
-            error.ReparsePoint => return error.ReparsePointRejected,
-            error.NotDirectory => return error.NotDir,
-            else => return error.UntrustedRuntimePath,
-        };
+            win.FILE_SHARE_READ | win.FILE_SHARE_WRITE | win.FILE_SHARE_DELETE,
+        );
         defer _ = win.CloseHandle(live_handle);
 
         var live_info: win.BY_HANDLE_FILE_INFORMATION = std.mem.zeroes(win.BY_HANDLE_FILE_INFORMATION);
@@ -1868,24 +1856,13 @@ pub fn pinDirectoryNoReparseWindows(
     const ensured = try ensureDirNoReparse(allocator, dir_path, required_root);
     defer allocator.free(ensured);
 
-    const wide = try std.unicode.utf8ToUtf16LeAllocZ(allocator, ensured);
-    defer allocator.free(wide);
-    const handle = win.CreateFileW(
-        wide.ptr,
+    const handle = try openRuntimeDirectoryHandle(
+        allocator,
+        ensured,
         win.FILE_LIST_DIRECTORY | win.FILE_READ_ATTRIBUTES,
         win.FILE_SHARE_READ | win.FILE_SHARE_WRITE,
-        null,
-        win.OPEN_EXISTING,
-        win.FILE_FLAG_BACKUP_SEMANTICS | win.FILE_FLAG_OPEN_REPARSE_POINT,
-        null,
     );
-    if (handle == win.INVALID_HANDLE_VALUE) return error.UntrustedRuntimePath;
     errdefer _ = win.CloseHandle(handle);
-
-    var info: win.BY_HANDLE_FILE_INFORMATION = std.mem.zeroes(win.BY_HANDLE_FILE_INFORMATION);
-    if (win.GetFileInformationByHandle(handle, &info) == 0) return error.UntrustedRuntimePath;
-    if ((info.dwFileAttributes & win.FILE_ATTRIBUTE_REPARSE_POINT) != 0) return error.ReparsePointRejected;
-    if ((info.dwFileAttributes & win.FILE_ATTRIBUTE_DIRECTORY) == 0) return error.NotDir;
 
     try verifyRuntimeHandleFinalPath(allocator, handle, ensured, required_root);
     const final_path = try finalPathForRuntimeHandle(allocator, handle);
@@ -1913,24 +1890,13 @@ pub fn pinConfinedDirectoryNoReparse(allocator: std.mem.Allocator, root_dir: []c
         const ensured = try ensureDirNoReparse(allocator, resolved, real_root);
         defer allocator.free(ensured);
 
-        const wide = try std.unicode.utf8ToUtf16LeAllocZ(allocator, ensured);
-        defer allocator.free(wide);
-        const handle = win.CreateFileW(
-            wide.ptr,
+        const handle = try openRuntimeDirectoryHandle(
+            allocator,
+            ensured,
             win.FILE_LIST_DIRECTORY | win.FILE_READ_ATTRIBUTES,
             win.FILE_SHARE_READ | win.FILE_SHARE_WRITE,
-            null,
-            win.OPEN_EXISTING,
-            win.FILE_FLAG_BACKUP_SEMANTICS | win.FILE_FLAG_OPEN_REPARSE_POINT,
-            null,
         );
-        if (handle == win.INVALID_HANDLE_VALUE) return error.UntrustedRuntimePath;
         errdefer _ = win.CloseHandle(handle);
-
-        var info: win.BY_HANDLE_FILE_INFORMATION = std.mem.zeroes(win.BY_HANDLE_FILE_INFORMATION);
-        if (win.GetFileInformationByHandle(handle, &info) == 0) return error.UntrustedRuntimePath;
-        if ((info.dwFileAttributes & win.FILE_ATTRIBUTE_REPARSE_POINT) != 0) return error.ReparsePointRejected;
-        if ((info.dwFileAttributes & win.FILE_ATTRIBUTE_DIRECTORY) == 0) return error.NotDir;
 
         const final_path = try finalPathForRuntimeHandle(allocator, handle);
         errdefer allocator.free(final_path);
@@ -1949,40 +1915,12 @@ pub fn pinConfinedDirectoryNoReparse(allocator: std.mem.Allocator, root_dir: []c
     const real_root = std.fs.cwd().realpathAlloc(allocator, lex_root) catch return error.UntrustedRuntimePath;
     defer allocator.free(real_root);
 
-    const open_flags: std.posix.O = .{
-        .ACCMODE = .RDONLY,
-        .DIRECTORY = true,
-        .NOFOLLOW = true,
-        .CLOEXEC = true,
-    };
-    var current_fd = std.posix.open(real_root, open_flags, 0) catch return error.UntrustedRuntimePath;
-    errdefer std.posix.close(current_fd);
-
     const tail = if (real_root[real_root.len - 1] == '/')
         resolved[real_root.len..]
     else
         resolved[real_root.len + 1 ..];
-    var seg_iter = std.mem.tokenizeScalar(u8, tail, '/');
-    while (seg_iter.next()) |seg| {
-        const next_fd = std.posix.openat(current_fd, seg, open_flags, 0) catch |err| switch (err) {
-            error.FileNotFound => blk: {
-                std.posix.mkdirat(current_fd, seg, 0o755) catch |mk_err| switch (mk_err) {
-                    error.PathAlreadyExists => {},
-                    else => return error.RuntimeDirectoryCreateFailed,
-                };
-                break :blk std.posix.openat(current_fd, seg, open_flags, 0) catch |open_err| switch (open_err) {
-                    error.SymLinkLoop => return error.ReparsePointRejected,
-                    error.NotDir => return error.NotDir,
-                    else => return error.UntrustedRuntimePath,
-                };
-            },
-            error.SymLinkLoop => return error.ReparsePointRejected,
-            error.NotDir => return error.NotDir,
-            else => return error.UntrustedRuntimePath,
-        };
-        std.posix.close(current_fd);
-        current_fd = next_fd;
-    }
+    const current_fd = try walkNoSymlinkDirPosix(real_root, tail, true);
+    errdefer std.posix.close(current_fd);
 
     const pin_st = std.posix.fstat(current_fd) catch return error.UntrustedRuntimePath;
     if (!std.posix.S.ISDIR(pin_st.mode)) return error.NotDir;
@@ -1990,12 +1928,7 @@ pub fn pinConfinedDirectoryNoReparse(allocator: std.mem.Allocator, root_dir: []c
     const canonical = try resolveConfinedDirectoryNoReparse(allocator, root_dir, resolved);
     errdefer allocator.free(canonical);
 
-    const live_st = std.posix.fstatat(std.posix.AT.FDCWD, canonical, std.posix.AT.SYMLINK_NOFOLLOW) catch {
-        return error.UntrustedRuntimePath;
-    };
-    if (std.posix.S.ISLNK(live_st.mode)) return error.ReparsePointRejected;
-    if (!std.posix.S.ISDIR(live_st.mode)) return error.NotDir;
-    if (live_st.dev != pin_st.dev or live_st.ino != pin_st.ino) return error.UntrustedRuntimePath;
+    try verifyPosixDirIdentity(canonical, pin_st);
 
     return .{
         .allocator = allocator,
@@ -2979,6 +2912,19 @@ test "resolveConfinedDirectoryNoReparse enforces root confinement and rejects ju
         try std.testing.expectError(error.ReparsePointRejected, writeAtomicFileConfinedPosix(alloc, home_path, link_file, "bad", false));
         try std.testing.expectError(error.UntrustedRuntimePath, writeAtomicFileConfinedPosix(alloc, home_path, lower_file, "bad", false));
         try std.testing.expectError(error.UntrustedRuntimePath, writeAtomicFileConfinedPosix(alloc, home_path, outside_file, "bad", false));
+
+        // Shared POSIX traversal helper preserves symlink-to-file, non-dir, and create_missing=false contracts.
+        const unconstrained_dir = try std.fmt.allocPrint(alloc, "{s}/sofa-libraries/unconstrained/leaf", .{home_path});
+        defer alloc.free(unconstrained_dir);
+        const ensured_unconstrained = try ensureDirNoReparse(alloc, unconstrained_dir, null);
+        defer alloc.free(ensured_unconstrained);
+        try std.testing.expectEqualStrings(unconstrained_dir, ensured_unconstrained);
+        try std.testing.expectError(error.ReparsePointRejected, ensureDirNoReparse(alloc, link_file, null));
+        try std.testing.expectError(error.ReparsePointRejected, ensureDirNoReparse(alloc, link_dir, null));
+        try std.testing.expectError(error.NotDir, ensureDirNoReparse(alloc, regular_file, null));
+        const missing_dir = try std.fmt.allocPrint(alloc, "{s}/does-not-exist", .{home_path});
+        defer alloc.free(missing_dir);
+        try std.testing.expectError(error.UntrustedRuntimePath, openNoSymlinkDirPosix(missing_dir, false));
         return;
     }
 
