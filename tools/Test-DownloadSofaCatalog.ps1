@@ -533,8 +533,10 @@ try {
     $server.DelayMs = 0
     $server.ClearFailures()
     $confinedHome = Join-Path $tempRoot 'confined-home'
+    $confinedStatusDir = Join-Path $confinedHome 'status'
     $outsideDir = Join-Path $tempRoot 'outside-home'
     New-Item -ItemType Directory -Force -Path $confinedHome | Out-Null
+    New-Item -ItemType Directory -Force -Path $confinedStatusDir | Out-Null
     New-Item -ItemType Directory -Force -Path $outsideDir | Out-Null
     $outsideSofa = Join-Path $outsideDir 'outside_secret.sofa'
     [System.IO.File]::WriteAllBytes($outsideSofa, (New-SyntheticHdf5Bytes -Tag 'OUTSIDE_SECRET'))
@@ -564,8 +566,8 @@ try {
     $riecEscDir = Join-Path $confinedHome 'riec-escape'
     New-Item -ItemType Directory -Force -Path $riecEscDir | Out-Null
     $riecEscTarget = Join-Path $riecEscDir 'RIEC_hrir_subject_001.sofa'
-    $riecEscStatus = Join-Path $confinedHome 'riec-escape.status.json'
-    $riecEscMetrics = Join-Path $confinedHome 'riec-escape.metrics.json'
+    $riecEscStatus = Join-Path $confinedStatusDir 'riec-escape.status.json'
+    $riecEscMetrics = Join-Path $confinedStatusDir 'riec-escape.metrics.json'
 
     $null = New-Item -ItemType HardLink -Path $riecEscTarget -Value $outsideSofa -Force
     try {
@@ -595,8 +597,8 @@ try {
     $sadieEscDir = Join-Path $confinedHome 'sadie-escape'
     New-Item -ItemType Directory -Force -Path $sadieEscDir | Out-Null
     $sadieEscTarget = Join-Path $sadieEscDir 'H3_48K_24bit_256tap_FIR_SOFA.sofa'
-    $sadieEscStatus = Join-Path $confinedHome 'sadie-escape.status.json'
-    $sadieEscMetrics = Join-Path $confinedHome 'sadie-escape.metrics.json'
+    $sadieEscStatus = Join-Path $confinedStatusDir 'sadie-escape.status.json'
+    $sadieEscMetrics = Join-Path $confinedStatusDir 'sadie-escape.metrics.json'
 
     $null = New-Item -ItemType HardLink -Path $sadieEscTarget -Value $outsideSofa -Force
     try {
@@ -625,8 +627,8 @@ try {
     # 7c. HUTUBS existingCount accepts 90 confined regular files and rejects hard link / reparse point
     $hutubsEscDir = Join-Path $confinedHome 'hutubs-escape'
     New-Item -ItemType Directory -Force -Path $hutubsEscDir | Out-Null
-    $hutubsEscStatus = Join-Path $confinedHome 'hutubs-escape.status.json'
-    $hutubsEscMetrics = Join-Path $confinedHome 'hutubs-escape.metrics.json'
+    $hutubsEscStatus = Join-Path $confinedStatusDir 'hutubs-escape.status.json'
+    $hutubsEscMetrics = Join-Path $confinedStatusDir 'hutubs-escape.metrics.json'
     for ($i = 1; $i -le 90; $i++) {
         $hName = 'pp{0:D2}_HRIRs_measured.sofa' -f $i
         [System.IO.File]::WriteAllBytes((Join-Path $hutubsEscDir $hName), (New-SyntheticHdf5Bytes -Tag $hName))

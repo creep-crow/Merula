@@ -4799,7 +4799,7 @@
     },
     {
       "path": "tools/Test-DownloadSofaCatalog.ps1",
-      "sha256": "82831cff1964d5bff19c35cfeb7b3c0e09f04d9a95afd4d90fd3f6e675b297cf"
+      "sha256": "682fdbbe1c538b81a9f1f757336e48e6768b291121080f921e4d6d878d4e4b99"
     },
     {
       "path": "tools/Test-InvokePcmProfileCodegen.ps1",
