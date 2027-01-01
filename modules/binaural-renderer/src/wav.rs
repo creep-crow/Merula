@@ -64,7 +64,11 @@ pub struct WavePolicy<'a> {
 pub enum WaveError {
     InvalidContainer(&'static str),
     InvalidFormat(&'static str),
-    UnsupportedDomain(&'static str),
+    UnsupportedFormat(&'static str),
+    UnsupportedChannelCount(u16),
+    UnsupportedSampleRate(u32),
+    UnsupportedFrameCount(usize),
+    NonFiniteSample,
     InvalidSample(&'static str),
     ChannelOutOfRange,
     BufferLengthMismatch,
@@ -75,8 +79,18 @@ impl fmt::Display for WaveError {
         match self {
             Self::InvalidContainer(msg)
             | Self::InvalidFormat(msg)
-            | Self::UnsupportedDomain(msg)
+            | Self::UnsupportedFormat(msg)
             | Self::InvalidSample(msg) => f.write_str(msg),
+            Self::UnsupportedChannelCount(channels) => {
+                write!(f, "Unsupported WAV channel count: {channels}")
+            }
+            Self::UnsupportedSampleRate(sample_rate) => {
+                write!(f, "Unsupported WAV sample rate: {sample_rate} Hz")
+            }
+            Self::UnsupportedFrameCount(frames) => {
+                write!(f, "WAV frame count {frames} out of range")
+            }
+            Self::NonFiniteSample => f.write_str("Non-finite floating-point WAV sample"),
             Self::ChannelOutOfRange => f.write_str("WAV channel index out of range"),
             Self::BufferLengthMismatch => f.write_str("WAV output buffer length mismatch"),
         }
@@ -127,6 +141,9 @@ impl<'a> ParsedWave<'a> {
         if self.sample_format == SampleFormat::Float32 {
             for &sample in self.data.as_chunks::<4>().0 {
                 let value = f32::from_le_bytes(sample);
+                if !value.is_finite() {
+                    return Err(WaveError::NonFiniteSample);
+                }
                 if !mode.is_valid(value) {
                     return Err(WaveError::InvalidSample(
                         "Invalid floating-point WAV sample",
@@ -275,7 +292,7 @@ pub fn parse_riff_wave<'a>(
         } else if subformat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT {
             3
         } else {
-            return Err(WaveError::InvalidFormat(
+            return Err(WaveError::UnsupportedFormat(
                 "Unsupported WAVEFORMATEXTENSIBLE subtype",
             ));
         };
@@ -296,19 +313,17 @@ pub fn parse_riff_wave<'a>(
         (1, 32) => SampleFormat::Pcm32,
         (3, 32) => SampleFormat::Float32,
         _ => {
-            return Err(WaveError::InvalidFormat(
+            return Err(WaveError::UnsupportedFormat(
                 "Expected signed 16/24/32-bit PCM or 32-bit float WAV samples",
             ));
         }
     };
 
     if channels == 0 || !policy.allowed_channels.contains(&channels) {
-        return Err(WaveError::UnsupportedDomain(
-            "Unsupported WAV channel count",
-        ));
+        return Err(WaveError::UnsupportedChannelCount(channels));
     }
     if !policy.sample_rate_range.contains(&sample_rate) {
-        return Err(WaveError::UnsupportedDomain("Unsupported WAV sample rate"));
+        return Err(WaveError::UnsupportedSampleRate(sample_rate));
     }
 
     let sample_bytes = sample_format.sample_bytes();
@@ -331,7 +346,7 @@ pub fn parse_riff_wave<'a>(
 
     let frames = data.len() / frame_bytes;
     if !policy.frame_count_range.contains(&frames) {
-        return Err(WaveError::UnsupportedDomain("WAV frame count out of range"));
+        return Err(WaveError::UnsupportedFrameCount(frames));
     }
 
     Ok(ParsedWave {
@@ -517,10 +532,75 @@ mod tests {
 
         let inf = build_wav(3, 32, 1, 48_000, &f32::INFINITY.to_le_bytes(), false);
         let parsed_inf = parse_riff_wave(&inf, &finite_policy).unwrap();
-        assert!(
-            parsed_inf
-                .validate_samples(FloatValidation::FiniteOnly)
-                .is_err()
+        assert_eq!(
+            parsed_inf.validate_samples(FloatValidation::FiniteOnly),
+            Err(WaveError::NonFiniteSample)
         );
+        assert_eq!(
+            parsed_inf.validate_samples(FloatValidation::MaxAbs(1e6)),
+            Err(WaveError::NonFiniteSample)
+        );
+        assert!(matches!(
+            parsed.validate_samples(FloatValidation::MaxAbs(1e6)),
+            Err(WaveError::InvalidSample(_))
+        ));
+    }
+
+    #[test]
+    fn reports_structured_wave_error_variants() {
+        let policy = stereo_policy(FloatValidation::FiniteOnly);
+
+        // Unsupported channel count
+        let four_ch = build_wav(1, 16, 4, 48_000, &[0; 8], false);
+        assert_eq!(
+            parse_riff_wave(&four_ch, &policy),
+            Err(WaveError::UnsupportedChannelCount(4))
+        );
+
+        // Unsupported sample rate
+        let wrong_sr = build_wav(1, 16, 1, 44_100, &[0; 4], false);
+        assert_eq!(
+            parse_riff_wave(&wrong_sr, &policy),
+            Err(WaveError::UnsupportedSampleRate(44_100))
+        );
+
+        // Unsupported frame count (empty data vs over-length)
+        let empty = build_wav(1, 16, 1, 48_000, &[], false);
+        assert_eq!(
+            parse_riff_wave(&empty, &policy),
+            Err(WaveError::UnsupportedFrameCount(0))
+        );
+        let short_policy = WavePolicy {
+            frame_count_range: 1..=1,
+            ..policy.clone()
+        };
+        let two_frames = build_wav(1, 16, 1, 48_000, &[0; 4], false);
+        assert_eq!(
+            parse_riff_wave(&two_frames, &short_policy),
+            Err(WaveError::UnsupportedFrameCount(2))
+        );
+
+        // Unsupported format tag / bits
+        let bad_bits = build_wav(1, 8, 1, 48_000, &[0, 0], false);
+        assert!(matches!(
+            parse_riff_wave(&bad_bits, &policy),
+            Err(WaveError::UnsupportedFormat(_))
+        ));
+
+        // Unsupported WAVEFORMATEXTENSIBLE subtype
+        let mut bad_subformat = build_wav(1, 16, 1, 48_000, &[0, 0], true);
+        bad_subformat[44] = 0x99;
+        assert!(matches!(
+            parse_riff_wave(&bad_subformat, &policy),
+            Err(WaveError::UnsupportedFormat(_))
+        ));
+
+        // Structural fmt corruption stays InvalidFormat
+        let mut bad_cb = build_wav(1, 16, 1, 48_000, &[0, 0], true);
+        bad_cb[36..38].copy_from_slice(&20_u16.to_le_bytes());
+        assert!(matches!(
+            parse_riff_wave(&bad_cb, &policy),
+            Err(WaveError::InvalidFormat(_))
+        ));
     }
 }
