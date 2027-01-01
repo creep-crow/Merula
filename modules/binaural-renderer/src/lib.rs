@@ -178,6 +178,23 @@ pub trait HrtfProvider: Send + Sync {
         out_r: &mut [f32],
     ) -> f32;
 
+    /// Delay-only lookup in seconds, right minus left.
+    ///
+    /// Providers with a cheaper delay-only path can override this to avoid
+    /// interpolating minimum-phase DTF taps when only the ITD is needed.
+    fn lookup_itd_seconds(&self, azimuth_rad: f32, elevation_rad: f32, head_radius_m: f32) -> f32 {
+        let mut out_l = [0.0_f32; hrtf::TAPS];
+        let mut out_r = [0.0_f32; hrtf::TAPS];
+        let taps = self.min_phase_taps().clamp(1, hrtf::TAPS);
+        self.lookup_dtf_min_phase(
+            azimuth_rad,
+            elevation_rad,
+            head_radius_m,
+            &mut out_l[..taps],
+            &mut out_r[..taps],
+        )
+    }
+
     fn magls_decoder_matrix(&self, order: u8) -> Option<&[f32]>;
 }
 
