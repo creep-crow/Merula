@@ -9,7 +9,7 @@ and uses the existing loss-reporting four-channel capture implementation.
 import argparse
 from collections import deque
 import copy
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
 import json
 import math
 from pathlib import Path
@@ -27,6 +27,7 @@ from .calibration import (
     summarize_static_pose,
 )
 from .core import rotate
+from .local_http import LoopbackHTTPRequestHandler
 from .rig_session import EventTail, atomic_json, mark
 from .speaker_geometry import (
     fit_speaker_box,
@@ -1162,43 +1163,23 @@ class SphereScan:
 def make_server(controller, port=8769):
     assets = Path(__file__).parent
 
-    class Handler(BaseHTTPRequestHandler):
-        def response(
-            self,
-            status,
-            body,
-            content_type="application/json; charset=utf-8",
-            download=False,
-        ):
-            if isinstance(body, (dict, list)):
-                body = json.dumps(body, ensure_ascii=False, allow_nan=False).encode(
-                    "utf-8"
-                )
-            self.send_response(status)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Content-Length", str(len(body)))
-            if download:
-                self.send_header(
-                    "Content-Disposition", 'attachment; filename="sphere-scan.json"'
-                )
-            self.end_headers()
-            self.wfile.write(body)
-
-        def local_host(self):
-            return self.headers.get("Host") in (
-                "127.0.0.1:" + str(self.server.server_port),
-                "localhost:" + str(self.server.server_port),
-            )
-
+    class Handler(LoopbackHTTPRequestHandler):
         def do_GET(self):
             if not self.local_host():
                 self.send_error(403)
                 return
             if self.path in ("/api/state", "/api/export"):
-                self.response(
-                    200, controller.snapshot(), download=self.path.endswith("export")
+                headers = (
+                    {"Content-Disposition": 'attachment; filename="sphere-scan.json"'}
+                    if self.path.endswith("export")
+                    else None
+                )
+                self.send_json(
+                    200,
+                    controller.snapshot(),
+                    ensure_ascii=False,
+                    allow_nan=False,
+                    headers=headers,
                 )
             elif self.path in (
                 "/",
@@ -1216,15 +1197,17 @@ def make_server(controller, port=8769):
                     "js": "text/javascript; charset=utf-8",
                     "css": "text/css; charset=utf-8",
                 }[name.split(".")[-1]]
-                self.response(200, (assets / name).read_bytes(), content_type)
+                self.send_bytes(200, (assets / name).read_bytes(), content_type)
             else:
                 self.send_error(404)
 
         def do_POST(self):
-            if not self.local_host() or self.headers.get(
-                "Origin"
-            ) != "http://" + self.headers.get("Host", ""):
-                self.response(403, dict(error="仅接受本机同源操作"))
+            if not self.valid_local_origin():
+                self.send_json(
+                    403,
+                    dict(error="仅接受本机同源操作"),
+                    ensure_ascii=False,
+                )
                 return
             if self.path != "/api/action":
                 self.send_error(404)
@@ -1236,12 +1219,9 @@ def make_server(controller, port=8769):
                 data = json.loads(self.rfile.read(length))
                 if not isinstance(data, dict):
                     raise ValueError("请求必须是对象")
-                self.response(200, controller.action(data))
+                self.send_json(200, controller.action(data), ensure_ascii=False)
             except (ValueError, KeyError, OSError) as exc:
-                self.response(409, dict(error=str(exc)))
-
-        def log_message(self, *args):
-            pass
+                self.send_json(409, dict(error=str(exc)), ensure_ascii=False)
 
     return ThreadingHTTPServer(("127.0.0.1", port), Handler)
 
