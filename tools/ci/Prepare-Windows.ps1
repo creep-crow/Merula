@@ -443,9 +443,11 @@ function Reset-RoarProduct($Spec) {
 }
 if($Stage -in @('All','Sources')) {
 . "$PSScriptRoot/../../modules/croksor/RoarSource.ps1"
+. "$PSScriptRoot/../MinHookSource.ps1"
 $roarSpec=Get-RoarSourceSpec $root
+$minHookSpec=Get-MinHookSourceSpec $root
 Assert-RoarDirectory $roarSpec.Source
-Checkout-Pinned 'https://github.com/TsudaKageyu/minhook.git' 'work/minhook' 'c3fcafdc10146beb5919319d0683e44e3c30d537'
+Checkout-Pinned $minHookSpec.Url $minHookSpec.Directory $minHookSpec.Revision
 Checkout-Pinned 'https://github.com/AOMediaCodec/roar.git' $roarSpec.Source $roarSpec.Revision
 Reset-RoarProduct $roarSpec
 $cargo=Get-NormalizedPath (Join-Path $cargoHome 'bin/cargo.exe')
