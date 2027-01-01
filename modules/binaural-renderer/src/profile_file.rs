@@ -164,7 +164,25 @@ fn is_strictly_within_root(canonical_root: &Path, canonical_path: &Path) -> bool
     }
     #[cfg(not(windows))]
     {
-        canonical_path.starts_with(canonical_root) && canonical_path != canonical_root
+        let (Some(mut root), Some(mut cand)) = (canonical_root.to_str(), canonical_path.to_str())
+        else {
+            return false;
+        };
+        while root.len() > 1 && root.ends_with('/') {
+            root = &root[..root.len() - 1];
+        }
+        while cand.len() > 1 && cand.ends_with('/') {
+            cand = &cand[..cand.len() - 1];
+        }
+        if root.is_empty()
+            || !root.starts_with('/')
+            || !cand.starts_with('/')
+            || cand.len() <= root.len()
+            || !cand.starts_with(root)
+        {
+            return false;
+        }
+        root.ends_with('/') || cand.as_bytes()[root.len()] == b'/'
     }
 }
 
@@ -1026,6 +1044,25 @@ mod tests {
         .unwrap_err();
         assert_eq!(outside_err.kind(), io::ErrorKind::PermissionDenied);
 
+        // Sibling directory sharing the allowed-root string prefix (e.g. `home-evil` vs `home`)
+        // must be rejected.
+        let sibling_prefix_dir = base_canon.join("home-evil");
+        fs::create_dir_all(&sibling_prefix_dir).unwrap();
+        let sibling_prefix_file = sibling_prefix_dir.join("secret.csv");
+        fs::write(
+            &sibling_prefix_file,
+            b"frequency,raw\n20,2\n1000,0\n20000,-2\n",
+        )
+        .unwrap();
+        let sibling_prefix_err = read_local_file_confined(
+            sibling_prefix_file.to_str().unwrap(),
+            &allowed,
+            1024,
+            &["csv", "txt"],
+        )
+        .unwrap_err();
+        assert_eq!(sibling_prefix_err.kind(), io::ErrorKind::PermissionDenied);
+
         // Traversal back outside allowed root must be rejected.
         let traversal = format!("{}/../outside/secret.csv", allowed.to_str().unwrap());
         assert!(read_local_file_confined(&traversal, &allowed, 1024, &["csv", "txt"]).is_err());
@@ -1137,5 +1174,39 @@ mod tests {
     fn canonicalize_allowed_root_terminates_at_posix_filesystem_root() {
         let canonical = canonicalize_allowed_root(Path::new("/")).unwrap();
         assert_eq!(canonical, PathBuf::from("/"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn is_strictly_within_root_enforces_posix_separator_boundary() {
+        assert!(is_strictly_within_root(
+            Path::new("/tmp/home"),
+            Path::new("/tmp/home/ok.csv"),
+        ));
+        assert!(is_strictly_within_root(
+            Path::new("/tmp/home/"),
+            Path::new("/tmp/home/ok.csv"),
+        ));
+        assert!(is_strictly_within_root(
+            Path::new("/"),
+            Path::new("/ok.csv"),
+        ));
+        assert!(!is_strictly_within_root(
+            Path::new("/tmp/home"),
+            Path::new("/tmp/home-evil/secret.csv"),
+        ));
+        assert!(!is_strictly_within_root(
+            Path::new("/tmp/home/"),
+            Path::new("/tmp/home-evil/secret.csv"),
+        ));
+        assert!(!is_strictly_within_root(
+            Path::new("/tmp/home"),
+            Path::new("/tmp/home"),
+        ));
+        assert!(!is_strictly_within_root(
+            Path::new("/tmp/home/"),
+            Path::new("/tmp/home"),
+        ));
+        assert!(!is_strictly_within_root(Path::new("/"), Path::new("/")));
     }
 }
