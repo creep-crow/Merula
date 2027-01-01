@@ -150,6 +150,9 @@ export class EarSelectionWizard {
     const controller = this.activeAuditionController;
     this.activeAuditionController = null;
     try { controller?.abort?.(); } catch { /* ignore abort errors */ }
+    const source = this.audioSource;
+    this.audioSource = null;
+    try { source?.stop?.(); } catch { /* ignore audio stop errors */ }
     this.auditionInFlight.clear();
     if (clearCache) this.auditionCache.clear();
   }
@@ -161,8 +164,6 @@ export class EarSelectionWizard {
     this.playBusy = null;
     this.previewGeneration += 1;
     this.#clearAuditionState({clearCache: true});
-    this.audioSource?.stop?.();
-    this.audioSource = null;
     try { void this.audioContext?.close?.()?.catch?.(() => {}); } catch { /* ignore audio context close errors */ }
     this.audioContext = null;
     this.container?.setAttribute?.('hidden', '');
@@ -404,8 +405,6 @@ export class EarSelectionWizard {
     this.#clearAuditionState({clearCache: false});
     this.playBusy = null;
     this.playError = '';
-    this.audioSource?.stop?.();
-    this.audioSource = null;
     const result = this.selection.answer(slot, {score, perceivedDirection});
     if (result.done) { this.view = 'reveal'; this.render(); void this.submitTelemetry(); }
     else { this.round = result.round; this.render(); }
@@ -418,8 +417,6 @@ export class EarSelectionWizard {
     this.previewGeneration += 1;
     this.#clearAuditionState({clearCache: true});
     this.playBusy = null;
-    this.audioSource?.stop?.();
-    this.audioSource = null;
     const previewId = (this.livePreview || this.previewPending) ? this.previewId : null;
     this.livePreview = false;
     this.previewPending = false;

@@ -1836,6 +1836,56 @@ console.log('PASS grouped reveal score columns and disabled Apply on keep-curren
     assert.equal(wiz.auditionCache.size, 0, 'unmount() clears auditionCache');
   }
 
+  // 8h. Restarting via start() stops and clears any active WAV audioSource (and tolerates stop() errors)
+  {
+    const createdRestartSources = [];
+    globalThis.AudioContext = class RestartAudioContext {
+      constructor() { this.destination = {}; }
+      async decodeAudioData(buf) { return `decoded-${buf.tag}`; }
+      createBufferSource() {
+        const source = {
+          buffer: null,
+          stopCalls: 0,
+          connect() {},
+          start() {},
+          stop() { this.stopCalls += 1; },
+        };
+        createdRestartSources.push(source);
+        return source;
+      }
+    };
+    const restartClient = {
+      auditionAudio: async payload => ({tag: payload.sofaPath}),
+      selectionSummary: async () => {},
+    };
+    const wiz = new EarSelectionWizard({
+      container,
+      client: restartClient,
+      candidates: [{clusterId: 'c0', sofaPath: '/a.sofa'}, {clusterId: 'c1', sofaPath: '/b.sofa'}],
+      candidatesFromServer: true,
+      seed: 55,
+    }).mount();
+    await wiz.start(6, 'wav');
+    await wiz.handlePlay(0);
+    assert.equal(createdRestartSources.length, 1);
+    const activeSource = wiz.audioSource;
+    assert.equal(activeSource, createdRestartSources[0]);
+    assert.equal(activeSource.stopCalls, 0);
+
+    // Restart wizard while previous WAV audioSource is still playing
+    await wiz.start(6, 'wav');
+    assert.equal(activeSource.stopCalls, 1, 'start() stops previously playing audioSource');
+    assert.equal(wiz.audioSource, null, 'start() clears audioSource for new session');
+    assert.equal(wiz.auditionCache.size, 0);
+
+    // Even if audioSource.stop() throws (e.g. InvalidStateError), start() still clears audioSource and succeeds
+    wiz.audioSource = {stop() { throw new Error('InvalidStateError'); }};
+    const restartedRound = await wiz.start(6, 'wav');
+    assert.ok(restartedRound, 'start() succeeds even when previous audioSource.stop() throws');
+    assert.equal(wiz.audioSource, null, 'start() clears audioSource even when stop() throws');
+    wiz.unmount();
+  }
+
   delete globalThis.AudioContext;
   delete globalThis.document;
   delete globalThis.window;

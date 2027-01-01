@@ -4044,7 +4044,7 @@
     },
     {
       "path": "modules/visualization-frontend/ear-selection-wizard.js",
-      "sha256": "1c432813cf7ad4193e4554a66462d8a2ced80ded267eeb0023757259700df6a1",
+      "sha256": "7dcc38a52581abefd348c2222e9ad16d709e048ae6d2fe7688b0be26c956dd1e",
       "bytes": 30326
     },
     {
@@ -4254,7 +4254,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-ear-selection.js",
-      "sha256": "b12be789c9956f1e07c778a8c2b3f76887e38991890e09325b839ff4b6eba263",
+      "sha256": "21d883e6d9fd89d554e3b893fdfe088ddd59ec1061fb5bc97274b317ce57ceff",
       "bytes": 80642
     },
     {
