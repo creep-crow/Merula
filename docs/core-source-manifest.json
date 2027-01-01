@@ -4473,11 +4473,11 @@
     },
     {
       "path": "modules/zig-scheduler/desktop_playback.zig",
-      "sha256": "ba544a0db534a419c92d6c7dbf8584051a1ecdea4896a1615d87c945d1674730"
+      "sha256": "e64980015d250420ed19e6e6b523264d5bb894ed57d8fd15e4a3a8e53d34cfd0"
     },
     {
       "path": "modules/zig-scheduler/desktop_playback_tests.zig",
-      "sha256": "2c4660436975ae387ed8f246a9eb83d1a7f7317bbf14ed7b5fdf9ffe8ade4b8e"
+      "sha256": "9780944cad1355006996d4534e48341973808b66d85137dcea0f7dd218dfc500"
     },
     {
       "path": "modules/zig-scheduler/dsp_probe_client.zig",
