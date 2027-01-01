@@ -3959,7 +3959,7 @@
     },
     {
       "path": "modules/visualization-frontend/assets/controls.svg",
-      "sha256": "e9649b555ab80e94b3d0db71104fa2392db62470ab465c37aa9aa1da7fe9fc53"
+      "sha256": "f41835bcf651f226574fa948226a9ab797897ada5c73e6f9c9d31adfbe6150cf"
     },
     {
       "path": "modules/visualization-frontend/assets/fonts/dm-sans-OFL.txt",
@@ -4055,7 +4055,7 @@
     },
     {
       "path": "modules/visualization-frontend/configuration-nav.js",
-      "sha256": "521c7c5fbca6797408db5ec914ee28e13c03290e9c86e0bcc62317bd257b75e1"
+      "sha256": "a34a50f45c767bcb047684888bf198e49613626a0dc80f3b38e14e380f297746"
     },
     {
       "path": "modules/visualization-frontend/configuration.css",
@@ -4275,7 +4275,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-configuration-page.js",
-      "sha256": "e7ccf7ef125353107da7514bbb5b25e2b47a314fb6312d8e7087f2b37de51cdf"
+      "sha256": "b280dfcc7f8ee1871664e86fae4379c440983e10ee0f1c36a496f7f34ebb4ba0"
     },
     {
       "path": "modules/visualization-frontend/test-configuration.js",
