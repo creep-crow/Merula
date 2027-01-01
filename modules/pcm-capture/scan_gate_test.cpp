@@ -200,14 +200,240 @@ static void test_vacant_single_source_resets_backoff() {
     // Vacant slot while in steady backoff triggers immediate scan and resets backoff.
     now += 100 * ms;
     assert(gate.should_scan(now, false, 0, 0, PCM_WAKE_NONE));
+    assert(!gate.inSteadyBackoff);
+    assert(!gate.inIdleBackoff);
     gate.on_scan_completed(now, false, 0, true, PCM_WAKE_NONE, 0, true);
     assert(!gate.inSteadyBackoff);
+    assert(gate.inIdleBackoff);
+    assert(gate.lastAllowedEmpty);
     assert(gate.currentBackoffMs == 50);
 
+    // Continued idle empty doubles backoff rather than staying pinned at 50 ms.
     now += 50 * ms;
     assert(gate.should_scan(now, false, 0, 0, PCM_WAKE_NONE));
+    gate.on_scan_completed(now, false, 0, true, PCM_WAKE_NONE, 0, true);
+    assert(gate.inIdleBackoff);
+    assert(gate.currentBackoffMs == 100);
+
+    // Flipping allowedEmpty from true to false resets idle backoff to fastIntervalMs (500 ms).
+    now += 100 * ms;
+    assert(gate.should_scan(now, false, 0, 0, PCM_WAKE_NONE));
     gate.on_scan_completed(now, false, 0, false, PCM_WAKE_NONE, 0, true);
+    assert(gate.inIdleBackoff);
+    assert(!gate.lastAllowedEmpty);
     assert(gate.currentBackoffMs == 500);
+}
+
+static void test_idle_empty_backoff_and_wakeup() {
+    PcmScanGate gate;
+    constexpr uint64_t ms = PcmScanGate::ns_per_ms;
+    uint64_t now = 0;
+
+    // Idle empty progression with session hooks: 50 -> 100 -> 200 -> 400 -> 800 -> 1600 -> 2000 -> 2000.
+    const uint32_t expected[] = {50, 100, 200, 400, 800, 1600, 2000, 2000};
+    for (uint32_t backoff : expected) {
+        assert(gate.should_scan(now, false, 0, 0, PCM_WAKE_NONE));
+        gate.on_scan_completed(now, false, 0, true, PCM_WAKE_NONE, 0, true);
+        assert(!gate.inSteadyBackoff);
+        assert(gate.inIdleBackoff);
+        assert(gate.lastAllowedEmpty);
+        assert(gate.currentBackoffMs == backoff);
+        assert(gate.wait_timeout_ms(now, 0) == backoff);
+
+        // Before nextScanDueNs without a wake flag, scans are skipped.
+        const uint64_t mid = now + static_cast<uint64_t>(backoff / 2) * ms;
+        assert(!gate.should_scan(mid, false, 0, 0, PCM_WAKE_NONE));
+        assert(gate.wait_timeout_ms(mid, 0) == backoff - (backoff / 2));
+
+        now += static_cast<uint64_t>(backoff) * ms;
+    }
+    assert(gate.scansSkipped == 8);
+
+    // Session creation wakes immediately during 2000 ms idle sleep and resets idle backoff.
+    now -= 1500 * ms;
+    assert(gate.wait_timeout_ms(now, 0) == 1500);
+    assert(gate.should_scan(now, false, 0, 0, PCM_WAKE_SESSION_CREATED));
+    assert(!gate.inIdleBackoff);
+    assert(gate.wakeupScans == 1);
+    gate.on_scan_completed(now, false, 0, true, PCM_WAKE_SESSION_CREATED, 0, true);
+    assert(gate.inIdleBackoff);
+    assert(gate.currentBackoffMs == 50);
+    assert(gate.wait_timeout_ms(now, 0) == 50);
+}
+
+static void test_idle_unmatched_session_backoff_and_transitions() {
+    PcmScanGate gate;
+    constexpr uint64_t ms = PcmScanGate::ns_per_ms;
+    uint64_t now = 0;
+
+    // Unmatched active session (allowedEmpty == false) with hooks: 500 -> 1000 -> ... -> 60000 -> 60000.
+    const uint32_t expected[] = {500, 1000, 2000, 4000, 8000, 16000, 32000, 60000, 60000};
+    for (uint32_t backoff : expected) {
+        assert(gate.should_scan(now, false, 0, 0, PCM_WAKE_NONE));
+        gate.on_scan_completed(now, false, 0, false, PCM_WAKE_NONE, 0, true);
+        assert(!gate.inSteadyBackoff);
+        assert(gate.inIdleBackoff);
+        assert(!gate.lastAllowedEmpty);
+        assert(gate.currentBackoffMs == backoff);
+        // Idle wait timeout is no longer capped at 500 ms.
+        assert(gate.wait_timeout_ms(now, 0) == backoff);
+        now += static_cast<uint64_t>(backoff) * ms;
+    }
+
+    // Flipping allowedEmpty from false -> true resets backoff to emptyFastIntervalMs (50 ms).
+    assert(gate.should_scan(now, false, 0, 0, PCM_WAKE_NONE));
+    gate.on_scan_completed(now, false, 0, true, PCM_WAKE_NONE, 0, true);
+    assert(gate.inIdleBackoff);
+    assert(gate.lastAllowedEmpty);
+    assert(gate.currentBackoffMs == 50);
+
+    // Advance empty idle backoff to 2000 ms, then flip allowedEmpty back to false -> resets to 500 ms.
+    const uint32_t rampEmpty[] = {100, 200, 400, 800, 1600, 2000};
+    now += 50 * ms;
+    for (uint32_t backoff : rampEmpty) {
+        assert(gate.should_scan(now, false, 0, 0, PCM_WAKE_NONE));
+        gate.on_scan_completed(now, false, 0, true, PCM_WAKE_NONE, 0, true);
+        assert(gate.currentBackoffMs == backoff);
+        now += static_cast<uint64_t>(backoff) * ms;
+    }
+    assert(gate.should_scan(now, false, 0, 0, PCM_WAKE_NONE));
+    gate.on_scan_completed(now, false, 0, false, PCM_WAKE_NONE, 0, true);
+    assert(gate.inIdleBackoff);
+    assert(!gate.lastAllowedEmpty);
+    assert(gate.currentBackoffMs == 500);
+
+    // Verify UINT32_MAX clamp for huge remaining intervals when activeSlots == 0.
+    gate.nextScanDueNs = now + (static_cast<uint64_t>(UINT32_MAX) + 10000ULL) * ms;
+    assert(gate.wait_timeout_ms(now, 0) == UINT32_MAX);
+    // Active slots remain capped at expiryCheckIntervalMs (25 ms).
+    assert(gate.wait_timeout_ms(now, 1) == gate.config.expiryCheckIntervalMs);
+
+    // Admitting a slot clears inIdleBackoff and enters steady backoff.
+    gate.nextScanDueNs = now;
+    assert(gate.should_scan(now, false, 0, 0, PCM_WAKE_NONE));
+    gate.on_scan_completed(now, false, 1, false, PCM_WAKE_NONE, 1, true);
+    assert(!gate.inIdleBackoff);
+    assert(gate.inSteadyBackoff);
+    assert(gate.currentBackoffMs == 4000);
+    assert(gate.wait_timeout_ms(now, 1) == 25);
+}
+
+static void test_idle_no_hooks_fallback_caps() {
+    constexpr uint64_t ms = PcmScanGate::ns_per_ms;
+
+    // 1. No hooks, allowedEmpty == true -> caps at noHooksIdleEmptyMaxMs (1000 ms).
+    {
+        PcmScanGate gate;
+        uint64_t now = 0;
+        const uint32_t expected[] = {50, 100, 200, 400, 800, 1000, 1000};
+        for (uint32_t backoff : expected) {
+            assert(gate.should_scan(now, false, 0, 0, PCM_WAKE_NONE));
+            gate.on_scan_completed(now, false, 0, true, PCM_WAKE_NONE, 0, false);
+            assert(gate.currentBackoffMs == backoff);
+            assert(gate.wait_timeout_ms(now, 0) == backoff);
+            now += static_cast<uint64_t>(backoff) * ms;
+        }
+    }
+
+    // 2. No hooks, allowedEmpty == false, single-source -> caps at noHooksSingleMaxMs (4000 ms).
+    {
+        PcmScanGate gate;
+        uint64_t now = 0;
+        const uint32_t expected[] = {500, 1000, 2000, 4000, 4000};
+        for (uint32_t backoff : expected) {
+            assert(gate.should_scan(now, false, 0, 0, PCM_WAKE_NONE));
+            gate.on_scan_completed(now, false, 0, false, PCM_WAKE_NONE, 0, false);
+            assert(gate.currentBackoffMs == backoff);
+            assert(gate.wait_timeout_ms(now, 0) == backoff);
+            now += static_cast<uint64_t>(backoff) * ms;
+        }
+    }
+
+    // 3. No hooks, allowedEmpty == false, multi-source -> caps at noHooksMultiMaxMs (2000 ms).
+    {
+        PcmScanGate gate;
+        uint64_t now = 0;
+        const uint32_t expected[] = {500, 1000, 2000, 2000};
+        for (uint32_t backoff : expected) {
+            assert(gate.should_scan(now, true, 0, 0, PCM_WAKE_NONE));
+            gate.on_scan_completed(now, true, 0, false, PCM_WAKE_NONE, 0, false);
+            assert(gate.currentBackoffMs == backoff);
+            assert(gate.wait_timeout_ms(now, 0) == backoff);
+            now += static_cast<uint64_t>(backoff) * ms;
+        }
+    }
+}
+
+static void benchmark_idle_60s() {
+    constexpr size_t MiB = 1024 * 1024;
+    constexpr uint64_t ms = PcmScanGate::ns_per_ms;
+    constexpr uint64_t durationMs = 60000;
+    const std::vector<size_t> regions(9, 32 * MiB);
+
+    // 1. Idle empty (activeSlots == 0, allowedEmpty == true, session hooks available):
+    //    Baseline polled eligible() at 20 Hz (50 ms interval = 1200 wakeups in 60s).
+    const uint64_t baselineEmptyWakeups = durationMs / 50;
+    PcmScanGate emptyGate;
+    uint64_t now = 0;
+    uint64_t emptyWakeups = 0;
+    while (now < durationMs * ms) {
+        if (emptyGate.should_scan(now, false, 0, 0, PCM_WAKE_NONE)) {
+            ++emptyWakeups;
+            emptyGate.on_scan_completed(now, false, 0, true, PCM_WAKE_NONE, 0, true);
+        }
+        const uint32_t waitMs = emptyGate.wait_timeout_ms(now, 0);
+        assert(waitMs > 0);
+        now += static_cast<uint64_t>(waitMs) * ms;
+    }
+    const double emptyReductionPct =
+        (1.0 - static_cast<double>(emptyWakeups) / static_cast<double>(baselineEmptyWakeups)) * 100.0;
+
+    printf("PCM scan gate 60s idle-empty benchmark:\n");
+    printf("  Before: %llu wakeups (20.00 Hz)\n", static_cast<unsigned long long>(baselineEmptyWakeups));
+    printf("  After:  %llu wakeups (%.2f Hz, %llu skipped)\n",
+           static_cast<unsigned long long>(emptyWakeups),
+           static_cast<double>(emptyWakeups) / 60.0,
+           static_cast<unsigned long long>(emptyGate.scansSkipped));
+    printf("  Reduction: %.2f%%\n", emptyReductionPct);
+    assert(emptyGate.scansSkipped == 0);
+    assert(emptyReductionPct >= 95.0);
+
+    // 2. Idle unmatched session (activeSlots == 0, allowedEmpty == false, session hooks available):
+    //    Baseline scanned up to 256 MiB at 2 Hz (500 ms interval = 120 scans, 30720 MiB in 60s).
+    const uint64_t baselineUnmatchedScans = durationMs / 500;
+    const uint64_t baselineUnmatchedBytes = baselineUnmatchedScans * PCM_SCAN_BUDGET_BYTES;
+    const double baselineUnmatchedMiBPerSec =
+        static_cast<double>(baselineUnmatchedBytes) / static_cast<double>(MiB) / 60.0;
+    PcmScanGate unmatchedGate;
+    now = 0;
+    uint64_t unmatchedBytes = 0;
+    while (now < durationMs * ms) {
+        if (unmatchedGate.should_scan(now, false, 0, 0, PCM_WAKE_NONE)) {
+            const uint64_t scanned = simulate_region_scan(regions, 1 * MiB, PCM_SCAN_BUDGET_BYTES);
+            assert(scanned == PCM_SCAN_BUDGET_BYTES);
+            unmatchedBytes += scanned;
+            unmatchedGate.on_scan_completed(now, false, 0, false, PCM_WAKE_NONE, 0, true);
+        }
+        const uint32_t waitMs = unmatchedGate.wait_timeout_ms(now, 0);
+        assert(waitMs > 0);
+        now += static_cast<uint64_t>(waitMs) * ms;
+    }
+    const double unmatchedMiBPerSec = static_cast<double>(unmatchedBytes) / static_cast<double>(MiB) / 60.0;
+    const double unmatchedReductionPct =
+        (1.0 - static_cast<double>(unmatchedBytes) / static_cast<double>(baselineUnmatchedBytes)) * 100.0;
+
+    printf("PCM scan gate 60s idle-unmatched benchmark:\n");
+    printf("  Before: %llu scans, %.2f MiB/s (%llu MiB total)\n",
+           static_cast<unsigned long long>(baselineUnmatchedScans), baselineUnmatchedMiBPerSec,
+           static_cast<unsigned long long>(baselineUnmatchedBytes / MiB));
+    printf("  After:  %llu scans, %.2f MiB/s (%llu MiB total, %llu skipped)\n",
+           static_cast<unsigned long long>(unmatchedGate.scansRun), unmatchedMiBPerSec,
+           static_cast<unsigned long long>(unmatchedBytes / MiB),
+           static_cast<unsigned long long>(unmatchedGate.scansSkipped));
+    printf("  Reduction: %.2f%%\n", unmatchedReductionPct);
+    assert(unmatchedGate.scansSkipped == 0);
+    assert(unmatchedGate.scansRun <= 8);
+    assert(unmatchedReductionPct >= 90.0);
 }
 
 static void benchmark_steady_60s() {
@@ -440,8 +666,12 @@ int main() {
     test_multi_source_session_wakeup();
     test_no_session_hooks_fallback();
     test_vacant_single_source_resets_backoff();
+    test_idle_empty_backoff_and_wakeup();
+    test_idle_unmatched_session_backoff_and_transitions();
+    test_idle_no_hooks_fallback_caps();
     test_session_notification_init_and_fallback();
     benchmark_steady_60s();
+    benchmark_idle_60s();
     puts("PCM scan gate tests and 60s benchmark passed");
     return 0;
 }
