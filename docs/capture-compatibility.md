@@ -9,7 +9,7 @@ The shipped table is
 copies it to `build/nsp-product/profiles`. The selector under
 `tools/capture-profile` identifies the target image, resolves table members and
 can use instruction fingerprints or public PDB symbols when applicable.
-Cached layout, status and refresh logs live in the NSP user configuration home.
+Cached layout, status and refresh logs live in the Merula user configuration home.
 
 The Hook validates the layout structure and entry-point prologue, then locates
 an allowed block/vtable before copying audio. A known image identity and an
