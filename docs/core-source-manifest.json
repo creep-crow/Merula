@@ -4043,9 +4043,12 @@
       "sha256": "722e5ac5f0e22f9d71f0ca8ed010da546427e42f496d95559fe166ddcaa01336"
     },
     {
+      "path": "modules/visualization-frontend/dom-helpers.js",
+      "sha256": "2d26afd3edcefa2988de7abcfa16ecdf223539f769b8ce3a2833be4c73e08d75"
+    },
+    {
       "path": "modules/visualization-frontend/ear-selection-wizard.js",
-      "sha256": "c04fc888acf7cbacfa94201d58d896195e6bcdd99e52e6764c2a9f06d75a9f18",
-      "bytes": 27094
+      "sha256": "1aa332b544c7560b180cbc59f0b6786ec8c749797a5e53846a206246033cb6e6"
     },
     {
       "path": "modules/visualization-frontend/ear-selection.js",
@@ -4182,7 +4185,7 @@
     },
     {
       "path": "modules/visualization-frontend/sofa-library-panel.js",
-      "sha256": "0420069f28a40ac1d3f392fab8f63411d036035fce47b0e3c3645c16c9cfee67"
+      "sha256": "abfa4de11efa106d72b287ff42a659d415d02cc02a3550220014227483cffcf3"
     },
     {
       "path": "modules/visualization-frontend/sofa-library.js",
@@ -4315,7 +4318,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-sofa-library.js",
-      "sha256": "d246016a643698b47bce5ae0797b3214fd35f1fc749540f76a0d1ddf6aeff7dc"
+      "sha256": "d7d9b8f6068f5bf152200586c938f2a9a88d5e772af3ab30a8c380a76b74d325"
     },
     {
       "path": "modules/visualization-frontend/test-spatial-pattern.js",
@@ -5104,5 +5107,5 @@
       "sha256": "9bbc0a87a7c53e20d46a73bdaf2c6c7e62da208569e5fecb134e813c71bdafba"
     }
   ],
-  "file_count": 1270
+  "file_count": 1274
 }

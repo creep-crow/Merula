@@ -523,6 +523,72 @@ function createFakeDom() {
   }
 }
 
+// Unified scan runner error semantics: scan() rethrows timeouts/failures while rescanLibrary() returns null
+{
+  const dom = createFakeDom();
+  try {
+    let nextScanError = null;
+    let nextRescanError = null;
+    const sonicomLib = {id: 'sonicom', name: 'SONICOM', revision: 4, enabled: true, results: []};
+    const errorPanel = new SofaLibraryPanel({
+      container: dom.container,
+      scanTimeoutMs: 15000,
+      client: {
+        libraries: async () => ({revision: 4, libraries: [sonicomLib]}),
+        scan: async () => { throw nextScanError; },
+        rescan: async () => { throw nextRescanError; },
+      },
+    });
+    await errorPanel.refresh(true);
+
+    // 1. scan() rethrows RequestTimeout and exposes localized timeout status
+    const scanTimeoutError = Object.assign(new Error('Request timed out'), {code: 'RequestTimeout', timeoutMs: 15000});
+    nextScanError = scanTimeoutError;
+    await assert.rejects(() => errorPanel.scan('D:/slow-sofa-pack', 'Slow Pack'), err => err === scanTimeoutError);
+    assert.equal(errorPanel.busyAction, null);
+    assert.equal(errorPanel.activeScanController, null);
+    assert.equal(errorPanel.error, null);
+    assert.equal(errorPanel.statusTone, 'error');
+    assert.equal(dom.container.querySelector('[data-sofa-library-status]')?.dataset.tone, 'error');
+    assert.match(dom.container.querySelector('[data-sofa-library-status-text]')?.textContent ?? '', /Scan timed out after 15s/);
+
+    // 2. scan() rethrows non-abort failure errors and records panel error
+    const scanFailureError = new Error('Disk read failed');
+    nextScanError = scanFailureError;
+    await assert.rejects(() => errorPanel.scan('D:/broken-sofa-pack', 'Broken Pack'), err => err === scanFailureError);
+    assert.equal(errorPanel.busyAction, null);
+    assert.equal(errorPanel.activeScanController, null);
+    assert.equal(errorPanel.error, scanFailureError);
+    assert.match(dom.container.children.find(node => node.className === 'sofa-library-error')?.textContent ?? '', /Disk read failed/);
+
+    // 3. rescanLibrary() returns null on RequestTimeout and exposes localized timeout status
+    const rescanTimeoutError = Object.assign(new Error('Request timed out'), {code: 'RequestTimeout', timeoutMs: 15000});
+    nextRescanError = rescanTimeoutError;
+    const timeoutResult = await errorPanel.rescanLibrary(sonicomLib);
+    assert.equal(timeoutResult, null);
+    assert.equal(errorPanel.busyAction, null);
+    assert.equal(errorPanel.activeScanController, null);
+    assert.equal(errorPanel.error, null);
+    assert.equal(errorPanel.statusTone, 'error');
+    assert.equal(dom.container.querySelector('[data-sofa-library-status]')?.dataset.tone, 'error');
+    assert.match(dom.container.querySelector('[data-sofa-library-status-text]')?.textContent ?? '', /Scan timed out after 15s/);
+
+    // 4. rescanLibrary() returns null on non-abort failure errors and records panel error
+    const rescanFailureError = new Error('Permission denied');
+    nextRescanError = rescanFailureError;
+    const failureResult = await errorPanel.rescanLibrary(sonicomLib);
+    assert.equal(failureResult, null);
+    assert.equal(errorPanel.busyAction, null);
+    assert.equal(errorPanel.activeScanController, null);
+    assert.equal(errorPanel.error, rescanFailureError);
+    assert.match(dom.container.children.find(node => node.className === 'sofa-library-error')?.textContent ?? '', /Permission denied/);
+
+    console.log('SOFA panel scan vs rescanLibrary timeout and failure semantics tests passed');
+  } finally {
+    dom.restore();
+  }
+}
+
 // Cross-mode applicability, setProfile guards, disabled button feedback, and hybrid-only wizard button.
 assert.equal(isLibraryRoleApplicableForMode('head', 'hybrid'), true);
 assert.equal(isLibraryRoleApplicableForMode('room', 'hybrid'), false);
