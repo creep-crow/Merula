@@ -318,28 +318,12 @@ fn configFingerprint(profile: @import("desktop_playback.zig").Config) ![]u8 {
     std.crypto.hash.sha2.Sha256.hash(canonical, &digest, .{});
     return u.fmt("{s}", .{std.fmt.fmtSliceHexLower(&digest)});
 }
-fn openProcessForObservation(pid: u32) !?c.HANDLE {
-    const h = c.OpenProcess(c.PROCESS_QUERY_LIMITED_INFORMATION | c.SYNCHRONIZE, 0, pid);
-    if (h == null) {
-        if (c.GetLastError() == c.ERROR_INVALID_PARAMETER) return null;
-        return error.ProcessAccessDenied;
-    }
-    return h;
-}
-fn processCreationTime(h: c.HANDLE) !u64 {
-    var created: c.FILETIME = undefined;
-    var exited: c.FILETIME = undefined;
-    var kernel: c.FILETIME = undefined;
-    var user: c.FILETIME = undefined;
-    if (c.GetProcessTimes(h, &created, &exited, &kernel, &user) == 0) return error.ProcessIdentityFailed;
-    return (@as(u64, created.dwHighDateTime) << 32) | created.dwLowDateTime;
-}
 fn waitForProcessExit(pid: u32, created: u64, timeout_ms: u32) !bool {
-    const h = (try openProcessForObservation(pid)) orelse return true;
+    const h = (try u.openProcessForObservation(pid)) orelse return true;
     defer _ = c.CloseHandle(h);
     // Compare creation time and wait on the same handle so PID reuse cannot
     // make the caller wait on a different process.
-    if (try processCreationTime(h) != created) return true;
+    if (try u.processCreationTime(h) != created) return true;
     return switch (c.WaitForSingleObject(h, timeout_ms)) {
         c.WAIT_OBJECT_0 => true,
         c.WAIT_TIMEOUT => false,
@@ -550,7 +534,7 @@ fn stopResident(home: []const u8, r: Ready, deadline: u64) !void {
     }
     if (c.OpenProcess(c.PROCESS_QUERY_LIMITED_INFORMATION | c.PROCESS_TERMINATE | c.SYNCHRONIZE, 0, r.pid)) |h| {
         defer _ = c.CloseHandle(h);
-        if ((processCreationTime(h) catch 0) == r.created) {
+        if ((u.processCreationTime(h) catch 0) == r.created) {
             _ = c.TerminateProcess(h, 0);
             _ = c.WaitForSingleObject(h, @min(remaining(deadline), 2000));
         }

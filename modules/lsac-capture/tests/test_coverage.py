@@ -286,10 +286,12 @@ class CoverageTests(unittest.TestCase):
             for host in (f"127.0.0.1:{bound_port}", f"localhost:{bound_port}"):
                 status, head = request("GET", "/state.json", host)
                 self.assertEqual(status, 200)
+                self.assertIn("Cache-Control: no-store", head)
                 self.assertIn("X-Content-Type-Options: nosniff", head)
 
                 status, head = request("GET", "/", host)
                 self.assertEqual(status, 200)
+                self.assertIn("Cache-Control: no-store", head)
                 self.assertIn("X-Content-Type-Options: nosniff", head)
 
                 finish_path = capture / "FINISH.json"
@@ -297,6 +299,7 @@ class CoverageTests(unittest.TestCase):
                     finish_path.unlink()
                 status, head = request("POST", "/scan/stop", host, f"http://{host}")
                 self.assertEqual(status, 200)
+                self.assertIn("Cache-Control: no-store", head)
                 self.assertIn("X-Content-Type-Options: nosniff", head)
                 self.assertTrue(finish_path.exists())
 

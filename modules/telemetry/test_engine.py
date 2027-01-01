@@ -319,6 +319,88 @@ class Tests(unittest.TestCase):
         self.assertEqual(split.reordered, 2)
         self.assertEqual(split.epoch, 3)
 
+    def test_snapshot_history_bounds_bucket_copy_and_handles_stale_windows(self):
+        now = [0.0]
+        e = Engine(clock=lambda: now[0], output_layout="9.1.6")
+        ch = e.channel_count
+        self.assertEqual(ch, 16)
+
+        def pack_916(seq, epoch=1, scale=0.25):
+            samples = [scale + (c % 4) * 0.05 for c in range(ch) for _ in range(480)]
+            return HEADER.pack(b"NSPT", 1, ch, 480, 48000, epoch, seq) + struct.pack(
+                f"<{ch * 480}f", *samples
+            )
+
+        # Populate 3,600 retained buckets (tags 0..3599) directly via engine state,
+        # then ingest a real block into the newest active bucket.
+        e.epoch = 1
+        e.origin = 0
+        e.base = 0
+        for sec in range(3600):
+            seq = sec * 100
+            e.buckets[sec] = dict(
+                first=seq,
+                end=seq + 1,
+                n=480,
+                energy=[480.0 * (0.2 + ((sec + c) % 5) * 0.05) ** 2 for c in range(ch)],
+                peak=[0.2 + ((sec + c) % 5) * 0.05 for c in range(ch)],
+            )
+        e.next_seq = 3599 * 100 + 1
+        e.last_end = e.next_seq
+        now[0] = 3599.01
+        self.assertEqual(len(e.buckets), 3600)
+
+        snap600 = e.snapshot_history(600)
+        self.assertLessEqual(len(snap600["buckets"]), 601)
+        self.assertGreaterEqual(len(snap600["buckets"]), 599)
+        before_mutation = e.build_history(snap600)
+
+        # Mutate the active newest bucket (tag 3599) after taking snap600.
+        self.assertTrue(e.ingest(pack_916(3599 * 100 + 1, scale=0.9)))
+        self.assertEqual(e.build_history(snap600), before_mutation)
+
+        # Full 3600s snapshot and legacy snapshot dict compatibility (no start/request_end).
+        snap3600 = e.snapshot_history(3600)
+        self.assertEqual(len(snap3600["buckets"]), 3600)
+        legacy_snap = {
+            k: snap3600[k]
+            for k in (
+                "epoch",
+                "origin",
+                "base",
+                "last_end",
+                "now_us",
+                "window",
+                "band",
+                "buckets",
+            )
+        }
+        self.assertEqual(e.build_history(snap3600), e.build_history(legacy_snap))
+
+        # Stale stream: advance clock past all retained buckets so window is empty.
+        now[0] = 5000.1
+        stale_snap = e.snapshot_history(600)
+        self.assertEqual(stale_snap["buckets"], [])
+        stale_history = e.build_history(stale_snap)
+        contract.validate(stale_history)
+        self.assertIsNone(stale_history["actualRangeUs"])
+        self.assertEqual(stale_history["coverage"]["validSamples"], 0)
+        for channel in stale_history["channels"]:
+            self.assertEqual(channel["sumSquares"], 0.0)
+            self.assertIsNone(channel["samplePeak"])
+            self.assertIsNone(channel["meanSquare"])
+
+        # Cache key stays quantized by min_tag across sub-second clock ticks in a stale window
+        # and only advances when crossing the next 1-second bucket boundary.
+        stale_key = e.history_cache_key(600, "all")
+        self.assertEqual(stale_key, Engine.history_cache_key_for_snapshot(stale_snap))
+        now[0] = 5000.100001
+        self.assertEqual(e.history_cache_key(600, "all"), stale_key)
+        now[0] = 5000.999999
+        self.assertEqual(e.history_cache_key(600, "all"), stale_key)
+        now[0] = 5001.000001
+        self.assertNotEqual(e.history_cache_key(600, "all"), stale_key)
+
 
 if __name__ == "__main__":
     unittest.main()
