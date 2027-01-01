@@ -741,7 +741,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/assets.rs",
-      "sha256": "7540f7dd76573c3fcf8fbd98ce14445573397a8fa6ca55207b36b202b66ff51f"
+      "sha256": "8ff728d84bf440bdef25dc05de2f00da6793fdc5e63522f951a0b47564873ef7"
     },
     {
       "path": "modules/binaural-renderer/src/bin/merula_binaural_inspect.rs",
@@ -869,7 +869,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/lib.rs",
-      "sha256": "9b34d154161ba7137b938d8e95bc7b9ecb2280161a019ca6e64d6db7c159e0ed"
+      "sha256": "7e697e672e1fc54097a0838853bf5bde91c163b030d598694c4919d2ffd43566"
     },
     {
       "path": "modules/binaural-renderer/src/mesh.rs",
@@ -949,7 +949,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/sofa.rs",
-      "sha256": "3ab07d413947691de5d60d822610e9f45894507e2a9604595be4b9dba902dee0"
+      "sha256": "4e4f606175a224b592b1706280830a7b8366f2ab6a82bc99fb6aa5502a59184b"
     },
     {
       "path": "modules/binaural-renderer/src/sofa/container.rs",
@@ -973,11 +973,11 @@
     },
     {
       "path": "modules/binaural-renderer/src/solver.rs",
-      "sha256": "d58b8b01c109818c7c8747cf58002a85d090bf041b7c5e837f7d7a9436053046"
+      "sha256": "75523fa61f41870d92caab671d99e2c114aec9216bca1274d51140af01658f8e"
     },
     {
       "path": "modules/binaural-renderer/src/solver/holdout.rs",
-      "sha256": "2eaef800c51e2878f0f57a0abeb260651c2c6061d2e4fc24d2cb59cfae2de2c6"
+      "sha256": "08c1b77f61efe5e9c2ee48bdf0b1b9726e59f70d611c7d7c6c00e299452dc981"
     },
     {
       "path": "modules/binaural-renderer/src/transfer.rs",
