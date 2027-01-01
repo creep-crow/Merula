@@ -1459,7 +1459,7 @@
     },
     {
       "path": "modules/croksor/src/dsp/output_processing.rs",
-      "sha256": "2c0c072ff412da3378a859ea08aaf4f4a0594ff9f5127c3ad16647a55acf611f"
+      "sha256": "c0b461ba6e88e95c8e08a2e3553af7be042e50df4555f8511c1029bf730553a1"
     },
     {
       "path": "modules/croksor/src/input/capture_input.rs",

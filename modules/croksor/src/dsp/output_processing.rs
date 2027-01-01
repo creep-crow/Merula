@@ -11048,6 +11048,67 @@ impl Processor {
                 }
                 self.conv_dirty = true;
             }
+            let conv_inactive_settled = self.conv.is_none()
+                || (self.conv_mix == 0.0
+                    && self.target_conv_mix == 0.0
+                    && !self.conv_dirty
+                    && !self.conv_pending_retire);
+            let pre_hptf_tile_ready = steady_conv
+                || (conv_inactive_settled
+                    && (steady_eq
+                        || (eq_bypassed_settled
+                            && self.gains_are_settled(channels, target_boost, &target_trim))));
+            let steady_hptf = channels >= 2
+                && self.config.bypass == 0
+                && self.hptf_conv.is_some()
+                && self.hptf_mix == 1.0
+                && self.target_hptf_mix == 1.0
+                && self.hptf_xfade_left == 0
+                && !self.hptf_pending_retire
+                && self.hptf_gate == [1.0, 1.0]
+                && pre_hptf_tile_ready;
+            if steady_hptf {
+                if !steady_conv {
+                    if steady_eq {
+                        let eq_buf = &self.eq_tile[..tile_frames * channels];
+                        let conv_buf = &mut self.conv_tile[..2 * tile_frames];
+                        for (f_idx, eq_frame) in eq_buf.chunks_exact(channels).enumerate() {
+                            conv_buf[f_idx] = Self::clamp_sample_f64_to_f32(eq_frame[0]);
+                            conv_buf[tile_frames + f_idx] =
+                                Self::clamp_sample_f64_to_f32(eq_frame[1]);
+                        }
+                    } else {
+                        let ch_gain = self.settled_channel_gains(channels);
+                        let gain_l = ch_gain[0];
+                        let gain_r = ch_gain[1];
+                        let conv_buf = &mut self.conv_tile[..2 * tile_frames];
+                        for (f_idx, src) in tile.chunks_exact(channels).enumerate() {
+                            conv_buf[f_idx] = if gain_l == 1.0 {
+                                src[0]
+                            } else {
+                                Self::clamp_sample_f64_to_f32(src[0] as f64 * gain_l)
+                            };
+                            conv_buf[tile_frames + f_idx] = if gain_r == 1.0 {
+                                src[1]
+                            } else {
+                                Self::clamp_sample_f64_to_f32(src[1] as f64 * gain_r)
+                            };
+                        }
+                    }
+                }
+                let conv_buf = &mut self.conv_tile[..2 * tile_frames];
+                let hptf = self.hptf_conv.as_mut().unwrap();
+                for ch in 0..2 {
+                    let ch_slice = &mut conv_buf[ch * tile_frames..(ch + 1) * tile_frames];
+                    hptf.process_channel_block(ch, ch_slice);
+                    for s in ch_slice.iter_mut() {
+                        if !s.is_finite() {
+                            *s = 0.0;
+                        }
+                    }
+                }
+                self.hptf_dirty = true;
+            }
 
             for (f_idx, output) in tile.chunks_exact_mut(channels).enumerate() {
                 let (conv_active, conv_swap_active, conv_xfade_t) = if steady_conv {
@@ -11155,32 +11216,39 @@ impl Processor {
                         boost,
                     },
                 );
-                if self.hptf_mix != self.target_hptf_mix {
-                    let delta = self.target_hptf_mix - self.hptf_mix;
-                    self.hptf_mix = if delta.abs() <= hptf_step {
-                        self.target_hptf_mix
-                    } else {
-                        self.hptf_mix + delta.clamp(-hptf_step, hptf_step)
-                    };
-                    if self.hptf_mix == 0.0
-                        && self.target_hptf_mix == 0.0
-                        && self.hptf_pending_retire
-                    {
-                        self.settle_hptf_inaudible();
-                        if let Some(live) = self.hptf_live.as_ref()
-                            && let Some(old) = self.hptf_conv.take()
-                        {
-                            live.retire(old);
-                        }
-                        self.hptf_pending_retire = false;
-                        self.hptf_dirty = false;
+                if steady_hptf {
+                    if !steady_conv {
+                        aligned[0] = self.conv_tile[f_idx];
+                        aligned[1] = self.conv_tile[tile_frames + f_idx];
                     }
+                } else {
+                    if self.hptf_mix != self.target_hptf_mix {
+                        let delta = self.target_hptf_mix - self.hptf_mix;
+                        self.hptf_mix = if delta.abs() <= hptf_step {
+                            self.target_hptf_mix
+                        } else {
+                            self.hptf_mix + delta.clamp(-hptf_step, hptf_step)
+                        };
+                        if self.hptf_mix == 0.0
+                            && self.target_hptf_mix == 0.0
+                            && self.hptf_pending_retire
+                        {
+                            self.settle_hptf_inaudible();
+                            if let Some(live) = self.hptf_live.as_ref()
+                                && let Some(old) = self.hptf_conv.take()
+                            {
+                                live.retire(old);
+                            }
+                            self.hptf_pending_retire = false;
+                            self.hptf_dirty = false;
+                        }
+                    }
+                    self.process_hptf_frame(
+                        &mut aligned[..channels],
+                        block_offset + f_idx,
+                        block_frames,
+                    );
                 }
-                self.process_hptf_frame(
-                    &mut aligned[..channels],
-                    block_offset + f_idx,
-                    block_frames,
-                );
                 if use_delay_ring {
                     let write_base = delay_write * channels;
                     self.delay[write_base..write_base + channels]
@@ -13333,5 +13401,479 @@ mod test_signal_tests {
         done.store(true, std::sync::atomic::Ordering::Release);
         let observed = consumer.join().unwrap();
         assert!(observed > 0, "consumer should observe published updates");
+    }
+
+    fn make_test_hptf_ir(taps: usize, freq: f32, gain: f32) -> Vec<f32> {
+        let mut ir = vec![0.0_f32; taps];
+        for (i, slot) in ir.iter_mut().enumerate() {
+            let decay = (-(i as f32) / (taps as f32 * 0.25)).exp();
+            *slot = ((i as f32 * freq).sin() * 0.04) * decay;
+        }
+        ir[0] += gain;
+        ir
+    }
+
+    fn make_test_pcm(frames: usize, channels: usize, phase_offset: usize) -> Vec<f32> {
+        let mut buf = vec![0.0_f32; frames * channels];
+        for f in 0..frames {
+            let idx = (phase_offset + f) as f32;
+            for ch in 0..channels {
+                let w = 0.017 * (ch as f32 + 1.0);
+                buf[f * channels + ch] = (idx * w).sin() * 0.25 + (idx * (w * 2.3)).cos() * 0.1;
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn steady_hptf_matches_per_sample_reference_across_tiles_eq_room_conv_and_multichannel() {
+        const HPTF_TAPS: usize = 2048;
+        const ROOM_TAPS: usize = 1024;
+        let hptf_l = make_test_hptf_ir(HPTF_TAPS, 0.13, 0.85);
+        let hptf_r = make_test_hptf_ir(HPTF_TAPS, 0.19, 0.78);
+        let room_l = make_test_hptf_ir(ROOM_TAPS, 0.07, 0.70);
+        let room_r = make_test_hptf_ir(ROOM_TAPS, 0.11, 0.65);
+
+        let block_sizes = [37_usize, 100, 64, 13, 256];
+
+        let verify_case = |label: &str, cfg: Config, with_room_conv: bool| {
+            let channels = cfg.channels as usize;
+            let mut proc_hptf = Processor::new(cfg).unwrap();
+            let mut proc_ref = Processor::new(cfg).unwrap();
+
+            if with_room_conv {
+                let mut refs: Vec<Option<&[f32]>> = Vec::with_capacity(channels);
+                for ch in 0..channels {
+                    refs.push(Some(if ch % 2 == 0 {
+                        room_l.as_slice()
+                    } else {
+                        room_r.as_slice()
+                    }));
+                }
+                let room_a =
+                    crate::convolution::ConvolverBank::from_impulses(&refs, true, 0.0).unwrap();
+                let room_b =
+                    crate::convolution::ConvolverBank::from_impulses(&refs, true, 0.0).unwrap();
+                proc_hptf.set_prepared_convolution(Some(Box::new(room_a)));
+                proc_ref.set_prepared_convolution(Some(Box::new(room_b)));
+            }
+
+            let hptf_bank = crate::convolution::ConvolverBank::from_impulses(
+                &[Some(hptf_l.as_slice()), Some(hptf_r.as_slice())],
+                true,
+                0.0,
+            )
+            .unwrap();
+            let mut ref_hptf = crate::convolution::ConvolverBank::from_impulses(
+                &[Some(hptf_l.as_slice()), Some(hptf_r.as_slice())],
+                true,
+                0.0,
+            )
+            .unwrap();
+            proc_hptf.set_prepared_hptf(Some(Box::new(hptf_bank)));
+
+            let mut phase = 0_usize;
+            for &frames in &block_sizes {
+                let mut actual = make_test_pcm(frames, channels, phase);
+                let mut expected = actual.clone();
+                phase += frames;
+
+                proc_hptf.process(&mut actual).unwrap();
+                proc_ref.process(&mut expected).unwrap();
+                for frame in expected.chunks_exact_mut(channels) {
+                    let wl = ref_hptf.process_sample(0, frame[0]);
+                    let wr = ref_hptf.process_sample(1, frame[1]);
+                    frame[0] = if wl.is_finite() { wl } else { 0.0 };
+                    frame[1] = if wr.is_finite() { wr } else { 0.0 };
+                }
+
+                for (idx, (&a, &e)) in actual.iter().zip(expected.iter()).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        e.to_bits(),
+                        "{label} (frames={frames}): mismatch at sample {idx} (actual={a}, expected={e})"
+                    );
+                }
+                assert!(
+                    proc_hptf.hptf_dirty,
+                    "{label} (frames={frames}): expected hptf_dirty to be set"
+                );
+            }
+        };
+
+        // 1) Stereo, bypassed EQ, unity gain, no room conv.
+        verify_case(
+            "stereo_bypass_eq_unity",
+            Config {
+                channels: 2,
+                sample_rate: 48_000,
+                bypass: 0,
+                master: 1.0,
+                limiter: 0,
+                ..Config::default()
+            },
+            false,
+        );
+
+        // 2) Stereo, bypassed EQ, settled non-unity master & per-channel trims.
+        let mut trim = [1.0_f64; 32];
+        trim[0] = 0.82;
+        trim[1] = 1.15;
+        verify_case(
+            "stereo_bypass_eq_settled_gains",
+            Config {
+                channels: 2,
+                sample_rate: 48_000,
+                bypass: 0,
+                master: 0.75,
+                trim,
+                limiter: 0,
+                ..Config::default()
+            },
+            false,
+        );
+
+        // 3) Stereo, steady active EQ, no room conv.
+        let mut eq_cfg = Config {
+            channels: 2,
+            sample_rate: 48_000,
+            bypass: 0,
+            master: 0.9,
+            limiter: 0,
+            eq_enabled: 1,
+            eq_global_count: 1,
+            eq_preamp_db: -1.5,
+            ..Config::default()
+        };
+        eq_cfg.eq_global_bands[0] = EqBand {
+            enabled: 1,
+            filter_type: EQ_FILTER_PK,
+            frequency_hz: 1200.0,
+            gain_db: 2.5,
+            q: 1.4,
+        };
+        verify_case("stereo_steady_eq", eq_cfg, false);
+
+        // 4) Stereo, active room convolution (steady_conv + steady_hptf), bypassed EQ.
+        verify_case(
+            "stereo_room_conv_bypass_eq",
+            Config {
+                channels: 2,
+                sample_rate: 48_000,
+                bypass: 0,
+                master: 1.0,
+                limiter: 0,
+                ..Config::default()
+            },
+            true,
+        );
+
+        // 5) Stereo, steady active EQ + active room convolution.
+        verify_case("stereo_steady_eq_and_room_conv", eq_cfg, true);
+
+        // 6) Multi-channel (6 ch): bypassed EQ, no room conv (ch 0..2 HpTF, ch 2..6 untouched).
+        let mut mc_trim = [1.0_f64; 32];
+        mc_trim[0] = 0.9;
+        mc_trim[1] = 1.05;
+        mc_trim[2] = 0.7;
+        mc_trim[3] = 0.85;
+        verify_case(
+            "multichannel_6ch_bypass_eq",
+            Config {
+                channels: 6,
+                sample_rate: 48_000,
+                bypass: 0,
+                master: 0.85,
+                trim: mc_trim,
+                limiter: 0,
+                ..Config::default()
+            },
+            false,
+        );
+
+        // 7) Multi-channel (6 ch): steady EQ + active room conv (ch 0..2 room+HpTF, ch 2..6 room only).
+        let mut mc_eq_cfg = eq_cfg;
+        mc_eq_cfg.channels = 6;
+        verify_case("multichannel_6ch_steady_eq_and_room_conv", mc_eq_cfg, true);
+    }
+
+    #[test]
+    fn hptf_gate_fades_fall_back_to_per_sample_and_reset_history_at_zero() {
+        const CHANNELS: usize = 2;
+        const TAPS: usize = 1024;
+        // Delayed impulse at tap 512 makes stale FDL replay immediately obvious.
+        let mut ir = vec![0.0_f32; TAPS];
+        ir[0] = 0.5;
+        ir[512] = 0.4;
+
+        let cfg = Config {
+            channels: CHANNELS as u32,
+            sample_rate: 48_000,
+            bypass: 0,
+            master: 1.0,
+            limiter: 0,
+            ..Config::default()
+        };
+        let mut proc = Processor::new(cfg).unwrap();
+        let hptf = crate::convolution::ConvolverBank::from_impulses(
+            &[Some(ir.as_slice()), Some(ir.as_slice())],
+            true,
+            0.0,
+        )
+        .unwrap();
+        let mut ref_bank = crate::convolution::ConvolverBank::from_impulses(
+            &[Some(ir.as_slice()), Some(ir.as_slice())],
+            true,
+            0.0,
+        )
+        .unwrap();
+        proc.set_prepared_hptf(Some(Box::new(hptf)));
+
+        // 1) Steady active block (hits steady_hptf), populates FDL history.
+        let mut steady_buf = make_test_pcm(100, CHANNELS, 0);
+        let steady_in = steady_buf.clone();
+        proc.process(&mut steady_buf).unwrap();
+        for (f, frame) in steady_in.chunks_exact(CHANNELS).enumerate() {
+            let wl = ref_bank.process_sample(0, frame[0]);
+            let wr = ref_bank.process_sample(1, frame[1]);
+            assert_eq!(steady_buf[f * 2].to_bits(), wl.to_bits());
+            assert_eq!(steady_buf[f * 2 + 1].to_bits(), wr.to_bits());
+        }
+
+        // 2) Partial constant gate [0.5, 0.5] must fall back to per-sample blending.
+        proc.set_hptf_gate([0.5, 0.5]);
+        let mut half_buf = make_test_pcm(73, CHANNELS, 100);
+        let half_in = half_buf.clone();
+        proc.process(&mut half_buf).unwrap();
+        for (f, frame) in half_in.chunks_exact(CHANNELS).enumerate() {
+            let wl = ref_bank.process_sample(0, frame[0]);
+            let wr = ref_bank.process_sample(1, frame[1]);
+            let exp_l = frame[0].mul_add(0.5, wl * 0.5);
+            let exp_r = frame[1].mul_add(0.5, wr * 0.5);
+            assert_eq!(half_buf[f * 2].to_bits(), exp_l.to_bits());
+            assert_eq!(half_buf[f * 2 + 1].to_bits(), exp_r.to_bits());
+        }
+
+        // 3) Gate ramp [1.0, 0.0] over 64 frames: sample-accurate linear fade to dry.
+        proc.set_hptf_gate([1.0, 0.0]);
+        let mut fade_buf = make_test_pcm(64, CHANNELS, 200);
+        let fade_in = fade_buf.clone();
+        proc.process(&mut fade_buf).unwrap();
+        for (f, frame) in fade_in.chunks_exact(CHANNELS).enumerate() {
+            let t = (f + 1) as f32 / 64.0;
+            let gate = 1.0_f32 + (0.0_f32 - 1.0_f32) * t;
+            let mix = gate.clamp(0.0, 1.0);
+            if mix == 0.0 {
+                ref_bank.reset();
+                assert_eq!(fade_buf[f * 2].to_bits(), frame[0].to_bits());
+                assert_eq!(fade_buf[f * 2 + 1].to_bits(), frame[1].to_bits());
+            } else {
+                let wl = ref_bank.process_sample(0, frame[0]);
+                let wr = ref_bank.process_sample(1, frame[1]);
+                let exp_l = frame[0].mul_add(1.0 - mix, wl * mix);
+                let exp_r = frame[1].mul_add(1.0 - mix, wr * mix);
+                assert_eq!(fade_buf[f * 2].to_bits(), exp_l.to_bits());
+                assert_eq!(fade_buf[f * 2 + 1].to_bits(), exp_r.to_bits());
+            }
+        }
+        // Final sample of [1.0, 0.0] reached mix == 0.0 and cleared history.
+        assert!(
+            !proc.hptf_dirty,
+            "gate reaching 0.0 must clear hptf_dirty and reset FDL history"
+        );
+
+        // 4) Reopen gate to [1.0, 1.0] with silence: no stale delayed impulse from tap 512 may appear.
+        proc.set_hptf_gate([1.0, 1.0]);
+        let mut silence = vec![0.0_f32; 700 * CHANNELS];
+        proc.process(&mut silence).unwrap();
+        assert_eq!(
+            peak_of_channel(&silence, CHANNELS, 0),
+            0.0,
+            "stale L HpTF history leaked after gate=0 reset"
+        );
+        assert_eq!(
+            peak_of_channel(&silence, CHANNELS, 1),
+            0.0,
+            "stale R HpTF history leaked after gate=0 reset"
+        );
+    }
+
+    #[test]
+    fn live_hptf_snapshot_crossfade_and_retirement_transitions() {
+        const CHANNELS: usize = 2;
+        const TAPS: usize = 1024;
+        let ir_a = make_test_hptf_ir(TAPS, 0.11, 0.9);
+        let ir_b = make_test_hptf_ir(TAPS, 0.23, 0.6);
+
+        let cfg = Config {
+            channels: CHANNELS as u32,
+            sample_rate: 48_000,
+            bypass: 0,
+            master: 1.0,
+            limiter: 0,
+            ..Config::default()
+        };
+        let mut proc = Processor::new(cfg).unwrap();
+        let live_hptf = proc.attach_live_hptf();
+
+        // 1) Publish initial snapshot A and ramp into steady state.
+        let bank_a = crate::convolution::ConvolverBank::from_impulses(
+            &[Some(ir_a.as_slice()), Some(ir_a.as_slice())],
+            true,
+            0.0,
+        )
+        .unwrap();
+        live_hptf.publish(Some(Box::new(bank_a))).unwrap();
+
+        let mut ramp_in = make_test_pcm(XFADE_FRAMES as usize + 64, CHANNELS, 0);
+        proc.process(&mut ramp_in).unwrap();
+        assert_eq!(proc.hptf_mix, 1.0);
+        assert_eq!(proc.target_hptf_mix, 1.0);
+        assert_eq!(proc.hptf_xfade_left, 0);
+        assert!(!proc.hptf_pending_retire);
+
+        // 2) Publish snapshot B while A is active: triggers XFADE_FRAMES crossfade.
+        let bank_b = crate::convolution::ConvolverBank::from_impulses(
+            &[Some(ir_b.as_slice()), Some(ir_b.as_slice())],
+            true,
+            0.0,
+        )
+        .unwrap();
+        let mut ref_b = crate::convolution::ConvolverBank::from_impulses(
+            &[Some(ir_b.as_slice()), Some(ir_b.as_slice())],
+            true,
+            0.0,
+        )
+        .unwrap();
+        live_hptf.publish(Some(Box::new(bank_b))).unwrap();
+
+        // Process across the full crossfade window with a constant DC signal to verify smooth transition.
+        let xfade_len = XFADE_FRAMES as usize;
+        let mut xfade_buf = vec![0.4_f32; xfade_len * CHANNELS];
+        proc.process(&mut xfade_buf).unwrap();
+        for (f, frame) in xfade_buf.chunks_exact(CHANNELS).enumerate() {
+            let _ = ref_b.process_sample(0, 0.4);
+            let _ = ref_b.process_sample(1, 0.4);
+            assert!(
+                frame[0].is_finite() && frame[1].is_finite(),
+                "non-finite output during HpTF snapshot crossfade at frame {f}"
+            );
+            assert!(
+                frame[0].abs() > 0.05,
+                "unexpected dry dip during HpTF snapshot crossfade at frame {f}: {}",
+                frame[0]
+            );
+        }
+        assert_eq!(proc.hptf_xfade_left, 0);
+        assert!(
+            proc.hptf_prev.is_none(),
+            "previous HpTF bank must be retired once crossfade completes"
+        );
+        live_hptf.reclaim_retired();
+
+        // 3) Steady-state block after crossfade must use steady_hptf and match ref_b bit-for-bit.
+        let mut post_xfade = make_test_pcm(100, CHANNELS, 500);
+        let post_in = post_xfade.clone();
+        proc.process(&mut post_xfade).unwrap();
+        for (f, frame) in post_in.chunks_exact(CHANNELS).enumerate() {
+            let wl = ref_b.process_sample(0, frame[0]);
+            let wr = ref_b.process_sample(1, frame[1]);
+            assert_eq!(post_xfade[f * 2].to_bits(), wl.to_bits());
+            assert_eq!(post_xfade[f * 2 + 1].to_bits(), wr.to_bits());
+        }
+
+        // 4) Publish None to ramp down and retire bank B.
+        live_hptf.publish(None).unwrap();
+        let mut half_retire = make_test_pcm(xfade_len / 2, CHANNELS, 700);
+        proc.process(&mut half_retire).unwrap();
+        assert!(
+            proc.hptf_pending_retire,
+            "hptf_pending_retire should remain set mid-fadeout"
+        );
+        assert!(proc.hptf_mix > 0.0 && proc.hptf_mix < 1.0);
+
+        let mut finish_retire = make_test_pcm(xfade_len, CHANNELS, 900);
+        proc.process(&mut finish_retire).unwrap();
+        assert_eq!(proc.hptf_mix, 0.0);
+        assert!(!proc.hptf_pending_retire);
+        assert!(!proc.hptf_dirty);
+        assert!(
+            proc.hptf_conv.is_none(),
+            "active HpTF bank must be retired after fade-out completes"
+        );
+        live_hptf.reclaim_retired();
+
+        // 5) Subsequent block after retirement must be bit-exact dry.
+        let mut dry_after = make_test_pcm(100, CHANNELS, 1200);
+        let dry_expected = dry_after.clone();
+        proc.process(&mut dry_after).unwrap();
+        for (idx, (&a, &e)) in dry_after.iter().zip(dry_expected.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                e.to_bits(),
+                "sample {idx} after HpTF retirement was not bit-exact dry"
+            );
+        }
+    }
+
+    #[test]
+    fn hptf_unsettled_gain_ramp_falls_back_to_per_sample_then_resumes_steady_tile() {
+        const CHANNELS: usize = 2;
+        const TAPS: usize = 512;
+        let ir_l = make_test_hptf_ir(TAPS, 0.13, 0.85);
+        let ir_r = make_test_hptf_ir(TAPS, 0.19, 0.78);
+
+        let mut cfg = Config {
+            channels: CHANNELS as u32,
+            sample_rate: 48_000,
+            bypass: 0,
+            master: 1.0,
+            limiter: 0,
+            ..Config::default()
+        };
+        let mut proc_hptf = Processor::new(cfg).unwrap();
+        let mut proc_ref = Processor::new(cfg).unwrap();
+        let live_hptf_cfg = proc_hptf.attach_live_control();
+        let live_ref_cfg = proc_ref.attach_live_control();
+
+        let hptf_bank = crate::convolution::ConvolverBank::from_impulses(
+            &[Some(ir_l.as_slice()), Some(ir_r.as_slice())],
+            true,
+            0.0,
+        )
+        .unwrap();
+        let mut ref_hptf = crate::convolution::ConvolverBank::from_impulses(
+            &[Some(ir_l.as_slice()), Some(ir_r.as_slice())],
+            true,
+            0.0,
+        )
+        .unwrap();
+        proc_hptf.set_prepared_hptf(Some(Box::new(hptf_bank)));
+
+        // Trigger a master gain ramp while EQ is bypassed and HpTF is active.
+        cfg.master = 0.5;
+        live_hptf_cfg.publish(cfg).unwrap();
+        live_ref_cfg.publish(cfg).unwrap();
+
+        for (step, &frames) in [37_usize, 100, XFADE_FRAMES as usize, 100]
+            .iter()
+            .enumerate()
+        {
+            let mut actual = make_test_pcm(frames, CHANNELS, step * 200);
+            let mut expected = actual.clone();
+            proc_hptf.process(&mut actual).unwrap();
+            proc_ref.process(&mut expected).unwrap();
+            for frame in expected.chunks_exact_mut(CHANNELS) {
+                frame[0] = ref_hptf.process_sample(0, frame[0]);
+                frame[1] = ref_hptf.process_sample(1, frame[1]);
+            }
+            for (idx, (&a, &e)) in actual.iter().zip(expected.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    e.to_bits(),
+                    "gain ramp step {step} (frames={frames}): mismatch at sample {idx}"
+                );
+            }
+        }
     }
 }
