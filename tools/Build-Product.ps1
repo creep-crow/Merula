@@ -81,6 +81,7 @@ Copy-Item -Path "$root/modules/native-capture/profiles/*" -Destination $profiles
 if($LASTEXITCODE){throw 'Stereo downmix filter generation failed'}
 Build-Step 'modules/zig-scheduler/Build.ps1' @('-TargetDirectory','build/nsp-product','-SkipTests')
 Copy-Item -LiteralPath (Join-Path $root 'modules/zig-scheduler/Download-SofaCatalog.ps1') -Destination (Join-Path $root 'build/nsp-product/Download-SofaCatalog.ps1') -Force
+Copy-Item -LiteralPath (Join-Path $root 'tools/Merula-PathGuard.ps1') -Destination (Join-Path $root 'build/nsp-product/Merula-PathGuard.ps1') -Force
 $ini=Join-Path $root 'build/fsa-integration/merula.ini'
 if(-not(Test-Path -LiteralPath $ini)){
  New-Item -ItemType Directory -Force (Split-Path $ini)|Out-Null

@@ -270,7 +270,8 @@ function Start-DownloaderProcess {
         [string]$MetricsFile,
         [string]$AllowedRoot = '',
         [int]$MaxConcurrency = 6,
-        [int]$RetryBaseDelayMs = 40
+        [int]$RetryBaseDelayMs = 40,
+        [string]$ScriptPath = $downloaderScript
     )
     $pwshExe = Get-PowerShellExe
     $isWin = ($PSVersionTable.PSEdition -eq 'Desktop' -or $IsWindows)
@@ -281,7 +282,7 @@ function Start-DownloaderProcess {
         $argList.Add('Bypass')
     }
     $argList.Add('-File')
-    $argList.Add($downloaderScript)
+    $argList.Add($ScriptPath)
     $argList.Add('-PackId')
     $argList.Add($PackId)
     $argList.Add('-Destination')
@@ -336,10 +337,11 @@ function Invoke-DownloaderSync {
         [string]$MetricsFile,
         [string]$AllowedRoot = '',
         [int]$MaxConcurrency = 6,
-        [int]$RetryBaseDelayMs = 40
+        [int]$RetryBaseDelayMs = 40,
+        [string]$ScriptPath = $downloaderScript
     )
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $proc = Start-DownloaderProcess -PackId $PackId -Destination $Destination -StatusFile $StatusFile -CancelFile $CancelFile -BaseUrl $BaseUrl -MetricsFile $MetricsFile -AllowedRoot $AllowedRoot -MaxConcurrency $MaxConcurrency -RetryBaseDelayMs $RetryBaseDelayMs
+    $proc = Start-DownloaderProcess -PackId $PackId -Destination $Destination -StatusFile $StatusFile -CancelFile $CancelFile -BaseUrl $BaseUrl -MetricsFile $MetricsFile -AllowedRoot $AllowedRoot -MaxConcurrency $MaxConcurrency -RetryBaseDelayMs $RetryBaseDelayMs -ScriptPath $ScriptPath
     $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
     $stderrTask = $proc.StandardError.ReadToEndAsync()
     $proc.WaitForExit()
@@ -668,6 +670,23 @@ try {
     }
 
     Write-Output 'Confinement skip-existing/count regression tests passed (RIEC, SADIE II, HUTUBS).'
+
+    # 8. Standalone staged product-directory copy resolves sibling Merula-PathGuard.ps1 without parent repo tree
+    [System.IO.File]::WriteAllBytes($hutubsLastTarget, (New-SyntheticHdf5Bytes -Tag 'pp90_HRIRs_measured.sofa'))
+    $stagedProductDir = Join-Path $tempRoot 'standalone-product'
+    New-Item -ItemType Directory -Force -Path $stagedProductDir | Out-Null
+    $stagedDownloader = Join-Path $stagedProductDir 'Download-SofaCatalog.ps1'
+    $stagedPathGuard = Join-Path $stagedProductDir 'Merula-PathGuard.ps1'
+    Copy-Item -LiteralPath $downloaderScript -Destination $stagedDownloader -Force
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'tools/Merula-PathGuard.ps1') -Destination $stagedPathGuard -Force
+
+    $stagedStatus = Join-Path $confinedStatusDir 'staged-product.status.json'
+    $stagedMetrics = Join-Path $confinedStatusDir 'staged-product.metrics.json'
+    $server.ResetStats()
+    $stagedRes = Invoke-DownloaderSync -PackId 'hutubs-measured-44k' -Destination $hutubsEscDir -StatusFile $stagedStatus -CancelFile '' -BaseUrl $baseUrl -MetricsFile $stagedMetrics -AllowedRoot $confinedHome -MaxConcurrency 2 -RetryBaseDelayMs 10 -ScriptPath $stagedDownloader
+    Assert-True ($stagedRes.ExitCode -eq 0) "Standalone staged product-dir invocation should exit 0, got $($stagedRes.ExitCode): $($stagedRes.Stderr)"
+    Assert-True ($stagedRes.Status.status -eq 'downloaded') "Standalone staged product-dir status should be 'downloaded', got '$($stagedRes.Status.status)'"
+    Write-Output 'Standalone staged product-directory layout regression test passed.'
 
     Write-Output 'Download-SofaCatalog.ps1 benchmark and regression tests passed.'
 } finally {
