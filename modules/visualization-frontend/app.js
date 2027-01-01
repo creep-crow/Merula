@@ -1896,10 +1896,14 @@ window.addEventListener('keydown',e=>{
   const button=$('signalPathRecenter');
   if(!obsLastTracking||!button||button.disabled||$('signalPath').hidden)return;
   e.preventDefault?.();
-  if(!$('signalPath').open)$('signalPath').open=true;
+  if(!$('signalPath').open){
+    $('signalPath').open=true;
+    flushSignalPathSummary();
+    flushSignalPathDiagnostics();
+  }
   return recenterFromObservatory();
 });
-function disconnect(){socketGeneration++;clearInterval(signalPathTimer);clearObsRecenterPoll();obsRecenterRequest=null;renderSignalPathTracking(false,null,null);outputLevel=null;showOutputLevel();$('signalPath').hidden=true;if($('binaspectPanel'))$('binaspectPanel').hidden=true;resetBinaspectState();$('signalSpatialWarning').hidden=true;if($('signalPathDiagnostics'))$('signalPathDiagnostics').open=false;if(socket){socket.close();socket=null;}negotiated=false;syncConnectButton();}
+function disconnect(){socketGeneration++;clearInterval(signalPathTimer);clearObsRecenterPoll();obsRecenterRequest=null;renderSignalPathTracking(false,null,null);outputLevel=null;showOutputLevel();$('signalPath').hidden=true;resetSignalPathState();if($('binaspectPanel'))$('binaspectPanel').hidden=true;resetBinaspectState();$('signalSpatialWarning').hidden=true;if($('signalPathDiagnostics'))$('signalPathDiagnostics').open=false;if(socket){socket.close();socket=null;}negotiated=false;syncConnectButton();}
 function updateHistoryControls(){
   for(const button of historyButtons){
     const seconds=Number(button.dataset.window);
@@ -2078,14 +2082,32 @@ function stopLiveConnection(){const wasConnected=socket?.readyState===WebSocket.
 const spaciousInspector=matchMedia('(min-height: 1020px) and (min-width: 768px)');
 let pathPreference=false;
 const pathPanel=$('signalPath');
+const pathDiagnosticsPanel=$('signalPathDiagnostics');
 pathPanel.open=spaciousInspector.matches;
 pathPanel.addEventListener('toggle',()=>{
   if(pathPanel.open!==spaciousInspector.matches)pathPreference=true;
+  if(pathPanel.open){
+    flushSignalPathSummary();
+    flushSignalPathDiagnostics();
+  }
+});
+pathDiagnosticsPanel?.addEventListener?.('toggle',()=>{
+  if(pathDiagnosticsPanel.open)flushSignalPathDiagnostics();
 });
 spaciousInspector.addEventListener?.('change',()=>{
-  if(!pathPreference)pathPanel.open=spaciousInspector.matches;
+  if(!pathPreference){
+    pathPanel.open=spaciousInspector.matches;
+    if(pathPanel.open){
+      flushSignalPathSummary();
+      flushSignalPathDiagnostics();
+    }
+  }
 });
 let signalPathTimer;
+let latestSignalPath=null;
+function resetSignalPathState(){
+  latestSignalPath=null;
+}
 function binaspectMetaFromSignalPath(status){
   const settings=status?.binauralSettings;
   const calibration=status?.headphoneCalibration ?? settings?.headphoneCalibration;
@@ -2148,7 +2170,129 @@ function binauralDiagnostics(metrics,settings,tracking,pathStatus=null){
     ...(pathStatus?.iamfIngress == null ? [] : [[t('app.binaspect.iamfIngress'), formatBinaspectIngressState(pathStatus.iamfIngress)]]),
   ];
 }
+function signalPathActivity(count, prior) {
+  return !Number.isFinite(count) ? t('common.waitingSample')
+    : t('app.signal.activity', {
+        state: prior === undefined ? t('common.waitingSample') : count > prior ? t('common.active') : t('common.idle'),
+        count: count.toLocaleString(),
+      });
+}
+function signalPathViewData(status) {
+  const input = status?.input;
+  const wasapi = status?.outputBackend === 'wasapi';
+  const output = wasapi ? status.output?.stats : null;
+  const spatial = Array.isArray(input?.spatialBlocks) ? input.spatialBlocks.reduce((total, value) => total + value, 0) : undefined;
+  const binaural = status?.adapter === 'Binaural';
+  const spatialAudio = binaural && wasapi && status.output?.state === 'running'
+    ? spatialAudioState(status.output.spatialAudio, output?.mode) : null;
+  const mode = status?.binauralMetrics?.mode;
+  const modeKey = Number.isInteger(mode) && ['config.binaural.crossfeed', 'config.binaural.hybrid', 'config.binaural.brir'][mode];
+  const adapter = binaural ? t(modeKey || 'config.binaural.title') : status?.adapter;
+  const backend = wasapi ? 'WASAPI' : status?.outputBackend === 'asio' ? 'ASIO' : status?.outputBackend === 'aoip' ? 'AoIP' : null;
+  const outputPathLabel = [status?.rendererLayout, adapter, status?.deviceLayout, backend].filter(Boolean).join(' → ') || '–';
+  const measured = postDspReading(status?.postDsp);
+  const peakLabel = measured?.peak ?? t('common.unavailable');
+  const peakRow = [t('app.signal.postDspPeak'), peakLabel, measured?.over ? 'clip' : ''];
+  const maxRow = measured ? [t('app.signal.postDspMax'), measured.max, measured.overFrames ? 'clip' : ''] : null;
+  return {input, wasapi, output, spatial, binaural, spatialAudio, backend, outputPathLabel, measured, peakRow, maxRow};
+}
+function flushSignalPathSummary() {
+  if (!latestSignalPath || !pathPanel?.open) return;
+  const {status, previous} = latestSignalPath;
+  const {input, spatial, spatialAudio, backend, outputPathLabel, peakRow, maxRow} = signalPathViewData(status);
+  rows($('signalPathSummary'), [
+    [t('app.signal.outputChain'), outputPathLabel],
+    ...(spatialAudio?.warning ? [[t('config.spatial.label'), spatialAudio.label, 'clip']] : []),
+    [t('app.signal.spatialStream'), input ? signalPathActivity(spatial, previous?.spatial) : t('common.waitingSample')],
+    peakRow,
+    ...(maxRow ? [maxRow] : []),
+  ]);
+  $('signalPathSummary').title = t('app.signal.postDspHelp');
+  const reportedRate = status?.deviceSampleRate;
+  $('signalPathDiagMeta').textContent = [backend, Number.isFinite(reportedRate) && reportedRate > 0 ? formatSampleRate(reportedRate) : null].filter(Boolean).join(' · ');
+}
+function flushSignalPathDiagnostics() {
+  if (!latestSignalPath || !pathPanel?.open || !pathDiagnosticsPanel?.open) return;
+  const {status, previous} = latestSignalPath;
+  const {input, wasapi, output, spatial, binaural, spatialAudio, outputPathLabel, measured, peakRow, maxRow} = signalPathViewData(status);
+  const limiter = input?.limiter;
+  const meter = [limiter?.masterDb, limiter?.appliedGainDb, limiter?.postPeakDbfs, limiter?.reductionDb].every(Number.isFinite) ? limiter : null;
+  const loudness = wasapi ? status.output?.loudness : null;
+  const gain = meter ? displayNumber(meter.masterDb + meter.appliedGainDb, 1) : null;
+  const worker = input?.pcmUpmixWorker;
+  const mft = status?.mediaFoundation;
+  const pcmCapture = status?.pcm;
+  const browser = status?.browserIdentity;
+  const rates = deviceRateRows(status);
+  if (spatialAudio) rates.push([t('config.spatial.label'), spatialAudio.label, spatialAudio.warning ? 'clip' : '']);
+  const deviceFrames = frameTotal(status?.output?.writtenFrames ?? output?.writtenFrames, status?.output?.writtenSeconds);
+  const sourceFrames = frameTotal(status?.output?.sourceFrames, status?.output?.sourceSeconds);
+  rows($('signalPathRows'), [
+    ...(status?.rendererLayout ? [[t('app.signal.outputChain'), outputPathLabel]] : []),
+    ...rates,
+    ...(sourceFrames !== null ? [[t('app.signal.sourceFrames'), sourceFrames]] : []),
+    ...(deviceFrames !== null ? [[t('app.signal.deviceFrames'), deviceFrames]] : []),
+    ...(binaural ? binauralDiagnostics(status.binauralMetrics, status.binauralSettings, status.headTracking, status) : []),
+    ...(mft ? [['Media Foundation', mft.state ?? t('common.notReceived')]] : []),
+    ...(pcmCapture ? [[t('app.signal.pcmCapture'), pcmCapture.state ?? t('common.loaded')]] : []),
+    ...(pcmCapture?.activeSources == null ? [] : [
+      [t('app.signal.pcmStreams'), `${pcmCapture.activeSources} / ${pcmCapture.attachedSources} / ${pcmCapture.slotLimit}`],
+      [t('app.signal.pcmCapacityMisses'), String(pcmCapture.capacityMisses)],
+    ]),
+    [t('app.signal.browserIdentity'), browser?.state ?? (pcmCapture?.browserIdentity ? t('app.signal.waitingBind') : t('common.notEnabled'))],
+    ...(worker ? [[t('app.signal.inferenceDevice'), worker.inferenceBackend ?? worker.configuredBackend],
+      [t('app.signal.jointScheduling'), [worker.cpuFailover ? t('app.signal.cpuFallback') : '', worker.inferenceMmcssRegistered || worker.mmcssRegistered ? 'MMCSS' : '', worker.inferenceEfficientCorePreferred ? t('app.signal.ecorePreferred') : ''].filter(Boolean).join(' / ') || t('app.signal.defaultScheduling')]] : []),
+    ...(input ? [
+    [t('app.signal.rendererInstances'), String(status.rendererInstances ?? '–')],
+    [t('app.signal.spatialStream'), signalPathActivity(spatial, previous?.spatial)],
+    [t('app.signal.regularPcm'), signalPathActivity(input.pcmBlocks, previous?.pcm)],
+    [t('app.signal.upmix480'), input.pcmUpmixLoaded ? t('app.signal.upmixBlocks', {blocks: input.upmixedPcmBlocks?.toLocaleString() ?? '–', fallback: input.pcmUpmixFallbackBlocks ?? '–'}) : t('common.notEnabled')],
+    ...(input.pcmUpmixWorker?.nonfiniteVocalHops == null ? [] : [
+      [t('app.signal.vocalProtection'), t('app.signal.timesCount', {count: input.pcmUpmixWorker.nonfiniteVocalHops.toLocaleString()})],
+    ]),
+    [t('app.signal.upmixWithSpatial'), t('app.signal.blocksCount', {count: input.upmixedWithSpatialBlocks?.toLocaleString() ?? '–'})],
+    ...(Array.isArray(input.pcmBlocksByLane) ? [
+      [t('app.signal.pcmBlocksByLane'), input.pcmBlocksByLane.map((count, lane) => `${lane + 1}: ${count.toLocaleString()}`).join(' / ')],
+    ] : []),
+    ...(status.unifiedSlotProfile ? [
+      [t('app.signal.slotPolicy'), status.unifiedSlotProfile === 'dtsxHtCompact' ? 'DTS:X HT 4+4 → 8+8' : t('common.standard')],
+    ] : []),
+    ...(status.unifiedPrimaryPolicy ? [
+      [t('app.signal.primaryPolicy'), status.unifiedPrimaryPolicy === 'objectCount' ? t('app.signal.policyObjectCount') : t('app.signal.policyLegacy')],
+    ] : []),
+    ...(input.preparedSpatialSlots == null || input.preparedPcmSlots == null ? [] : [
+      [t('app.signal.preparedSlots'), `${input.preparedSpatialSlots} / ${input.preparedPcmSlots}`],
+    ]),
+    ...(input.expansionDrops == null ? [] : [
+      [t('app.signal.expansionDrops'), input.expansionDrops.toLocaleString()],
+    ]),
+    ...(input.objectBudgetDrops == null ? [] : [
+      [t('app.signal.objectBudgetDrops'), input.objectBudgetDrops.toLocaleString()],
+    ]),
+    ...(input.objectTapTruncatedRecords == null ? [] : [
+      [t('app.signal.truncatedRecords'), t('app.signal.truncatedValue', {records: input.objectTapTruncatedRecords.toLocaleString(), blocks: input.objectTapTruncatedBlocks.toLocaleString()})],
+    ]),
+    ...(status.receiverRoutes ? [
+      [t('app.signal.captureRoutes'), `${status.receiverRoutes.registeredSlots} / ${status.receiverRoutes.slotLimit}`],
+      [t('app.signal.captureCapacityDrops'), status.receiverRoutes.capacityDrops.toLocaleString()],
+      [t('app.signal.captureRecycled'), status.receiverRoutes.recycledRoutes.toLocaleString()],
+      [t('app.signal.captureStaleDrops'), status.receiverRoutes.staleSourceDrops.toLocaleString()],
+    ] : []),
+    [t('app.signal.ingressDrops'), `${input.discardedBlocks ?? '–'} / ${input.queueRejected ?? '–'}`],
+    ] : []),
+    ...(wasapi && status.output?.state ? [['WASAPI', wasapiState(status.output)]] : []),
+    ...(meter ? [[t('app.signal.gainLimiter'), `${gain} dB / −${meter.reductionDb.toFixed(1)} dB`]] : []),
+    ...(loudness ? [
+      [t('app.signal.hardwareAttenuation'), Number.isFinite(loudness.hardwareAttenuationDb) ? `${displayNumber(loudness.hardwareAttenuationDb, 1)} dB` : t('common.unavailable')],
+      [t('app.signal.loudnessGain'), Array.isArray(meter?.loudnessGainDb) && meter.loudnessGainDb.every(Number.isFinite) ? meter.loudnessGainDb.map(db => `+${db.toFixed(1)} dB`).join(' / ') : t('common.waitingLevel')],
+    ] : []),
+    ...(!measured && meter && meter.frames > 0 ? [[t('app.signal.postLimiterPeak'), `${displayNumber(meter.postPeakDbfs, 1)} dBFS`]] : []),
+    peakRow,
+    ...(maxRow ? [maxRow, [t('app.signal.postDspOver'), measured.overFrames.toLocaleString(), measured.overFrames ? 'clip' : '']] : []),
+  ]);
+}
 function watchSignalPath(http, generation) {
+  resetSignalPathState();
   upmixAvailable=false;upmixActivity='';updateUpmixPanel();
   const url = new URL('/v1/routes/native-route/signal-path', http);
   let previous, pending = false;
@@ -2174,109 +2318,25 @@ function watchSignalPath(http, generation) {
       const wasapi = status?.outputBackend === 'wasapi';
       const output = wasapi ? status.output?.stats : null;
       const spatial = Array.isArray(input?.spatialBlocks) ? input.spatialBlocks.reduce((total, value) => total + value, 0) : undefined;
-      const activity = (count, prior) => !Number.isFinite(count) ? t('common.waitingSample') : t('app.signal.activity', {state: prior === undefined ? t('common.waitingSample') : count > prior ? t('common.active') : t('common.idle'), count: count.toLocaleString()});
-      const limiter = input?.limiter;
-      const meter = [limiter?.masterDb,limiter?.appliedGainDb,limiter?.postPeakDbfs,limiter?.reductionDb].every(Number.isFinite) ? limiter : null;
-      const loudness = wasapi ? status.output?.loudness : null;
-      const gain = meter ? displayNumber(meter.masterDb + meter.appliedGainDb,1) : null;
-      const worker = input?.pcmUpmixWorker;
-      const mft = status?.mediaFoundation;
-      const pcmCapture = status?.pcm;
-      const browser = status?.browserIdentity;
       const binaural=status?.adapter==='Binaural';
       const spatialAudio=binaural&&wasapi&&status.output?.state==='running'?
         spatialAudioState(status.output.spatialAudio,output?.mode):null;
       $('signalSpatialWarning').hidden=!spatialAudio?.warning;
       const mode=status?.binauralMetrics?.mode;
-      const modeKey=Number.isInteger(mode)&&['config.binaural.crossfeed','config.binaural.hybrid','config.binaural.brir'][mode];
-      const adapter=binaural?t(modeKey||'config.binaural.title'):status?.adapter;
       const backend=wasapi?'WASAPI':status?.outputBackend==='asio'?'ASIO':status?.outputBackend==='aoip'?'AoIP':null;
-      const outputPathLabel=[status?.rendererLayout,adapter,status?.deviceLayout,backend].filter(Boolean).join(' → ')||'–';
       const measured=postDspReading(status?.postDsp);
       outputLevel=measured?{...measured,at:performance.now()}:null;
       showOutputLevel();
       const peakLabel=measured?.peak??t('common.unavailable');
-      const peakRow=[t('app.signal.postDspPeak'),peakLabel,measured?.over?'clip':''];
-      const maxRow=measured?[t('app.signal.postDspMax'),measured.max,measured.overFrames?'clip':'']:null;
-      rows($('signalPathSummary'), [
-        [t('app.signal.outputChain'), outputPathLabel],
-        ...(spatialAudio?.warning?[[t('config.spatial.label'),spatialAudio.label,'clip']]:[]),
-        [t('app.signal.spatialStream'), input ? activity(spatial, previous?.spatial) : t('common.waitingSample')],
-        peakRow,
-        ...(maxRow?[maxRow]:[]),
-      ]);
       renderSignalPathTracking(binaural, mode, status?.headTracking ?? null);
       $('signalPathPreview').textContent=[backend,measured?peakLabel:null].filter(Boolean).join(' · ');
-      $('signalPathSummary').title=t('app.signal.postDspHelp');
-      const rates=deviceRateRows(status);
-      if(spatialAudio)rates.push([t('config.spatial.label'),spatialAudio.label,spatialAudio.warning?'clip':'']);
-      const deviceFrames=frameTotal(status?.output?.writtenFrames??output?.writtenFrames,status?.output?.writtenSeconds);
-      const sourceFrames=frameTotal(status?.output?.sourceFrames,status?.output?.sourceSeconds);
-      const reportedRate=status?.deviceSampleRate;
-      $('signalPathDiagMeta').textContent=[backend,Number.isFinite(reportedRate)&&reportedRate>0?formatSampleRate(reportedRate):null].filter(Boolean).join(' · ');
-      rows($('signalPathRows'), [
-        ...(status?.rendererLayout ? [[t('app.signal.outputChain'),outputPathLabel]] : []),
-        ...rates,
-        ...(sourceFrames!==null?[[t('app.signal.sourceFrames'),sourceFrames]]:[]),
-        ...(deviceFrames!==null?[[t('app.signal.deviceFrames'),deviceFrames]]:[]),
-        ...(binaural ? binauralDiagnostics(status.binauralMetrics,status.binauralSettings,status.headTracking,status) : []),
-        ...(mft ? [['Media Foundation', mft.state ?? t('common.notReceived')]] : []),
-        ...(pcmCapture ? [[t('app.signal.pcmCapture'), pcmCapture.state ?? t('common.loaded')]] : []),
-        ...(pcmCapture?.activeSources == null ? [] : [
-          [t('app.signal.pcmStreams'), `${pcmCapture.activeSources} / ${pcmCapture.attachedSources} / ${pcmCapture.slotLimit}`],
-          [t('app.signal.pcmCapacityMisses'), String(pcmCapture.capacityMisses)],
-        ]),
-        [t('app.signal.browserIdentity'), browser?.state ?? (pcmCapture?.browserIdentity ? t('app.signal.waitingBind') : t('common.notEnabled'))],
-        ...(worker ? [[t('app.signal.inferenceDevice'),worker.inferenceBackend ?? worker.configuredBackend],
-          [t('app.signal.jointScheduling'), [worker.cpuFailover ? t('app.signal.cpuFallback') : '', worker.inferenceMmcssRegistered || worker.mmcssRegistered ? 'MMCSS' : '', worker.inferenceEfficientCorePreferred ? t('app.signal.ecorePreferred') : ''].filter(Boolean).join(' / ') || t('app.signal.defaultScheduling')]] : []),
-        ...(input ? [
-        [t('app.signal.rendererInstances'), String(status.rendererInstances??'–')],
-        [t('app.signal.spatialStream'), activity(spatial, previous?.spatial)],
-        [t('app.signal.regularPcm'), activity(input.pcmBlocks, previous?.pcm)],
-        [t('app.signal.upmix480'), input.pcmUpmixLoaded ? t('app.signal.upmixBlocks', {blocks: input.upmixedPcmBlocks?.toLocaleString()??'–', fallback: input.pcmUpmixFallbackBlocks??'–'}) : t('common.notEnabled')],
-        ...(input.pcmUpmixWorker?.nonfiniteVocalHops == null ? [] : [
-          [t('app.signal.vocalProtection'), t('app.signal.timesCount', {count: input.pcmUpmixWorker.nonfiniteVocalHops.toLocaleString()})],
-        ]),
-        [t('app.signal.upmixWithSpatial'), t('app.signal.blocksCount', {count: input.upmixedWithSpatialBlocks?.toLocaleString()??'–'})],
-        ...(Array.isArray(input.pcmBlocksByLane) ? [
-          [t('app.signal.pcmBlocksByLane'), input.pcmBlocksByLane.map((count, lane) => `${lane + 1}: ${count.toLocaleString()}`).join(' / ')],
-        ] : []),
-        ...(status.unifiedSlotProfile ? [
-          [t('app.signal.slotPolicy'), status.unifiedSlotProfile === 'dtsxHtCompact' ? 'DTS:X HT 4+4 → 8+8' : t('common.standard')],
-        ] : []),
-        ...(status.unifiedPrimaryPolicy ? [
-          [t('app.signal.primaryPolicy'), status.unifiedPrimaryPolicy === 'objectCount' ? t('app.signal.policyObjectCount') : t('app.signal.policyLegacy')],
-        ] : []),
-        ...(input.preparedSpatialSlots == null || input.preparedPcmSlots == null ? [] : [
-          [t('app.signal.preparedSlots'), `${input.preparedSpatialSlots} / ${input.preparedPcmSlots}`],
-        ]),
-        ...(input.expansionDrops == null ? [] : [
-          [t('app.signal.expansionDrops'), input.expansionDrops.toLocaleString()],
-        ]),
-        ...(input.objectBudgetDrops == null ? [] : [
-          [t('app.signal.objectBudgetDrops'), input.objectBudgetDrops.toLocaleString()],
-        ]),
-        ...(input.objectTapTruncatedRecords == null ? [] : [
-          [t('app.signal.truncatedRecords'), t('app.signal.truncatedValue', {records: input.objectTapTruncatedRecords.toLocaleString(), blocks: input.objectTapTruncatedBlocks.toLocaleString()})],
-        ]),
-        ...(status.receiverRoutes ? [
-          [t('app.signal.captureRoutes'), `${status.receiverRoutes.registeredSlots} / ${status.receiverRoutes.slotLimit}`],
-          [t('app.signal.captureCapacityDrops'), status.receiverRoutes.capacityDrops.toLocaleString()],
-          [t('app.signal.captureRecycled'), status.receiverRoutes.recycledRoutes.toLocaleString()],
-          [t('app.signal.captureStaleDrops'), status.receiverRoutes.staleSourceDrops.toLocaleString()],
-        ] : []),
-        [t('app.signal.ingressDrops'), `${input.discardedBlocks??'–'} / ${input.queueRejected??'–'}`],
-        ] : []),
-        ...(wasapi&&status.output?.state ? [['WASAPI',wasapiState(status.output)]] : []),
-        ...(meter ? [[t('app.signal.gainLimiter'), `${gain} dB / −${meter.reductionDb.toFixed(1)} dB`]] : []),
-        ...(loudness ? [
-          [t('app.signal.hardwareAttenuation'), Number.isFinite(loudness.hardwareAttenuationDb) ? `${displayNumber(loudness.hardwareAttenuationDb,1)} dB` : t('common.unavailable')],
-          [t('app.signal.loudnessGain'), Array.isArray(meter?.loudnessGainDb)&&meter.loudnessGainDb.every(Number.isFinite) ? meter.loudnessGainDb.map(db=>`+${db.toFixed(1)} dB`).join(' / ') : t('common.waitingLevel')],
-        ] : []),
-        ...(!measured&&meter&&meter.frames>0 ? [[t('app.signal.postLimiterPeak'),`${displayNumber(meter.postPeakDbfs,1)} dBFS`]] : []),
-        peakRow,
-        ...(maxRow?[maxRow,[t('app.signal.postDspOver'),measured.overFrames.toLocaleString(),measured.overFrames?'clip':'']]:[]),
-      ]);
+      if (status) {
+        latestSignalPath = {status, previous: previous ? {...previous} : undefined};
+        flushSignalPathSummary();
+        flushSignalPathDiagnostics();
+      } else {
+        resetSignalPathState();
+      }
       upmixAvailable=Boolean(input?.pcmUpmixLoaded);
       if (!input) { previous = undefined; upmixActivity=''; updateUpmixPanel(); return; }
       const pcm=input.pcmBlocks, fallback=input.pcmUpmixFallbackBlocks;
@@ -2290,6 +2350,7 @@ function watchSignalPath(http, generation) {
         showOutputLevel();
         renderSignalPathTracking(false, null, null);
         $('signalPath').hidden = true;
+        resetSignalPathState();
         if ($('binaspectPanel')) $('binaspectPanel').hidden = true;
         $('signalSpatialWarning').hidden = true;
         previous=undefined;upmixActivity='';updateUpmixPanel();
