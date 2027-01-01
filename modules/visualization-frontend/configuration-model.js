@@ -297,6 +297,17 @@ export function isAbsoluteFilePath(filePath){
  return /^[A-Za-z]:[\\/]/.test(s)||s.startsWith('/');
 }
 
+const SOFA_LIBRARY_ROLES=['listener','reference-5128','reference-711','room','simulation','unknown'];
+const SOFA_LIBRARY_KEYS=new Set(['path','role','subjectId','dataset','license']);
+function isValidBinauralLabel(value){
+ if(typeof value!=='string'||value.length===0||value.length>128)return false;
+ if(new TextEncoder().encode(value).length>128)return false;
+ for(let i=0;i<value.length;i++){
+  const code=value.charCodeAt(i);
+  if(code<0x20||code===0x7f)return false;
+ }
+ return true;
+}
 // Lexical preview only. The host still checks the opened file and its size.
 export function isSafeBinauralProfilePath(path,extension){
  if(typeof path!=='string'||!/^[A-Za-z]:[\\/]/.test(path))return false;
@@ -410,17 +421,38 @@ export function binauralErrors(value){
   }
   if(settings.lowLatencyMode!==undefined&&!['auto','standard','jit'].includes(settings.lowLatencyMode))
    problem('binaural.lowLatencyMode','InvalidBinauralConfig','auto | standard | jit');
+  else if(settings.lowLatencyMode==='jit'&&settings.headTracking?.enabled!==true)
+   problem('binaural.lowLatencyMode','InvalidBinauralConfig','auto | standard when headTracking.enabled is false');
   if(settings.sofaLibrary!==undefined){
    const entries=settings.sofaLibrary;
-   const safeEntry=entry=>{
-    const path=typeof entry==='string'?entry:entry&&typeof entry==='object'&&!Array.isArray(entry)?entry.path??entry.sofaPath??entry.file:null;
-    if(typeof path!=='string'||!path.trim())return false;
-    const normalized=path.trim();
-    if(normalized.startsWith('//')||normalized.startsWith('\\\\')||normalized.split(/[\\/]+/).includes('..')||Array.from(normalized).some(char=>char.charCodeAt(0)<32))return false;
-    return true;
-   };
-   if(!Array.isArray(entries)||entries.some(entry=>!safeEntry(entry)))
-    problem('binaural.sofaLibrary','InvalidBinauralConfig','array of safe paths');
+   if(!Array.isArray(entries)){
+    problem('binaural.sofaLibrary','InvalidBinauralConfig','array');
+   }else if(entries.length>256){
+    problem('binaural.sofaLibrary','InvalidBinauralConfig','at most 256 entries');
+   }else{
+    for(const entry of entries){
+     if(!entry||typeof entry!=='object'||Array.isArray(entry)){
+      problem('binaural.sofaLibrary','InvalidBinauralConfig','object');
+      continue;
+     }
+     if(Object.keys(entry).some(key=>!SOFA_LIBRARY_KEYS.has(key))){
+      problem('binaural.sofaLibrary','UnknownField');
+     }
+     if(typeof entry.path!=='string'){
+      problem('binaural.sofaLibrary.path','InvalidBinauralConfig','Local absolute .sofa path');
+     }else if(!isSafeBinauralProfilePath(entry.path,'.sofa')){
+      problem('binaural.sofaLibrary.path','InvalidDesktopPlaybackPath','Local absolute .sofa path');
+     }
+     if(typeof entry.role!=='string'||!SOFA_LIBRARY_ROLES.includes(entry.role)){
+      problem('binaural.sofaLibrary.role','InvalidBinauralConfig','listener | reference-5128 | reference-711 | room | simulation | unknown');
+     }
+     for(const key of ['subjectId','dataset','license']){
+      if(entry[key]!=null&&!isValidBinauralLabel(entry[key])){
+       problem('binaural.sofaLibrary.'+key,'InvalidBinauralConfig','1..128 printable characters');
+      }
+     }
+    }
+   }
   }
   if(settings.crossfeed!==undefined){
    if(!settings.crossfeed||typeof settings.crossfeed!=='object'||Array.isArray(settings.crossfeed)){
@@ -452,21 +484,30 @@ export function binauralErrors(value){
   }else if(!suffix.some(ext=>isSafeBinauralProfilePath(path,ext)))problem('binaural.'+key,'InvalidDesktopPlaybackPath');
  }
  const calibration=value.outputProcessing?.headphoneCalibration;
- if(calibration!==undefined){
-  if(!calibration||typeof calibration!=='object'||Array.isArray(calibration)){
-   problem('outputProcessing.headphoneCalibration','InvalidBinauralConfig','object');
+ if(calibration!=null){
+  if(typeof calibration!=='object'||Array.isArray(calibration)){
+   problem('outputProcessing.headphoneCalibration','InvalidBinauralConfig','object or null');
   }else{
-   if(!['bypass','model-5128','personal'].includes(calibration.source))
+   const source=calibration.source??'bypass';
+   if(!['bypass','model-5128','personal'].includes(source))
     problem('outputProcessing.headphoneCalibration.source','InvalidBinauralConfig','bypass | model-5128 | personal');
    if(calibration.compensationPolicy!==undefined&&!['auto','bypass-on-brir','force-apply'].includes(calibration.compensationPolicy))
     problem('outputProcessing.headphoneCalibration.compensationPolicy','InvalidBinauralConfig','auto | bypass-on-brir | force-apply');
-   if(calibration.source!=='bypass'){
-    const fir=typeof calibration.firFile==='string'?calibration.firFile.trim():'';
-    if(!fir)problem('outputProcessing.headphoneCalibration.firFile','HptfFirRequired');
-    else if(!/\.wav$/i.test(fir)||fir.startsWith('//')||fir.startsWith('\\\\')||fir.split(/[\\/]+/).includes('..'))problem('outputProcessing.headphoneCalibration.firFile','InvalidWave');
+   if(calibration.firFile!=null){
+    if(typeof calibration.firFile!=='string'){
+     problem('outputProcessing.headphoneCalibration.firFile','InvalidWave','Local absolute .wav FIR file');
+    }else if(source!=='bypass'&&!calibration.firFile.trim()){
+     problem('outputProcessing.headphoneCalibration.firFile','HptfFirRequired');
+    }else if(!isSafeBinauralProfilePath(calibration.firFile,'.wav')){
+     problem('outputProcessing.headphoneCalibration.firFile','InvalidWave','Local absolute .wav FIR file');
+    }
+   }else if(source!=='bypass'){
+    problem('outputProcessing.headphoneCalibration.firFile','HptfFirRequired');
    }
-   if(calibration.digest!=null&&calibration.digest!==''&&!/^[0-9a-f]{64}$/i.test(String(calibration.digest)))
+   if(calibration.digest!=null&&calibration.digest!==''&&(typeof calibration.digest!=='string'||!/^[0-9a-f]{64}$/i.test(calibration.digest)))
     problem('outputProcessing.headphoneCalibration.digest','DigestMismatch');
+   if(calibration.reference!=null&&!isValidBinauralLabel(calibration.reference))
+    problem('outputProcessing.headphoneCalibration.reference','InvalidBinauralConfig','1..128 printable characters');
   }
  }
  return errors;
