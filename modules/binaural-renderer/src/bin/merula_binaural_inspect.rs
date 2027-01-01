@@ -632,7 +632,7 @@ fn compile_personal_l1(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let root = match bounded_request(&request, 64 * 1024) {
+    let root = match bounded_request(&request, 1024 * 1024) {
         Ok(v) => v,
         Err(e) => {
             emit_error(e);
