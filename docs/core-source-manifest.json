@@ -4081,7 +4081,7 @@
     },
     {
       "path": "modules/visualization-frontend/i18n-messages.js",
-      "sha256": "543fdfd6e4ce4b7b865293a4bc242d8ecb5033ea78effc5f7b5c38da387bfe92"
+      "sha256": "915867e030dba670f45e033080281955b1432648577409c9b872f0bcf3a46943"
     },
     {
       "path": "modules/visualization-frontend/i18n.js",
@@ -4185,15 +4185,15 @@
     },
     {
       "path": "modules/visualization-frontend/sofa-library-panel.js",
-      "sha256": "abfa4de11efa106d72b287ff42a659d415d02cc02a3550220014227483cffcf3"
+      "sha256": "c21a1a5dd34e0c992c67f2fb8c7a817a2a4c225772e25041c72bf03cf33d0ee1"
     },
     {
       "path": "modules/visualization-frontend/sofa-library.js",
-      "sha256": "36ecfa16d3f25c5ffecb29d824ae9274f68e8d72c642f72a5c2125c3913287b1"
+      "sha256": "0b6c8738fa3ee65844705bf3bb895b06a5da8d0bc6347209d3fb423abac2ca68"
     },
     {
       "path": "modules/visualization-frontend/sofa-wizard.css",
-      "sha256": "43bdfc6964ebbfa923b9fbaaea742def4f074819e77f455fb65ec4cf41137fc9"
+      "sha256": "aabc364e9661eda5be358ec7ac5e3348788efd9d93dcdcbcbd78ca0bb3098214"
     },
     {
       "path": "modules/visualization-frontend/spatial-pattern.js",
@@ -4317,7 +4317,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-sofa-library.js",
-      "sha256": "725808644ff8df1d41e50baf63c2057216570bc407145da96d2bd59b61f00d0f"
+      "sha256": "2a85f0728eba2f6126d53fdd1a3f8d0bdf8c4df0b4f17cbf23d66d55b189873b"
     },
     {
       "path": "modules/visualization-frontend/test-spatial-pattern.js",
