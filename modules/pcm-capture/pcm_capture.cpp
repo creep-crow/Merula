@@ -23,6 +23,7 @@
 #include "browser_identity_reader.h"
 #include "pcm_source_pool.h"
 #include "pcm_scan_gate.h"
+#include "pcm_capture_cadence.h"
 #include <array>
 #include <sstream>
 
@@ -121,6 +122,7 @@ struct PcmCapture : QueueProbe {
     static_assert(copyBufferBytes <= sizeof(PcmSlot::pcm), "copyBufferBytes must fit in PcmSlot::pcm");
     HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     HANDLE wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    HANDLE readerWake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     std::atomic<uint32_t> wakeFlags{PCM_WAKE_NONE};
     std::thread discover, reader;
     std::mutex lock;
@@ -133,8 +135,12 @@ struct PcmCapture : QueueProbe {
     std::atomic<uint64_t> rosterVersion{0};
     BrowserIdentityReader browserIdentity;
     std::atomic<uint32_t> sourceTabId{0};
-    std::atomic<uint64_t> polls{0}, packets{0}, frames{0}, early{0}, dropped{0}, resets{0}, errors{0}, discoveries{0};
+    std::atomic<uint64_t> polls{0}, packets{0}, frames{0}, early{0}, dropped{0}, resets{0}, errors{0}, discoveries{0}, timerWakeups{0};
     std::atomic<uint32_t> candidates{0}, state{0}, queuesFound{0};
+
+    void wake_reader() {
+        if (readerWake) SetEvent(readerWake);
+    }
 
     static uint64_t process_started(DWORD pid) {
         HANDLE owner = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
@@ -170,6 +176,7 @@ struct PcmCapture : QueueProbe {
             if (inserted) it->second = process_started(q.pid);
             keys.push_back(key(q, it->second));
         }
+        bool rosterChanged = false;
         {
             std::lock_guard guard(lock);
             const uint64_t beforeRetirements = pool.retirements;
@@ -190,10 +197,15 @@ struct PcmCapture : QueueProbe {
             for (uint32_t i = 0; i < PCM_SOURCE_LIMIT; ++i) {
                 if (!pool.slots[i].active) transports[i].activeLease.store(0, std::memory_order_release);
             }
-            if (pool.retirements != beforeRetirements)
+            if (pool.retirements != beforeRetirements) {
                 rosterVersion.fetch_add(1, std::memory_order_release);
+                rosterChanged = true;
+            }
         }
-        if (!multi && advancing.size() != 1) return;
+        if (!multi && advancing.size() != 1) {
+            if (rosterChanged) wake_reader();
+            return;
+        }
         for (size_t candidate = 0; candidate < keys.size(); ++candidate) {
             int slot;
             {
@@ -211,8 +223,10 @@ struct PcmCapture : QueueProbe {
                 transports[slot].lastProgress.store(now);
                 transports[slot].activeLease.store(pool.slots[slot].lease, std::memory_order_release);
                 rosterVersion.fetch_add(1, std::memory_order_release);
+                rosterChanged = true;
             }
         }
+        if (rosterChanged) wake_reader();
     }
     struct SlotHealthSummary {
         uint32_t activeSlots = 0;
@@ -226,25 +240,28 @@ struct PcmCapture : QueueProbe {
 
     SlotHealthSummary sync_and_expire(uint64_t now) {
         SlotHealthSummary summary{};
-        std::lock_guard guard(lock);
-        const uint64_t beforeRetirements = pool.retirements;
-        for (uint32_t i = 0; i < PCM_SOURCE_LIMIT; ++i) {
-            auto& binding = pool.slots[i];
-            binding.lastProgress = (std::max)(binding.lastProgress,
-                transports[i].lastProgress.load(std::memory_order_acquire));
-        }
-        pool.expire(now);
-        summary.expiredCount = static_cast<uint32_t>(pool.retirements - beforeRetirements);
-        if (summary.expiredCount > 0)
-            rosterVersion.fetch_add(1, std::memory_order_release);
-        const uint32_t limit = multi ? PCM_SOURCE_LIMIT : 1;
-        for (uint32_t i = 0; i < PCM_SOURCE_LIMIT; ++i) {
-            if (!pool.slots[i].active) {
-                transports[i].activeLease.store(0, std::memory_order_release);
-            } else if (i < limit) {
-                ++summary.activeSlots;
+        {
+            std::lock_guard guard(lock);
+            const uint64_t beforeRetirements = pool.retirements;
+            for (uint32_t i = 0; i < PCM_SOURCE_LIMIT; ++i) {
+                auto& binding = pool.slots[i];
+                binding.lastProgress = (std::max)(binding.lastProgress,
+                    transports[i].lastProgress.load(std::memory_order_acquire));
+            }
+            pool.expire(now);
+            summary.expiredCount = static_cast<uint32_t>(pool.retirements - beforeRetirements);
+            if (summary.expiredCount > 0)
+                rosterVersion.fetch_add(1, std::memory_order_release);
+            const uint32_t limit = multi ? PCM_SOURCE_LIMIT : 1;
+            for (uint32_t i = 0; i < PCM_SOURCE_LIMIT; ++i) {
+                if (!pool.slots[i].active) {
+                    transports[i].activeLease.store(0, std::memory_order_release);
+                } else if (i < limit) {
+                    ++summary.activeSlots;
+                }
             }
         }
+        if (summary.expiredCount > 0) wake_reader();
         return summary;
     }
 
@@ -377,7 +394,9 @@ struct PcmCapture : QueueProbe {
             playerIdentity.match(anonymous, players, bytes, stop);
             for (const auto& queue : anonymous) if (queue.pid) advancing.push_back(queue);
             queuesFound = static_cast<uint32_t>(found.size());
-            candidates = static_cast<uint32_t>(advancing.size());
+            const uint32_t newCandidates = static_cast<uint32_t>(advancing.size());
+            if (candidates.exchange(newCandidates, std::memory_order_acq_rel) != newCandidates)
+                wake_reader();
             select_sources(advancing);
             uint32_t activeAfter = 0;
             uint64_t admissionsAfter = 0;
@@ -420,7 +439,10 @@ struct PcmCapture : QueueProbe {
             if (!pool.slots[slot].active)
                 transports[slot].activeLease.store(0, std::memory_order_release);
         }
-        if (retired) wake_discovery(PCM_WAKE_SLOT_RETIRED);
+        if (retired) {
+            wake_discovery(PCM_WAKE_SLOT_RETIRED);
+            wake_reader();
+        }
     }
 
     static constexpr uint64_t idleRevalidateNs = 50000000ULL;
@@ -492,16 +514,25 @@ struct PcmCapture : QueueProbe {
                rate == q.sampleRate && mask == q.mask && (!q.formatTag || tag == q.formatTag);
     }
 
-    void capture_one(uint32_t lane, const PcmSourceBinding& binding, const QueueInfo& q,
-                     ReaderState& active) {
+    struct CaptureOutcome {
+        bool polled = false;
+        bool committed = false;
+        bool reset = false;
+        bool burstDraining = false;
+        uint64_t observedNs = 0;
+    };
+
+    CaptureOutcome capture_one(uint32_t lane, const PcmSourceBinding& binding, const QueueInfo& q,
+                               ReaderState& active, uint64_t tickNowNs = 0) {
+        CaptureOutcome outcome{};
         auto& transport = transports[lane];
         if (!binding.active || !(activatedMask.load(std::memory_order_acquire) & (1u << lane))) {
             active.ready = false;
             active.tagCached = false;
             active.lastPacketBytes = 0;
-            return;
+            return outcome;
         }
-        uint64_t nowNs = 0;
+        uint64_t nowNs = tickNowNs;
         auto get_now = [&]() -> uint64_t {
             if (!nowNs) nowNs = pcm_qpc_ns();
             return nowNs;
@@ -531,35 +562,37 @@ struct PcmCapture : QueueProbe {
             active.ready = false;
             active.tagCached = false;
             active.lastPacketBytes = 0;
-            return;
+            return outcome;
         }
         const bool primed = active.ready && active.lease == binding.lease;
         if (!primed) {
             if (!same_queue(q)) {
-                ++errors; active.ready = false; active.tagCached = false; active.lastPacketBytes = 0; retire(lane, binding.lease); return;
+                ++errors; active.ready = false; active.tagCached = false; active.lastPacketBytes = 0; retire(lane, binding.lease); return outcome;
             }
             active.lastValidatedNs = get_now();
         }
         uint64_t cursors[2]{};
         ++polls;
         if (!read(q.control + 0x10, cursors, sizeof(cursors))) {
-            ++errors; active.ready = false; active.tagCached = false; active.lastPacketBytes = 0; retire(lane, binding.lease); return;
+            ++errors; active.ready = false; active.tagCached = false; active.lastPacketBytes = 0; retire(lane, binding.lease); return outcome;
         }
+        outcome.polled = true;
         const uint64_t producerWrite = cursors[0];
         uint64_t write = producerWrite;
         const bool changedTag = active.tag.sourceKeyHi != tag.sourceKeyHi || active.tag.sourceKeyLo != tag.sourceKeyLo ||
             active.tag.browserPid != tag.browserPid || active.tag.tabId != tag.tabId || active.tag.generation != tag.generation;
         const bool resetState = !primed || write < active.local || changedTag;
         if (resetState) {
+            outcome.reset = true;
             if (primed && write < active.local) {
                 if (!same_queue(q)) {
-                    ++errors; active.ready = false; active.tagCached = false; active.lastPacketBytes = 0; retire(lane, binding.lease); return;
+                    ++errors; active.ready = false; active.tagCached = false; active.lastPacketBytes = 0; retire(lane, binding.lease); return outcome;
                 }
                 active.lastValidatedNs = get_now();
             }
             if (!next_generation(lane, active, binding.lease)) {
                 active.lastPacketBytes = 0;
-                return;
+                return outcome;
             }
             active.lease = binding.lease;
             active.tag = tag;
@@ -579,44 +612,49 @@ struct PcmCapture : QueueProbe {
                 const uint64_t now = get_now();
                 if (now >= active.lastValidatedNs && now - active.lastValidatedNs >= idleRevalidateNs) {
                     if (!same_queue(q)) {
-                        ++errors; active.ready = false; active.tagCached = false; active.lastPacketBytes = 0; retire(lane, binding.lease); return;
+                        ++errors; active.ready = false; active.tagCached = false; active.lastPacketBytes = 0; retire(lane, binding.lease); return outcome;
                     }
                     active.lastValidatedNs = now;
                 }
             }
-            return;
+            outcome.observedNs = nowNs;
+            return outcome;
         }
         const uint64_t available = write - active.local;
-        const uint64_t observed = pcm_qpc_ns();
+        const uint64_t observed = tickNowNs ? tickNowNs : pcm_qpc_ns();
+        outcome.observedNs = observed;
         transport.lastProgress.store(observed);
         const uint64_t maxBlock = (std::min)(copyBufferBytes / q.align, PCM_MAX_FRAMES) * q.align;
         if (available > q.capacity || available % q.align ||
             (q.streamId == PcmStreamId{} && available > maxBlock)) {
             if (!same_queue(q)) {
-                ++errors; active.ready = false; active.tagCached = false; active.lastPacketBytes = 0; retire(lane, binding.lease); return;
+                ++errors; active.ready = false; active.tagCached = false; active.lastPacketBytes = 0; retire(lane, binding.lease); return outcome;
             }
             active.lastValidatedNs = observed;
             active.lastPacketBytes = 0;
-            ++dropped; active.local = write; next_generation(lane, active, binding.lease); return;
+            outcome.reset = true;
+            ++dropped; active.local = write; next_generation(lane, active, binding.lease); return outcome;
         }
         // Drain each verified APPX burst in bounded blocks over successive reader polls.
         const uint64_t count = (std::min)(available, maxBlock);
+        const bool burstDraining = available > maxBlock;
         write = active.local + count;
         if (transport.activeLease.load(std::memory_order_acquire) != binding.lease) {
             active.ready = false;
             active.tagCached = false;
             active.lastPacketBytes = 0;
-            return;
+            return outcome;
         }
         auto& slot = transport.ring->blocks[active.index % PCM_SLOTS];
         if (InterlockedCompareExchange(&slot.ready, 0, 0) != 0) {
-            ++dropped; active.local = write; return;
+            outcome.reset = true;
+            ++dropped; active.local = write; return outcome;
         }
         const uint32_t offset = static_cast<uint32_t>(active.local % q.capacity);
         const uint32_t first = (std::min)(static_cast<uint32_t>(count), q.capacity - offset);
         if (!read(q.mapping + q.start + offset, slot.pcm, first) ||
             (count > first && !read(q.mapping + q.start, reinterpret_cast<BYTE*>(slot.pcm) + first, count - first))) {
-            ++errors; active.ready = false; active.tagCached = false; active.lastPacketBytes = 0; retire(lane, binding.lease); return;
+            ++errors; active.ready = false; active.tagCached = false; active.lastPacketBytes = 0; retire(lane, binding.lease); return outcome;
         }
         uint64_t after[2]{};
         const bool afterOk = read(q.control + 0x10, after, sizeof(after));
@@ -632,14 +670,14 @@ struct PcmCapture : QueueProbe {
         if (cursorAnomaly || !sameAfter) {
             ++dropped; active.ready = false; active.tagCached = false; active.lastPacketBytes = 0;
             if (!sameAfter) retire(lane, binding.lease);
-            return;
+            return outcome;
         }
         if (needValidate) active.lastValidatedNs = observed;
         if (transport.activeLease.load(std::memory_order_acquire) != binding.lease) {
             active.ready = false;
             active.tagCached = false;
             active.lastPacketBytes = 0;
-            return;
+            return outcome;
         }
         const bool unread = after[1] <= active.local;
         const uint32_t n = static_cast<uint32_t>(count / q.align);
@@ -653,15 +691,16 @@ struct PcmCapture : QueueProbe {
         SetEvent(transport.event);
         active.local = write;
         active.lastPacketBytes = available;
+        outcome.committed = true;
+        outcome.burstDraining = burstDraining;
+        return outcome;
     }
 
     void capture() {
         DWORD task = 0;
         HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task);
         HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, 2, TIMER_ALL_ACCESS);
-        LARGE_INTEGER due;
-        due.QuadPart = -10000;
-        if (!timer || !SetWaitableTimer(timer, &due, 1, nullptr, nullptr, FALSE)) {
+        if (!timer || !readerWake) {
             ++errors;
             if (timer) CloseHandle(timer);
             if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
@@ -670,7 +709,10 @@ struct PcmCapture : QueueProbe {
         std::array<ReaderState, PCM_SOURCE_LIMIT> cursors{};
         std::array<PcmSourceBinding, PCM_SOURCE_LIMIT> bindings{};
         std::array<QueueInfo, PCM_SOURCE_LIMIT> snapshot{};
+        std::array<uint64_t, PCM_SOURCE_LIMIT> cadenceLeases{};
+        PcmCaptureCadence cadence;
         uint64_t seenRosterVersion = 0;
+        bool timerArmed = false;
         while (WaitForSingleObject(stop, 0) != WAIT_OBJECT_0) {
             const uint64_t currentRosterVersion = rosterVersion.load(std::memory_order_acquire);
             if (currentRosterVersion != seenRosterVersion) {
@@ -679,14 +721,74 @@ struct PcmCapture : QueueProbe {
                 snapshot = queues;
                 seenRosterVersion = rosterVersion.load(std::memory_order_relaxed);
             }
-            bool active = false;
-            for (uint32_t lane = 0; lane < (multi ? PCM_SOURCE_LIMIT : 1); ++lane) {
-                active |= bindings[lane].active;
-                capture_one(lane, bindings[lane], snapshot[lane], cursors[lane]);
+            const uint32_t laneLimit = multi ? PCM_SOURCE_LIMIT : 1;
+            const uint32_t currentActivated = activatedMask.load(std::memory_order_acquire);
+            bool anyBound = false;
+            uint32_t activeMask = 0;
+            for (uint32_t lane = 0; lane < laneLimit; ++lane) {
+                const bool laneBound = bindings[lane].active;
+                anyBound |= laneBound;
+                if (laneBound && (currentActivated & (1u << lane))) {
+                    activeMask |= (1u << lane);
+                    if (cadenceLeases[lane] != bindings[lane].lease) {
+                        cadence.reset_lane(lane);
+                        cadenceLeases[lane] = bindings[lane].lease;
+                    }
+                } else {
+                    cursors[lane].ready = false;
+                    cursors[lane].tagCached = false;
+                    cursors[lane].lastPacketBytes = 0;
+                    if (cadenceLeases[lane] != 0) {
+                        cadence.reset_lane(lane);
+                        cadenceLeases[lane] = 0;
+                    }
+                }
             }
-            state = active ? 1 : (!multi && candidates > 1 ? 2 : 0);
-            HANDLE waits[]{stop, timer};
-            if (WaitForMultipleObjects(2, waits, FALSE, 100) == WAIT_OBJECT_0) break;
+            state = anyBound ? 1 : (!multi && candidates.load(std::memory_order_acquire) > 1 ? 2 : 0);
+            if (activeMask == 0) {
+                if (timerArmed) {
+                    CancelWaitableTimer(timer);
+                    timerArmed = false;
+                }
+                HANDLE waits[]{stop, readerWake};
+                if (WaitForMultipleObjects(2, waits, FALSE, INFINITE) == WAIT_OBJECT_0) break;
+                continue;
+            }
+            const uint64_t tickNow = pcm_qpc_ns();
+            bool anyCommitted = false;
+            for (uint32_t lane = 0; lane < laneLimit; ++lane) {
+                if ((activeMask & (1u << lane)) == 0) continue;
+                const bool needsPrime = !cursors[lane].ready || cursors[lane].lease != bindings[lane].lease;
+                if (!needsPrime && !cadence.should_poll(lane, tickNow)) continue;
+                const auto outcome = capture_one(lane, bindings[lane], snapshot[lane], cursors[lane], tickNow);
+                if (!cursors[lane].ready) {
+                    cadence.on_reset(lane, tickNow, cursors[lane].lastValidatedNs);
+                } else if (outcome.committed) {
+                    anyCommitted = true;
+                    cadence.on_commit(lane, outcome.observedNs, cursors[lane].lastValidatedNs, outcome.burstDraining);
+                } else if (outcome.reset) {
+                    cadence.on_reset(lane, tickNow, cursors[lane].lastValidatedNs);
+                } else if (outcome.polled) {
+                    cadence.on_empty_poll(lane, tickNow, cursors[lane].lastValidatedNs);
+                }
+            }
+            const uint64_t afterNow = anyCommitted ? pcm_qpc_ns() : tickNow;
+            const uint64_t waitNs = cadence.next_wait_ns(afterNow, activeMask);
+            LARGE_INTEGER due{};
+            due.QuadPart = -static_cast<LONGLONG>((waitNs + 99ULL) / 100ULL);
+            if (due.QuadPart >= 0) due.QuadPart = -10000;
+            if (!SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
+                ++errors;
+                break;
+            }
+            timerArmed = true;
+            HANDLE waits[]{stop, readerWake, timer};
+            const DWORD waited = WaitForMultipleObjects(3, waits, FALSE, INFINITE);
+            if (waited == WAIT_OBJECT_0) break;
+            if (waited == WAIT_OBJECT_0 + 2) {
+                timerArmed = false;
+                ++timerWakeups;
+            }
         }
         state = 3;
         CancelWaitableTimer(timer);
@@ -737,6 +839,7 @@ struct PcmCapture : QueueProbe {
         if (stop) SetEvent(stop);
         if (reader.joinable()) reader.join();
         if (discover.joinable()) discover.join();
+        if (readerWake) CloseHandle(readerWake);
         if (wake) CloseHandle(wake);
         if (stop) CloseHandle(stop);
     }
@@ -776,7 +879,9 @@ extern "C" __declspec(dllexport) int nsp_pcm_capture_activate_source(void*ctx,ui
  if(!ctx||lane>=PCM_SOURCE_LIMIT)return -1;
  auto*p=static_cast<PcmCapture*>(ctx);
  if(!(p->preparedMask.load(std::memory_order_acquire)&(1u<<lane)))return -1;
- p->activatedMask.fetch_or(1u<<lane,std::memory_order_release);return 0;
+ const uint32_t bit=1u<<lane;
+ if((p->activatedMask.fetch_or(bit,std::memory_order_acq_rel)&bit)==0)p->wake_reader();
+ return 0;
 }
 extern "C" __declspec(dllexport) void nsp_pcm_capture_stats(void*ctx,char*out,uint32_t n){if(ctx&&out)static_cast<PcmCapture*>(ctx)->stats(out,n);}
 extern "C" __declspec(dllexport) void nsp_pcm_capture_close(void*ctx){delete (PcmCapture*)ctx;}

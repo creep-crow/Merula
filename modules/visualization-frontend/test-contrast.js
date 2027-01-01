@@ -134,6 +134,9 @@ for (const theme of ['dark', 'light']) {
     check('--ink-secondary', extreme, 4.5, true);
     check('--border-control-active', extreme, 3, true);
     for (const background of ['--accent', '--accent-hover']) check('--accent-ink', background, 4.5);
+    for (const background of ['--fault-action-bg', '--fault-action-hover']) {
+      check('--fault-action-ink', background, 4.5);
+    }
     for (const state of ['solo', 'mute', 'polarity']) {
       check(`--state-${state}-ink`, `--state-${state}-bg`, 4.5);
     }
@@ -157,6 +160,17 @@ assert.match(styleCss, /\.segmented\s*>\s*:is\(\.active[^{}]*\{[^{}]*color:\s*va
 assert.doesNotMatch(styleCss, /nav\s+small\s*\{[^}]*opacity\s*:/);
 assert.match(configCss, /border(?:-color)?:\s*(?:1px\s+solid\s+)?var\(--border-control\)/);
 assert.doesNotMatch(configCss, /#39545c/i);
+const faultRecoverRule = configCss.match(/\.btn-fault-recover\s*\{([^}]*)\}/);
+assert.ok(faultRecoverRule, 'Expected .btn-fault-recover rule in configuration.css');
+assert.match(faultRecoverRule[1], /background(?:-color)?:\s*var\(--fault-action-bg\)/);
+assert.match(faultRecoverRule[1], /border-color:\s*var\(--fault-action-bg\)/);
+assert.match(faultRecoverRule[1], /color:\s*var\(--fault-action-ink\)/);
+assert.doesNotMatch(faultRecoverRule[1], /#fff(?:fff)?\b/i, '.btn-fault-recover must not hardcode white text');
+const faultRecoverHoverRule = configCss.match(/\.btn-fault-recover:hover:not\(:disabled\)\s*\{([^}]*)\}/);
+assert.ok(faultRecoverHoverRule, 'Expected .btn-fault-recover:hover:not(:disabled) rule in configuration.css');
+assert.match(faultRecoverHoverRule[1], /background(?:-color)?:\s*var\(--fault-action-hover\)/);
+assert.match(faultRecoverHoverRule[1], /border-color:\s*var\(--fault-action-hover\)/);
+assert.doesNotMatch(faultRecoverHoverRule[1], /filter\s*:/i, '.btn-fault-recover hover must use token colors instead of filter');
 assert.doesNotMatch(wizardCss, /#[0-9a-f]{3,8}/i, 'SOFA wizard CSS uses shared tokens only');
 assert.match(wizardCss, /:focus-visible[^{}]*\{[^}]*outline:\s*2px solid var\(--accent\)/, 'SOFA wizard controls expose focus rings');
 

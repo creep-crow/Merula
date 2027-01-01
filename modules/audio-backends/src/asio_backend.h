@@ -19,6 +19,14 @@ public:
     using std::runtime_error::runtime_error;
 };
 
+struct AsioScalarStats {
+    std::uint64_t callbacks{};
+    std::uint64_t starvationFrames{};
+    std::uint32_t bufferFrames{};
+    double sampleRate{};
+    double sourceFrame{};
+};
+
 class AsioRenderer {
 public:
     explicit AsioRenderer(const AsioDeviceConfig& config);
@@ -43,6 +51,10 @@ public:
     void SetDiagnostics(Diagnostics* diagnostics); // before Start, lifetime exceeds driver
     void EnableClockSync(bool enabled=true); // before Prime; live path only
     void SetInputComplete(); // allow the sinc tail to use zero padding at EOF
+    AsioScalarStats ScalarStats() const noexcept;
+#ifdef SPATIAL_AUDIO_ASIO_TESTING
+    std::uint64_t TestFillCount() const noexcept;
+#endif
     std::vector<EndpointRenderStats> Stats() const;
 private:
     struct Impl;
