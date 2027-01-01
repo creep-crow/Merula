@@ -7562,7 +7562,102 @@ console.log('PASS plain-language validation errors, localized dropdowns, runtime
    assert.equal(rail.hidden,true,`[${locale}] navigator hides when layout cleared`);
    assert.equal(rail.attrs['data-overflow-start'],undefined,`[${locale}] start fade cleared when navigator hidden`);
    assert.equal(rail.attrs['data-overflow-end'],undefined,`[${locale}] end fade cleared when navigator hidden`);
+
+   // Binaural + WASAPI sections: headphone-calibration and loudness jump buttons, labels, icons, details expansion, and scroll-spy.
+   const makeRichSection=(tag,key,top,bottom)=>{
+    const sec=new Element(tag);
+    sec.dataset.section=key;
+    let rect={top,bottom};
+    sec.setRect=(nextTop,nextBottom)=>{rect={top:nextTop,bottom:nextBottom};};
+    sec.getBoundingClientRect=()=>rect;
+    const heading=new Element(tag==='details'?'summary':'legend');
+    let focusOpts=null;
+    heading.focus=opts=>{heading.focused=true;focusOpts=opts;globalThis.document.activeElement=heading;};
+    sec.heading=heading;
+    sec.getFocusOpts=()=>focusOpts;
+    sec.scrolledTo=null;
+    sec.scrollIntoView=opts=>{sec.scrolledTo=opts;};
+    sec.querySelector=sel=>(sel.includes('summary')||sel.includes('legend'))?heading:null;
+    sec.contains=node=>node===heading;
+    sec.append(heading);
+    return sec;
+   };
+   const binauralFields=new Element('div');
+   formWrap.replaceChildren(binauralFields);
+   const eqBin=makeRichSection('fieldset','eq',96,360);
+   const calBin=makeRichSection('details','calibration',380,540);
+   const profilesBin=makeRichSection('fieldset','profiles',560,620);
+   const hpCalBin=makeRichSection('fieldset','headphone-calibration',640,940);
+   const loudnessBin=makeRichSection('details','loudness',960,1220);
+   const advBin=makeRichSection('details','advanced-audio',1240,1480);
+   binauralFields.append(eqBin,calBin,profilesBin,hpCalBin,loudnessBin,advBin);
+   desktopMql.matches=true;
+   globalThis.document.activeElement=null;
+   const updateBinauralNav=createConfigNavigator(rail,binauralFields);
+   updateBinauralNav('7.1.4',['L','R','C','LFE','Ls','Rs','Lrs','Rrs','Ltf','Rtf','Ltr','Rtr']);
+   assert.deepEqual(
+    nav.children.map(btn=>btn.dataset.jump),
+    ['eq','calibration','profiles','headphone-calibration','loudness','advanced-audio','json'],
+    `[${locale}] binaural WASAPI navigator registers headphone-calibration and loudness in DOM order`,
+   );
+   const hpCalBtn=nav.children.find(btn=>btn.dataset.jump==='headphone-calibration');
+   const loudnessBtn=nav.children.find(btn=>btn.dataset.jump==='loudness');
+   assert.equal(hpCalBtn.textContent,t('config.binaural.calibrationGroup'),`[${locale}] headphone-calibration button uses localized label`);
+   assert.equal(loudnessBtn.textContent,t('config.loudness.title'),`[${locale}] loudness button uses localized label`);
+   assert.equal(hpCalBtn.querySelector('use')?.attrs.href,'assets/controls.svg#nav-headphone-calibration',`[${locale}] headphone-calibration icon references #nav-headphone-calibration`);
+   assert.equal(loudnessBtn.querySelector('use')?.attrs.href,'assets/controls.svg#nav-loudness',`[${locale}] loudness icon references #nav-loudness`);
+   assert.equal(hpCalBtn.attrs['aria-controls'],'config-headphone-calibration',`[${locale}] headphone-calibration aria-controls matches section id`);
+   assert.equal(loudnessBtn.attrs['aria-controls'],'config-loudness',`[${locale}] loudness aria-controls matches section id`);
+
+   // Clicking loudness expands its <details>, focuses <summary> without scrolling, and marks aria-current="location".
+   assert.equal(loudnessBin.open,false,`[${locale}] loudness details starts collapsed`);
+   loudnessBtn.listeners.click();
+   assert.equal(loudnessBin.open,true,`[${locale}] clicking loudness jump button opens <details>`);
+   assert.equal(loudnessBin.heading.focused,true,`[${locale}] clicking loudness jump button focuses <summary>`);
+   assert.deepEqual(loudnessBin.getFocusOpts(),{preventScroll:true},`[${locale}] loudness summary focus uses preventScroll`);
+   assert.deepEqual(loudnessBin.scrolledTo,{block:'start',inline:'nearest'},`[${locale}] loudness click scrolls section into view`);
+   assert.equal(loudnessBtn.attrs['aria-current'],'location',`[${locale}] loudness button marked aria-current="location" on click`);
+
+   // Scroll-spy highlights headphone-calibration and loudness accurately as each enters the top band.
+   globalThis.document.activeElement=null;
+   eqBin.setRect(-1200,-920);
+   calBin.setRect(-900,-620);
+   profilesBin.setRect(-600,-340);
+   hpCalBin.setRect(80,380);
+   loudnessBin.setRect(400,660);
+   advBin.setRect(680,920);
+   winListeners.get('scroll')?.();
+   assert.equal(hpCalBtn.attrs['aria-current'],'location',`[${locale}] scroll-spy highlights headphone-calibration`);
+   assert.equal(loudnessBtn.attrs['aria-current'],undefined,`[${locale}] scroll-spy clears loudness when headphone-calibration is active`);
+
+   hpCalBin.setRect(-260,40);
+   loudnessBin.setRect(60,320);
+   advBin.setRect(340,580);
+   winListeners.get('scroll')?.();
+   assert.equal(loudnessBtn.attrs['aria-current'],'location',`[${locale}] scroll-spy highlights loudness`);
+   assert.equal(hpCalBtn.attrs['aria-current'],undefined,`[${locale}] scroll-spy clears headphone-calibration when loudness is active`);
+
+   // Speaker ASIO mode omits both headphone-calibration and loudness when those sections are not mounted.
+   const speakerAsioFields=new Element('div');
+   formWrap.replaceChildren(speakerAsioFields);
+   speakerAsioFields.append(
+    makeRichSection('fieldset','eq',96,360),
+    makeRichSection('details','calibration',380,540),
+    makeRichSection('fieldset','layout',560,720),
+    makeRichSection('details','routing',740,980),
+   );
+   const updateSpeakerNav=createConfigNavigator(rail,speakerAsioFields);
+   updateSpeakerNav('7.1.4',['L','R','C','LFE','Ls','Rs','Lrs','Rrs','Ltf','Rtf','Ltr','Rtr']);
+   assert.deepEqual(
+    nav.children.map(btn=>btn.dataset.jump),
+    ['eq','calibration','layout','routing','json'],
+    `[${locale}] speaker ASIO navigator omits unmounted headphone-calibration and loudness buttons`,
+   );
   }
+
+  const controlsSvg=readFileSync(new URL('./assets/controls.svg',import.meta.url),'utf8');
+  assert.match(controlsSvg,/<symbol\s+id="nav-headphone-calibration"\s+viewBox="0 0 20 20">[\s\S]*?<\/symbol>/,'assets/controls.svg defines #nav-headphone-calibration symbol');
+  assert.match(controlsSvg,/<symbol\s+id="nav-loudness"\s+viewBox="0 0 20 20">[\s\S]*?<\/symbol>/,'assets/controls.svg defines #nav-loudness symbol');
 
   const shellCss=readFileSync(new URL('./shell.css',import.meta.url),'utf8');
   assert.match(shellCss,/@media\s*\(max-width:\s*767px\)[\s\S]*?\.shell-actions\s*\{[^}]*grid-column:\s*auto;/,'shell.css resets mobile .shell-actions grid-column to auto');
