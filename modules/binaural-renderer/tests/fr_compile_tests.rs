@@ -405,6 +405,54 @@ fn json_parser_enforces_nesting_limit_and_one_mib_request_cap() {
     assert!(large_request.len() > 512 * 1024 && large_request.len() < 1024 * 1024);
     let parsed = parse_compile_request_json(&large_request).unwrap();
     assert!(parsed.left_text.is_some() && parsed.right_text.is_some());
+
+    let oversized = format!("{{\"leftText\":\"{}\"}}", "a".repeat(1024 * 1024));
+    assert_eq!(
+        parse_compile_request_json(&oversized).unwrap_err().code,
+        "InvalidOptions"
+    );
+}
+
+#[test]
+fn json_parser_rejects_duplicate_keys_and_resource_limits() {
+    assert_eq!(
+        parse_compile_request_json(r#"{"format":"auto","format":"rew"}"#)
+            .unwrap_err()
+            .code,
+        "InvalidJson"
+    );
+
+    let too_many_members = format!(
+        "{{{}}}",
+        (0..257)
+            .map(|i| format!("\"k{i}\":0"))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    assert_eq!(
+        parse_compile_request_json(&too_many_members)
+            .unwrap_err()
+            .code,
+        "InvalidJson"
+    );
+
+    let too_many_elements = format!("{{\"x\":[{}]}}", vec!["0"; 1025].join(","));
+    assert_eq!(
+        parse_compile_request_json(&too_many_elements)
+            .unwrap_err()
+            .code,
+        "InvalidJson"
+    );
+
+    let inner = format!("[{}]", vec!["0"; 700].join(","));
+    let too_many_nodes = format!("[{}]", vec![inner.as_str(); 100].join(","));
+    assert!(too_many_nodes.len() < 1024 * 1024);
+    assert_eq!(
+        parse_compile_request_json(&too_many_nodes)
+            .unwrap_err()
+            .code,
+        "InvalidJson"
+    );
 }
 
 #[test]
@@ -426,6 +474,54 @@ fn t7_rejects_scaled_linear_phase_preringing_fir_with_real_pre_onset_db() {
     assert!(!report.min_phase);
     assert!(!report.passed);
     assert!(report.pre_onset_db > -30.0, "got {}", report.pre_onset_db);
+}
+
+#[test]
+fn flat_shelf_steep_midband_drop_enforces_max_boost_and_passes_t7() {
+    let directory = output_dir("steep-midband");
+    let _ = fs::remove_dir_all(&directory);
+    // Steep midband drop around 1 kHz in direct-eq mode: large negative dip at
+    // and below 1 kHz with high positive level above 1 kHz. Previously, clamping
+    // before anchoring let post-anchor boost exceed 20 dB.
+    let mut rows = String::from("frequency,raw\n");
+    for i in 0..240 {
+        let hz = 20.0 * (20_000.0 / 20.0_f32).powf(i as f32 / 239.0);
+        let db = if hz < 950.0 {
+            -24.0
+        } else if hz <= 1_050.0 {
+            -18.0
+        } else {
+            6.0
+        };
+        rows.push_str(&format!("{hz:.3},{db:.3}\n"));
+    }
+    let mut request = compile_request(&rows);
+    request.curve_mode = "direct-eq".into();
+    request.shelf_preset = "flat".into();
+    request.max_boost_db = 6.0;
+    request.taps = 2048;
+
+    let result = compile_hptf_fr(&request, &directory).unwrap();
+    assert!(result.t7.passed, "t7={:?}", result.t7);
+    assert!(
+        result.t7.max_gain_db <= 0.0,
+        "expected peak gain <= 0.0 dB, got {}",
+        result.t7.max_gain_db
+    );
+    // With flat shelf and max_boost_db = 6.0, max boost relative to 1 kHz
+    // must be <= 6.0 dB (so realized peak relative to 1 kHz is <= 6.05 dB).
+    let relative_peak_db = result.t7.max_gain_db - result.t7.gain_1khz_db;
+    assert!(
+        relative_peak_db <= 6.05,
+        "expected pre-shelf boost relative to 1 kHz <= 6.0 dB, got {relative_peak_db:.3} dB (preamp={:.3})",
+        result.preamp_db
+    );
+    assert!(
+        result.preamp_db >= -6.35,
+        "expected preamp_db >= -6.35 dB for 6.0 dB max boost, got {}",
+        result.preamp_db
+    );
+    let _ = fs::remove_dir_all(directory);
 }
 
 #[test]

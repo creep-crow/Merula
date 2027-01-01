@@ -7,11 +7,11 @@
 use super::{
     CalibrationCurve, CalibrationError, CalibrationOptions, CompensationState, FrequencyResponse,
     Hptf5128Import, Hptf5128Input, Rig, RigConversionTable, T7Report, apply_l0_guardrails,
-    calibrate_5128, verify_t7_fir,
+    calibrate_5128,
 };
+use crate::json::{JsonLimits, JsonValue, json_object_field, json_quote, parse_json_with_limits};
 use crate::profile_file::{ProfileKind, read_local_file};
 use crate::sofa_library::sha256_hex;
-use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -22,7 +22,10 @@ const MAX_HZ: f32 = 20_000.0;
 const ANCHOR_HZ: f32 = 1_000.0;
 const MAX_INLINE_BYTES: usize = 512 * 1024;
 const MAX_REQUEST_JSON_BYTES: usize = 1024 * 1024;
-const JSON_MAX_DEPTH: usize = 32;
+const COMPILE_REQUEST_JSON_LIMITS: JsonLimits = JsonLimits {
+    max_string_bytes: MAX_REQUEST_JSON_BYTES,
+    ..JsonLimits::DEFAULT
+};
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const SAMPLE_RATE_HZ: u32 = 48_000;
 const DEFAULT_TAPS: usize = 2_048;
@@ -1159,9 +1162,11 @@ fn curve_for_input(
             ));
         }
     };
-    // Re-anchor at 1 kHz after L0 smoothing and slope limiting so the downstream
-    // T7 1 kHz anchor gate matches preamp_db even on curves with steep midband steps.
+    // Re-anchor at 1 kHz after L0 smoothing and slope limiting, then re-verify
+    // boost limits, slope limits, and the 1 kHz anchor so pre-shelf boost never
+    // exceeds max_boost_db even on curves with steep midband steps.
     normalize_at_anchor(&mut curve.gain_db, &curve.frequencies_hz)?;
+    super::enforce_post_anchor_guardrails(&curve.frequencies_hz, &mut curve.gain_db, &options);
     Ok((curve, source, reference, warnings))
 }
 
@@ -1669,72 +1674,25 @@ pub fn compile_hptf_fr(
             "combined correction curve contains a non-finite value",
         ));
     }
-    let peak_db = combined_left
-        .iter()
-        .chain(combined_right.as_ref().into_iter().flatten())
-        .copied()
-        .fold(f32::NEG_INFINITY, f32::max);
-    let mut preamp_db = if peak_db > 0.0 { -(peak_db + 0.2) } else { 0.0 };
-    let final_left = combined_left
-        .iter()
-        .map(|value| value + preamp_db)
-        .collect::<Vec<_>>();
-    let final_right = combined_right.as_ref().map(|values| {
-        values
-            .iter()
-            .map(|value| value + preamp_db)
-            .collect::<Vec<_>>()
-    });
-    let make_fir = |curve: &CalibrationCurve, values: Vec<f32>, target_1khz_db: f32| {
-        let curve = CalibrationCurve {
-            frequencies_hz: curve.frequencies_hz.clone(),
-            gain_db: values,
-            reference_residual_db: None,
-        };
-        let fir = curve.minimum_phase_fir(request.taps).ok_or_else(|| {
-            FrCompileError::new(
-                "InvalidOptions",
-                "minimum-phase FIR synthesis rejected the curve",
-            )
+    let mut channel_curves: Vec<(&[f32], &[f32])> =
+        vec![(&left_curve.frequencies_hz, &combined_left)];
+    if let (Some(curve), Some(values)) = (&right_curve, &combined_right) {
+        channel_curves.push((&curve.frequencies_hz, values));
+    }
+    let finalized =
+        super::finalize_minimum_phase_firs(&channel_curves, request.taps).map_err(|error| {
+            let code = match error {
+                super::FirFinalizeError::NonFinite => "NonFinite",
+                super::FirFinalizeError::EmptyInput | super::FirFinalizeError::SynthesisFailed => {
+                    "InvalidOptions"
+                }
+                super::FirFinalizeError::T7GateFailed => "T7GateFailed",
+            };
+            FrCompileError::new(code, error.to_string())
         })?;
-        let report = verify_t7_fir(&fir, target_1khz_db);
-        Ok::<_, FrCompileError>((fir, report))
-    };
-    let (left_fir, left_report) = make_fir(&left_curve, final_left, preamp_db)?;
-    let (mut channels, mut reports) =
-        if let (Some(curve), Some(values)) = (&right_curve, final_right) {
-            let (right_fir, right_report) = make_fir(curve, values, preamp_db)?;
-            (vec![left_fir, right_fir], vec![left_report, right_report])
-        } else {
-            (vec![left_fir], vec![left_report])
-        };
-    // Guard against minor windowing overshoot (> 0 dB) on cut-only or near-unity
-    // curves by trimming all channels with the same linear scalar so stereo L/R
-    // balance, minimum-phase onset, and 1 kHz anchor alignment stay exact.
-    let realized_peak_db = reports
-        .iter()
-        .map(|report| report.max_gain_db)
-        .fold(f32::NEG_INFINITY, f32::max);
-    if realized_peak_db > 0.0 && realized_peak_db.is_finite() {
-        let trim_db = realized_peak_db + 0.05;
-        let scale = 10f32.powf(-trim_db / 20.0);
-        preamp_db -= trim_db;
-        for channel in &mut channels {
-            for sample in channel {
-                *sample *= scale;
-            }
-        }
-        reports = channels
-            .iter()
-            .map(|fir| verify_t7_fir(fir, preamp_db))
-            .collect();
-    }
-    if reports.iter().any(|report| !report.passed) {
-        return Err(FrCompileError::new(
-            "T7GateFailed",
-            "minimum-phase FIR failed the T7 pre-onset, gain, anchor, or phase gate",
-        ));
-    }
+    let preamp_db = finalized.preamp_db;
+    let channels = finalized.channels;
+    let reports = finalized.reports;
     let bytes = wav_bytes(&channels)?;
     let digest = sha256_hex(&bytes);
     let model_stem = request
@@ -1780,28 +1738,6 @@ pub fn compile_hptf_fr(
         warnings,
         t7: t7_summary(&reports, preamp_db),
     })
-}
-
-fn json_escape(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() + 8);
-    for character in value.chars() {
-        match character {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            character if character.is_control() => {
-                out.push_str(&format!("\\u{:04x}", character as u32))
-            }
-            character => out.push(character),
-        }
-    }
-    out
-}
-
-fn json_quote(value: &str) -> String {
-    format!("\"{}\"", json_escape(value))
 }
 
 fn json_f32(value: f32) -> String {
@@ -1858,346 +1794,8 @@ pub fn compile_error_json(error: &FrCompileError) -> String {
     )
 }
 
-#[derive(Clone, Debug, PartialEq)]
-enum JsonValue {
-    Null,
-    Bool(bool),
-    Number(f64),
-    String(String),
-    Object(BTreeMap<String, JsonValue>),
-    Array(Vec<JsonValue>),
-}
-
-struct JsonParser<'a> {
-    bytes: &'a [u8],
-    position: usize,
-}
-
-impl<'a> JsonParser<'a> {
-    fn new(text: &'a str) -> Self {
-        Self {
-            bytes: text.as_bytes(),
-            position: 0,
-        }
-    }
-
-    fn parse(mut self) -> Result<JsonValue, FrCompileError> {
-        let value = self.value(0)?;
-        self.whitespace();
-        if self.position != self.bytes.len() {
-            return Err(FrCompileError::new(
-                "InvalidJson",
-                "trailing bytes after JSON value",
-            ));
-        }
-        Ok(value)
-    }
-
-    fn whitespace(&mut self) {
-        while self
-            .bytes
-            .get(self.position)
-            .is_some_and(|byte| matches!(byte, b' ' | b'\n' | b'\r' | b'\t'))
-        {
-            self.position += 1;
-        }
-    }
-
-    fn take(&mut self, expected: u8) -> Result<(), FrCompileError> {
-        if self.bytes.get(self.position) == Some(&expected) {
-            self.position += 1;
-            Ok(())
-        } else {
-            Err(FrCompileError::new(
-                "InvalidJson",
-                "unexpected JSON character",
-            ))
-        }
-    }
-
-    fn value(&mut self, depth: usize) -> Result<JsonValue, FrCompileError> {
-        if depth >= JSON_MAX_DEPTH {
-            return Err(FrCompileError::new(
-                "InvalidJson",
-                "JSON nesting depth exceeded",
-            ));
-        }
-        self.whitespace();
-        match self.bytes.get(self.position).copied() {
-            Some(b'n') => {
-                self.literal(b"null")?;
-                Ok(JsonValue::Null)
-            }
-            Some(b't') => {
-                self.literal(b"true")?;
-                Ok(JsonValue::Bool(true))
-            }
-            Some(b'f') => {
-                self.literal(b"false")?;
-                Ok(JsonValue::Bool(false))
-            }
-            Some(b'"') => Ok(JsonValue::String(self.string()?)),
-            Some(b'{') => self.object(depth + 1),
-            Some(b'[') => self.array(depth + 1),
-            Some(byte) if byte == b'-' || byte.is_ascii_digit() => {
-                Ok(JsonValue::Number(self.number()?))
-            }
-            _ => Err(FrCompileError::new("InvalidJson", "expected a JSON value")),
-        }
-    }
-
-    fn literal(&mut self, literal: &[u8]) -> Result<(), FrCompileError> {
-        if self.bytes.get(self.position..self.position + literal.len()) == Some(literal) {
-            self.position += literal.len();
-            Ok(())
-        } else {
-            Err(FrCompileError::new("InvalidJson", "invalid JSON literal"))
-        }
-    }
-
-    fn object(&mut self, depth: usize) -> Result<JsonValue, FrCompileError> {
-        self.take(b'{')?;
-        let mut object = BTreeMap::new();
-        self.whitespace();
-        if self.bytes.get(self.position) == Some(&b'}') {
-            self.position += 1;
-            return Ok(JsonValue::Object(object));
-        }
-        loop {
-            self.whitespace();
-            let key = self.string()?;
-            self.whitespace();
-            self.take(b':')?;
-            let value = self.value(depth)?;
-            object.insert(key, value);
-            self.whitespace();
-            match self.bytes.get(self.position).copied() {
-                Some(b',') => self.position += 1,
-                Some(b'}') => {
-                    self.position += 1;
-                    break;
-                }
-                _ => {
-                    return Err(FrCompileError::new(
-                        "InvalidJson",
-                        "object needs comma or closing brace",
-                    ));
-                }
-            }
-        }
-        Ok(JsonValue::Object(object))
-    }
-
-    fn array(&mut self, depth: usize) -> Result<JsonValue, FrCompileError> {
-        self.take(b'[')?;
-        let mut array = Vec::new();
-        self.whitespace();
-        if self.bytes.get(self.position) == Some(&b']') {
-            self.position += 1;
-            return Ok(JsonValue::Array(array));
-        }
-        loop {
-            array.push(self.value(depth)?);
-            self.whitespace();
-            match self.bytes.get(self.position).copied() {
-                Some(b',') => self.position += 1,
-                Some(b']') => {
-                    self.position += 1;
-                    break;
-                }
-                _ => {
-                    return Err(FrCompileError::new(
-                        "InvalidJson",
-                        "array needs comma or closing bracket",
-                    ));
-                }
-            }
-        }
-        Ok(JsonValue::Array(array))
-    }
-
-    fn string(&mut self) -> Result<String, FrCompileError> {
-        self.take(b'"')?;
-        let mut result = String::new();
-        while let Some(byte) = self.bytes.get(self.position).copied() {
-            self.position += 1;
-            match byte {
-                b'"' => return Ok(result),
-                b'\\' => {
-                    let escaped = self.bytes.get(self.position).copied().ok_or_else(|| {
-                        FrCompileError::new("InvalidJson", "unfinished string escape")
-                    })?;
-                    self.position += 1;
-                    match escaped {
-                        b'"' => result.push('"'),
-                        b'\\' => result.push('\\'),
-                        b'/' => result.push('/'),
-                        b'b' => result.push('\u{0008}'),
-                        b'f' => result.push('\u{000c}'),
-                        b'n' => result.push('\n'),
-                        b'r' => result.push('\r'),
-                        b't' => result.push('\t'),
-                        b'u' => result.push(parse_unicode_escape(self)?),
-                        _ => {
-                            return Err(FrCompileError::new(
-                                "InvalidJson",
-                                "unknown string escape",
-                            ));
-                        }
-                    }
-                }
-                byte if byte < 0x20 => {
-                    return Err(FrCompileError::new(
-                        "InvalidJson",
-                        "control byte in JSON string",
-                    ));
-                }
-                byte if byte < 0x80 => result.push(byte as char),
-                _ => {
-                    let start = self.position - 1;
-                    while self.position < self.bytes.len()
-                        && (self.bytes[self.position] & 0xc0) == 0x80
-                    {
-                        self.position += 1;
-                    }
-                    let slice = &self.bytes[start..self.position];
-                    let string = std::str::from_utf8(slice).map_err(|_| {
-                        FrCompileError::new("InvalidJson", "invalid UTF-8 in JSON string")
-                    })?;
-                    result.push_str(string);
-                }
-            }
-        }
-        Err(FrCompileError::new(
-            "InvalidJson",
-            "unterminated JSON string",
-        ))
-    }
-
-    fn number(&mut self) -> Result<f64, FrCompileError> {
-        let start = self.position;
-        if self.bytes.get(self.position) == Some(&b'-') {
-            self.position += 1;
-        }
-        match self.bytes.get(self.position) {
-            Some(b'0') => self.position += 1,
-            Some(byte) if byte.is_ascii_digit() => {
-                while self
-                    .bytes
-                    .get(self.position)
-                    .is_some_and(|byte| byte.is_ascii_digit())
-                {
-                    self.position += 1;
-                }
-            }
-            _ => return Err(FrCompileError::new("InvalidJson", "invalid JSON number")),
-        }
-        if self.bytes.get(self.position) == Some(&b'.') {
-            self.position += 1;
-            let fraction_start = self.position;
-            while self
-                .bytes
-                .get(self.position)
-                .is_some_and(|byte| byte.is_ascii_digit())
-            {
-                self.position += 1;
-            }
-            if self.position == fraction_start {
-                return Err(FrCompileError::new("InvalidJson", "invalid JSON fraction"));
-            }
-        }
-        if self
-            .bytes
-            .get(self.position)
-            .is_some_and(|byte| *byte == b'e' || *byte == b'E')
-        {
-            self.position += 1;
-            if self
-                .bytes
-                .get(self.position)
-                .is_some_and(|byte| *byte == b'+' || *byte == b'-')
-            {
-                self.position += 1;
-            }
-            let exponent_start = self.position;
-            while self
-                .bytes
-                .get(self.position)
-                .is_some_and(|byte| byte.is_ascii_digit())
-            {
-                self.position += 1;
-            }
-            if self.position == exponent_start {
-                return Err(FrCompileError::new("InvalidJson", "invalid JSON exponent"));
-            }
-        }
-        let string = std::str::from_utf8(&self.bytes[start..self.position]).unwrap();
-        let value = string
-            .parse::<f64>()
-            .map_err(|_| FrCompileError::new("InvalidJson", "invalid JSON number"))?;
-        if !value.is_finite() {
-            return Err(FrCompileError::new(
-                "InvalidJson",
-                "JSON number is not finite",
-            ));
-        }
-        Ok(value)
-    }
-}
-
-fn hex_digit(byte: u8) -> Result<u32, FrCompileError> {
-    match byte {
-        b'0'..=b'9' => Ok(u32::from(byte - b'0')),
-        b'a'..=b'f' => Ok(u32::from(byte - b'a' + 10)),
-        b'A'..=b'F' => Ok(u32::from(byte - b'A' + 10)),
-        _ => Err(FrCompileError::new("InvalidJson", "invalid Unicode escape")),
-    }
-}
-
-fn parse_unicode_unit(parser: &mut JsonParser<'_>) -> Result<u16, FrCompileError> {
-    let mut value = 0u16;
-    for _ in 0..4 {
-        let byte = parser
-            .bytes
-            .get(parser.position)
-            .copied()
-            .ok_or_else(|| FrCompileError::new("InvalidJson", "short Unicode escape"))?;
-        parser.position += 1;
-        value = value * 16 + u16::try_from(hex_digit(byte)?).unwrap();
-    }
-    Ok(value)
-}
-
-fn parse_unicode_escape(parser: &mut JsonParser<'_>) -> Result<char, FrCompileError> {
-    let unit = parse_unicode_unit(parser)?;
-    if (0xd800..=0xdbff).contains(&unit) {
-        if parser.bytes.get(parser.position..parser.position + 2) != Some(b"\\u") {
-            return Err(FrCompileError::new(
-                "InvalidJson",
-                "high surrogate lacks a low surrogate",
-            ));
-        }
-        parser.position += 2;
-        let low = parse_unicode_unit(parser)?;
-        if !(0xdc00..=0xdfff).contains(&low) {
-            return Err(FrCompileError::new("InvalidJson", "invalid low surrogate"));
-        }
-        let codepoint = 0x10000 + ((u32::from(unit) - 0xd800) << 10) + (u32::from(low) - 0xdc00);
-        char::from_u32(codepoint)
-            .ok_or_else(|| FrCompileError::new("InvalidJson", "invalid Unicode codepoint"))
-    } else if (0xdc00..=0xdfff).contains(&unit) {
-        Err(FrCompileError::new("InvalidJson", "unpaired low surrogate"))
-    } else {
-        char::from_u32(u32::from(unit))
-            .ok_or_else(|| FrCompileError::new("InvalidJson", "invalid Unicode codepoint"))
-    }
-}
-
-fn value_string(
-    object: &BTreeMap<String, JsonValue>,
-    key: &str,
-) -> Result<Option<String>, FrCompileError> {
-    match object.get(key) {
+fn value_string(object: &JsonValue, key: &str) -> Result<Option<String>, FrCompileError> {
+    match json_object_field(object, key) {
         None | Some(JsonValue::Null) => Ok(None),
         Some(JsonValue::String(value)) => Ok(Some(value.clone())),
         Some(_) => Err(FrCompileError::new(
@@ -2207,12 +1805,8 @@ fn value_string(
     }
 }
 
-fn value_bool(
-    object: &BTreeMap<String, JsonValue>,
-    key: &str,
-    default: bool,
-) -> Result<bool, FrCompileError> {
-    match object.get(key) {
+fn value_bool(object: &JsonValue, key: &str, default: bool) -> Result<bool, FrCompileError> {
+    match json_object_field(object, key) {
         None | Some(JsonValue::Null) => Ok(default),
         Some(JsonValue::Bool(value)) => Ok(*value),
         Some(_) => Err(FrCompileError::new(
@@ -2222,11 +1816,8 @@ fn value_bool(
     }
 }
 
-fn value_f32(
-    object: &BTreeMap<String, JsonValue>,
-    key: &str,
-) -> Result<Option<f32>, FrCompileError> {
-    match object.get(key) {
+fn value_f32(object: &JsonValue, key: &str) -> Result<Option<f32>, FrCompileError> {
+    match json_object_field(object, key) {
         None | Some(JsonValue::Null) => Ok(None),
         Some(JsonValue::Number(value))
             if value.is_finite() && *value >= f32::MIN as f64 && *value <= f32::MAX as f64 =>
@@ -2240,12 +1831,8 @@ fn value_f32(
     }
 }
 
-fn value_usize(
-    object: &BTreeMap<String, JsonValue>,
-    key: &str,
-    default: usize,
-) -> Result<usize, FrCompileError> {
-    match object.get(key) {
+fn value_usize(object: &JsonValue, key: &str, default: usize) -> Result<usize, FrCompileError> {
+    match json_object_field(object, key) {
         None | Some(JsonValue::Null) => Ok(default),
         Some(JsonValue::Number(value))
             if value.is_finite()
@@ -2270,13 +1857,14 @@ pub fn parse_compile_request_json(text: &str) -> Result<CompileRequest, FrCompil
             "request JSON exceeds 1 MiB",
         ));
     }
-    let value = JsonParser::new(text).parse()?;
-    let JsonValue::Object(object) = value else {
+    let object = parse_json_with_limits(text, COMPILE_REQUEST_JSON_LIMITS)
+        .map_err(|detail| FrCompileError::new("InvalidJson", detail))?;
+    if !matches!(object, JsonValue::Object(_)) {
         return Err(FrCompileError::new(
             "InvalidOptions",
             "request JSON must be an object",
         ));
-    };
+    }
     let mut request = CompileRequest::default();
     if let Some(value) = value_string(&object, "format")? {
         request.format = value;

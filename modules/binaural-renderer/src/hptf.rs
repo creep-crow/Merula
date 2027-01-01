@@ -2,8 +2,10 @@
 use rustfft::{FftPlanner, num_complex::Complex32 as C};
 use std::f64::consts::PI;
 use std::fmt;
+pub mod fir_finalize;
 pub mod fr_compile;
 pub mod l1_personal;
+pub use fir_finalize::*;
 pub use fr_compile::*;
 pub use l1_personal::*;
 
@@ -794,8 +796,12 @@ fn smooth_and_limit(
     values: &[f32],
     options: &CalibrationOptions,
 ) -> Vec<f32> {
-    let narrow = smooth_box(frequencies_hz, values, options.smooth_narrow_octaves);
-    let wide = smooth_box(frequencies_hz, values, options.smooth_wide_octaves);
+    let log2_frequencies: Vec<f64> = frequencies_hz
+        .iter()
+        .map(|&hz| f64::from(hz).log2())
+        .collect();
+    let narrow = smooth_box(&log2_frequencies, values, options.smooth_narrow_octaves);
+    let wide = smooth_box(&log2_frequencies, values, options.smooth_wide_octaves);
     let mut output = frequencies_hz
         .iter()
         .enumerate()
@@ -805,35 +811,20 @@ fn smooth_and_limit(
             narrow[i] * (1. - blend) + wide[i] * blend
         })
         .collect::<Vec<_>>();
-    for value in &mut output {
-        *value = value.min(options.max_boost_db);
+    let anchor_index = nearest_anchor_index(frequencies_hz);
+    let boost_cap = slope_limited_boost_cap(frequencies_hz, options);
+    reanchor_at_index(&mut output, anchor_index);
+    for (value, &cap) in output.iter_mut().zip(&boost_cap) {
+        *value = value.min(cap);
     }
-    if let Some(anchor_index) = frequencies_hz
-        .iter()
-        .enumerate()
-        .min_by(|left, right| {
-            (left.1 - ANCHOR_HZ)
-                .abs()
-                .total_cmp(&(right.1 - ANCHOR_HZ).abs())
-        })
-        .map(|(index, _)| index)
-    {
-        let anchor_value = output[anchor_index];
-        for value in &mut output {
-            *value -= anchor_value;
-        }
-    }
-    for _ in 0..2 {
-        for i in 1..output.len() {
-            let max_delta = options.max_slope_db_per_octave
-                * (frequencies_hz[i] / frequencies_hz[i - 1]).log2();
-            output[i] = output[i].clamp(output[i - 1] - max_delta, output[i - 1] + max_delta);
-        }
-        for i in (0..output.len() - 1).rev() {
-            let max_delta = options.max_slope_db_per_octave
-                * (frequencies_hz[i + 1] / frequencies_hz[i]).log2();
-            output[i] = output[i].clamp(output[i + 1] - max_delta, output[i + 1] + max_delta);
-        }
+    apply_slope_limits(frequencies_hz, &mut output, options.max_slope_db_per_octave);
+    // Re-anchor after slope limiting (constant shift preserves slope limits)
+    // and clamp against the slope-limited boost cap (pointwise minimum of two
+    // slope-limited curves preserves slope limits across 10 kHz and keeps the
+    // 0 dB anchor intact when max_boost_db >= 0).
+    reanchor_at_index(&mut output, anchor_index);
+    for (value, &cap) in output.iter_mut().zip(&boost_cap) {
+        *value = value.min(cap);
     }
     let band_min = frequencies_hz[0].max(MIN_FREQUENCY_HZ);
     let band_max = frequencies_hz
@@ -844,9 +835,6 @@ fn smooth_and_limit(
     for (index, frequency) in frequencies_hz.iter().copied().enumerate() {
         if (8_000.0..=11_500.0).contains(&frequency) {
             output[index] = output[index].min(wide[index]);
-        }
-        if frequency > 10_000.0 {
-            output[index] = output[index].min(options.max_boost_db * 0.5);
         }
         let taper = if frequency < band_min {
             let ratio = (frequency / band_min).clamp(0.0, 1.0);
@@ -864,6 +852,96 @@ fn smooth_and_limit(
     output
 }
 
+fn nearest_anchor_index(frequencies_hz: &[f32]) -> Option<usize> {
+    frequencies_hz
+        .iter()
+        .enumerate()
+        .min_by(|left, right| {
+            (left.1 - ANCHOR_HZ)
+                .abs()
+                .total_cmp(&(right.1 - ANCHOR_HZ).abs())
+        })
+        .map(|(index, _)| index)
+}
+
+fn reanchor_at_index(values: &mut [f32], anchor_index: Option<usize>) {
+    if let Some(index) = anchor_index {
+        let anchor_value = values[index];
+        for value in &mut *values {
+            *value -= anchor_value;
+        }
+        values[index] = 0.0;
+    }
+}
+
+fn apply_slope_limits(frequencies_hz: &[f32], output: &mut [f32], max_slope_db_per_octave: f32) {
+    if output.len() < 2 {
+        return;
+    }
+    for _ in 0..2 {
+        for i in 1..output.len() {
+            let max_delta =
+                max_slope_db_per_octave * (frequencies_hz[i] / frequencies_hz[i - 1]).log2();
+            output[i] = output[i].clamp(output[i - 1] - max_delta, output[i - 1] + max_delta);
+        }
+        for i in (0..output.len() - 1).rev() {
+            let max_delta =
+                max_slope_db_per_octave * (frequencies_hz[i + 1] / frequencies_hz[i]).log2();
+            output[i] = output[i].clamp(output[i + 1] - max_delta, output[i + 1] + max_delta);
+        }
+    }
+}
+
+fn slope_limited_boost_cap(frequencies_hz: &[f32], options: &CalibrationOptions) -> Vec<f32> {
+    let mut cap: Vec<f32> = frequencies_hz
+        .iter()
+        .map(|&frequency| {
+            if frequency > 10_000.0 {
+                options.max_boost_db * 0.5
+            } else {
+                options.max_boost_db
+            }
+        })
+        .collect();
+    if cap.len() < 2 {
+        return cap;
+    }
+    for i in 1..cap.len() {
+        let max_delta =
+            options.max_slope_db_per_octave * (frequencies_hz[i] / frequencies_hz[i - 1]).log2();
+        cap[i] = cap[i].min(cap[i - 1] + max_delta);
+    }
+    for i in (0..cap.len() - 1).rev() {
+        let max_delta =
+            options.max_slope_db_per_octave * (frequencies_hz[i + 1] / frequencies_hz[i]).log2();
+        cap[i] = cap[i].min(cap[i + 1] + max_delta);
+    }
+    cap
+}
+
+pub(crate) fn enforce_post_anchor_guardrails(
+    frequencies_hz: &[f32],
+    values: &mut [f32],
+    options: &CalibrationOptions,
+) {
+    let anchor_index = nearest_anchor_index(frequencies_hz);
+    let boost_cap = slope_limited_boost_cap(frequencies_hz, options);
+    reanchor_at_index(values, anchor_index);
+    for (value, &cap) in values.iter_mut().zip(&boost_cap) {
+        *value = value.min(cap);
+    }
+    apply_slope_limits(frequencies_hz, values, options.max_slope_db_per_octave);
+    // Re-anchor after slope limiting (constant shift preserves slope limits),
+    // then take the pointwise minimum with the slope-limited boost cap.
+    // Because both curves satisfy the slope limit and boost_cap >= 0.0, their
+    // pointwise minimum preserves the 0 dB anchor, all slope limits (including
+    // across 10 kHz), and both the <= max_boost_db and >10 kHz half-boost caps.
+    reanchor_at_index(values, anchor_index);
+    for (value, &cap) in values.iter_mut().zip(&boost_cap) {
+        *value = value.min(cap);
+    }
+}
+
 pub(crate) fn apply_l0_guardrails(
     frequencies_hz: &[f32],
     values: &[f32],
@@ -872,30 +950,123 @@ pub(crate) fn apply_l0_guardrails(
     smooth_and_limit(frequencies_hz, values, options)
 }
 
-fn smooth_box(frequencies_hz: &[f32], values: &[f32], octaves: f32) -> Vec<f32> {
+fn smooth_box(log2_frequencies: &[f64], values: &[f32], octaves: f32) -> Vec<f32> {
+    assert_eq!(
+        log2_frequencies.len(),
+        values.len(),
+        "smooth_box requires matching frequency and value lengths"
+    );
+    let n = log2_frequencies.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    assert!(
+        log2_frequencies.iter().all(|u| u.is_finite())
+            && log2_frequencies.windows(2).all(|w| w[0] <= w[1]),
+        "smooth_box requires finite, monotonically non-decreasing log2 frequency coordinates"
+    );
     let half = f64::from(octaves) * 0.5;
-    frequencies_hz
-        .iter()
-        .enumerate()
-        .map(|(center_i, center)| {
-            let center = f64::from(*center).ln();
-            let mut sum = 0.;
-            let mut weight = 0.;
-            for (i, frequency) in frequencies_hz.iter().enumerate() {
-                let distance = (f64::from(*frequency).ln() - center).abs() / 2f64.ln();
-                if distance <= half {
-                    let w = 1. - distance / half.max(1e-9);
-                    sum += f64::from(values[i]) * w.max(0.05);
-                    weight += w.max(0.05);
-                }
-            }
-            if weight > 0. {
-                (sum / weight) as f32
+    if half.is_nan() || half < 0.0 {
+        return values.to_vec();
+    }
+
+    let base = log2_frequencies[0];
+    let shifted: Vec<f64> = log2_frequencies.iter().map(|&x| x - base).collect();
+    let mut prefix_v = Vec::with_capacity(n + 1);
+    let mut prefix_u = Vec::with_capacity(n + 1);
+    let mut prefix_vu = Vec::with_capacity(n + 1);
+    prefix_v.push(0.0_f64);
+    prefix_u.push(0.0_f64);
+    prefix_vu.push(0.0_f64);
+    let mut acc_v = 0.0_f64;
+    let mut acc_u = 0.0_f64;
+    let mut acc_vu = 0.0_f64;
+    for i in 0..n {
+        let v = f64::from(values[i]);
+        let u = shifted[i];
+        acc_v += v;
+        acc_u += u;
+        acc_vu += v * u;
+        prefix_v.push(acc_v);
+        prefix_u.push(acc_u);
+        prefix_vu.push(acc_vu);
+    }
+
+    let denom = half.max(1e-9);
+    let inv_denom = 1.0 / denom;
+    let inner_half = (0.95 * denom).min(half);
+
+    let mut output = Vec::with_capacity(n);
+    let mut left_outer = 0usize;
+    let mut left_inner = 0usize;
+    let mut right_inner = 0usize;
+    let mut right_outer = 0usize;
+
+    for center_i in 0..n {
+        let center = shifted[center_i];
+        while left_outer < n && center - shifted[left_outer] > half {
+            left_outer += 1;
+        }
+        while left_inner < n && center - shifted[left_inner] > inner_half {
+            left_inner += 1;
+        }
+        while right_inner < n && shifted[right_inner] - center <= inner_half {
+            right_inner += 1;
+        }
+        while right_outer < n && shifted[right_outer] - center <= half {
+            right_outer += 1;
+        }
+
+        if half == 0.0 {
+            let weight = (right_outer - left_outer) as f64;
+            let sum = prefix_v[right_outer] - prefix_v[left_outer];
+            if weight > 0.0 {
+                output.push((sum / weight) as f32);
             } else {
-                values[center_i]
+                output.push(values[center_i]);
             }
-        })
-        .collect()
+            continue;
+        }
+
+        let tail_count = ((left_inner - left_outer) + (right_outer - right_inner)) as f64;
+        let tail_v = (prefix_v[left_inner] - prefix_v[left_outer])
+            + (prefix_v[right_outer] - prefix_v[right_inner]);
+
+        let (left_weight, left_sum) = if left_inner < center_i {
+            let left_count = (center_i - left_inner) as f64;
+            let left_u = prefix_u[center_i] - prefix_u[left_inner];
+            let left_v = prefix_v[center_i] - prefix_v[left_inner];
+            let left_vu = prefix_vu[center_i] - prefix_vu[left_inner];
+            (
+                left_count - (center * left_count - left_u) * inv_denom,
+                left_v - (center * left_v - left_vu) * inv_denom,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+
+        let (right_weight, right_sum) = if center_i + 1 < right_inner {
+            let right_count = (right_inner - (center_i + 1)) as f64;
+            let right_u = prefix_u[right_inner] - prefix_u[center_i + 1];
+            let right_v = prefix_v[right_inner] - prefix_v[center_i + 1];
+            let right_vu = prefix_vu[right_inner] - prefix_vu[center_i + 1];
+            (
+                right_count - (right_u - center * right_count) * inv_denom,
+                right_v - (right_vu - center * right_v) * inv_denom,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+
+        let weight = 1.0 + 0.05 * tail_count + left_weight + right_weight;
+        let sum = f64::from(values[center_i]) + 0.05 * tail_v + left_sum + right_sum;
+        if weight > 0.0 {
+            output.push((sum / weight) as f32);
+        } else {
+            output.push(values[center_i]);
+        }
+    }
+    output
 }
 
 #[cfg(test)]
@@ -1033,6 +1204,102 @@ mod tests {
     }
 
     #[test]
+    fn steep_midband_drop_respects_max_boost_and_1khz_anchor() {
+        let grid: Vec<f32> = (-240..=240)
+            .map(|i| 1_000.0 * 2f32.powf(i as f32 / 48.0))
+            .filter(|hz| (20.0..=20_000.0).contains(hz))
+            .collect();
+        let anchor_index = grid
+            .iter()
+            .position(|&hz| (hz - 1_000.0).abs() < 1e-3)
+            .unwrap();
+        // Steep midband step around 1 kHz: -25 dB at/below 1 kHz, +5 dB above 1 kHz.
+        let values: Vec<f32> = grid
+            .iter()
+            .map(|&hz| if hz <= 1_000.0 { -25.0 } else { 5.0 })
+            .collect();
+        let options = CalibrationOptions::default();
+        let output = smooth_and_limit(&grid, &values, &options);
+        assert!(
+            output[anchor_index].abs() < 1e-5,
+            "anchor={}",
+            output[anchor_index]
+        );
+        let peak = output.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            peak <= options.max_boost_db + 1e-4,
+            "expected peak <= {}, got {peak}",
+            options.max_boost_db
+        );
+        for (freq, pair) in grid.windows(2).zip(output.windows(2)) {
+            if freq[1] < 8_000.0 {
+                let max_delta = options.max_slope_db_per_octave * (freq[1] / freq[0]).log2() + 1e-3;
+                assert!(
+                    (pair[1] - pair[0]).abs() <= max_delta,
+                    "slope exceeded between {} Hz and {} Hz: delta={} > max_delta={}",
+                    freq[0],
+                    freq[1],
+                    (pair[1] - pair[0]).abs(),
+                    max_delta
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn enforce_post_anchor_guardrails_preserves_slope_across_10khz_cap() {
+        let grid: Vec<f32> = (-240..=240)
+            .map(|i| 1_000.0 * 2f32.powf(i as f32 / 48.0))
+            .filter(|hz| (20.0..=20_000.0).contains(hz))
+            .collect();
+        let anchor_index = grid
+            .iter()
+            .position(|&hz| (hz - 1_000.0).abs() < 1e-3)
+            .unwrap();
+        // Sustain >6 dB boost across 2 kHz..20 kHz so the curve hits both the
+        // 6 dB cap below 10 kHz and the 3 dB cap above 10 kHz.
+        let mut values: Vec<f32> = grid
+            .iter()
+            .map(|&hz| if hz <= 1_000.0 { 0.0 } else { 10.0 })
+            .collect();
+        let options = CalibrationOptions::default();
+        enforce_post_anchor_guardrails(&grid, &mut values, &options);
+
+        assert!(
+            values[anchor_index].abs() < 1e-5,
+            "anchor={}",
+            values[anchor_index]
+        );
+        let mut crossed_10khz = false;
+        for (&hz, &value) in grid.iter().zip(&values) {
+            let expected_cap = if hz > 10_000.0 {
+                options.max_boost_db * 0.5
+            } else {
+                options.max_boost_db
+            };
+            assert!(
+                value <= expected_cap + 1e-5,
+                "at {hz} Hz: value={value} exceeded cap={expected_cap}"
+            );
+        }
+        for (freq, pair) in grid.windows(2).zip(values.windows(2)) {
+            if freq[0] <= 10_000.0 && freq[1] > 10_000.0 {
+                crossed_10khz = true;
+            }
+            let max_delta = options.max_slope_db_per_octave * (freq[1] / freq[0]).log2() + 1e-3;
+            assert!(
+                (pair[1] - pair[0]).abs() <= max_delta,
+                "slope exceeded between {} Hz and {} Hz: delta={} > max_delta={}",
+                freq[0],
+                freq[1],
+                (pair[1] - pair[0]).abs(),
+                max_delta
+            );
+        }
+        assert!(crossed_10khz, "test grid must straddle 10 kHz");
+    }
+
+    #[test]
     fn legacy_parsers_match_fr_compile_on_bom_target_diffuse_and_rig_tokens() {
         let csv = "\u{feff}# Model: HD600\n# Rig: B&K\n# Target: diffuse\n\"Frequency\",\"Raw\",\"Error\"\n\"20\",\"1.5\",\"0\"\n\"1000\",\"0.0\",\"0\"\n\"20000\",\"-1.5\",\"0\"\n";
         let from_csv = parse_autoeq_csv(csv).unwrap();
@@ -1136,5 +1403,123 @@ mod tests {
         let summary: T7Summary = report;
         let copied = summary;
         assert_eq!(report, copied);
+    }
+
+    fn naive_smooth_box_reference(
+        frequencies_hz: &[f32],
+        values: &[f32],
+        octaves: f32,
+    ) -> Vec<f32> {
+        let half = f64::from(octaves) * 0.5;
+        frequencies_hz
+            .iter()
+            .enumerate()
+            .map(|(center_i, center)| {
+                let center = f64::from(*center).log2();
+                let mut sum = 0.0_f64;
+                let mut weight = 0.0_f64;
+                for (i, frequency) in frequencies_hz.iter().enumerate() {
+                    let distance = (f64::from(*frequency).log2() - center).abs();
+                    if distance <= half {
+                        let w = (1.0 - distance / half.max(1e-9)).max(0.05);
+                        sum += f64::from(values[i]) * w;
+                        weight += w;
+                    }
+                }
+                if weight > 0.0 {
+                    (sum / weight) as f32
+                } else {
+                    values[center_i]
+                }
+            })
+            .collect()
+    }
+
+    fn synthetic_values(grid: &[f32]) -> Vec<f32> {
+        grid.iter()
+            .enumerate()
+            .map(|(i, hz)| {
+                6.0 * (hz / 1_000.0).log2().sin() + 3.5 * ((i as f32) * 0.37).cos()
+                    - 2.0 * (hz / 500.0).log2().cos()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn smooth_box_matches_naive_reference_across_grids() {
+        let canonical = canonical_log_grid();
+        assert_eq!(canonical.len(), 961);
+
+        let uniform: Vec<f32> = (-600..=600)
+            .map(|index| 1000.0 * 2f32.powf(index as f32 / 96.0))
+            .filter(|frequency| (20.0..=20_000.0).contains(frequency))
+            .collect();
+        assert_eq!(uniform.len(), 956);
+
+        let irregular = vec![
+            20.0, 23.5, 31.0, 47.2, 80.0, 125.0, 199.3, 333.3, 512.0, 777.0, 1_000.0, 1_317.0,
+            2_100.0, 3_456.0, 5_555.0, 8_200.0, 11_750.0, 15_900.0, 20_000.0,
+        ];
+        let sparse = GRID.to_vec();
+        let dense: Vec<f32> = (0..8_192)
+            .map(|i| {
+                let ratio = i as f64 / 8_191.0;
+                (20.0_f64 * (20_000.0_f64 / 20.0_f64).powf(ratio)) as f32
+            })
+            .collect();
+
+        for (label, grid) in [
+            ("canonical_961", canonical),
+            ("uniform_956", uniform),
+            ("irregular", irregular),
+            ("sparse_12", sparse),
+            ("dense_8192", dense),
+        ] {
+            let values = synthetic_values(&grid);
+            let log2_freqs: Vec<f64> = grid.iter().map(|&hz| f64::from(hz).log2()).collect();
+            for octaves in [1.0 / 12.0, 0.25, 2.0] {
+                let expected = naive_smooth_box_reference(&grid, &values, octaves);
+                let actual = smooth_box(&log2_freqs, &values, octaves);
+                assert_eq!(actual.len(), expected.len(), "{label} oct={octaves}");
+                let max_diff = actual
+                    .iter()
+                    .zip(&expected)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f32, f32::max);
+                assert!(
+                    max_diff <= 1e-5,
+                    "{label} oct={octaves} max_diff={max_diff} exceeded 1e-5 dB"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn smooth_box_preserves_boundary_cases() {
+        // Empty slice.
+        assert!(smooth_box(&[], &[], 2.0).is_empty());
+
+        // Single-point window.
+        let single_log2 = [1_000.0_f64.log2()];
+        assert_eq!(smooth_box(&single_log2, &[3.25], 2.0), vec![3.25]);
+        assert_eq!(smooth_box(&single_log2, &[3.25], 0.0), vec![3.25]);
+
+        // Zero-octave window on strictly increasing grid returns original values.
+        let log2_grid: Vec<f64> = GRID.iter().map(|&hz| f64::from(hz).log2()).collect();
+        let values = synthetic_values(&GRID);
+        let zero_out = smooth_box(&log2_grid, &values, 0.0);
+        for (a, b) in zero_out.iter().zip(&values) {
+            assert!((a - b).abs() <= 1e-6);
+        }
+
+        // Negative-octave window falls back to values[center_i].
+        assert_eq!(smooth_box(&log2_grid, &values, -0.5), values);
+    }
+
+    #[test]
+    #[should_panic(expected = "monotonically non-decreasing")]
+    fn smooth_box_guards_against_non_monotonic_inputs() {
+        let bad = [100.0_f64.log2(), 1_000.0_f64.log2(), 500.0_f64.log2()];
+        let _ = smooth_box(&bad, &[0.0, 1.0, 2.0], 1.0);
     }
 }
