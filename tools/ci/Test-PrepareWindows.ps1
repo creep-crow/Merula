@@ -223,7 +223,9 @@ try {
     $upstreamMirrorUri = ConvertTo-FileUri $upstreamMirror
 
     $roarScript = Join-Path $repoRoot 'modules/croksor/RoarSource.ps1'
+    $minHookScript = Join-Path $repoRoot 'tools/MinHookSource.ps1'
     . $roarScript
+    . $minHookScript
     $spec = Get-RoarSourceSpec $sourcesRoot
     $layers = 'host','recovery','realtime','silence','reuse','lookup','opt5'
     if ($spec.Patches.Count -ne $layers.Count) { throw 'ROAR stack length mismatch' }
@@ -580,16 +582,20 @@ try {
     # Exercise the actual bootstrap in a disposable copy with both remotes
     # redirected to the offline fixture. This also checks helper discovery.
     $standalonePrepare = Join-Path $standaloneRoot 'tools/ci/Prepare-Windows.ps1'
+    $standaloneMinHook = Join-Path $standaloneRoot 'tools/MinHookSource.ps1'
     $standaloneRoar = Join-Path $standaloneRoot 'modules/croksor/RoarSource.ps1'
     New-Item -ItemType Directory -Path (Split-Path -Parent $standalonePrepare) -Force | Out-Null
+    New-Item -ItemType Directory -Path (Split-Path -Parent $standaloneMinHook) -Force | Out-Null
     New-Item -ItemType Directory -Path (Split-Path -Parent $standaloneRoar) -Force | Out-Null
     Copy-Item -LiteralPath (Split-Path -Parent $spec.Patches[0]) -Destination (Split-Path -Parent $standaloneRoar) -Recurse
     $bootstrap = [IO.File]::ReadAllText($prepareScript)
-    $bootstrap = $bootstrap.Replace('https://github.com/TsudaKageyu/minhook.git', $upstreamPrimaryUri)
     $bootstrap = $bootstrap.Replace('https://github.com/AOMediaCodec/roar.git', $upstreamPrimaryUri)
-    $bootstrap = $bootstrap.Replace('c3fcafdc10146beb5919319d0683e44e3c30d537', $rev1)
     if ($bootstrap -match "Checkout-Pinned 'https?://") { throw 'Unexpected remote in standalone fixture' }
     [IO.File]::WriteAllText($standalonePrepare, $bootstrap)
+    $minHookSpec = Get-MinHookSourceSpec $standaloneRoot
+    $minHookHelper = [IO.File]::ReadAllText($minHookScript).Replace($minHookSpec.Url, $upstreamPrimaryUri).Replace($minHookSpec.Revision, $rev1)
+    if ($minHookHelper -match 'https?://') { throw 'Unexpected MinHook remote in standalone fixture' }
+    [IO.File]::WriteAllText($standaloneMinHook, $minHookHelper)
     $helper = [IO.File]::ReadAllText($roarScript).Replace((Get-RoarSourceSpec $standaloneRoot).Revision, $rev1)
     [IO.File]::WriteAllText($standaloneRoar, $helper)
     $prepareScript = $standalonePrepare
