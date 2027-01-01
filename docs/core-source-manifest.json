@@ -959,7 +959,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/sofa/container.rs",
-      "sha256": "5d8af79a85fe345bf24d2f71f9c874b4cd9a4ce56bd4a7cdc3857dec675a9e9a"
+      "sha256": "acd1e163c6d34c2ed0c8ee850d3aec705f78fde194350563773951f0f75e8e41"
     },
     {
       "path": "modules/binaural-renderer/src/sofa/geometry.rs",
@@ -967,11 +967,11 @@
     },
     {
       "path": "modules/binaural-renderer/src/sofa/resample.rs",
-      "sha256": "ac712af05ccb2001bb24cef0a6e842390fb343848889ab2dbf034c83964fef5c"
+      "sha256": "3c2e3f2f699d8286c74a1b89db5cd9414cc651eff392c41efec94d24067d993f"
     },
     {
       "path": "modules/binaural-renderer/src/sofa/tests.rs",
-      "sha256": "dae84d9ca9253bee1ac804536e2d3843277445a5773f7764c57857e385653dc9"
+      "sha256": "b2e907684a8006155aaebd84fdfc2e5ac6afcc9ab70af8273a646796a459d25c"
     },
     {
       "path": "modules/binaural-renderer/src/sofa_library.rs",

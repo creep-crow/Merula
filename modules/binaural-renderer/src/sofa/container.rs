@@ -349,69 +349,30 @@ impl Reader {
         Ok(delays)
     }
 
-    fn hrir_leading_energy(&self, rates: &[u32]) -> Result<Vec<bool>> {
-        let mut leading = vec![false; self.m];
-        if !rates
-            .iter()
-            .any(|&rate| rate >= 44_100 && rate != crate::SAMPLE_RATE_HZ)
-        {
-            return Ok(leading);
-        }
+    fn responses(
+        &self,
+        kind: Kind,
+        metadata: &Metadata,
+        measurements: &[Measurement],
+        capacity: usize,
+        max_taps: usize,
+    ) -> Result<(Vec<f32>, usize)> {
+        let mut ir = vec![0.; self.m * 2 * self.e * max_taps];
+        let mut converter = Converter::default();
+        let max_guard = if kind == Kind::Hrir {
+            measurements
+                .iter()
+                .map(|measurement| hrir_guard(self.n, measurement.sample_rate_hz, capacity))
+                .max()
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let mut input = vec![0f32; self.n + 2 * max_guard];
         let var = self.file.variable("Data.IR").map_err(invalid)?;
         let row_len = 2 * self.e * self.n;
         let head = self.n.min(32);
-        let rows = ((1 << 20) / row_len).max(1);
-        for start in (0..self.m).step_by(rows) {
-            let end = (start + rows).min(self.m);
-            if !rates[start..end]
-                .iter()
-                .any(|&rate| rate >= 44_100 && rate != crate::SAMPLE_RATE_HZ)
-            {
-                continue;
-            }
-            let mut slice = NcSliceInfo::all(var.ndim());
-            slice.selections[0] = NcSliceInfoElem::Slice {
-                start: start as u64,
-                end: end as u64,
-                step: 1,
-            };
-            let block = self
-                .file
-                .read_variable_slice_as_f64("Data.IR", &slice)
-                .map_err(invalid)?;
-            let values = block
-                .as_slice()
-                .ok_or_else(|| invalid("Invalid Data.IR layout"))?;
-            if values.len() != (end - start) * row_len {
-                return Err(invalid("Truncated Data.IR"));
-            }
-            validate_samples(var, values)?;
-            for (offset, row) in values.chunks_exact(row_len).enumerate() {
-                let m = start + offset;
-                if rates[m] < 44_100 || rates[m] == crate::SAMPLE_RATE_HZ {
-                    continue;
-                }
-                leading[m] = row
-                    .chunks_exact(self.n)
-                    .take(2)
-                    .any(|receiver| receiver[..head].iter().any(|x| x.abs() >= 1e-12));
-            }
-        }
-        Ok(leading)
-    }
-
-    fn responses(
-        &self,
-        metadata: &Metadata,
-        measurements: &[Measurement],
-        guards: &[usize],
-        taps: usize,
-    ) -> Result<Vec<f32>> {
-        let mut ir = vec![0.; self.m * 2 * self.e * taps];
-        let mut converter = Converter::default();
-        let mut input = vec![0f32; self.n + 2 * guards.iter().copied().max().unwrap_or(0)];
-        let var = self.file.variable("Data.IR").map_err(invalid)?;
-        let row_len = 2 * self.e * self.n;
+        let mut actual_taps = 0;
         // Cap the usual temporary f64 slab at 8 MiB. A single longer row
         // remains bounded separately by MAX_INPUT_VALUES.
         let rows = ((1 << 20) / row_len).max(1);
@@ -438,12 +399,24 @@ impl Reader {
                 let m = start + offset;
                 let measurement = &measurements[m];
                 let rate = measurement.sample_rate_hz;
-                let pad = guards[m];
+                let pad = if kind == Kind::Hrir
+                    && (rate < 44_100
+                        || (rate != crate::SAMPLE_RATE_HZ
+                            && row
+                                .chunks_exact(self.n)
+                                .take(2)
+                                .any(|receiver| receiver[..head].iter().any(|x| x.abs() >= 1e-12))))
+                {
+                    hrir_guard(self.n, rate, capacity)
+                } else {
+                    0
+                };
                 let channel = &mut input[..self.n + 2 * pad];
                 // A change of rate can put a previous row inside a guard.
                 channel[..pad].fill(0.);
                 channel[pad + self.n..].fill(0.);
                 let frames = output_frames(channel.len(), rate);
+                actual_taps = actual_taps.max(frames);
                 for ear in 0..2 {
                     let r = ear ^ usize::from(measurement.reversed_ears);
                     let receiver = &row[r * self.e * self.n..(r + 1) * self.e * self.n];
@@ -459,7 +432,7 @@ impl Reader {
                         {
                             *dst = x as f32;
                         }
-                        let slot = ((m * 2 + ear) * self.e + e) * taps;
+                        let slot = ((m * 2 + ear) * self.e + e) * max_taps;
                         let out = &mut ir[slot..slot + frames];
                         converter.convert(channel, rate, out)?;
                         if !out.iter().all(|x| x.is_finite())
@@ -473,7 +446,16 @@ impl Reader {
                 }
             }
         }
-        Ok(ir)
+        if actual_taps < max_taps {
+            let channels = self.m * 2 * self.e;
+            for idx in 1..channels {
+                let src = idx * max_taps;
+                let dst = idx * actual_taps;
+                ir.copy_within(src..src + actual_taps, dst);
+            }
+            ir.truncate(channels * actual_taps);
+        }
+        Ok((ir, actual_taps))
     }
 }
 
@@ -531,31 +513,21 @@ pub(super) fn read(bytes: Vec<u8>, kind: Kind) -> Result<Asset> {
     // Low-rate HRIRs always keep their symmetric pre-ringing guard; 44.1/96 kHz
     // HRIRs add the same uncropped guard when an arrival begins near tap zero,
     // while pre-padded recordings keep their exact measured elapsed length.
-    let leading = if kind == Kind::Hrir {
-        file.hrir_leading_energy(&rates)?
-    } else {
-        Vec::new()
-    };
-    let guards: Vec<_> = rates
+    let max_taps = rates
         .iter()
-        .enumerate()
-        .map(|(m, &rate)| {
-            if kind == Kind::Hrir && (rate < 44_100 || leading[m]) {
+        .map(|&rate| {
+            let guard = if kind == Kind::Hrir {
                 hrir_guard(file.n, rate, capacity)
             } else {
                 0
-            }
+            };
+            output_frames(file.n + 2 * guard, rate)
         })
-        .collect();
-    let taps = rates
-        .iter()
-        .zip(&guards)
-        .map(|(&rate, &guard)| output_frames(file.n + 2 * guard, rate))
         .max()
         .unwrap_or_default();
     let (measurements, relative_m) = geometry::read(&file, &rates, &frames, &metadata)?;
     let delays = file.delays(&mut metadata, &measurements)?;
-    let ir = file.responses(&metadata, &measurements, &guards, taps)?;
+    let (ir, taps) = file.responses(kind, &metadata, &measurements, capacity, max_taps)?;
     Ok(Asset {
         metadata,
         measurements,

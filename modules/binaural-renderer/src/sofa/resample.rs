@@ -29,6 +29,7 @@ pub(super) struct Converter {
     from_44: Option<Fft<f32>>,
     from_96: Option<Fft<f32>>,
     arbitrary: Option<Sinc>,
+    scratch: Vec<f32>,
 }
 
 // Both the support and the cutoff are expressed in samples of the slower
@@ -104,15 +105,21 @@ impl Converter {
         if !(MIN_RATE..=MAX_RATE).contains(&rate) || output_frames(ir.len(), rate) != out.len() {
             return Err(invalid("Unsupported Data.SamplingRate or output length"));
         }
+        let Self {
+            from_44,
+            from_96,
+            arbitrary,
+            scratch,
+        } = self;
         let slot = match rate {
             SAMPLE_RATE_HZ => {
                 out.copy_from_slice(ir);
                 return Ok(());
             }
-            44_100 => &mut self.from_44,
-            96_000 => &mut self.from_96,
+            44_100 => from_44,
+            96_000 => from_96,
             _ => {
-                self.arbitrary
+                arbitrary
                     .get_or_insert_with(Sinc::new)
                     .process(ir, rate, out);
                 return Ok(());
@@ -133,15 +140,22 @@ impl Converter {
             );
         }
         let plan = slot.as_mut().unwrap();
+        plan.reset();
+        let needed = plan.process_all_needed_output_len(ir.len());
+        if scratch.len() < needed {
+            scratch.resize(needed, 0.);
+        }
         let input = SequentialSlice::new(ir, 1, ir.len()).map_err(invalid)?;
-        let converted = plan
-            .process_all(&input, ir.len(), None)
-            .map_err(invalid)?
-            .take_data();
+        let mut output =
+            SequentialSlice::new_mut(&mut scratch[..needed], 1, needed).map_err(invalid)?;
+        let (_, produced) = plan
+            .process_all_into_buffer(&input, &mut output, ir.len(), None)
+            .map_err(invalid)?;
         // Compute the expected duration with integers. Floating-point ceil in
-        // process_all can produce one extra frame at an exact ratio boundary.
-        let frames = converted
-            .get(..out.len())
+        // process_all_into_buffer can produce one extra frame at an exact ratio boundary.
+        let frames = scratch
+            .get(..produced)
+            .and_then(|converted| converted.get(..out.len()))
             .ok_or_else(|| invalid("Short resampled IR"))?;
         // Resampling a discrete filter as a waveform changes its DC gain by
         // Fout/Fin. Compensate without normalizing away measured ear differences.
