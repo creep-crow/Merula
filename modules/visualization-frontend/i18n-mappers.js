@@ -167,17 +167,24 @@ export function resolveBackendErrorCode(code, locale) {
   return hasMessage(key) ? t(key, {}, locale) : null;
 }
 
-export function formatSofaCatalogError(error, locale) {
+export function formatBinauralError(error, {fallbackKey = 'config.err.LibraryOperationFailed', response = null, locale} = {}) {
   const candidates = typeof error === 'string'
     ? [error]
-    : [error?.code, error?.body?.error, error?.error, error?.message];
+    : [error?.code, error?.body?.error, error?.error, response?.error, error?.message];
   for (const candidate of candidates) {
     const resolved = resolveBackendErrorCode(candidate, locale);
     if (resolved) return resolved;
   }
-  const detail = typeof error === 'string' ? error.trim() : String(error?.body?.detail ?? error?.message ?? '').trim();
+  const rawDetail = typeof error === 'string'
+    ? error
+    : (error?.body?.detail || response?.detail || error?.message || '');
+  const detail = typeof rawDetail === 'string' ? rawDetail.trim() : String(rawDetail ?? '').trim();
   if (detail && !CAMEL_CODE_RE.test(detail)) return detail;
-  return t('config.err.CatalogDownloadFailed', {}, locale);
+  return t(fallbackKey, {}, locale);
+}
+
+export function formatSofaCatalogError(error, locale) {
+  return formatBinauralError(error, {fallbackKey: 'config.err.CatalogDownloadFailed', locale});
 }
 
 export function formatEarDirection(region, locale) {
@@ -188,18 +195,5 @@ export function formatEarDirection(region, locale) {
 }
 
 export function formatFrCompilerError(error, response = null, locale) {
-  const codes = [
-    error?.code,
-    error?.body?.error,
-    response?.error,
-    error?.message,
-  ];
-  for (const code of codes) {
-    const resolved = resolveBackendErrorCode(code, locale);
-    if (resolved) return resolved;
-  }
-  const detail = error?.body?.detail || response?.detail || error?.message || '';
-  const trimmedDetail = typeof detail === 'string' ? detail.trim() : '';
-  if (trimmedDetail && !CAMEL_CODE_RE.test(trimmedDetail)) return trimmedDetail;
-  return t('config.fr.compileFailed', {}, locale);
+  return formatBinauralError(error, {fallbackKey: 'config.fr.compileFailed', response, locale});
 }
