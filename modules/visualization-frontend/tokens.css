@@ -84,6 +84,9 @@
     --clip-border:           #e5534b;
     --clip-surface:          #231212;
     --clip-badge-bg:         #311616;
+    --fault-action-bg:       #e5534b;
+    --fault-action-hover:    #ef6860;
+    --fault-action-ink:      #170c0b;
     --state-solo-bg:         #e8c366;
     --state-solo-ink:        #18150d;
     --state-mute-bg:         #d65a54;
@@ -142,6 +145,9 @@
     --clip-border:           #c4342f;
     --clip-surface:          #faeaea;
     --clip-badge-bg:         #f5d7d5;
+    --fault-action-bg:       #c4342f;
+    --fault-action-hover:    #a8241f;
+    --fault-action-ink:      #faf9f5;
     --state-solo-bg:         #e8bc52;
     --state-solo-ink:        #1f1807;
     --state-mute-bg:         #b83b35;
@@ -217,6 +223,9 @@
       --surface-scrim:         rgba(14, 14, 14, 0.94);
       --clip-text:             #ffd4d1;
       --clip-border:           #ffb0ab;
+      --fault-action-bg:       #ffb0ab;
+      --fault-action-hover:    #ffc4c0;
+      --fault-action-ink:      #170c0b;
       --meter-low:             #b5b0a6;
       --meter-mid:             #d5cec0;
       --meter-high:            #f0ece4;
@@ -240,6 +249,9 @@
       --status-warn:           var(--accent);
       --clip-text:             #74130f;
       --clip-border:           #7a1913;
+      --fault-action-bg:       #7a1913;
+      --fault-action-hover:    #63120d;
+      --fault-action-ink:      #faf9f5;
       --state-mute-bg:         #8a2621;
       --state-polarity-bg:     #204768;
       --proto-asio:            #204768;

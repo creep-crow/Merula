@@ -880,6 +880,41 @@ test "multichannel FIR convolution validates paths and gain while staying isolat
 const live_dp = @import("desktop_playback.zig");
 const LiveHeadphones = @import("binaural.zig").Native;
 
+fn applyTestLiveOutputReload(
+    pipelines: anytype,
+    request_val: std.json.Value,
+    labels: []const []const u8,
+    expected_channels: u32,
+    convolution_supported: bool,
+    startup: ?@import("binaural.zig").Settings,
+) !@import("output_processing.zig").Config {
+    var ignored_snapshot: ?*anyopaque = null;
+    const config = try live_dp.applyLiveOutputReloadWithPcmAndHptf(
+        pipelines,
+        request_val,
+        labels,
+        expected_channels,
+        convolution_supported,
+        startup,
+        null,
+        null,
+        .{},
+        &ignored_snapshot,
+    );
+    if (ignored_snapshot) |snapshot| {
+        const Pipeline = @typeInfo(@TypeOf(pipelines[0].?)).Pointer.child;
+        if (@hasDecl(Pipeline, "hptfSnapshotDestroy")) {
+            for (pipelines) |maybe_pipeline| {
+                if (maybe_pipeline) |pipeline| {
+                    pipeline.hptfSnapshotDestroy(snapshot);
+                    break;
+                }
+            }
+        }
+    }
+    return config;
+}
+
 const FakeLivePipeline = struct {
     pub const ConvolutionSnapshot = struct {
         enabled: bool,
@@ -1031,22 +1066,22 @@ test "mixed headphone reload preflights settings, pipeline holes, profile and na
     const pipelines = [_]?*FakeLivePipeline{ &p0, &p1 };
     const sparse = [_]?*FakeLivePipeline{ &p0, null };
     const absent = [_]?*FakeLivePipeline{null};
-    try std.testing.expectError(error.NoDspPipelineAvailable, live_dp.applyLiveOutputReload(&sparse, parsed.value, &labels, 2, true, .{}));
-    try std.testing.expectError(error.NoDspPipelineAvailable, live_dp.applyLiveOutputReload(&absent, parsed.value, &labels, 2, true, .{}));
-    try std.testing.expectError(error.RestartRequiredForStructuralChange, live_dp.applyLiveOutputReload(&pipelines, parsed.value, &labels, 2, true, null));
-    try std.testing.expectError(error.RestartRequiredForStructuralChange, live_dp.applyLiveOutputReload(&pipelines, parsed.value, &labels, 2, true, .{ .headTracking = .{ .enabled = true, .source = .opentrack } }));
+    try std.testing.expectError(error.NoDspPipelineAvailable, applyTestLiveOutputReload(&sparse, parsed.value, &labels, 2, true, .{}));
+    try std.testing.expectError(error.NoDspPipelineAvailable, applyTestLiveOutputReload(&absent, parsed.value, &labels, 2, true, .{}));
+    try std.testing.expectError(error.RestartRequiredForStructuralChange, applyTestLiveOutputReload(&pipelines, parsed.value, &labels, 2, true, null));
+    try std.testing.expectError(error.RestartRequiredForStructuralChange, applyTestLiveOutputReload(&pipelines, parsed.value, &labels, 2, true, .{ .headTracking = .{ .enabled = true, .source = .opentrack } }));
     const settings = parsed.value.object.getPtr("binaural").?;
     const saved_settings = settings.*;
     settings.* = .{ .bool = true };
-    try std.testing.expectError(error.InvalidBinauralConfig, live_dp.applyLiveOutputReload(&pipelines, parsed.value, &labels, 2, true, .{}));
+    try std.testing.expectError(error.InvalidBinauralConfig, applyTestLiveOutputReload(&pipelines, parsed.value, &labels, 2, true, .{}));
     settings.* = saved_settings;
     const mode = settings.object.getPtr("mode").?;
     mode.* = .{ .string = "brir" };
-    try std.testing.expectError(error.BinauralBrirRequired, live_dp.applyLiveOutputReload(&pipelines, parsed.value, &labels, 2, true, .{}));
+    try std.testing.expectError(error.BinauralBrirRequired, applyTestLiveOutputReload(&pipelines, parsed.value, &labels, 2, true, .{}));
     mode.* = .{ .string = "crossfeed" };
     try std.testing.expectEqual(@as(usize, 0), p0.conv_validations);
 
-    try std.testing.expectError(error.InvalidBinauralConfig, live_dp.applyLiveOutputReload(&pipelines, parsed.value, &labels, 2, true, .{}));
+    try std.testing.expectError(error.InvalidBinauralConfig, applyTestLiveOutputReload(&pipelines, parsed.value, &labels, 2, true, .{}));
     try std.testing.expectEqual(@as(usize, 1), p0.discards);
     try std.testing.expectEqual(@as(usize, 1), p0.conv_validations);
     for (pipelines) |pipe| {
@@ -1056,7 +1091,7 @@ test "mixed headphone reload preflights settings, pipeline holes, profile and na
         try std.testing.expectEqualStrings("C:/room/initial.wav", p.last_global_file.?);
     }
     p1.fail_prepare_err = null;
-    const applied = try live_dp.applyLiveOutputReload(&pipelines, parsed.value, &labels, 2, true, .{});
+    const applied = try applyTestLiveOutputReload(&pipelines, parsed.value, &labels, 2, true, .{});
     try std.testing.expect(applied.bypass and applied.eq_enabled and applied.master == 0.5);
     for (pipelines) |pipe| {
         const p = pipe.?;
@@ -1083,7 +1118,7 @@ test "file reload carries both owned profile paths, rolls back failed preparatio
     const pipes = [_]?*FakeLivePipeline{ &first_pipe, &last_pipe };
     const apply = struct {
         fn run(p: [2]?*FakeLivePipeline, doc: std.json.Value, active: hp.Settings) !void {
-            _ = try live_dp.applyLiveOutputReload(&p, doc, &labels, 2, true, active);
+            _ = try applyTestLiveOutputReload(&p, doc, &labels, 2, true, active);
         }
     }.run;
     try std.testing.expectError(error.BinauralReloadUnavailable, apply(pipes, parsed.value, initial));
@@ -1130,27 +1165,27 @@ test "measured decay edits prepare a full profile set and roll back if a pipelin
     const pipes = [_]?*FakeLivePipeline{ &first, &second };
     const trim = parsed.value.object.getPtr("binaural").?.object.getPtr("decayTrimS").?;
     try std.testing.expect(live_dp.liveBinauralNeedsPreparation(parsed.value, current));
-    try std.testing.expectError(error.BinauralReloadUnavailable, live_dp.applyLiveOutputReload(&pipes, parsed.value, &labels, 2, false, current));
+    try std.testing.expectError(error.BinauralReloadUnavailable, applyTestLiveOutputReload(&pipes, parsed.value, &labels, 2, false, current));
     try std.testing.expect(first.discards == 1 and first.profile_changes == 0 and first.committed_trim == null);
     second.fail_prepare_err = null;
-    _ = try live_dp.applyLiveOutputReload(&pipes, parsed.value, &labels, 2, false, current);
+    _ = try applyTestLiveOutputReload(&pipes, parsed.value, &labels, 2, false, current);
     try std.testing.expect(first.committed_trim == 0.25 and second.committed_trim == 0.25);
     try std.testing.expectEqual(std.hash.Wyhash.hash(0, current.brirFile.?), first.committed_brir);
     current.decayTrimS = 0.25;
     try std.testing.expect(!live_dp.liveBinauralNeedsPreparation(parsed.value, current));
-    _ = try live_dp.applyLiveOutputReload(&pipes, parsed.value, &labels, 2, false, current);
+    _ = try applyTestLiveOutputReload(&pipes, parsed.value, &labels, 2, false, current);
     try std.testing.expect(first.profile_changes == 1 and first.committed_trim == 0.25);
     trim.* = .{ .integer = 0 };
     try std.testing.expect(live_dp.liveBinauralNeedsPreparation(parsed.value, current));
-    _ = try live_dp.applyLiveOutputReload(&pipes, parsed.value, &labels, 2, false, current);
+    _ = try applyTestLiveOutputReload(&pipes, parsed.value, &labels, 2, false, current);
     try std.testing.expect(first.committed_trim == 0);
     current.decayTrimS = 0;
     trim.* = .null;
     try std.testing.expect(live_dp.liveBinauralNeedsPreparation(parsed.value, current));
-    _ = try live_dp.applyLiveOutputReload(&pipes, parsed.value, &labels, 2, false, current);
+    _ = try applyTestLiveOutputReload(&pipes, parsed.value, &labels, 2, false, current);
     try std.testing.expect(first.profile_changes == 3 and first.committed_trim == null);
     trim.* = .{ .float = -0.25 };
-    try std.testing.expectError(error.InvalidBinauralConfig, live_dp.applyLiveOutputReload(&pipes, parsed.value, &labels, 2, false, current));
+    try std.testing.expectError(error.InvalidBinauralConfig, applyTestLiveOutputReload(&pipes, parsed.value, &labels, 2, false, current));
     try std.testing.expect(first.profile_changes == 3);
 }
 
@@ -1214,16 +1249,16 @@ test "decoder changes fail before DSP or convolution preparation, DVF and order 
     defer parsed.deinit();
     var pipe = FakeLivePipeline{};
     const pipelines = [_]?*FakeLivePipeline{&pipe};
-    try std.testing.expectError(error.RestartRequiredForStructuralChange, live_dp.applyLiveOutputReload(&pipelines, parsed.value, &labels, 2, true, .{}));
+    try std.testing.expectError(error.RestartRequiredForStructuralChange, applyTestLiveOutputReload(&pipelines, parsed.value, &labels, 2, true, .{}));
     const decoder = parsed.value.object.getPtr("binaural").?.object.getPtr("decoder").?;
     const old = decoder.*;
     for ([_]std.json.Value{ .{ .integer = 0 }, .{ .string = "1" }, .{ .string = "invalid" } }) |invalid| {
         decoder.* = invalid;
-        try std.testing.expectError(error.InvalidBinauralConfig, live_dp.applyLiveOutputReload(&pipelines, parsed.value, &labels, 2, true, .{}));
+        try std.testing.expectError(error.InvalidBinauralConfig, applyTestLiveOutputReload(&pipelines, parsed.value, &labels, 2, true, .{}));
     }
     decoder.* = old;
     try std.testing.expect(pipe.prepares == 0 and pipe.conv_validations == 0);
-    _ = try live_dp.applyLiveOutputReload(&pipelines, parsed.value, &labels, 2, true, .{ .decoder = .@"magls-pc" });
+    _ = try applyTestLiveOutputReload(&pipelines, parsed.value, &labels, 2, true, .{ .decoder = .@"magls-pc" });
     try std.testing.expect(pipe.binaural_updates == 1 and pipe.dsp_updates == 1);
     try std.testing.expect(pipe.last_decoder == 0 and pipe.last_near_field_dvf == 0);
 }
@@ -1261,7 +1296,7 @@ test "live DSP reload rejects missing WAV before publishing master gain" {
 
     try std.testing.expectError(
         error.ConvolutionFileReadFailed,
-        live_dp.applyLiveDspReload(&pipelines, parsed.value, &labels, 2, true),
+        applyTestLiveOutputReload(&pipelines, parsed.value, &labels, 2, true, null),
     );
     // Neither pipeline should have published the new master gain or mutated convolution.
     try std.testing.expectEqual(@as(usize, 1), p0.conv_validations);
@@ -1283,7 +1318,7 @@ test "live DSP reload rejects missing WAV before publishing master gain" {
     const split_pipelines = [_]?*FakeLivePipeline{ &s0, &s1 };
     try std.testing.expectError(
         error.ConvolutionFileReadFailed,
-        live_dp.applyLiveDspReload(&split_pipelines, parsed.value, &labels, 2, true),
+        applyTestLiveOutputReload(&split_pipelines, parsed.value, &labels, 2, true, null),
     );
     try std.testing.expectEqual(@as(usize, 1), s0.conv_validations);
     try std.testing.expectEqual(@as(usize, 0), s1.conv_validations);
@@ -1305,7 +1340,7 @@ test "live DSP reload rejects missing WAV before publishing master gain" {
     var ok0 = FakeLivePipeline{};
     var ok1 = FakeLivePipeline{};
     const ok_pipelines = [_]?*FakeLivePipeline{ &ok0, &ok1 };
-    try live_dp.applyLiveDspReload(&ok_pipelines, parsed.value, &labels, 2, true);
+    _ = try applyTestLiveOutputReload(&ok_pipelines, parsed.value, &labels, 2, true, null);
     try std.testing.expectEqual(@as(usize, 1), ok0.conv_validations);
     try std.testing.expectEqual(@as(usize, 0), ok1.conv_validations);
     try std.testing.expectEqual(@as(usize, 1), ok0.dsp_updates);
@@ -1343,7 +1378,7 @@ test "live DSP reload applies explicit bypass for legacy preset missing convolut
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, legacy_req_json, .{});
     defer parsed.deinit();
 
-    try live_dp.applyLiveDspReload(&pipelines, parsed.value, &labels, 2, true);
+    _ = try applyTestLiveOutputReload(&pipelines, parsed.value, &labels, 2, true, null);
     try std.testing.expectEqual(@as(usize, 1), p0.conv_validations);
     try std.testing.expectEqual(@as(usize, 1), p0.conv_updates);
     try std.testing.expect(!p0.conv_enabled);
@@ -1354,7 +1389,7 @@ test "live DSP reload applies explicit bypass for legacy preset missing convolut
     // When convolution is unsupported (WASAPI/LSAC), legacy preset updates DSP without calling convolution setter.
     var wasapi_p = FakeLivePipeline{};
     const wasapi_pipelines = [_]?*FakeLivePipeline{&wasapi_p};
-    try live_dp.applyLiveDspReload(&wasapi_pipelines, parsed.value, &labels, 2, false);
+    _ = try applyTestLiveOutputReload(&wasapi_pipelines, parsed.value, &labels, 2, false, null);
     try std.testing.expectEqual(@as(usize, 0), wasapi_p.conv_validations);
     try std.testing.expectEqual(@as(usize, 0), wasapi_p.conv_updates);
     try std.testing.expectEqual(@as(usize, 1), wasapi_p.dsp_updates);
@@ -1427,12 +1462,13 @@ test "live DSP reload preserves 7.1.4 to stereo WASAPI LSAC device channel count
 
     var p = FakeLivePipeline{};
     const pipelines = [_]?*FakeLivePipeline{&p};
-    try live_dp.applyLiveDspReload(
+    _ = try applyTestLiveOutputReload(
         &pipelines,
         parsed_req.value,
         target.labels[0..target.channels],
         target.channels,
         target.convolution_supported,
+        null,
     );
     try std.testing.expectEqual(@as(usize, 0), p.conv_validations);
     try std.testing.expectEqual(@as(usize, 0), p.conv_updates);
@@ -1461,12 +1497,13 @@ test "live DSP reload preserves 7.1.4 to stereo WASAPI LSAC device channel count
     defer parsed_mismatch.deinit();
     try std.testing.expectError(
         error.OutputDspChannelMismatch,
-        live_dp.applyLiveDspReload(
+        applyTestLiveOutputReload(
             &pipelines,
             parsed_mismatch.value,
             target.labels[0..target.channels],
             target.channels,
             target.convolution_supported,
+            null,
         ),
     );
     try std.testing.expectEqual(@as(usize, 1), p.dsp_updates);
@@ -1518,7 +1555,7 @@ test "live DSP reload integrates mute and invert masks across Solo IR swap, fail
     ;
     var parsed_swap = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, solo_swap_json, .{});
     defer parsed_swap.deinit();
-    try live_dp.applyLiveDspReload(&pipelines, parsed_swap.value, &labels, 4, true);
+    _ = try applyTestLiveOutputReload(&pipelines, parsed_swap.value, &labels, 4, true, null);
     try std.testing.expectEqual(@as(usize, 1), p0.conv_validations);
     try std.testing.expectEqual(@as(usize, 0), p1.conv_validations);
     try std.testing.expectEqual(solo_l_mask, p0.last_mute_mask);
@@ -1558,7 +1595,7 @@ test "live DSP reload integrates mute and invert masks across Solo IR swap, fail
     defer parsed_fail.deinit();
     try std.testing.expectError(
         error.ConvolutionFileReadFailed,
-        live_dp.applyLiveDspReload(&pipelines, parsed_fail.value, &labels, 4, true),
+        applyTestLiveOutputReload(&pipelines, parsed_fail.value, &labels, 4, true, null),
     );
     try std.testing.expectEqual(@as(usize, 1), p0.dsp_updates);
     try std.testing.expectEqual(@as(usize, 1), p1.dsp_updates);
@@ -1574,7 +1611,7 @@ test "live DSP reload integrates mute and invert masks across Solo IR swap, fail
     p1.fail_prepare_err = error.ConvolutionFileReadFailed;
     try std.testing.expectError(
         error.ConvolutionFileReadFailed,
-        live_dp.applyLiveDspReload(&pipelines, parsed_fail.value, &labels, 4, true),
+        applyTestLiveOutputReload(&pipelines, parsed_fail.value, &labels, 4, true, null),
     );
     try std.testing.expectEqual(@as(usize, 1), p0.discards);
     try std.testing.expectEqual(@as(usize, 1), p0.dsp_updates);
@@ -1614,7 +1651,7 @@ test "live DSP reload integrates mute and invert masks across Solo IR swap, fail
     ;
     var parsed_clear = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, clear_solo_json, .{});
     defer parsed_clear.deinit();
-    try live_dp.applyLiveDspReload(&pipelines, parsed_clear.value, &labels, 4, true);
+    _ = try applyTestLiveOutputReload(&pipelines, parsed_clear.value, &labels, 4, true, null);
     try std.testing.expectEqual(@as(usize, 2), p0.dsp_updates);
     try std.testing.expectEqual(@as(usize, 2), p1.dsp_updates);
     try std.testing.expectEqual(orig_mute_mask, p0.last_mute_mask);
@@ -1664,7 +1701,7 @@ test "live DSP reload preserves loaded IR on transient Solo and Clear when WAV i
     ;
     var parsed_solo = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, solo_req_json, .{});
     defer parsed_solo.deinit();
-    try live_dp.applyLiveDspReload(&pipelines, parsed_solo.value, &labels, 2, true);
+    _ = try applyTestLiveOutputReload(&pipelines, parsed_solo.value, &labels, 2, true, null);
     try std.testing.expectEqual(@as(usize, 0), p0.conv_validations);
     try std.testing.expectEqual(@as(usize, 0), p1.conv_validations);
     try std.testing.expectEqual(@as(usize, 0), p0.conv_updates);
@@ -1709,7 +1746,7 @@ test "live DSP reload preserves loaded IR on transient Solo and Clear when WAV i
     ;
     var parsed_clear_removed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, clear_removed_json, .{});
     defer parsed_clear_removed.deinit();
-    try live_dp.applyLiveDspReload(&pipelines, parsed_clear_removed.value, &labels, 2, true);
+    _ = try applyTestLiveOutputReload(&pipelines, parsed_clear_removed.value, &labels, 2, true, null);
     try std.testing.expectEqual(@as(usize, 0), p0.conv_validations);
     try std.testing.expectEqual(@as(usize, 0), p0.conv_updates);
     try std.testing.expectEqual(@as(usize, 2), p0.dsp_updates);
@@ -1745,7 +1782,7 @@ test "live DSP reload preserves loaded IR on transient Solo and Clear when WAV i
     ;
     var parsed_legacy = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, legacy_preset_json, .{});
     defer parsed_legacy.deinit();
-    try live_dp.applyLiveDspReload(&pipelines, parsed_legacy.value, &labels, 2, true);
+    _ = try applyTestLiveOutputReload(&pipelines, parsed_legacy.value, &labels, 2, true, null);
     try std.testing.expectEqual(@as(usize, 1), p0.conv_validations);
     try std.testing.expectEqual(@as(usize, 1), p0.conv_updates);
     try std.testing.expectEqual(@as(usize, 1), p1.conv_updates);
@@ -1838,7 +1875,7 @@ test "live DSP reload failure with bypass and missing WAV leaves pipelines uncha
             bypassed_out: *bool,
             tone_active_out: *bool,
         ) !void {
-            try live_dp.applyLiveDspReload(pipes, req, &labels, 2, true);
+            _ = try applyTestLiveOutputReload(pipes, req, &labels, 2, true, null);
             const proc = req.object.get("processing").?;
             const next_bypass = proc.object.get("bypass").?.bool;
             bypassed_out.* = next_bypass;
@@ -2152,7 +2189,7 @@ test "manual reload rejects invalid boolean types and stereo convolution keys be
         defer std.testing.allocator.free(json);
         var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json, .{});
         defer parsed.deinit();
-        try std.testing.expectError(if (i == 11) error.BinauralRequiresStereoDsp else error.InvalidOutputConfig, live_dp.applyLiveOutputReload(&pipelines, parsed.value, &labels, 2, true, .{}));
+        try std.testing.expectError(if (i == 11) error.BinauralRequiresStereoDsp else error.InvalidOutputConfig, applyTestLiveOutputReload(&pipelines, parsed.value, &labels, 2, true, .{}));
     }
     try std.testing.expect(pipe.prepares == 0 and pipe.dsp_updates == 0 and pipe.conv_validations == 0);
 }
@@ -2431,7 +2468,7 @@ test "partial live binaural reload preserves omitted DRR/tilt scalars and gates 
     const active = hp.Settings{ .drrFrComp = 0.65, .preferenceTiltDbPerOct = -0.4 };
     var modern = TlvPipeline{ .capabilities = 0x1fff };
     const modern_pipes = [_]?*TlvPipeline{&modern};
-    _ = try live_dp.applyLiveOutputReload(&modern_pipes, parsed.value, &labels, 2, false, active);
+    _ = try applyTestLiveOutputReload(&modern_pipes, parsed.value, &labels, 2, false, active);
     try std.testing.expectEqual(@as(?u32, @bitCast(@as(f32, 0.65))), modern.committed_drr_bits);
     try std.testing.expectEqual(@as(?u32, @bitCast(@as(f32, -0.4))), modern.committed_tilt_bits);
 
@@ -2439,6 +2476,6 @@ test "partial live binaural reload preserves omitted DRR/tilt scalars and gates 
     const legacy_pipes = [_]?*TlvPipeline{&legacy};
     try std.testing.expectError(
         error.BinauralReloadUnavailable,
-        live_dp.applyLiveOutputReload(&legacy_pipes, parsed.value, &labels, 2, false, active),
+        applyTestLiveOutputReload(&legacy_pipes, parsed.value, &labels, 2, false, active),
     );
 }
