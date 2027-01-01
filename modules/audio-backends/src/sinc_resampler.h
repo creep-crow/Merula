@@ -104,6 +104,21 @@ public:
         std::int64_t validEnd,
         std::span<float> out);
 
+    // Evaluates FIR taps only for the routed sourceChannelIndices (length ==
+    // output channels) from an interleaved sourceChannels ring buffer.
+    // Performs zero heap allocations and preserves numerical parity with full-
+    // channel SampleRing() on the selected channels.
+    void SampleRing(
+        double position,
+        double step,
+        std::size_t sourceChannels,
+        const float* ringData,
+        std::size_t ringCapacity,
+        std::int64_t validBegin,
+        std::int64_t validEnd,
+        std::span<const std::size_t> sourceChannelIndices,
+        std::span<float> out);
+
 private:
     struct State;
     std::unique_ptr<State> state_;

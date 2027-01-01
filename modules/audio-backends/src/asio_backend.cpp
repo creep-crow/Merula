@@ -107,19 +107,33 @@ inline void SampleAsioSincFrame(HighQualitySincSession& resampler,
                                 std::int64_t validBegin, std::int64_t validEnd,
                                 std::array<float, 32>& sincFrame,
                                 const std::vector<std::size_t>& sourceChannelIndices,
+                                bool partialRouting,
                                 float* dst) {
-    resampler.SampleRing(
-        cursor,
-        step,
-        queue.Channels(),
-        queue.RingData(),
-        queue.RingCapacity(),
-        validBegin,
-        validEnd,
-        {sincFrame.data(), queue.Channels()});
     const std::size_t outChannels = sourceChannelIndices.size();
-    for (std::size_t c = 0; c < outChannels; ++c) {
-        dst[c] = sincFrame[sourceChannelIndices[c]];
+    if (partialRouting) {
+        resampler.SampleRing(
+            cursor,
+            step,
+            queue.Channels(),
+            queue.RingData(),
+            queue.RingCapacity(),
+            validBegin,
+            validEnd,
+            sourceChannelIndices,
+            {dst, outChannels});
+    } else {
+        resampler.SampleRing(
+            cursor,
+            step,
+            queue.Channels(),
+            queue.RingData(),
+            queue.RingCapacity(),
+            validBegin,
+            validEnd,
+            {sincFrame.data(), queue.Channels()});
+        for (std::size_t c = 0; c < outChannels; ++c) {
+            dst[c] = sincFrame[sourceChannelIndices[c]];
+        }
     }
 }
 
@@ -552,30 +566,29 @@ struct AsioRenderer::Impl {
         SetEvent(wake.Get());
     }
     static constexpr double kNominalDeadbandPpm = 0.001;
-    static constexpr double kLowLatencyUnityDeadbandPpm = 0.5;
+    static constexpr double kUnityDeadbandPpm = 0.5;
     unsigned SoftwarePeriods() const noexcept {
         if (config.lowLatencyJit && std::abs(rate - 48000.0) <= 0.1) return std::max(2U, minimumPeriods);
         return std::max(clockSync ? 3U : 2U, minimumPeriods);
     }
-    bool IsLowLatencyUnityBypass() const noexcept {
-        return config.lowLatencyJit &&
-            std::abs(rate - 48000.0) <= 0.1 &&
+    bool IsUnityBypass() const noexcept {
+        return std::abs(rate - 48000.0) <= 0.1 &&
             PhaseStep() == kSourceStep &&
             phaseError == 0.0 &&
             std::floor(SourceFrame()) == SourceFrame();
     }
     bool UsesSinc() const {
-        if (IsLowLatencyUnityBypass()) return false;
+        if (IsUnityBypass()) return false;
         return clockSync || std::abs(rate - 48000.0) > 0.1 || std::floor(SourceFrame()) != SourceFrame();
     }
     double PhaseStep() const noexcept {
         // A nominal device clock rounded to nanoseconds can produce a tiny
-        // nonzero servo reading. In 48 kHz low-latency JIT mode, use a 0.5 ppm
-        // deadband (matching WASAPI) so sub-0.5 ppm timing noise keeps
-        // zero-lookahead unity bypass active while preserving sinc history.
+        // nonzero servo reading. At 48 kHz, use a 0.5 ppm deadband (matching
+        // WASAPI) so sub-0.5 ppm timing noise keeps zero-lookahead unity
+        // bypass active while preserving sinc history.
         const double deadbandPpm =
-            (config.lowLatencyJit && std::abs(rate - 48000.0) <= 0.1)
-                ? kLowLatencyUnityDeadbandPpm
+            std::abs(rate - 48000.0) <= 0.1
+                ? kUnityDeadbandPpm
                 : kNominalDeadbandPpm;
         const double ratio = clockSync && std::abs(clockServo.Ppm()) >= deadbandPpm ? clockServo.Ratio() : 1.;
         return kPhaseRate / rate * ratio;
@@ -596,14 +609,16 @@ struct AsioRenderer::Impl {
                           std::int64_t validEnd,
                           double& phase,
                           double& error) {
+        const auto& indices = config.sourceChannelIndices;
+        const std::size_t outChannels = indices.size();
+        const bool partialRouting = outChannels < queue.Channels();
         if constexpr (Mode == AsioFillMode::ExactUnity) {
             (void)step;
             (void)sincRadius;
             (void)validBegin;
             (void)validEnd;
+            (void)partialRouting;
         }
-        const auto& indices = config.sourceChannelIndices;
-        const std::size_t outChannels = indices.size();
         std::size_t produced = 0;
         while (produced < maxBatch) {
             const double cursor = phase / kSourceStep;
@@ -612,7 +627,7 @@ struct AsioRenderer::Impl {
                 if (!finishing && cursor + sincRadius >= queueEnd) break;
                 float* dst = producerBatch.data() + produced * outChannels;
                 SampleAsioSincFrame(resampler, queue, cursor, step, validBegin, validEnd,
-                                    sincFrame, indices, dst);
+                                    sincFrame, indices, partialRouting, dst);
             } else if constexpr (Mode == AsioFillMode::ExactUnity) {
                 float* dst = producerBatch.data() + produced * outChannels;
                 FetchAsioDirectFrame(queue, cursor, indices, dst);
@@ -622,7 +637,7 @@ struct AsioRenderer::Impl {
                 float* dst = producerBatch.data() + produced * outChannels;
                 if (useSinc) {
                     SampleAsioSincFrame(resampler, queue, cursor, step, validBegin, validEnd,
-                                        sincFrame, indices, dst);
+                                        sincFrame, indices, partialRouting, dst);
                 } else {
                     FetchAsioDirectFrame(queue, cursor, indices, dst);
                 }
@@ -677,7 +692,7 @@ struct AsioRenderer::Impl {
             std::min(producerPositions.size(), static_cast<std::size_t>(ring->Free())));
         if (maxBatch == 0) return;
         const bool finishing = inputComplete.load(std::memory_order_relaxed);
-        const bool alwaysSinc = (!config.lowLatencyJit && clockSync) || std::abs(rate - 48000.0) > 0.1;
+        const bool alwaysSinc = std::abs(rate - 48000.0) > 0.1;
         const double sincRadius = static_cast<double>(HighQualitySincSession::Lookahead(step));
         const double queueEnd = static_cast<double>(queue.EndFrame());
         const double queueEndPhase = queueEnd * kSourceStep;
@@ -832,7 +847,7 @@ void AsioRenderer::DiscardConsumed(InterleavedPcmQueue& queue) const {
 std::uint64_t AsioRenderer::BufferedFrames(const InterleavedPcmQueue& queue) const {return queue.FramesAvailable(impl_->ConsumedFrame());}
 std::uint64_t AsioRenderer::MinimumFramesAvailable(const InterleavedPcmQueue& queue) const { return queue.FramesAvailable(impl_->SourceFrame()); }
 std::uint32_t AsioRenderer::MaximumBufferFrames() const {
-    const bool unityBypass = impl_->IsLowLatencyUnityBypass();
+    const bool unityBypass = impl_->IsUnityBypass();
     const double maxStep = unityBypass ? 1.0 : impl_->MaximumResampleStep(impl_->rate);
     const std::uint32_t lookahead = impl_->UsesSinc() ? HighQualitySinc::Radius(maxStep) + 2 : 0;
     const auto reserve = static_cast<std::uint32_t>(
