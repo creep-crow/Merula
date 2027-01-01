@@ -2,19 +2,8 @@ import {EAR_DIRECTION_OPTIONS, EarSelection, candidateKey, normalizeCandidate} f
 import SofaLibraryClient from './sofa-library.js';
 import {t} from './i18n.js';
 import {formatBinauralError, formatEarDirection} from './i18n-mappers.js';
+import {append, createElement as make} from './dom-helpers.js';
 
-const append = (parent, ...children) => parent?.append?.(...children);
-const make = (tag, text = '', attrs = {}) => {
-  const node = globalThis.document?.createElement?.(tag);
-  if (!node) return null;
-  if (text !== '') node.textContent = text;
-  for (const [key, value] of Object.entries(attrs)) {
-    if (key === 'className') node.className = value;
-    else if (key === 'dataset' && node.dataset) Object.assign(node.dataset, value);
-    else if (value !== undefined && value !== null) node.setAttribute?.(key, String(value));
-  }
-  return node;
-};
 const errorText = error => formatBinauralError(error, {fallbackKey: 'config.earWizard.playFailed'});
 const isEditableTarget = target => {
   if (!target) return false;
