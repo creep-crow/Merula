@@ -563,4 +563,11 @@ impl HrtfProvider for Profile {
         }
         h.itd / SAMPLE_RATE_HZ as f32
     }
+
+    fn lookup_itd_seconds(&self, az: f32, el: f32, radius: f32) -> f32 {
+        if !az.is_finite() || !el.is_finite() || !(0.070..=0.110).contains(&radius) {
+            return 0.;
+        }
+        self.delay(az, el, radius) / SAMPLE_RATE_HZ as f32
+    }
 }
