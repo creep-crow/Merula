@@ -535,6 +535,119 @@ class SphereScanTests(unittest.TestCase):
         self.assertIsNotNone(controller.model)
         self.launch.assert_not_called()
 
+    def test_http_duplicate_and_normalized_headers_and_response_metadata(self):
+        controller = SphereScan(self.root / "http-strict", demo=True)
+        with patch(
+            "lsac_capture.sphere_scan.ThreadingHTTPServer",
+            side_effect=lambda address, handler: SimpleNamespace(
+                server_port=8769, RequestHandlerClass=handler
+            ),
+        ):
+            server = make_server(controller, port=8769)
+
+        class Transport:
+            def __init__(self, payload):
+                self.input = io.BytesIO(payload)
+                self.output = bytearray()
+
+            def makefile(self, *args):
+                return self.input
+
+            def sendall(self, data):
+                self.output.extend(data)
+
+        def request(method, path, host=None, origin=None, body=""):
+            headers = [f"{method} {path} HTTP/1.0"]
+            if host is not None:
+                host_values = host if isinstance(host, (list, tuple)) else (host,)
+                for value in host_values:
+                    headers.append(f"Host: {value}")
+            if origin is not None:
+                origin_values = (
+                    origin if isinstance(origin, (list, tuple)) else (origin,)
+                )
+                for value in origin_values:
+                    headers.append(f"Origin: {value}")
+            encoded = body.encode("utf-8")
+            headers.extend(
+                [
+                    "Content-Type: application/json",
+                    f"Content-Length: {len(encoded)}",
+                ]
+            )
+            transport = Transport(
+                ("\r\n".join(headers) + "\r\n\r\n").encode("utf-8") + encoded
+            )
+            server.RequestHandlerClass(transport, ("127.0.0.1", 12345), server)
+            raw = bytes(transport.output)
+            status = int(raw.split(b" ", 2)[1])
+            head, payload = raw.split(b"\r\n\r\n", 1)
+            return status, head.decode("latin-1"), payload
+
+        host = "127.0.0.1:8769"
+        origin = "http://" + host
+        body = json.dumps(dict(action="demo_calibration"))
+
+        for bad_host in (None, [host, host], [host, "remote.invalid:8769"]):
+            self.assertEqual(request("GET", "/api/state", bad_host)[0], 403)
+            status, head, payload = request(
+                "POST", "/api/action", bad_host, origin, body
+            )
+            self.assertEqual(status, 403)
+            self.assertIn("Cache-Control: no-store", head)
+            self.assertIn("X-Content-Type-Options: nosniff", head)
+            self.assertEqual(
+                json.loads(payload.decode("utf-8")), dict(error="仅接受本机同源操作")
+            )
+
+        for bad_origin in (
+            None,
+            [origin, origin],
+            [origin, "https://remote.invalid"],
+        ):
+            status, head, payload = request(
+                "POST", "/api/action", host, bad_origin, body
+            )
+            self.assertEqual(status, 403)
+            self.assertIn("Cache-Control: no-store", head)
+            self.assertIn("X-Content-Type-Options: nosniff", head)
+            self.assertEqual(
+                json.loads(payload.decode("utf-8")), dict(error="仅接受本机同源操作")
+            )
+
+        self.assertIsNone(controller.model)
+
+        status, head, payload = request(
+            "POST",
+            "/api/action",
+            "  LOCALHOST:8769  ",
+            "  HTTP://LOCALHOST:8769  ",
+            body,
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("Cache-Control: no-store", head)
+        self.assertIn("X-Content-Type-Options: nosniff", head)
+        self.assertIsNotNone(controller.model)
+
+        status, head, _ = request("GET", "/api/export", "  LOCALHOST:8769  ")
+        self.assertEqual(status, 200)
+        self.assertIn("Cache-Control: no-store", head)
+        self.assertIn("X-Content-Type-Options: nosniff", head)
+        self.assertIn(
+            'Content-Disposition: attachment; filename="sphere-scan.json"', head
+        )
+
+        status, head, payload = request(
+            "POST", "/api/action", host, origin, "x" * 16385
+        )
+        self.assertEqual(status, 409)
+        self.assertIn("Cache-Control: no-store", head)
+        self.assertIn("X-Content-Type-Options: nosniff", head)
+        self.assertEqual(
+            json.loads(payload.decode("utf-8")), dict(error="请求长度无效")
+        )
+        self.launch.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
