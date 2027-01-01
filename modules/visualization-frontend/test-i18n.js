@@ -9,7 +9,7 @@ import {t, hasMessage, localize, normalizeLanguage, setLanguage, getLanguage} fr
 import {renderBinaspectView} from './binaspect-view.js';
 import {SofaLibraryPanel} from './sofa-library-panel.js';
 import {EarSelectionWizard} from './ear-selection-wizard.js';
-import {formatFrCompilerError, formatSofaCatalogError} from './i18n-mappers.js';
+import {formatBinauralError, formatFrCompilerError, formatSofaCatalogError} from './i18n-mappers.js';
 
 // 1. Language normalization
 assert.equal(normalizeLanguage('zh'), 'zh');
@@ -562,6 +562,42 @@ const rawDirectionSlugs = [
   'front-left', 'front-right', 'back-left', 'back-right', 'elevated-front', 'elevated-back',
 ];
 
+// 10. Zig-to-JS backend error code parity for modules/zig-scheduler/sofa_library_web.zig
+const sofaLibraryWebSource = readFileSync(new URL('../zig-scheduler/sofa_library_web.zig', import.meta.url), 'utf8');
+const sofaLibraryWebProdSource = sofaLibraryWebSource.split(/\r?\ntest\s+"/)[0];
+const zigSofaErrorCodes = new Set();
+for (const match of sofaLibraryWebProdSource.matchAll(/\.@"error"\s*=\s*"([A-Z][A-Za-z0-9]+)"/g)) {
+  zigSofaErrorCodes.add(match[1]);
+}
+for (const match of sofaLibraryWebProdSource.matchAll(/writeStatus\("failed"[^)]*"([A-Z][A-Za-z0-9]+)"\)/g)) {
+  zigSofaErrorCodes.add(match[1]);
+}
+for (const match of sofaLibraryWebProdSource.matchAll(/error_code\s*=\s*"([A-Z][A-Za-z0-9]+)"/g)) {
+  zigSofaErrorCodes.add(match[1]);
+}
+for (const catchBlock of sofaLibraryWebProdSource.matchAll(/catch\s*\|err\|\s*\{[^}]*@errorName\(err\)/g)) {
+  for (const match of catchBlock[0].matchAll(/err\s*==\s*error\.([A-Z][A-Za-z0-9]+)/g)) {
+    zigSofaErrorCodes.add(match[1]);
+  }
+}
+assert.ok(zigSofaErrorCodes.size >= 25, `Expected comprehensive Zig error code extraction, got ${zigSofaErrorCodes.size}`);
+const camelCodeRe = /^[A-Z][A-Za-z0-9]+$/;
+for (const code of [...zigSofaErrorCodes].sort()) {
+  const key = `config.err.${code}`;
+  assert.ok(Object.hasOwn(messages.en, key), `Missing EN message for Zig error code ${code} (${key})`);
+  assert.ok(Object.hasOwn(messages.zh, key), `Missing ZH message for Zig error code ${code} (${key})`);
+  for (const locale of ['en', 'zh']) {
+    const formatted = formatBinauralError({code, message: code}, {fallbackKey: 'config.err.LibraryOperationFailed', locale});
+    assert.ok(formatted.length > 0, `formatBinauralError (${locale}) returned empty string for ${code}`);
+    assert.ok(!formatted.includes(code), `formatBinauralError (${locale}) leaked raw Zig code "${code}"`);
+    assert.ok(!camelCodeRe.test(formatted), `formatBinauralError (${locale}) returned raw CamelCase token "${formatted}" for ${code}`);
+  }
+}
+for (const locale of ['en', 'zh']) {
+  const fallback = formatBinauralError({code: 'UnknownCamelToken', message: 'UnknownCamelToken'}, {fallbackKey: 'config.err.LibraryOperationFailed', locale});
+  assert.equal(fallback, t('config.err.LibraryOperationFailed', {}, locale), `formatBinauralError (${locale}) must strip unknown CamelCase tokens and use fallbackKey`);
+}
+
 const savedLang = getLanguage();
 const savedDoc = globalThis.document;
 try {
@@ -655,6 +691,40 @@ try {
     const revealText = collectText(wizardContainer);
     for (const slug of rawDirectionSlugs) {
       assert.ok(!revealText.includes(slug), `EarSelectionWizard reveal (${locale}) leaked raw direction slug "${slug}"`);
+    }
+
+    // SOFA library panel local error vs catalog error fallback and role="alert" semantics
+    const errSofaContainer = doc.createElement('div');
+    const errPanel = new SofaLibraryPanel({container: errSofaContainer, client: {catalog: async () => ({packs: []})}});
+    errPanel.error = {code: 'UnknownLocalErrorToken', message: 'UnknownLocalErrorToken'};
+    errPanel.catalogError = {code: 'UnknownCatalogErrorToken', message: 'UnknownCatalogErrorToken'};
+    errPanel.render();
+    const errorNodes = errSofaContainer.querySelectorAll('.sofa-library-error');
+    assert.equal(errorNodes.length, 2, `SOFA panel (${locale}) must render both local and catalog error paragraphs`);
+    for (const node of errorNodes) {
+      assert.equal(node.getAttribute('role'), 'alert', `SOFA panel (${locale}) error paragraph must have role="alert"`);
+    }
+    const localErrText = errorNodes[0].textContent;
+    assert.ok(!localErrText.includes(t('config.err.CatalogDownloadFailed', {}, locale)), `SOFA local error (${locale}) must not display CatalogDownloadFailed copy`);
+    assert.ok(localErrText.includes(t('config.err.LibraryOperationFailed', {}, locale)), `SOFA local error (${locale}) must fall back to LibraryOperationFailed`);
+    assert.ok(!localErrText.includes('UnknownLocalErrorToken'), `SOFA local error (${locale}) must strip raw CamelCase token`);
+    const catalogErrText = errorNodes[1].textContent;
+    assert.ok(catalogErrText.includes(t('config.err.CatalogDownloadFailed', {}, locale)), `SOFA catalog error (${locale}) must fall back to CatalogDownloadFailed`);
+
+    // EarSelectionWizard error localization (AuditionBusy / BinauralInspectTimeout)
+    for (const code of ['AuditionBusy', 'BinauralInspectTimeout']) {
+      const errWizContainer = doc.createElement('div');
+      const errWiz = new EarSelectionWizard({
+        container: errWizContainer,
+        client: {
+          candidates: async () => { throw Object.assign(new Error(code), {code}); },
+          selectionSummary: async () => {},
+        },
+        candidates: [{clusterId: 'c0', sofaPath: 'a.sofa'}, {clusterId: 'c1', sofaPath: 'b.sofa'}],
+      }).mount();
+      await errWiz.start(6, 'wav');
+      assert.equal(errWiz.previewNotice, t(`config.err.${code}`, {}, locale), `EarSelectionWizard (${locale}) must localize ${code}`);
+      assert.ok(!errWiz.previewNotice.includes(code), `EarSelectionWizard (${locale}) must not leak raw ${code}`);
     }
   }
 } finally {
