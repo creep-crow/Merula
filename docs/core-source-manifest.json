@@ -889,7 +889,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/pose/timeline.rs",
-      "sha256": "44dd278c1a1db55632a4fb027b058d87259120961ad4ba95056a6562a0ac5904"
+      "sha256": "ad30f2a203367059324702ee6e730ee761c65e23999c3bf33b7dc5bcc5188bc8"
     },
     {
       "path": "modules/binaural-renderer/src/profile_file.rs",
@@ -1137,7 +1137,7 @@
     },
     {
       "path": "modules/binaural-renderer/tests/phase2_pose.rs",
-      "sha256": "d6b22f34be98b09cff46e55f50174b1fe663837548671af99a1c569565d41780"
+      "sha256": "4e76342d2d8d66bd5debb00c97fd8286125066f663f307b555a7866cddd37c01"
     },
     {
       "path": "modules/binaural-renderer/tests/phase2_realtime.rs",
