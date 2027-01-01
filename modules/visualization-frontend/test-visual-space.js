@@ -29,4 +29,27 @@ for(let i=0;i<18;i++){
   assert(length(burstOffset(i,.5))>length(burstOffset(i,.1)));
   assert(length(burstOffset(i,1))<.36);
 }
+// Optional out target parameter preserves exact values, avoids mutating on invalid input, and keeps default allocation.
+{
+  const out=[9,9,9];
+  const res=mapPosition([1,2,-3],4,out);
+  assert.equal(res,out,'mapPosition returns the caller-supplied out array');
+  assert.deepEqual(res,mapPosition([1,2,-3],4),'mapPosition with out matches default allocation');
+  const zeroRes=mapPosition([0,0,0],4,out);
+  assert.equal(zeroRes,out,'mapPosition at origin writes into out');
+  assert.deepEqual(zeroRes,[0,0,0]);
+  out[0]=7;out[1]=8;out[2]=9;
+  for(const bad of [null,undefined,[NaN,0,0],[1,Infinity,0],[1,2]]){
+    assert.equal(mapPosition(bad,4,out),null,'invalid coordinates return null');
+    assert.deepEqual(out,[7,8,9],'invalid coordinates do not mutate caller out buffer');
+  }
+  const depthOut={opacity:0,size:0,spread:0};
+  for(const r of [0,.1,.42,.85,2]){
+    const expected=cloudDepthStyle(r);
+    const actual=cloudDepthStyle(r,depthOut);
+    assert.equal(actual,depthOut,'cloudDepthStyle returns the caller-supplied out object');
+    assert.deepEqual(actual,expected,'cloudDepthStyle with out matches default allocation');
+  }
+  assert.notEqual(cloudDepthStyle(.5),cloudDepthStyle(.5),'omitting out allocates a fresh object');
+}
 console.log('PASS direction-preserving non-shell mapping, origin/unknown, fixed scale selection and local expanding burst');
