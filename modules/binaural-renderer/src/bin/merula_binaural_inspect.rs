@@ -644,7 +644,7 @@ fn compile_personal_l1_inner(args: &[String]) -> (i32, String) {
             );
         }
     };
-    let root = match bounded_request(&request, 64 * 1024) {
+    let root = match bounded_request(&request, 1024 * 1024) {
         Ok(v) => v,
         Err(e) => {
             return (2, personal_l1_error_json("InvalidRequest", e));

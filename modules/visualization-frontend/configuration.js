@@ -3267,7 +3267,9 @@ function renderFrCompiler(container){
     input.value=value==null?'':String(value);input._fieldEdited=true;clearFieldError(input);
     if(typeof globalThis.Event==='function'){input.dispatchEvent?.(new Event('input',{bubbles:true}));input.dispatchEvent?.(new Event('change',{bubbles:true}));}
    }
-   panel.open=true;
+   panel.open=source==='model-5128';
+   const sourceInput=findInput('outputProcessing.headphoneCalibration.source');
+   if(sourceInput)triggerControlEvent(sourceInput,'change');
    draft.result=response;frCompilerStatus(draft,frCompilerResponseSummary(response,draft),'live');
    syncStatusUi();
    markDirty();
