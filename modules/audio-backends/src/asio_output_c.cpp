@@ -4,11 +4,13 @@
 #include "asio_backend.h"
 #include "audio_platform.h"
 #include "audio_scheduling.h"
+#include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <limits>
 #include <new>
-#include <atomic>
+#include <vector>
 #ifdef NSP_ASIO_NETWORK_RETURN_TEST
 static std::atomic<std::uint32_t> ownerScheduling{0};
 extern "C" __declspec(dllexport) std::uint32_t nsp_test_owner_mmcss(){return ownerScheduling.load();}
@@ -21,12 +23,32 @@ struct nsp_asio_context {
     DWORD thread{GetCurrentThreadId()};
     spatial::InterleavedPcmQueue queue;
     spatial::AsioRenderer device;
+    spatial::WinHandle wakeEvent{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
     std::unique_ptr<spatial::AudioScheduling> scheduling;
     bool primed{}, complete{}, faulted{}, stopped{};
     explicit nsp_asio_context(const spatial::AsioDeviceConfig& config, bool clockSync)
-        : queue(config.sourceChannels), device(config) { device.EnableClockSync(clockSync); }
+        : queue(config.sourceChannels), device(config) {
+        if (!wakeEvent.IsValid()) throw std::runtime_error("Failed to create ASIO wake event");
+        device.EnableClockSync(clockSync);
+    }
 };
 namespace {
+SRWLOCK activeHandlesLock = SRWLOCK_INIT;
+std::vector<nsp_asio_context*> activeHandles;
+struct SrwSharedLock {
+    SRWLOCK& lock;
+    explicit SrwSharedLock(SRWLOCK& value) noexcept : lock(value) { AcquireSRWLockShared(&lock); }
+    ~SrwSharedLock() noexcept { ReleaseSRWLockShared(&lock); }
+    SrwSharedLock(const SrwSharedLock&) = delete;
+    SrwSharedLock& operator=(const SrwSharedLock&) = delete;
+};
+struct SrwExclusiveLock {
+    SRWLOCK& lock;
+    explicit SrwExclusiveLock(SRWLOCK& value) noexcept : lock(value) { AcquireSRWLockExclusive(&lock); }
+    ~SrwExclusiveLock() noexcept { ReleaseSRWLockExclusive(&lock); }
+    SrwExclusiveLock(const SrwExclusiveLock&) = delete;
+    SrwExclusiveLock& operator=(const SrwExclusiveLock&) = delete;
+};
 thread_local char errorText[1024]{};
 int32_t Fail(int32_t code, const char* message) noexcept {
     const auto size=std::min(std::strlen(message),sizeof(errorText)-1);
@@ -97,7 +119,12 @@ int32_t nsp_asio_open(const nsp_asio_config* c,nsp_asio_handle* out){
         config.asioBufferFrames=c->device_buffer_frames;config.asioSampleRate=c->device_sample_rate;
         config.reopenOnReset=(c->flags&NSP_ASIO_REOPEN_ON_RESET)!=0;
         config.lowLatencyJit=(c->flags&NSP_ASIO_LOW_LATENCY_JIT)!=0;
-        *out=new nsp_asio_context(config,(c->flags&NSP_ASIO_CLOCK_SYNC)!=0);
+        auto ctx = std::make_unique<nsp_asio_context>(config, (c->flags & NSP_ASIO_CLOCK_SYNC) != 0);
+        {
+            SrwExclusiveLock guard(activeHandlesLock);
+            activeHandles.push_back(ctx.get());
+        }
+        *out = ctx.release();
         return NSP_ASIO_OK;
     });
 }
@@ -134,7 +161,17 @@ int32_t nsp_asio_service_wait(nsp_asio_handle h,uint32_t timeout_ms){return Guar
     if(auto e=Check(h))return e;
     if(timeout_ms>1000)return Fail(NSP_ASIO_INVALID,"ASIO callback wait must be between 0 and 1000 ms");
     if(!h->device.IsStarted())return Fail(NSP_ASIO_STATE,"Start device before service");
-    return DeviceCall(h,[&]{h->device.Service(h->queue,h->primed&&!h->complete,timeout_ms);h->device.DiscardConsumed(h->queue);});
+    return DeviceCall(h,[&]{h->device.Service(h->queue,h->primed&&!h->complete,timeout_ms,h->wakeEvent.Get());h->device.DiscardConsumed(h->queue);});
+});}
+int32_t nsp_asio_signal_wake(nsp_asio_handle h){return Guard([&]() -> int32_t {
+    if(!h)return Fail(NSP_ASIO_INVALID,"Null ASIO handle");
+    SrwSharedLock guard(activeHandlesLock);
+    const auto it=std::find(activeHandles.begin(),activeHandles.end(),h);
+    if(it==activeHandles.end()||!h->wakeEvent.IsValid())
+        return Fail(NSP_ASIO_STATE,"ASIO handle is closed or invalid");
+    if(!SetEvent(h->wakeEvent.Get()))
+        return Fail(NSP_ASIO_DEVICE_ERROR,"Failed to signal ASIO wake event");
+    return NSP_ASIO_OK;
 });}
 int32_t nsp_asio_finish_input(nsp_asio_handle h){return Guard([&]{
     if(auto e=Check(h))return e;
@@ -148,7 +185,7 @@ int32_t nsp_asio_hold(nsp_asio_handle h,uint32_t enabled){return Guard([&]() -> 
 int32_t nsp_asio_get_stats(nsp_asio_handle h,nsp_asio_stats* out){return Guard([&]() -> int32_t {
     if(auto e=Check(h,true))return e;
     if(!out||out->struct_size!=sizeof(*out))return Fail(NSP_ASIO_INVALID,"Invalid stats size");
-    const auto s=h->device.Stats().at(0);
+    const auto s=h->device.ScalarStats();
     nsp_asio_stats result{};result.struct_size=sizeof(result);result.abi_version=NSP_ASIO_ABI_VERSION;
     result.started=h->device.IsStarted();result.primed=h->primed;result.input_complete=h->complete;
     result.faulted=h->faulted;result.stopped=h->stopped;result.drained=h->device.IsDrained(h->queue);
@@ -184,10 +221,15 @@ int32_t nsp_asio_close(nsp_asio_handle* h){return Guard([&]() -> int32_t {
     if(!*h)return NSP_ASIO_OK;
     if(auto e=Check(*h,true))return e;
     if((*h)->device.IsStarted()&&!(*h)->faulted&&!(*h)->stopped)return Fail(NSP_ASIO_STATE,"Stop device before close");
+    {
+        SrwExclusiveLock guard(activeHandlesLock);
+        activeHandles.erase(std::remove(activeHandles.begin(), activeHandles.end(), *h), activeHandles.end());
+    }
     delete *h;*h=nullptr;return NSP_ASIO_OK;
 });}
 #ifdef SPATIAL_AUDIO_ASIO_TESTING
 extern "C" uint32_t nsp_asio_test_has_scheduling(nsp_asio_handle h){return h&&h->scheduling?1u:0u;}
+extern "C" uint64_t nsp_asio_test_fill_count(nsp_asio_handle h){return h?h->device.TestFillCount():0u;}
 #endif
 uint32_t nsp_asio_last_error(char* out,uint32_t capacity){
     const auto length=std::strlen(errorText);

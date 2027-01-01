@@ -317,6 +317,24 @@ class DocsConsistencyTests(unittest.TestCase):
             core_scripts,
             "Expected Core script entry points in tools/ci/Test-Candidate.ps1",
         )
+        disk_tools_ps_tests = sorted(
+            p.relative_to(ROOT).as_posix() for p in (ROOT / "tools").glob("Test-*.ps1")
+        )
+        self.assertTrue(
+            disk_tools_ps_tests,
+            "Expected at least one tools/Test-*.ps1 regression suite on disk",
+        )
+        for script_path in disk_tools_ps_tests:
+            self.assertIn(
+                script_path,
+                core_scripts,
+                f"tools/ci/Test-Candidate.ps1 Core suite is missing '{script_path}'",
+            )
+        self.assertIn(
+            "tools/Test-DownloadSofaCatalog.ps1",
+            core_scripts,
+            "tools/ci/Test-Candidate.ps1 Core suite is missing 'tools/Test-DownloadSofaCatalog.ps1'",
+        )
         for script_path in core_scripts:
             self.assertIn(
                 script_path,
@@ -324,6 +342,8 @@ class DocsConsistencyTests(unittest.TestCase):
                 f"AGENTS.md is missing Core CI script '{script_path}'",
             )
         for required_ci_doc_script in (
+            "tools/Test-ResolveLlvmBin.ps1",
+            "tools/Test-DownloadSofaCatalog.ps1",
             "Test-PrepareWindows.ps1",
             "tools/ci/Test-InstallLayoutStage.ps1",
             "modules/croksor/Test-GainReuse.py",
@@ -336,6 +356,32 @@ class DocsConsistencyTests(unittest.TestCase):
                 required_ci_doc_script,
                 ci_md,
                 f"docs/ci.md is missing Core CI script '{required_ci_doc_script}'",
+            )
+
+        # 3b. Cross-platform capture-profile PE helper suite parity
+        pe_helpers_discover_re = re.compile(
+            r"-m\s+unittest\s+discover\s+-s\s+tools/capture-profile\s+-p\s+['\"]?test_pe_helpers\.py['\"]?"
+        )
+        self.assertRegex(
+            lint_yml,
+            pe_helpers_discover_re,
+            ".github/workflows/lint.yml is missing tools/capture-profile/test_pe_helpers.py",
+        )
+        self.assertRegex(
+            normalize_powershell_continuations(candidate_ps1),
+            pe_helpers_discover_re,
+            "tools/ci/Test-Candidate.ps1 is missing tools/capture-profile/test_pe_helpers.py",
+        )
+        self.assertRegex(
+            agents_md,
+            pe_helpers_discover_re,
+            "AGENTS.md is missing the tools/capture-profile/test_pe_helpers.py unittest command",
+        )
+        for doc_name, doc_text in (("AGENTS.md", agents_md), ("docs/ci.md", ci_md)):
+            self.assertIn(
+                "tools/capture-profile/test_pe_helpers.py",
+                doc_text,
+                f"{doc_name} does not mention 'tools/capture-profile/test_pe_helpers.py'",
             )
 
         # 4. NSP_RENDER_BRIDGE_TEST_DLL must be set before modules/zig-scheduler/Build.ps1

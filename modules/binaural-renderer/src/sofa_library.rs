@@ -27,7 +27,6 @@ use std::{
     thread,
 };
 
-pub const INDEX_VERSION: u32 = 1;
 const ERB_BANDS: usize = 28;
 const ERB_LOW: f64 = 700.0;
 const ERB_HIGH: f64 = 18_000.0;
@@ -140,14 +139,6 @@ pub struct ClusterCandidate {
     pub cluster_id: usize,
     pub eligible_elevation: bool,
     pub horizontal_ring_only: bool,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct InspectionSummary {
-    pub scanned: usize,
-    pub accepted: usize,
-    pub rejected: usize,
-    pub duplicates: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -276,9 +267,6 @@ pub fn sha256_hex(content: &[u8]) -> String {
 pub fn inspect_file(path: &Path) -> Result<SofaLibraryEntry, String> {
     inspect_file_with_features(path, true)
 }
-pub fn inspect_file_metadata(path: &Path) -> Result<SofaLibraryEntry, String> {
-    inspect_file_with_features(path, false)
-}
 fn inspect_file_with_features(
     path: &Path,
     compute_auditory_features: bool,
@@ -291,9 +279,6 @@ fn inspect_file_with_features(
         &bytes,
         compute_auditory_features,
     )
-}
-pub fn inspect_path(path: &Path) -> Result<SofaLibraryEntry, String> {
-    inspect_file(path)
 }
 
 fn map_indexed_parallel<T, R, F>(items: &[T], min_parallel_items: usize, f: F) -> Vec<Option<R>>
@@ -348,10 +333,6 @@ pub fn inspect_paths_parallel(
     .into_iter()
     .map(|slot| slot.unwrap_or_else(|| Err("SOFA worker panicked".into())))
     .collect()
-}
-
-pub fn inspect_bytes(path: String, bytes: &[u8]) -> Result<SofaLibraryEntry, String> {
-    inspect_bytes_inner(path, bytes, true)
 }
 
 fn inspect_bytes_inner(
@@ -1765,21 +1746,6 @@ pub fn build_candidates_json_with_options(
     }
     out.push_str("]}");
     Ok(out)
-}
-
-pub fn build_candidates_json(
-    contents: &str,
-    max: usize,
-    current: Option<&str>,
-) -> Result<String, String> {
-    build_candidates_json_with_options(
-        contents,
-        &CandidateOptions {
-            max_candidates: max,
-            current_path: current.map(PathBuf::from),
-            ..CandidateOptions::default()
-        },
-    )
 }
 
 fn format_validation_report_json(report: &ValidationReport) -> String {
