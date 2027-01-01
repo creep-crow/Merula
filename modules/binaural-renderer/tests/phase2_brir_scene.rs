@@ -172,6 +172,76 @@ fn mode3_room_exposes_fixed_early_late_partition_and_sync_default() {
 }
 
 #[test]
+fn background_late_mode_is_synchronous_alias_with_zero_overruns() {
+    let taps = T_MIX_FRAMES + 1_200;
+    let make_long_room = |block_frames: usize| {
+        let mut left = vec![0.0_f32; taps];
+        let mut right = vec![0.0_f32; taps];
+        left[0] = 0.8;
+        right[12] = 0.4;
+        left[T_MIX_FRAMES - 1] = 0.25;
+        right[T_MIX_FRAMES] = -0.25;
+        left[taps - 1] = 0.15;
+        right[taps - 1] = -0.1;
+        let profile = PreparedBrir::from_emitters(
+            vec![
+                row(0, [-1., 0., 0.], [left, right]),
+                row(1, [1., 0., 0.], [vec![0.], vec![1.]]),
+            ],
+            None,
+        )
+        .unwrap();
+        BrirRoom::new(profile, block_frames).unwrap()
+    };
+
+    let pose = HeadPose::default();
+    let total_frames = taps + 240;
+    let mut signal = vec![0.0_f32; total_frames];
+    signal[0] = 1.0;
+
+    for block in [120, 64] {
+        let mut sync_room = make_long_room(block);
+        let mut bg_room = make_long_room(block);
+        bg_room.set_late_mode(LateTailMode::Background);
+        assert_eq!(bg_room.late_mode(), LateTailMode::Background);
+
+        let mut sync_out = Vec::with_capacity(total_frames);
+        let mut bg_out = Vec::with_capacity(total_frames);
+        let mut offset = 0;
+        while offset < total_frames {
+            let end = (offset + block).min(total_frames);
+            let n = end - offset;
+            let srcs = [scene_harness::object_with(
+                1,
+                1,
+                [-1., 0., 0.],
+                &signal[offset..end],
+            )];
+            let scene = frame(n, &srcs, &[]);
+            let mut out_sync = vec![[0.0_f32; 2]; n];
+            let mut out_bg = vec![[0.0_f32; 2]; n];
+            assert!(sync_room.process_scene(&scene, &pose, &mut out_sync));
+            assert!(bg_room.process_scene(&scene, &pose, &mut out_bg));
+            sync_out.extend_from_slice(&out_sync);
+            bg_out.extend_from_slice(&out_bg);
+            offset = end;
+        }
+
+        assert_eq!(
+            bg_out, sync_out,
+            "block={block}: Background mode must match Synchronous bit-for-bit across early and late tail"
+        );
+        assert!(bg_out[T_MIX_FRAMES][1].abs() > 1e-3);
+        assert!(bg_out[taps - 1][0].abs() > 1e-3);
+        assert_eq!(bg_room.late_overruns(), 0);
+
+        bg_room.set_late_mode(LateTailMode::Synchronous);
+        assert_eq!(bg_room.late_mode(), LateTailMode::Synchronous);
+        assert_eq!(bg_room.late_overruns(), 0);
+    }
+}
+
+#[test]
 fn continuous_projection_has_unit_power_and_does_not_follow_a_reused_slot() {
     let mut room = discrete_pair(N);
     let x = [1.; N];
