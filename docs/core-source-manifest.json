@@ -4078,7 +4078,7 @@
     },
     {
       "path": "modules/visualization-frontend/i18n-messages.js",
-      "sha256": "543fdfd6e4ce4b7b865293a4bc242d8ecb5033ea78effc5f7b5c38da387bfe92"
+      "sha256": "915867e030dba670f45e033080281955b1432648577409c9b872f0bcf3a46943"
     },
     {
       "path": "modules/visualization-frontend/i18n.js",
@@ -4182,7 +4182,7 @@
     },
     {
       "path": "modules/visualization-frontend/sofa-library-panel.js",
-      "sha256": "0420069f28a40ac1d3f392fab8f63411d036035fce47b0e3c3645c16c9cfee67"
+      "sha256": "651e096c3bb983ffd18d8a794f7537494d7b4c94774f29a7e5e79d8f759b8bd1"
     },
     {
       "path": "modules/visualization-frontend/sofa-library.js",
@@ -4190,7 +4190,7 @@
     },
     {
       "path": "modules/visualization-frontend/sofa-wizard.css",
-      "sha256": "43bdfc6964ebbfa923b9fbaaea742def4f074819e77f455fb65ec4cf41137fc9"
+      "sha256": "aabc364e9661eda5be358ec7ac5e3348788efd9d93dcdcbcbd78ca0bb3098214"
     },
     {
       "path": "modules/visualization-frontend/spatial-pattern.js",
@@ -4315,7 +4315,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-sofa-library.js",
-      "sha256": "d246016a643698b47bce5ae0797b3214fd35f1fc749540f76a0d1ddf6aeff7dc"
+      "sha256": "8f13d4c07d34f36fbc14a9f932156e0c86e4dabe9c1c81f32501d0c79e8a1ff9"
     },
     {
       "path": "modules/visualization-frontend/test-spatial-pattern.js",

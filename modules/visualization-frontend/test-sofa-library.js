@@ -295,11 +295,25 @@ function createFakeDom() {
       this.checked = false;
       this.hidden = false;
       this.open = false;
+      this.parentNode = null;
+      this.focused = false;
     }
     setAttribute(key, value) { this.attrs[key] = String(value); }
     getAttribute(key) { return this.attrs[key] ?? null; }
+    removeAttribute(key) { delete this.attrs[key]; }
+    focus() { this.focused = true; }
+    remove() {
+      if (!this.parentNode) return;
+      this.parentNode.children = this.parentNode.children.filter(child => child !== this);
+      this.parentNode = null;
+    }
     append(...nodes) {
-      for (const node of nodes) if (node) this.children.push(node);
+      for (const node of nodes) {
+        if (node) {
+          node.parentNode = this;
+          this.children.push(node);
+        }
+      }
     }
     replaceChildren(...nodes) {
       this.children = [];
@@ -773,4 +787,257 @@ assert.match(
   /@media\s*\(max-width:\s*640px\)\s*\{[\s\S]*\.sofa-library-import\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)[\s\S]*\.sofa-library-controls\s*\{[^}]*flex-wrap:\s*wrap/s,
   'Expected @media (max-width: 640px) rule constraining .sofa-library-import and wrapping .sofa-library-controls',
 );
+hasRuleWithProps(sofaWizardCss, '\\.sofa-library-empty\\s*', [/min-width:\s*0/, /grid-template-columns:\s*minmax\(0,\s*1fr\)/, /var\(--bg-well\)/, /var\(--border-control\)/]);
+hasRuleWithProps(sofaWizardCss, '\\.sofa-library-badge\\s*', [/var\(--bg-well\)/, /var\(--border-control\)/, /var\(--ink-secondary\)/]);
+hasRuleWithProps(sofaWizardCss, "\\.sofa-library-row\\[data-enabled='false'\\] button\\[data-sofa-library-action='toggle'\\]", [/var\(--accent\)/]);
+hasRuleWithProps(sofaWizardCss, "\\.sofa-library-import input\\[aria-invalid='true'\\]", [/var\(--danger\)/]);
 console.log('SOFA library mobile overflow DOM and CSS regression tests passed');
+
+// Full state cues, empty state, empty-path validation, post-scan summaries, and download concurrency lock (EN & ZH)
+{
+  const prevLocale = getLanguage();
+  try {
+    for (const locale of ['en', 'zh']) {
+      setLanguage(locale);
+      const dom = createFakeDom();
+      try {
+        // 1. Empty state card with and without catalog packs, plus quick-start actions
+        const emptyClient = {
+          libraries: async () => ({revision: 1, libraries: []}),
+          catalog: async () => ({
+            defaultRoot: 'D:/sofas',
+            packs: [{id: 'sadie2-v2-2-human-48k', name: 'SADIE II', subjectCount: 18, sampleRateHz: 48000, approxSizeMb: 170, license: 'Apache-2.0', commercialSafe: true}],
+          }),
+          scan: async () => { throw new Error('scan should not be called'); },
+        };
+        const emptyPanel = new SofaLibraryPanel({container: dom.container, client: emptyClient});
+        await emptyPanel.refresh(true);
+        const emptyCard = dom.container.querySelector('[data-sofa-library-empty="true"]');
+        assert.ok(emptyCard, `${locale}: empty state card must render when libraries is empty`);
+        const focusPathBtn = emptyCard.querySelector('[data-sofa-library-action="focus-path"]');
+        const openCatalogBtn = emptyCard.querySelector('[data-sofa-library-action="open-catalog"]');
+        assert.ok(focusPathBtn && openCatalogBtn, `${locale}: both empty-state quick-start actions must render when catalog packs exist`);
+        focusPathBtn.dispatch('click');
+        assert.equal(dom.container.querySelector('[data-sofa-library-input="path"]').focused, true, `${locale}: focus-path action must focus path input`);
+        openCatalogBtn.dispatch('click');
+        assert.equal(emptyPanel.catalogOpen, true, `${locale}: open-catalog action must open catalog disclosure`);
+        assert.equal(dom.container.querySelector('[data-sofa-catalog="true"]').open, true);
+        assert.equal(dom.container.querySelector('[data-sofa-catalog-summary="true"]').focused, true);
+
+        // Omit catalog button when no catalog packs are available, and omit empty card when error is set
+        emptyPanel.catalogPacks = [];
+        emptyPanel.render();
+        assert.ok(dom.container.querySelector('[data-sofa-library-empty="true"]'));
+        assert.equal(dom.container.querySelector('[data-sofa-library-action="open-catalog"]'), null);
+        emptyPanel.error = new Error('Offline');
+        emptyPanel.render();
+        assert.equal(dom.container.querySelector('[data-sofa-library-empty="true"]'), null, `${locale}: empty state must not render when error is present`);
+        emptyPanel.error = null;
+        emptyPanel.render();
+
+        // 2. Empty and whitespace path submits show inline validation, set aria-invalid, focus path input, and clear on input
+        let emptyScanCalls = 0;
+        emptyClient.scan = async () => { emptyScanCalls += 1; return {library: {id: 'never'}}; };
+        const form = dom.container.querySelector('[data-sofa-library-form="true"]');
+        const pathInput = dom.container.querySelector('[data-sofa-library-input="path"]');
+        pathInput.value = '   ';
+        form.dispatch('submit');
+        assert.equal(emptyScanCalls, 0, `${locale}: whitespace submit must not call client.scan()`);
+        assert.ok(emptyPanel.pathValidationError.length > 0, `${locale}: pathValidationError must be populated`);
+        const invalidatedPath = dom.container.querySelector('[data-sofa-library-input="path"]');
+        assert.equal(invalidatedPath.getAttribute('aria-invalid'), 'true');
+        assert.equal(invalidatedPath.focused, true);
+        const pathErrNode = dom.container.querySelector('[data-sofa-library-path-error="true"]');
+        assert.ok(pathErrNode && pathErrNode.textContent === emptyPanel.pathValidationError);
+        invalidatedPath.value = 'D:/sofas/kemar';
+        invalidatedPath.dispatch('input');
+        assert.equal(emptyPanel.pathValidationError, '');
+        assert.equal(invalidatedPath.getAttribute('aria-invalid'), null);
+        assert.equal(dom.container.querySelector('[data-sofa-library-path-error="true"]'), null);
+
+        // 3. Disabled library row cues, blocked Use profile & wizard, setProfile guard, Rescan/Remove preserved, and re-enable recovery
+        const kemarHead = {path: 'D:/heads/kemar_48k.sofa', role: 'human_hrtf', duplicate: false};
+        const activeHead = {path: 'D:/heads/p0203.sofa', role: 'human_hrtf', duplicate: false};
+        const rejectedHead = {path: 'D:/heads/bad.sofa', role: 'rejected', reason: 'UnsupportedSOFAConvention'};
+        const activeRoom = {path: 'D:/rooms/hall.sofa', role: 'room_brir', duplicate: false};
+        let libRevision = 10;
+        let libs = [
+          {id: 'lib-active', name: 'Active Pack', revision: 10, enabled: true, results: [activeHead, activeRoom, rejectedHead]},
+          {id: 'lib-kemar', name: 'KEMAR Reference', revision: 10, enabled: false, results: [kemarHead]},
+        ];
+        let wizardCalls = 0;
+        let configChanges = 0;
+        const cfg = {binaural: {mode: 'hybrid', sofaFile: 'D:/heads/current.sofa', brirFile: 'D:/rooms/current.sofa'}};
+        let scanCalls = 0;
+        let rescanCalls = 0;
+        let updateCalls = 0;
+        let refreshCalls = 0;
+        let releaseDownload = null;
+        const fullClient = {
+          libraries: async () => {
+            refreshCalls += 1;
+            return {revision: libRevision, libraries: libs.map(l => ({...l, results: l.results.slice()}))};
+          },
+          catalog: async () => ({
+            defaultRoot: 'D:/sofas',
+            packs: [{id: 'sadie2-v2-2-human-48k', name: 'SADIE II', subjectCount: 18, sampleRateHz: 48000, approxSizeMb: 170, license: 'Apache-2.0', commercialSafe: true}],
+          }),
+          update: async (id, patch) => {
+            updateCalls += 1;
+            libRevision += 1;
+            libs = libs.map(item => (item.id === id ? {...item, enabled: patch.enabled, revision: libRevision} : {...item, revision: libRevision}));
+            return {revision: libRevision, library: libs.find(item => item.id === id)};
+          },
+          scan: async () => {
+            scanCalls += 1;
+            libRevision += 1;
+            const scanned = {
+              id: 'lib-scanned',
+              name: 'Scanned Pack',
+              revision: libRevision,
+              enabled: true,
+              results: [
+                {path: 'D:/new/h1.sofa', role: 'human_hrtf', duplicate: false},
+                {path: 'D:/new/h2.sofa', role: 'rejected', reason: 'bad'},
+                {path: 'D:/new/r1.sofa', role: 'room_brir', duplicate: false},
+              ],
+            };
+            libs = [...libs, scanned];
+            return {revision: libRevision, library: scanned};
+          },
+          rescan: async id => {
+            rescanCalls += 1;
+            libRevision += 1;
+            libs = libs.map(item => (item.id === id ? {
+              ...item,
+              revision: libRevision,
+              results: [
+                kemarHead,
+                {path: 'D:/heads/kemar_dup.sofa', role: 'human_hrtf', duplicate: true},
+                {path: 'D:/rooms/kemar_room.sofa', role: 'room_brir', duplicate: false},
+              ],
+            } : item));
+            return {revision: libRevision, library: libs.find(item => item.id === id)};
+          },
+          startCatalogDownload: async () => ({downloadId: 'dl-lock-1', status: 'downloading'}),
+          waitCatalogDownload: async () => new Promise(resolve => {
+            releaseDownload = () => resolve({downloadId: 'dl-lock-1', status: 'complete', completed: 1, total: 1});
+          }),
+          cancelCatalogDownload: async () => ({downloadId: 'dl-lock-1', status: 'cancelled'}),
+        };
+
+        const fullPanel = new SofaLibraryPanel({
+          container: dom.container,
+          client: fullClient,
+          getConfig: () => cfg,
+          onChange: () => { configChanges += 1; },
+          onStartWizard: () => { wizardCalls += 1; },
+        });
+        await fullPanel.refresh(true);
+
+        const activeRow = dom.container.querySelector('[data-library-id="lib-active"]');
+        const kemarRow = dom.container.querySelector('[data-library-id="lib-kemar"]');
+        assert.equal(activeRow.dataset.enabled, 'true');
+        assert.equal(kemarRow.dataset.enabled, 'false');
+        assert.equal(activeRow.querySelector('[data-sofa-library-badge="disabled"]'), null);
+        const disabledBadge = kemarRow.querySelector('[data-sofa-library-badge="disabled"]');
+        assert.ok(disabledBadge && disabledBadge.textContent === (locale === 'zh' ? '已禁用' : 'Disabled'));
+        assert.ok(kemarRow.querySelector('[data-sofa-library-disabled-hint="true"]'));
+        assert.equal(kemarRow.querySelector('[data-sofa-library-action="rescan"]').disabled, false, `${locale}: Rescan remains enabled on disabled library`);
+        assert.equal(kemarRow.querySelector('[data-sofa-library-action="remove"]').disabled, false, `${locale}: Remove remains enabled on disabled library`);
+
+        const kemarUse = kemarRow.querySelector('[data-sofa-library-action="use"]');
+        const kemarWiz = kemarRow.querySelector('[data-sofa-library-action="wizard"]');
+        assert.equal(kemarUse.disabled, true);
+        assert.equal(kemarUse.getAttribute('aria-disabled'), 'true');
+        assert.ok((kemarUse.getAttribute('title') ?? '').length > 0);
+        assert.equal(kemarWiz.disabled, true);
+        assert.equal(kemarWiz.getAttribute('aria-disabled'), 'true');
+        assert.ok((kemarWiz.getAttribute('title') ?? '').length > 0);
+
+        kemarUse.dispatch('click');
+        kemarWiz.dispatch('click');
+        assert.equal(wizardCalls, 0);
+        assert.equal(configChanges, 0);
+        assert.equal(fullPanel.setProfile(kemarHead), false, `${locale}: direct setProfile() on disabled library entry must return false`);
+        assert.equal(cfg.binaural.sofaFile, 'D:/heads/current.sofa');
+        assert.equal(configChanges, 0);
+
+        // Re-enable KEMAR Reference and verify controls recover immediately
+        kemarRow.querySelector('[data-sofa-library-action="toggle"]').dispatch('click');
+        await new Promise(resolve => setTimeout(resolve, 10));
+        const reenabledKemar = dom.container.querySelector('[data-library-id="lib-kemar"]');
+        assert.equal(reenabledKemar.dataset.enabled, 'true');
+        assert.equal(reenabledKemar.querySelector('[data-sofa-library-badge="disabled"]'), null);
+        assert.equal(reenabledKemar.querySelector('[data-sofa-library-action="use"]').disabled, false);
+        assert.equal(reenabledKemar.querySelector('[data-sofa-library-action="wizard"]').disabled, false);
+        assert.equal(fullPanel.setProfile(kemarHead), true);
+        assert.equal(cfg.binaural.sofaFile, 'D:/heads/kemar_48k.sofa');
+
+        // 4. Completed scan() and rescanLibrary() leave persistent summary banners with accepted/rejected counts
+        await fullPanel.scan('D:/new-pack', 'Scanned Pack');
+        const scanStatus = dom.container.querySelector('[data-sofa-library-status-text="true"]')?.textContent ?? '';
+        assert.equal(fullPanel.statusText, scanStatus);
+        if (locale === 'zh') {
+          assert.equal(scanStatus, '扫描完成：头部接受 1，拒绝 1。房间接受 1，拒绝 0。');
+        } else {
+          assert.equal(scanStatus, 'Scan complete: Head accepted 1, rejected 1. Room accepted 1, rejected 0.');
+        }
+
+        await fullPanel.rescanLibrary(libs.find(item => item.id === 'lib-kemar'));
+        const rescanStatus = dom.container.querySelector('[data-sofa-library-status-text="true"]')?.textContent ?? '';
+        assert.equal(fullPanel.statusText, rescanStatus);
+        if (locale === 'zh') {
+          assert.equal(rescanStatus, '扫描完成：头部接受 1，拒绝 1。房间接受 1，拒绝 0。');
+        } else {
+          assert.equal(rescanStatus, 'Scan complete: Head accepted 1, rejected 1. Room accepted 1, rejected 0.');
+        }
+
+        // 5. Active catalog download locks all local controls, shows busy status, and guards local mutations
+        const scanBefore = scanCalls;
+        const rescanBefore = rescanCalls;
+        const updateBefore = updateCalls;
+        const refreshBefore = refreshCalls;
+        const pendingDownload = fullPanel.downloadSelectedCatalog({
+          packIds: ['sadie2-v2-2-human-48k'],
+          acknowledgeLicense: true,
+          intervalMs: 1,
+        });
+        assert.equal(fullPanel.downloadActive, true);
+        assert.equal(dom.container.querySelector('[data-sofa-library-input="path"]').disabled, true);
+        assert.equal(dom.container.querySelector('[data-sofa-library-input="name"]').disabled, true);
+        assert.equal(dom.container.querySelector('[data-sofa-library-action="scan"]').disabled, true);
+        assert.equal(dom.container.querySelector('[data-sofa-library-action="refresh"]').disabled, true);
+        const lockedRow = dom.container.querySelector('[data-library-id="lib-kemar"]');
+        assert.equal(lockedRow.querySelector('[data-sofa-library-action="toggle"]').disabled, true);
+        assert.equal(lockedRow.querySelector('[data-sofa-library-action="rescan"]').disabled, true);
+        assert.equal(lockedRow.querySelector('[data-sofa-library-action="remove"]').disabled, true);
+        const busyText = dom.container.querySelector('[data-sofa-library-status-text="true"]')?.textContent ?? '';
+        assert.ok(busyText.length > 0 && busyText !== rescanStatus, `${locale}: status bar must show download busy message`);
+
+        assert.equal(await fullPanel.scan('D:/blocked'), null);
+        assert.equal(await fullPanel.rescanLibrary(libs[0]), null);
+        await fullPanel.runRefresh();
+        assert.equal(await fullPanel.runAction('toggle', libs[0], () => fullClient.update(libs[0].id, {enabled: false, revision: libRevision})), null);
+        dom.container.querySelector('[data-sofa-library-input="path"]').value = 'D:/blocked';
+        dom.container.querySelector('[data-sofa-library-form="true"]').dispatch('submit');
+        assert.equal(scanCalls, scanBefore);
+        assert.equal(rescanCalls, rescanBefore);
+        assert.equal(updateCalls, updateBefore);
+        assert.equal(refreshCalls, refreshBefore);
+
+        releaseDownload();
+        await pendingDownload;
+        assert.equal(fullPanel.downloadActive, false);
+        assert.equal(dom.container.querySelector('[data-sofa-library-input="path"]').disabled, false);
+        assert.equal(dom.container.querySelector('[data-sofa-library-action="scan"]').disabled, false);
+        assert.equal(dom.container.querySelector('[data-sofa-library-action="refresh"]').disabled, false);
+      } finally {
+        dom.restore();
+      }
+    }
+  } finally {
+    setLanguage(prevLocale);
+  }
+}
+console.log('SOFA library disabled state, empty state, validation, scan summary, and download lock tests passed (en & zh)');
