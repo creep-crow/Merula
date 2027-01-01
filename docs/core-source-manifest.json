@@ -4455,7 +4455,7 @@
     },
     {
       "path": "modules/zig-scheduler/Test-Scheduler.py",
-      "sha256": "49aaa760b0800a48d3bc4e311a8323f898f72cbde410ffd00066da5c05cd8c5e"
+      "sha256": "157f10c1333d387c46dd9dacaa121ede6c0636dc93baab29df0cfadb452099cd"
     },
     {
       "path": "modules/zig-scheduler/Test-WebHost.py",
@@ -4463,7 +4463,7 @@
     },
     {
       "path": "modules/zig-scheduler/_scheduler_test_support.py",
-      "sha256": "6d54e76d7c7e85e553ed77cca05bea6827af6de3f75ef5924b1c6f07e6d902a9"
+      "sha256": "38199a7b68c31160f714acff687ae84266d5e5e3ff863e486bf98a9b4acff3c5"
     },
     {
       "path": "modules/zig-scheduler/aoip_config.zig",

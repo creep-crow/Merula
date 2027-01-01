@@ -22,6 +22,7 @@ from urllib.request import Request, urlopen
 from _scheduler_test_support import (
     FLAGS,
     is_windows_elevated,
+    managed_fixture_host,
     managed_serve_host,
     run_icacls,
     stage_trusted_install_subtree as _stage_trusted_install_subtree,
@@ -117,6 +118,33 @@ def cli(home, *args, **kwargs):
 def stage_trusted_install_subtree(path):
     """Match Invoke-InstallLayoutStage.ps1 owner and ACL inheritance on staged subtrees."""
     _stage_trusted_install_subtree(path, INSTALL_ROOT)
+
+
+def _build_fixture_host_command(
+    output, pid, stop_file, telemetry_port, *, extra_args=()
+):
+    command = [
+        str(EXE),
+        "host",
+        "--root",
+        str(INSTALL_ROOT),
+        "--out",
+        str(output),
+        "--pid",
+        str(pid),
+        "--owner-pid",
+        str(os.getpid()),
+        "--stop-file",
+        str(stop_file),
+        "--fixture",
+        "--python",
+        sys.executable,
+        "--telemetry-port",
+        str(telemetry_port),
+    ]
+    if extra_args:
+        command.extend(str(arg) for arg in extra_args)
+    return command
 
 
 class SchedulerTests(unittest.TestCase):
@@ -2351,47 +2379,23 @@ if(Test-Path -LiteralPath $fault){exit 2}
             # staged fixture subtree with the same owner + inheritance reset used by
             # Invoke-InstallLayoutStage.ps1 for the normal bridge library.
             stage_trusted_install_subtree(base)
-            source = subprocess.Popen(
-                [
-                    str(ROOT / "build/native-hook-managed-v2/nsp_fixture_host.exe"),
-                    str(ROOT / "build/capture-fixture/nsp_fixture.dll"),
-                    str(sample),
-                    "1",
-                ],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                **FLAGS,
-            )
-            try:
-                self.assertEqual(source.stdout.readline().strip(), "ready")
+            with managed_fixture_host(ROOT, sample, 1) as source:
                 with socket.socket() as occupied:
                     occupied.bind(("127.0.0.1", 0))
                     occupied.listen()
                     for old in (False, True):
                         output = base / ("old" if old else "default")
-                        args = [
-                            str(EXE),
-                            "host",
-                            "--root",
-                            str(INSTALL_ROOT),
-                            "--out",
-                            str(output),
-                            "--pid",
-                            str(source.pid),
-                            "--owner-pid",
-                            str(os.getpid()),
-                            "--stop-file",
-                            str(base / "stop"),
-                            "--fixture",
-                            "--python",
-                            sys.executable,
-                            "--telemetry-port",
-                            str(occupied.getsockname()[1]),
-                        ]
-                        if old:
-                            args += ["--render-bridge-dll", str(legacy_bridge)]
+                        args = _build_fixture_host_command(
+                            output,
+                            source.pid,
+                            base / "stop",
+                            occupied.getsockname()[1],
+                            extra_args=(
+                                ["--render-bridge-dll", str(legacy_bridge)]
+                                if old
+                                else ()
+                            ),
+                        )
                         result = subprocess.run(
                             args, capture_output=True, text=True, timeout=20, **FLAGS
                         )
@@ -2406,13 +2410,6 @@ if(Test-Path -LiteralPath $fault){exit 2}
                             self.assertNotIn("UntrustedModuleAcl", result.stderr)
                         self.assertFalse((output / "hook-session.json").exists())
                         self.assertFalse((output / "ready.txt").exists())
-            finally:
-                source.stdin.write("quit\n")
-                source.stdin.flush()
-                source.wait(timeout=5)
-                source.stdin.close()
-                source.stdout.close()
-                source.stderr.close()
 
     def test_untrusted_bridge_directory_acl_rejected_before_load(self):
         if not is_windows_elevated():
@@ -2429,47 +2426,19 @@ if(Test-Path -LiteralPath $fault){exit 2}
             # UntrustedModuleAcl before LoadLibraryExW / export lookup.
             stage_trusted_install_subtree(base)
             run_icacls(str(base), "/grant", "*S-1-5-32-545:(OI)(CI)M", "/Q")
-            source = subprocess.Popen(
-                [
-                    str(ROOT / "build/native-hook-managed-v2/nsp_fixture_host.exe"),
-                    str(ROOT / "build/capture-fixture/nsp_fixture.dll"),
-                    str(sample),
-                    "1",
-                ],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                **FLAGS,
-            )
-            try:
-                self.assertEqual(source.stdout.readline().strip(), "ready")
+            with managed_fixture_host(ROOT, sample, 1) as source:
                 with socket.socket() as occupied:
                     occupied.bind(("127.0.0.1", 0))
                     occupied.listen()
                     output = base / "rejected"
                     result = subprocess.run(
-                        [
-                            str(EXE),
-                            "host",
-                            "--root",
-                            str(INSTALL_ROOT),
-                            "--out",
-                            str(output),
-                            "--pid",
-                            str(source.pid),
-                            "--owner-pid",
-                            str(os.getpid()),
-                            "--stop-file",
-                            str(base / "stop"),
-                            "--fixture",
-                            "--python",
-                            sys.executable,
-                            "--telemetry-port",
-                            str(occupied.getsockname()[1]),
-                            "--render-bridge-dll",
-                            str(legacy_bridge),
-                        ],
+                        _build_fixture_host_command(
+                            output,
+                            source.pid,
+                            base / "stop",
+                            occupied.getsockname()[1],
+                            extra_args=("--render-bridge-dll", str(legacy_bridge)),
+                        ),
                         capture_output=True,
                         text=True,
                         timeout=20,
@@ -2482,13 +2451,6 @@ if(Test-Path -LiteralPath $fault){exit 2}
                     self.assertNotIn("TelemetryStart", result.stderr)
                     self.assertFalse((output / "hook-session.json").exists())
                     self.assertFalse((output / "ready.txt").exists())
-            finally:
-                source.stdin.write("quit\n")
-                source.stdin.flush()
-                source.wait(timeout=5)
-                source.stdin.close()
-                source.stdout.close()
-                source.stderr.close()
 
     def test_unmarked_failed_start_cannot_release_live_host_or_unrestored_endpoint(
         self,
@@ -2535,49 +2497,24 @@ if(Test-Path -LiteralPath $fault){exit 2}
             base = Path(temp)
             sample = base / "sample.bin"
             sample.write_bytes(bytes(140 * (32 + 1920)))
-            source = subprocess.Popen(
-                [
-                    str(ROOT / "build/native-hook-managed-v2/nsp_fixture_host.exe"),
-                    str(ROOT / "build/capture-fixture/nsp_fixture.dll"),
-                    str(sample),
-                    "1",
-                ],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                **FLAGS,
-            )
-            try:
-                self.assertEqual(source.stdout.readline().strip(), "ready")
+            with managed_fixture_host(ROOT, sample, 1) as source:
                 with socket.socket() as occupied:
                     occupied.bind(("127.0.0.1", 0))
                     occupied.listen()
                     output = base / "observed"
                     result = subprocess.run(
-                        [
-                            str(EXE),
-                            "host",
-                            "--root",
-                            str(INSTALL_ROOT),
-                            "--out",
-                            str(output),
-                            "--pid",
-                            str(source.pid),
-                            "--owner-pid",
-                            str(os.getpid()),
-                            "--stop-file",
-                            str(base / "stop"),
-                            "--fixture",
-                            "--python",
-                            sys.executable,
-                            "--telemetry-port",
-                            str(occupied.getsockname()[1]),
-                            "--render-bridge-dll",
-                            str(BRIDGE),
-                            "--position-mode",
-                            "direction",
-                        ],
+                        _build_fixture_host_command(
+                            output,
+                            source.pid,
+                            base / "stop",
+                            occupied.getsockname()[1],
+                            extra_args=(
+                                "--render-bridge-dll",
+                                str(BRIDGE),
+                                "--position-mode",
+                                "direction",
+                            ),
+                        ),
                         capture_output=True,
                         text=True,
                         timeout=15,
@@ -2587,13 +2524,6 @@ if(Test-Path -LiteralPath $fault){exit 2}
                 self.assertIn("TelemetryStart", result.stderr)
                 self.assertFalse((output / "hook-session.json").exists())
                 self.assertFalse((output / "ready.txt").exists())
-            finally:
-                source.stdin.write("quit\n")
-                source.stdin.flush()
-                source.wait(timeout=5)
-                source.stdin.close()
-                source.stdout.close()
-                source.stderr.close()
 
     def fixture(self, full_timing, record_pcm=True, archive_telemetry=True):
         # This DLL and executable are our owned synthetic target, not audiodg.
@@ -2617,55 +2547,30 @@ if(Test-Path -LiteralPath $fault){exit 2}
                 for i in range(140)
             )
             sample.write_bytes(props + struct.pack("<67200f", *([0.001] * 67200)))
-            source = subprocess.Popen(
-                [
-                    str(ROOT / "build/native-hook-managed-v2/nsp_fixture_host.exe"),
-                    str(ROOT / "build/capture-fixture/nsp_fixture.dll"),
-                    str(sample),
-                    "250",
-                ],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                **FLAGS,
-            )
-            host = None
-            try:
-                self.assertEqual(source.stdout.readline().strip(), "ready")
+            with managed_fixture_host(ROOT, sample, 250) as source:
                 output = base / "observed"
                 stop = base / "session.stop"
                 port = free_port()
-                log = (base / "host.log").open("wb")
-                command = [
-                    str(EXE),
-                    "host",
-                    "--root",
-                    str(INSTALL_ROOT),
-                    "--out",
-                    str(output),
-                    "--pid",
-                    str(source.pid),
-                    "--owner-pid",
-                    str(os.getpid()),
-                    "--stop-file",
-                    str(stop),
-                    "--fixture",
-                    "--python",
-                    sys.executable,
-                    "--telemetry-port",
-                    str(port),
+                extra_args = [
                     "--render-bridge-dll",
                     str(BRIDGE),
                     "--position-mode",
                     "direction",
                 ]
                 if full_timing:
-                    command.append("--full-timing")
+                    extra_args.append("--full-timing")
                 if record_pcm:
-                    command.append("--record-pcm")
+                    extra_args.append("--record-pcm")
                 if archive_telemetry:
-                    command.append("--archive-telemetry")
+                    extra_args.append("--archive-telemetry")
+                command = _build_fixture_host_command(
+                    output,
+                    source.pid,
+                    stop,
+                    port,
+                    extra_args=extra_args,
+                )
+                log = (base / "host.log").open("wb")
                 host = subprocess.Popen(command, stdout=log, stderr=log, **FLAGS)
                 try:
                     try:
@@ -2781,15 +2686,6 @@ if(Test-Path -LiteralPath $fault){exit 2}
                         stop.write_text("stop")
                         host.wait(timeout=30)
                     log.close()
-            finally:
-                # Only terminate the owned fixture after scheduler shutdown.
-                if source.poll() is None:
-                    source.stdin.write("quit\n")
-                    source.stdin.flush()
-                    source.wait(timeout=5)
-                source.stdin.close()
-                source.stdout.close()
-                source.stderr.close()
 
     def test_validate_playback_resolves_minimal_asio_defaults_and_rejects_untrusted_paths(
         self,
