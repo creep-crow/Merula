@@ -1,6 +1,5 @@
 # Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 import copy
-import json
 import math
 import unittest
 
@@ -9,6 +8,7 @@ from contract import (
     BED_TYPES,
     INPUT_BED_TYPES,
     SCHEMA,
+    V03_FORBIDDEN_METER_KEYS,
     build_compact_meter,
     build_compact_spatial,
     build_coverage,
@@ -19,6 +19,7 @@ from contract import (
     validate_stream,
     check_meter,
     check_position,
+    check_v03_wire_budget,
     load,
     loads,
 )
@@ -407,36 +408,13 @@ class ContractTests(unittest.TestCase):
             validate(caps)
 
     def test_compact_v03_wire_budget_regression_guard(self):
-        forbidden_spatial = {
-            "coordinateSystem",
-            "provenance",
-            "units",
-            "rendererTransform",
-            "rendererPosition",
-        }
-        forbidden_meter = {
-            "meanSquare",
-            "rmsDbfs",
-            "peakDbfs",
-            "silent",
-            "overFullScale",
-        }
         for count in (140, 160):
             m = compact_snapshot()
             m["taps"]["decoded-input"]["objects"] = [
                 compact_object_item(i, raw=[0, 0, -1]) for i in range(count)
             ]
             validate(m)
-            raw = json.dumps(m, separators=(",", ":"), allow_nan=False).encode("utf-8")
-            self.assertLess(len(raw), 65536, f"{count}-object v0.3.0 exceeds 64 KiB")
-            for obj in m["taps"]["decoded-input"]["objects"]:
-                self.assertEqual(set(obj["objectKey"]), {"slot", "generation"})
-                self.assertTrue(forbidden_spatial.isdisjoint(obj["spatial"]))
-                self.assertTrue(forbidden_meter.isdisjoint(obj["meter"]))
-                self.assertNotIn("activeDurationUs", obj)
-                self.assertNotIn("staticType", obj)
-                self.assertNotIn("applicationName", obj)
-                self.assertNotIn("sourceCategory", obj)
+            check_v03_wire_budget(m)
 
     def test_shared_payload_builders(self):
         full_empty = build_meter()
@@ -457,7 +435,7 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(
             set(compact_signal), {"sampleCount", "sumSquares", "samplePeak"}
         )
-        for derived in ("meanSquare", "rmsDbfs", "peakDbfs", "silent", "overFullScale"):
+        for derived in V03_FORBIDDEN_METER_KEYS:
             self.assertNotIn(derived, compact_empty)
             self.assertNotIn(derived, compact_signal)
             self.assertIn(derived, full_signal)

@@ -580,9 +580,8 @@ def close(a, b):
     return math.isclose(a, b, rel_tol=1e-8, abs_tol=1e-10)
 
 
-def _validate_shape_interpreted(value, schema, path="$"):
-    """Strict validator for this module's schema vocabulary only; fail on unknown keywords."""
-    supported = {
+SUPPORTED_SCHEMA_KEYWORDS = frozenset(
+    {
         "$ref",
         "$schema",
         "$defs",
@@ -602,7 +601,42 @@ def _validate_shape_interpreted(value, schema, path="$"):
         "required",
         "additionalProperties",
     }
-    require(not set(schema) - supported, f"{path}: unsupported schema keyword")
+)
+V03_WIRE_BUDGET_BYTES = 65536
+V03_FORBIDDEN_SPATIAL_KEYS = frozenset(
+    {
+        "coordinateSystem",
+        "provenance",
+        "units",
+        "rendererTransform",
+        "rendererPosition",
+    }
+)
+V03_FORBIDDEN_METER_KEYS = frozenset(
+    {
+        "meanSquare",
+        "rmsDbfs",
+        "peakDbfs",
+        "silent",
+        "overFullScale",
+    }
+)
+V03_FORBIDDEN_OBJECT_KEYS = frozenset(
+    {
+        "activeDurationUs",
+        "staticType",
+        "applicationName",
+        "sourceCategory",
+    }
+)
+
+
+def _validate_shape_interpreted(value, schema, path="$"):
+    """Strict validator for this module's schema vocabulary only; fail on unknown keywords."""
+    require(
+        not set(schema) - SUPPORTED_SCHEMA_KEYWORDS,
+        f"{path}: unsupported schema keyword",
+    )
     if "$ref" in schema:
         return _validate_shape_interpreted(
             value, SCHEMA["$defs"][schema["$ref"].split("/")[-1]], path
@@ -675,31 +709,14 @@ def _compile_shape(root):
     preserve the original detailed diagnostics.
     """
     cache = {}
-    supported = {
-        "$ref",
-        "$schema",
-        "$defs",
-        "title",
-        "oneOf",
-        "anyOf",
-        "type",
-        "enum",
-        "minimum",
-        "maximum",
-        "minLength",
-        "maxLength",
-        "items",
-        "minItems",
-        "maxItems",
-        "properties",
-        "required",
-        "additionalProperties",
-    }
 
     def compile_node(schema):
         if id(schema) in cache:
             return cache[id(schema)]
-        require(not set(schema) - supported, "unsupported schema keyword")
+        require(
+            not set(schema) - SUPPORTED_SCHEMA_KEYWORDS,
+            "unsupported schema keyword",
+        )
         if "$ref" in schema:
             return compile_node(root["$defs"][schema["$ref"].split("/")[-1]])
         union = "oneOf" if "oneOf" in schema else "anyOf" if "anyOf" in schema else None
@@ -908,6 +925,32 @@ def validate_shape(value, schema, path="$"):
         _compiled_shape(value)
     except (ValueError, TypeError, KeyError, OverflowError):
         return _validate_shape_interpreted(value, schema, path)
+
+
+def check_v03_wire_budget(snapshot, max_bytes=V03_WIRE_BUDGET_BYTES):
+    raw = json.dumps(snapshot, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    require(
+        len(raw) < max_bytes,
+        f"v0.3.0 wire payload {len(raw)} bytes meets or exceeds {max_bytes}-byte budget",
+    )
+    for item in snapshot["taps"]["decoded-input"]["objects"]:
+        require(
+            set(item["objectKey"]) == {"slot", "generation"},
+            "v0.3.0 objectKey must contain only slot and generation",
+        )
+        require(
+            V03_FORBIDDEN_SPATIAL_KEYS.isdisjoint(item["spatial"]),
+            "v0.3.0 spatial contains forbidden legacy keys",
+        )
+        require(
+            V03_FORBIDDEN_METER_KEYS.isdisjoint(item["meter"]),
+            "v0.3.0 meter contains forbidden derived keys",
+        )
+        require(
+            V03_FORBIDDEN_OBJECT_KEYS.isdisjoint(item),
+            "v0.3.0 object contains forbidden legacy or omitted keys",
+        )
+    return len(raw)
 
 
 def check_coverage(c):

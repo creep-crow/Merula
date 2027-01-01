@@ -1,5 +1,4 @@
 # Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
-import json
 import struct
 import unittest
 from unittest import mock
@@ -182,20 +181,6 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.e.telemetry_seq, 1)
 
     def test_v03_steady_state_wire_budget_for_140_and_160_objects(self):
-        forbidden_spatial = {
-            "coordinateSystem",
-            "provenance",
-            "units",
-            "rendererTransform",
-            "rendererPosition",
-        }
-        forbidden_meter = {
-            "meanSquare",
-            "rmsDbfs",
-            "peakDbfs",
-            "silent",
-            "overFullScale",
-        }
         for count, limit in ((140, 45000), (160, 52000)):
             engine = SoundscapeEngine(clock=lambda: 0.0, meter_backend="python")
             engine.ingest(block(0, epoch=1))
@@ -205,17 +190,8 @@ class Tests(unittest.TestCase):
             engine.ingest_objects(objects(1, epoch=1, count=count))
             pending = engine.claim_flush(force=True)
             snap = contract.validate(engine.build_snapshot(pending))
-            raw = json.dumps(snap, separators=(",", ":")).encode("utf-8")
-            self.assertLessEqual(len(raw), limit)
-            self.assertLess(len(raw), 65536)
-            for obj in snap["taps"]["decoded-input"]["objects"]:
-                self.assertEqual(set(obj["objectKey"]), {"slot", "generation"})
-                self.assertTrue(forbidden_spatial.isdisjoint(obj["spatial"]))
-                self.assertTrue(forbidden_meter.isdisjoint(obj["meter"]))
-                self.assertNotIn("activeDurationUs", obj)
-                self.assertNotIn("staticType", obj)
-                self.assertNotIn("applicationName", obj)
-                self.assertNotIn("sourceCategory", obj)
+            size = contract.check_v03_wire_budget(snap)
+            self.assertLessEqual(size, limit)
 
     def test_invalid_nspo_packet_rolls_back_all_object_state(self):
         self.feed(seq=0, count=3, ident=10, gen=1)
