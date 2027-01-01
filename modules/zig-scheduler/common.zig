@@ -550,24 +550,52 @@ pub fn run(args: []const []const u8) ![]u8 {
     }
     return read(path);
 }
-pub fn processIdentity(pid: u32) !?u64 {
+pub const ProcessHandleOpen = union(enum) {
+    opened: c.HANDLE,
+    failed: u32,
+};
+pub fn openProcessForObservationRaw(pid: u32) ProcessHandleOpen {
     const h = c.OpenProcess(c.PROCESS_QUERY_LIMITED_INFORMATION | c.SYNCHRONIZE, 0, pid);
-    if (h == null) {
-        if (c.GetLastError() == c.ERROR_INVALID_PARAMETER) return null;
-        return error.ProcessAccessDenied;
-    }
-    defer _ = c.CloseHandle(h);
-    // A reaped process object can retain its PID while another handle is open.
-    // It is not a running owner/Hook target merely because OpenProcess works.
-    const wait = c.WaitForSingleObject(h, 0);
-    if (wait == c.WAIT_OBJECT_0) return null;
-    if (wait != c.WAIT_TIMEOUT) return error.ProcessIdentityFailed;
+    if (h == null) return .{ .failed = c.GetLastError() };
+    return .{ .opened = h };
+}
+pub fn openProcessForObservation(pid: u32) !?c.HANDLE {
+    return switch (openProcessForObservationRaw(pid)) {
+        .opened => |h| h,
+        .failed => |os_error| if (os_error == c.ERROR_INVALID_PARAMETER) null else error.ProcessAccessDenied,
+    };
+}
+pub fn processCreationTime(handle: c.HANDLE) !u64 {
     var created: c.FILETIME = undefined;
     var exited: c.FILETIME = undefined;
     var kernel: c.FILETIME = undefined;
     var user: c.FILETIME = undefined;
-    if (c.GetProcessTimes(h, &created, &exited, &kernel, &user) == 0) return error.ProcessIdentityFailed;
+    if (c.GetProcessTimes(handle, &created, &exited, &kernel, &user) == 0) return error.ProcessIdentityFailed;
     return (@as(u64, created.dwHighDateTime) << 32) | created.dwLowDateTime;
+}
+pub const ProcessHandleProbe = union(enum) {
+    alive: u64,
+    exited,
+    wait_failed: u32,
+    query_failed: u32,
+};
+pub fn probeProcessHandle(handle: c.HANDLE) ProcessHandleProbe {
+    const wait = c.WaitForSingleObject(handle, 0);
+    if (wait == c.WAIT_OBJECT_0) return .exited;
+    if (wait != c.WAIT_TIMEOUT) return .{ .wait_failed = c.GetLastError() };
+    const created = processCreationTime(handle) catch return .{ .query_failed = c.GetLastError() };
+    return .{ .alive = created };
+}
+pub fn processIdentity(pid: u32) !?u64 {
+    const h = (try openProcessForObservation(pid)) orelse return null;
+    defer _ = c.CloseHandle(h);
+    // A reaped process object can retain its PID while another handle is open.
+    // It is not a running owner/Hook target merely because OpenProcess works.
+    return switch (probeProcessHandle(h)) {
+        .alive => |created| created,
+        .exited => null,
+        .wait_failed, .query_failed => error.ProcessIdentityFailed,
+    };
 }
 pub fn inspectProcessIdentity(pid: u32) !?u64 {
     return processIdentity(pid) catch |err| {
@@ -801,4 +829,49 @@ test "spawnLogDeElevated rejects NTFS junctions, file symlinks, and hard links a
     defer nul_child.close();
     try std.testing.expect(c.WaitForSingleObject(nul_child.handle, 10_000) == c.WAIT_OBJECT_0);
     try std.testing.expectEqual(@as(?u32, 0), try done(&nul_child));
+}
+
+test "shared process identity helpers open, probe, and read creation time consistently" {
+    if (@import("builtin").os.tag != .windows) return;
+    const pid = c.GetCurrentProcessId();
+    const expected = try processCreationTime(c.GetCurrentProcess());
+    try std.testing.expect(expected != 0);
+    try std.testing.expectEqual(@as(?u64, expected), try processIdentity(pid));
+
+    const handle = (try openProcessForObservation(pid)) orelse return error.TestUnexpectedResult;
+    defer _ = c.CloseHandle(handle);
+    try std.testing.expectEqual(expected, try processCreationTime(handle));
+    switch (probeProcessHandle(handle)) {
+        .alive => |observed| try std.testing.expectEqual(expected, observed),
+        else => return error.TestUnexpectedResult,
+    }
+
+    switch (openProcessForObservationRaw(0)) {
+        .failed => |os_error| try std.testing.expectEqual(@as(u32, c.ERROR_INVALID_PARAMETER), os_error),
+        .opened => |h| {
+            _ = c.CloseHandle(h);
+            return error.TestUnexpectedResult;
+        },
+    }
+    try std.testing.expectEqual(@as(?c.HANDLE, null), try openProcessForObservation(0));
+
+    try std.testing.expectError(error.ProcessIdentityFailed, processCreationTime(null));
+    switch (probeProcessHandle(null)) {
+        .wait_failed => |os_error| try std.testing.expect(os_error != 0),
+        else => return error.TestUnexpectedResult,
+    }
+
+    var system: [32768]u16 = undefined;
+    const size = c.GetSystemDirectoryW(&system, system.len);
+    try std.testing.expect(size > 0 and size < system.len);
+    const sys = try std.unicode.utf16LeToUtf8Alloc(std.testing.allocator, system[0..size]);
+    defer std.testing.allocator.free(sys);
+    const hostname_exe = try std.fs.path.join(std.testing.allocator, &.{ sys, "hostname.exe" });
+    defer std.testing.allocator.free(hostname_exe);
+
+    var child = try spawn(&.{hostname_exe});
+    defer child.close();
+    try std.testing.expectEqual(c.WAIT_OBJECT_0, c.WaitForSingleObject(child.handle, 10_000));
+    try std.testing.expect((try processCreationTime(child.handle)) != 0);
+    try std.testing.expectEqual(ProcessHandleProbe.exited, probeProcessHandle(child.handle));
 }

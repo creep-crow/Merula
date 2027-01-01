@@ -362,7 +362,7 @@ impl Profile {
             metadata,
             measurements,
         } = raw_hrir(bytes)?;
-        let mut mesh = Mesh::build(&directions)?;
+        let (mut mesh, mut builder) = Mesh::build_with_builder(&directions)?;
         if mesh
             .duplicates()
             .iter()
@@ -399,7 +399,7 @@ impl Profile {
             }
         }
         if directions.len() > measured {
-            mesh = Mesh::build(&directions)?;
+            mesh = builder.extend(&directions[measured..])?;
         }
         Ok(Self {
             metadata,
