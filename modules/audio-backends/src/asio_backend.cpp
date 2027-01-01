@@ -82,6 +82,77 @@ public:
     }
 };
 bool ValidRate(double rate) { return std::isfinite(rate) && rate >= 8000 && rate <= 384000; }
+
+enum class AsioFillMode {
+    AlwaysSinc,
+    ExactUnity,
+    Mixed,
+};
+
+inline double AdvanceKahanPhase(double& phase, double& error, double phaseStep,
+                                bool finishing, double queueEndPhase) noexcept {
+    // Compensate the fractional step under clock drift. At EOF the last
+    // partial device frame ends at the submitted source boundary.
+    const double increment = phaseStep - error;
+    const double next = phase + increment;
+    const double end = finishing ? std::min(next, queueEndPhase) : next;
+    error = (next - phase) - increment;
+    phase = end;
+    return end;
+}
+
+inline void SampleAsioSincFrame(HighQualitySincSession& resampler,
+                                const InterleavedPcmQueue& queue,
+                                double cursor, double step,
+                                std::int64_t validBegin, std::int64_t validEnd,
+                                std::array<float, 32>& sincFrame,
+                                const std::vector<std::size_t>& sourceChannelIndices,
+                                bool partialRouting,
+                                float* dst) {
+    const std::size_t outChannels = sourceChannelIndices.size();
+    if (partialRouting) {
+        resampler.SampleRing(
+            cursor,
+            step,
+            queue.Channels(),
+            queue.RingData(),
+            queue.RingCapacity(),
+            validBegin,
+            validEnd,
+            sourceChannelIndices,
+            {dst, outChannels});
+    } else {
+        resampler.SampleRing(
+            cursor,
+            step,
+            queue.Channels(),
+            queue.RingData(),
+            queue.RingCapacity(),
+            validBegin,
+            validEnd,
+            {sincFrame.data(), queue.Channels()});
+        for (std::size_t c = 0; c < outChannels; ++c) {
+            dst[c] = sincFrame[sourceChannelIndices[c]];
+        }
+    }
+}
+
+inline void FetchAsioDirectFrame(const InterleavedPcmQueue& queue,
+                                 double cursor,
+                                 const std::vector<std::size_t>& sourceChannelIndices,
+                                 float* dst) {
+    const std::size_t outChannels = sourceChannelIndices.size();
+    if (cursor >= 0.0) {
+        const auto frameIdx = static_cast<std::uint64_t>(cursor);
+        if (const float* srcFrame = queue.Frame(static_cast<std::int64_t>(frameIdx))) {
+            for (std::size_t c = 0; c < outChannels; ++c) {
+                dst[c] = srcFrame[sourceChannelIndices[c]];
+            }
+            return;
+        }
+    }
+    std::memset(dst, 0, outChannels * sizeof(float));
+}
 }
 bool IsAsioEndpoint(std::wstring_view id) { return id.size() > 5 && Lowercase(std::wstring(id.substr(0,5))) == L"asio:"; }
 std::vector<AsioDriverDescriptor> EnumerateAsioDrivers() {
@@ -528,13 +599,64 @@ struct AsioRenderer::Impl {
     double MaximumResampleStep(double deviceRate) const noexcept {
         return 48000.0 / deviceRate * (clockSync ? 1.002 : 1.0);
     }
+    template <AsioFillMode Mode>
+    std::size_t FillBatch(const InterleavedPcmQueue& queue,
+                          std::size_t maxBatch,
+                          bool finishing,
+                          double phaseStep,
+                          double step,
+                          double sincRadius,
+                          double queueEnd,
+                          double queueEndPhase,
+                          std::int64_t validBegin,
+                          std::int64_t validEnd,
+                          double& phase,
+                          double& error) {
+        const auto& indices = config.sourceChannelIndices;
+        const std::size_t outChannels = indices.size();
+        const bool partialRouting = outChannels < queue.Channels();
+        if constexpr (Mode == AsioFillMode::ExactUnity) {
+            (void)step;
+            (void)sincRadius;
+            (void)validBegin;
+            (void)validEnd;
+            (void)partialRouting;
+        }
+        std::size_t produced = 0;
+        while (produced < maxBatch) {
+            const double cursor = phase / kSourceStep;
+            if (cursor >= queueEnd) break;
+            if constexpr (Mode == AsioFillMode::AlwaysSinc) {
+                if (!finishing && cursor + sincRadius >= queueEnd) break;
+                float* dst = producerBatch.data() + produced * outChannels;
+                SampleAsioSincFrame(resampler, queue, cursor, step, validBegin, validEnd,
+                                    sincFrame, indices, partialRouting, dst);
+            } else if constexpr (Mode == AsioFillMode::ExactUnity) {
+                float* dst = producerBatch.data() + produced * outChannels;
+                FetchAsioDirectFrame(queue, cursor, indices, dst);
+            } else {
+                const bool useSinc = std::floor(cursor) != cursor;
+                if (useSinc && !finishing && cursor + sincRadius >= queueEnd) break;
+                float* dst = producerBatch.data() + produced * outChannels;
+                if (useSinc) {
+                    SampleAsioSincFrame(resampler, queue, cursor, step, validBegin, validEnd,
+                                        sincFrame, indices, partialRouting, dst);
+                } else {
+                    FetchAsioDirectFrame(queue, cursor, indices, dst);
+                }
+            }
+            producerPositions[produced] =
+                AdvanceKahanPhase(phase, error, phaseStep, finishing, queueEndPhase);
+            ++produced;
+        }
+        return produced;
+    }
     void Fill(const InterleavedPcmQueue& queue) {
 #ifdef SPATIAL_AUDIO_ASIO_TESTING
         ++fillCount;
 #endif
         if (queue.Channels() != config.sourceChannels)
             throw std::invalid_argument("ASIO PCM queue channel count mismatch");
-        const auto& route = config;
         if(clockSync&&feeding&&!hold.load(std::memory_order_acquire)&&rendered.load(std::memory_order_acquire)>primeRendered){
             const auto gapEpoch=clockGapEpoch.load(std::memory_order_acquire);
             if(gapEpoch!=seenClockGapEpoch){
@@ -582,132 +704,23 @@ struct AsioRenderer::Impl {
         const double queueEndPhase = queueEnd * kSourceStep;
         const auto validBegin = static_cast<std::int64_t>(queue.BaseFrame());
         const auto validEnd = static_cast<std::int64_t>(queue.EndFrame());
-        const std::size_t outChannels = route.sourceChannelIndices.size();
-        const bool partialRouting = outChannels < queue.Channels();
         double phase = sourcePhase;
         double error = phaseError;
         const bool exactUnityStep = !alwaysSinc && phaseStep == kSourceStep && error == 0.0;
         const double initialCursor = phase / kSourceStep;
         std::size_t produced = 0;
         if (alwaysSinc || (exactUnityStep && std::floor(initialCursor) != initialCursor)) {
-            while (produced < maxBatch) {
-                const double cursor = phase / kSourceStep;
-                if (cursor >= queueEnd) break;
-                if (!finishing && cursor + sincRadius >= queueEnd) break;
-                float* dst = producerBatch.data() + produced * outChannels;
-                if (partialRouting) {
-                    resampler.SampleRing(
-                        cursor,
-                        step,
-                        queue.Channels(),
-                        queue.RingData(),
-                        queue.RingCapacity(),
-                        validBegin,
-                        validEnd,
-                        route.sourceChannelIndices,
-                        {dst, outChannels});
-                } else {
-                    resampler.SampleRing(
-                        cursor,
-                        step,
-                        queue.Channels(),
-                        queue.RingData(),
-                        queue.RingCapacity(),
-                        validBegin,
-                        validEnd,
-                        {sincFrame.data(), queue.Channels()});
-                    for (std::size_t c = 0; c < outChannels; ++c) {
-                        dst[c] = sincFrame[route.sourceChannelIndices[c]];
-                    }
-                }
-                // Compensate the fractional step under clock drift. At EOF the last
-                // partial device frame ends at the submitted source boundary.
-                const double increment = phaseStep - error;
-                const double next = phase + increment;
-                const double end = finishing ? std::min(next, queueEndPhase) : next;
-                producerPositions[produced] = end;
-                error = (next - phase) - increment;
-                phase = end;
-                ++produced;
-            }
+            produced = FillBatch<AsioFillMode::AlwaysSinc>(
+                queue, maxBatch, finishing, phaseStep, step, sincRadius,
+                queueEnd, queueEndPhase, validBegin, validEnd, phase, error);
         } else if (exactUnityStep) {
-            while (produced < maxBatch) {
-                const double cursor = phase / kSourceStep;
-                if (cursor >= queueEnd) break;
-                float* dst = producerBatch.data() + produced * outChannels;
-                if (cursor >= 0.0) {
-                    const auto frameIdx = static_cast<std::uint64_t>(cursor);
-                    if (const float* srcFrame = queue.Frame(static_cast<std::int64_t>(frameIdx))) {
-                        for (std::size_t c = 0; c < outChannels; ++c) {
-                            dst[c] = srcFrame[route.sourceChannelIndices[c]];
-                        }
-                    } else {
-                        std::memset(dst, 0, outChannels * sizeof(float));
-                    }
-                } else {
-                    std::memset(dst, 0, outChannels * sizeof(float));
-                }
-                const double increment = phaseStep - error;
-                const double next = phase + increment;
-                const double end = finishing ? std::min(next, queueEndPhase) : next;
-                producerPositions[produced] = end;
-                error = (next - phase) - increment;
-                phase = end;
-                ++produced;
-            }
+            produced = FillBatch<AsioFillMode::ExactUnity>(
+                queue, maxBatch, finishing, phaseStep, step, sincRadius,
+                queueEnd, queueEndPhase, validBegin, validEnd, phase, error);
         } else {
-            while (produced < maxBatch) {
-                const double cursor = phase / kSourceStep;
-                if (cursor >= queueEnd) break;
-                const bool useSinc = std::floor(cursor) != cursor;
-                if (useSinc && !finishing && cursor + sincRadius >= queueEnd) break;
-                float* dst = producerBatch.data() + produced * outChannels;
-                if (useSinc) {
-                    if (partialRouting) {
-                        resampler.SampleRing(
-                            cursor,
-                            step,
-                            queue.Channels(),
-                            queue.RingData(),
-                            queue.RingCapacity(),
-                            validBegin,
-                            validEnd,
-                            route.sourceChannelIndices,
-                            {dst, outChannels});
-                    } else {
-                        resampler.SampleRing(
-                            cursor,
-                            step,
-                            queue.Channels(),
-                            queue.RingData(),
-                            queue.RingCapacity(),
-                            validBegin,
-                            validEnd,
-                            {sincFrame.data(), queue.Channels()});
-                        for (std::size_t c = 0; c < outChannels; ++c) {
-                            dst[c] = sincFrame[route.sourceChannelIndices[c]];
-                        }
-                    }
-                } else if (cursor >= 0.0) {
-                    const auto frameIdx = static_cast<std::uint64_t>(cursor);
-                    if (const float* srcFrame = queue.Frame(static_cast<std::int64_t>(frameIdx))) {
-                        for (std::size_t c = 0; c < outChannels; ++c) {
-                            dst[c] = srcFrame[route.sourceChannelIndices[c]];
-                        }
-                    } else {
-                        std::memset(dst, 0, outChannels * sizeof(float));
-                    }
-                } else {
-                    std::memset(dst, 0, outChannels * sizeof(float));
-                }
-                const double increment = phaseStep - error;
-                const double next = phase + increment;
-                const double end = finishing ? std::min(next, queueEndPhase) : next;
-                producerPositions[produced] = end;
-                error = (next - phase) - increment;
-                phase = end;
-                ++produced;
-            }
+            produced = FillBatch<AsioFillMode::Mixed>(
+                queue, maxBatch, finishing, phaseStep, step, sincRadius,
+                queueEnd, queueEndPhase, validBegin, validEnd, phase, error);
         }
         if (produced > 0) {
             const std::size_t pushed = ring->PushBatch(producerBatch.data(), producerPositions.data(), produced);
