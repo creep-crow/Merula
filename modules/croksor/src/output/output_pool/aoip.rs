@@ -240,9 +240,13 @@ impl PacketSource for NativeSource {
         self.0.remove(flow);
     }
 }
+async fn wait_for_shutdown(stop_rx: tokio::sync::oneshot::Receiver<()>) {
+    let _ = stop_rx.await;
+}
+
 struct Runtime {
     publisher: Publisher,
-    stop: Arc<AtomicBool>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<JoinHandle<()>>,
     config: Config,
     channels: usize,
@@ -254,8 +258,7 @@ impl Runtime {
         let (tx, rx) = mpsc::sync_channel(32);
         let metrics = Arc::new(Metrics::default());
         let source = Adapter::new(channels, 32, config.prebuffer_frames, rx, metrics.clone())?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let worker_stop = stop.clone();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
         let worker_metrics = metrics.clone();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
@@ -303,9 +306,7 @@ impl Runtime {
                             .transmit_packet_source(Box::new(NativeSource(source)))
                             .await;
                         let _ = ready_tx.send(());
-                        while !worker_stop.load(Ordering::Acquire) {
-                            tokio::time::sleep(Duration::from_millis(2)).await;
-                        }
+                        wait_for_shutdown(stop_rx).await;
                         server.shutdown().await;
                     });
                 }));
@@ -314,9 +315,9 @@ impl Runtime {
                 }
             })
             .map_err(|e| e.to_string())?;
-        let out = Self {
+        let mut out = Self {
             publisher: Publisher { tx, metrics },
-            stop,
+            stop: Some(stop_tx),
             thread: Some(worker),
             config: key,
             channels,
@@ -324,7 +325,9 @@ impl Runtime {
         };
         if ready_rx.recv_timeout(Duration::from_secs(15)).is_err() {
             // Retain/join the owning runtime on all startup failures.
-            out.stop.store(true, Ordering::Release);
+            if let Some(tx) = out.stop.take() {
+                let _ = tx.send(());
+            }
             return Err("AoIP control startup failed; inspect ports and PTP log".into());
         }
         Ok(out)
@@ -373,7 +376,9 @@ impl Runtime {
 }
 impl Drop for Runtime {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        if let Some(tx) = self.stop.take() {
+            let _ = tx.send(());
+        }
         if let Some(worker) = self.thread.take() {
             let _ = worker.join();
         }
@@ -1545,6 +1550,133 @@ mod loopback_recovery_tests {
                 harness.remove_all_flows();
                 assert_eq!(count_returned_blocks(&free_rx), pool_blocks);
             }
+        });
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+    use std::{
+        future::Future,
+        pin::Pin,
+        sync::atomic::AtomicUsize,
+        task::{Context, Poll},
+    };
+
+    struct PollCountingFuture<F> {
+        inner: F,
+        polls: Arc<AtomicUsize>,
+    }
+
+    impl<F: Future> Future for PollCountingFuture<F> {
+        type Output = F::Output;
+
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            self.polls.fetch_add(1, Ordering::AcqRel);
+            // SAFETY: `inner` is structurally pinned because `PollCountingFuture` never moves it.
+            let inner = unsafe { self.map_unchecked_mut(|s| &mut s.inner) };
+            inner.poll(cx)
+        }
+    }
+
+    #[test]
+    fn wait_for_shutdown_parks_with_zero_idle_wakeups_and_wakes_on_send() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+            let polls = Arc::new(AtomicUsize::new(0));
+            let handle = tokio::spawn(PollCountingFuture {
+                inner: wait_for_shutdown(stop_rx),
+                polls: polls.clone(),
+            });
+
+            tokio::task::yield_now().await;
+            assert_eq!(polls.load(Ordering::Acquire), 1);
+            assert!(!handle.is_finished());
+
+            // Stay idle for 30 ms (would trigger ~15 wakeups with a 2 ms polling loop).
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert_eq!(
+                polls.load(Ordering::Acquire),
+                1,
+                "wait_for_shutdown must park with zero idle poll wakeups"
+            );
+            assert!(!handle.is_finished());
+
+            stop_tx.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(1), handle)
+                .await
+                .expect("shutdown wait did not wake after send")
+                .unwrap();
+            assert_eq!(polls.load(Ordering::Acquire), 2);
+        });
+    }
+
+    #[test]
+    fn wait_for_shutdown_wakes_immediately_when_sender_drops() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+            let polls = Arc::new(AtomicUsize::new(0));
+            let handle = tokio::spawn(PollCountingFuture {
+                inner: wait_for_shutdown(stop_rx),
+                polls: polls.clone(),
+            });
+
+            tokio::task::yield_now().await;
+            assert_eq!(polls.load(Ordering::Acquire), 1);
+
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert_eq!(
+                polls.load(Ordering::Acquire),
+                1,
+                "wait_for_shutdown must park with zero idle poll wakeups before drop"
+            );
+
+            drop(stop_tx);
+            tokio::time::timeout(Duration::from_secs(1), handle)
+                .await
+                .expect("shutdown wait did not wake after sender drop")
+                .unwrap();
+            assert_eq!(polls.load(Ordering::Acquire), 2);
+        });
+    }
+
+    #[test]
+    fn wait_for_shutdown_resolves_immediately_if_signaled_before_await() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // Pre-sent before awaiting.
+            let (tx_sent, rx_sent) = tokio::sync::oneshot::channel::<()>();
+            tx_sent.send(()).unwrap();
+            let polls_sent = Arc::new(AtomicUsize::new(0));
+            PollCountingFuture {
+                inner: wait_for_shutdown(rx_sent),
+                polls: polls_sent.clone(),
+            }
+            .await;
+            assert_eq!(polls_sent.load(Ordering::Acquire), 1);
+
+            // Pre-dropped before awaiting.
+            let (tx_dropped, rx_dropped) = tokio::sync::oneshot::channel::<()>();
+            drop(tx_dropped);
+            let polls_dropped = Arc::new(AtomicUsize::new(0));
+            PollCountingFuture {
+                inner: wait_for_shutdown(rx_dropped),
+                polls: polls_dropped.clone(),
+            }
+            .await;
+            assert_eq!(polls_dropped.load(Ordering::Acquire), 1);
         });
     }
 }
