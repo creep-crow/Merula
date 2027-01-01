@@ -51,6 +51,8 @@ try {
  if (Test-ShouldRun 'Core') {
   & powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/Test-ResolveLlvmBin.ps1
   if($LASTEXITCODE){throw 'LLVM toolchain resolver regression tests failed'}
+  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/Test-DownloadSofaCatalog.ps1
+  if($LASTEXITCODE){throw 'SOFA catalog downloader regression tests failed'}
   & powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/Test-InvokePcmProfileCodegen.ps1 -Python $Python
   if($LASTEXITCODE){throw 'PCM profile codegen helper regression tests failed'}
   & powershell.exe -NoProfile -ExecutionPolicy Bypass -File modules/semantic-separator/Test-StageOpenVinoRuntime.ps1
@@ -438,6 +440,8 @@ try {
   & $Python tools/capture-profile/test_resolve.py
   if($LASTEXITCODE){throw 'Capture-profile resolution contract failed'}
   if (-not $SkipCrossPlatform) {
+   & $Python -m unittest discover -s tools/capture-profile -p 'test_pe_helpers.py' -v
+   if($LASTEXITCODE){throw 'Capture-profile PE helper contracts failed'}
    Push-Location modules/visualization-frontend
    try {
     $env:NPM_CONFIG_UPDATE_NOTIFIER='false'
