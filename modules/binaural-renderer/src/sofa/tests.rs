@@ -898,3 +898,142 @@ fn external_sadie_v22_all_human_profiles_have_coherent_radius_adjustments() {
     );
     assert_eq!(rows, 42980);
 }
+
+#[test]
+fn hrir_44k_and_96k_leading_energy_and_pre_padded_guards() {
+    // CARDINAL has energy starting at sample 0 (within the first 32 samples),
+    // so both 44.1 kHz and 96 kHz HRIRs keep the symmetric pre-ringing guard.
+    for (rate, expected_frames, expected_taps) in [(44_100, 35, 244), (96_000, 16, 112)] {
+        let asset = container::read(changed(&[48_000.], 0, f64::from(rate)), Kind::Hrir).unwrap();
+        assert_eq!(asset.taps, expected_taps, "{rate} Hz leading-energy taps");
+        assert_eq!(asset.ir.len(), 6 * 2 * expected_taps);
+        assert!(
+            asset
+                .measurements
+                .iter()
+                .all(|m| m.sample_rate_hz == rate && m.frames == expected_frames)
+        );
+    }
+
+    // MULTIRATE has arrivals at samples 147 and 160 (zero in ..32), so neither
+    // 44.1 kHz nor 96 kHz adds a guard and in-place compaction shrinks taps.
+    for (rate, expected_taps, expected_peaks) in [
+        (44_100, 558, [160, 160, 174, 174]),
+        (96_000, 256, [74, 74, 80, 80]),
+    ] {
+        let bytes = replace_numbers(
+            MULTIRATE,
+            &[44_100., 96_000.],
+            &[f64::from(rate), f64::from(rate)],
+        );
+        let asset = container::read(bytes, Kind::Hrir).unwrap();
+        assert_eq!(asset.taps, expected_taps, "{rate} Hz pre-padded taps");
+        assert_eq!(asset.ir.len(), 2 * 2 * expected_taps);
+        assert!(
+            asset
+                .measurements
+                .iter()
+                .all(|m| m.sample_rate_hz == rate && m.frames == expected_taps)
+        );
+        for (j, channel) in asset.ir.chunks_exact(asset.taps).enumerate() {
+            assert_eq!(peak(channel), expected_peaks[j], "{rate} Hz channel {j}");
+            near(channel.iter().sum::<f32>(), [1., 0.5, 0.5, 1.][j], 0.001);
+        }
+    }
+}
+
+#[test]
+fn multirate_hrir_partial_guards_compact_and_zero_pad_shorter_rows() {
+    // Row 0 at 32 kHz gets a 96-sample guard (1056 taps); row 1 at 96 kHz is
+    // pre-padded and unguarded (256 taps), so row 1 must be zero-padded to 1056.
+    let low_then_high = replace_numbers(MULTIRATE, &[44_100., 96_000.], &[32_000., 96_000.]);
+    let asset = container::read(low_then_high, Kind::Hrir).unwrap();
+    assert_eq!(asset.taps, 1056);
+    assert_eq!(asset.measurements[0].frames, 768);
+    assert_eq!(asset.measurements[1].frames, 256);
+    for (j, channel) in asset.ir.chunks_exact(asset.taps).enumerate() {
+        near(channel.iter().sum::<f32>(), [1., 0.5, 0.5, 1.][j], 0.001);
+        if j < 2 {
+            assert_eq!(peak(channel), 365);
+        } else {
+            assert_eq!(peak(channel), 80);
+            assert!(channel[256..].iter().all(|&v| v == 0.));
+        }
+    }
+
+    // Row 0 at 44.1 kHz is pre-padded (558 taps, no guard); row 1 at 32 kHz
+    // gets a 96-sample guard (1056 taps), so row 0 must be zero-padded to 1056.
+    let high_then_low = replace_numbers(MULTIRATE, &[44_100., 96_000.], &[44_100., 32_000.]);
+    let asset = container::read(high_then_low, Kind::Hrir).unwrap();
+    assert_eq!(asset.taps, 1056);
+    assert_eq!(asset.measurements[0].frames, 558);
+    assert_eq!(asset.measurements[1].frames, 768);
+    for (j, channel) in asset.ir.chunks_exact(asset.taps).enumerate() {
+        near(channel.iter().sum::<f32>(), [1., 0.5, 0.5, 1.][j], 0.001);
+        if j < 2 {
+            assert_eq!(peak(channel), 160);
+            assert!(channel[558..].iter().all(|&v| v == 0.));
+        } else {
+            assert_eq!(peak(channel), 384);
+        }
+    }
+
+    // Row 0 at 44.1 kHz is pre-padded (558 taps < max_taps 767) and row 1 is
+    // 48 kHz (512 taps). Compaction must shrink stride to 558 and keep zeros
+    // in row 1's 512..558 tail.
+    let compacted_mixed = replace_numbers(MULTIRATE, &[44_100., 96_000.], &[44_100., 48_000.]);
+    let asset = container::read(compacted_mixed, Kind::Hrir).unwrap();
+    assert_eq!(asset.taps, 558);
+    assert_eq!(asset.ir.len(), 2 * 2 * 558);
+    assert_eq!(asset.measurements[0].frames, 558);
+    assert_eq!(asset.measurements[1].frames, 512);
+    for (j, channel) in asset.ir.chunks_exact(asset.taps).enumerate() {
+        near(channel.iter().sum::<f32>(), [1., 0.5, 0.5, 1.][j], 0.001);
+        if j < 2 {
+            assert_eq!(peak(channel), 160);
+        } else {
+            assert_eq!(peak(channel), 160);
+            assert!(channel[512..].iter().all(|&v| v == 0.));
+        }
+    }
+}
+
+#[test]
+fn converter_reuses_scratch_buffer_across_varying_lengths_without_state_leakage() {
+    let mut shared = resample::Converter::default();
+    let cases = [
+        (44_100_u32, 32_usize, 5_usize),
+        (96_000, 224, 100),
+        (44_100, 704, 250),
+        (44_100, 48, 12),
+        (96_000, 1024, 512),
+        (96_000, 32, 0),
+        (44_100, 512, 147),
+        (96_000, 128, 63),
+    ];
+    for (case_idx, (rate, len, impulse_pos)) in cases.into_iter().enumerate() {
+        let mut input = vec![0.0_f32; len];
+        input[impulse_pos] = 1.0;
+        if impulse_pos + 1 < len {
+            input[impulse_pos + 1] = -0.35 * ((case_idx as f32 + 1.0) * 0.25);
+        }
+        let out_len = resample::output_frames(len, rate);
+        let mut reused_out = vec![f32::NAN; out_len];
+        let mut fresh_out = vec![f32::NAN; out_len];
+        shared.convert(&input, rate, &mut reused_out).unwrap();
+        let mut fresh = resample::Converter::default();
+        fresh.convert(&input, rate, &mut fresh_out).unwrap();
+        assert_eq!(
+            reused_out.len(),
+            fresh_out.len(),
+            "case {case_idx} ({rate} Hz, len {len})"
+        );
+        for (i, (&got, &expected)) in reused_out.iter().zip(&fresh_out).enumerate() {
+            assert_eq!(
+                got.to_bits(),
+                expected.to_bits(),
+                "case {case_idx} ({rate} Hz, len {len}) sample {i}: got {got}, expected {expected}"
+            );
+        }
+    }
+}
