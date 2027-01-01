@@ -51,6 +51,8 @@ try {
  if (Test-ShouldRun 'Core') {
   & powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/Test-ResolveLlvmBin.ps1
   if($LASTEXITCODE){throw 'LLVM toolchain resolver regression tests failed'}
+  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/Test-MinHookSource.ps1
+  if($LASTEXITCODE){throw 'MinHook source and build helper regression tests failed'}
   & powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/Test-DownloadSofaCatalog.ps1
   if($LASTEXITCODE){throw 'SOFA catalog downloader regression tests failed'}
   & powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/Test-InvokePcmProfileCodegen.ps1 -Python $Python
