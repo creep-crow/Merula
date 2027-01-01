@@ -2541,6 +2541,7 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
     var active_connections = std.atomic.Value(usize).init(0);
     var pool: std.Thread.Pool = undefined;
     try pool.init(.{ .allocator = a, .n_jobs = web_worker_threads });
+    defer sofa_library_web.shutdown();
     defer pool.deinit();
     const address = try std.net.Address.parseIp4("127.0.0.1", port);
     const bind_deadline = c.GetTickCount64() + 3000;

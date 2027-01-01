@@ -12,7 +12,10 @@ use crate::{
     hrtf::{Kernel, TAPS},
 };
 use realfft::{RealFftPlanner, num_complex::Complex64 as C};
-use std::f64::consts::{PI, TAU};
+use std::{
+    f64::consts::{PI, TAU},
+    sync::OnceLock,
+};
 
 const FS: f64 = SAMPLE_RATE_HZ as f64;
 const SPEED: f64 = 343.;
@@ -51,7 +54,11 @@ struct Node {
 // Tensor quadrature with the polar axis along the ears, to resolve the
 // rapidly varying interaural phase. Each ring integrates all azimuthal
 // harmonics through degree 2N exactly. Mirrored rings use the same rotation.
-fn quadrature(order: u8) -> Vec<Node> {
+// `encode(az, el, order)` for orders 0..=3 is an exact prefix of order 4,
+// so one cached grid serves every `Projection` view.
+static QUADRATURE: OnceLock<Box<[Node]>> = OnceLock::new();
+
+fn build_quadrature() -> Box<[Node]> {
     const RINGS: usize = 64;
     const SPOKES: usize = 16;
     let mut nodes = Vec::with_capacity(RINGS * SPOKES);
@@ -87,16 +94,20 @@ fn quadrature(order: u8) -> Vec<Node> {
                     az,
                     el,
                     weight,
-                    y: encode(az, el, order).map(f64::from),
+                    y: encode(az, el, 4).map(f64::from),
                 });
             }
         }
     }
-    nodes
+    nodes.into_boxed_slice()
+}
+
+fn quadrature() -> &'static [Node] {
+    QUADRATURE.get_or_init(build_quadrature)
 }
 
 struct Projection {
-    nodes: Vec<Node>,
+    nodes: &'static [Node],
     inverse: Vec<f64>,
 }
 
@@ -117,7 +128,7 @@ impl Projection {
             return Err(invalid("ill-conditioned binaural SH projection"));
         }
         Ok(Self {
-            nodes: quadrature(order),
+            nodes: quadrature(),
             inverse,
         })
     }
@@ -234,6 +245,23 @@ fn lookup(
     Ok(result)
 }
 
+fn lookup_itd(
+    node: &Node,
+    radius: f32,
+    profile: Option<&dyn HrtfProvider>,
+) -> Result<f32, BinauralError> {
+    let Some(profile) = profile else {
+        return Ok(Kernel::synthetic(node.az, node.el, radius, None).itd);
+    };
+    let itd = profile.lookup_itd_seconds(node.az, node.el, radius) * SAMPLE_RATE_HZ as f32;
+    if !itd.is_finite() || itd.abs() > (2 * REFERENCE_DELAY) as f32 {
+        return Err(BinauralError::SofaLoadFailed(
+            "invalid DTF or interaural delay".into(),
+        ));
+    }
+    Ok(itd)
+}
+
 // A fractional delay has no unique real extension at Nyquist. Use the
 // nearest integer endpoint to retain the DTF's signed real magnitude there.
 fn phase(bin: usize, advance: f64) -> C {
@@ -259,6 +287,13 @@ struct Field {
 }
 
 impl Field {
+    fn new(nodes: usize) -> Self {
+        Self {
+            bins: vec![vec![ZERO; nodes]; BINS],
+            moments: vec![ZERO; nodes],
+        }
+    }
+
     fn sample(
         projection: &Projection,
         radius: f32,
@@ -266,44 +301,126 @@ impl Field {
         bilateral: bool,
         planner: &mut RealFftPlanner<f64>,
     ) -> Result<Self, BinauralError> {
+        let sampled = SampledField::sample(projection.nodes, radius, profile, planner)?;
+        let mut half_itds = Vec::with_capacity(projection.nodes.len());
+        sampled.half_itds(projection.nodes, radius, profile, bilateral, &mut half_itds)?;
+        let mut field = Self::new(projection.nodes.len());
+        sampled.materialize_into(&half_itds, &mut field);
+        Ok(field)
+    }
+}
+
+/// Radius- and order-independent DTF spectra and tap moments sampled once
+/// across the 1,024-node quadrature grid.
+struct SampledField {
+    base_bins: Vec<Vec<Pair>>,
+    dc_sums: Vec<[f64; 2]>,
+    base_moments: Vec<[f64; 2]>,
+    base_itds: Vec<f32>,
+    base_radius: f32,
+}
+
+impl SampledField {
+    fn sample(
+        nodes: &[Node],
+        base_radius: f32,
+        profile: Option<&dyn HrtfProvider>,
+        planner: &mut RealFftPlanner<f64>,
+    ) -> Result<Self, BinauralError> {
         let fft = planner.plan_fft_forward(FFT);
         let mut time = fft.make_input_vec();
         let mut freq = fft.make_output_vec();
         let mut scratch = fft.make_scratch_vec();
-        let mut bins = vec![vec![ZERO; projection.nodes.len()]; BINS];
-        let mut moments = vec![ZERO; projection.nodes.len()];
-        for (i, node) in projection.nodes.iter().enumerate() {
-            let kernel = lookup(node, radius, profile)?;
+        let mut base_bins = vec![vec![ZERO; nodes.len()]; BINS];
+        let mut dc_sums = vec![[0.; 2]; nodes.len()];
+        let mut base_moments = vec![[0.; 2]; nodes.len()];
+        let mut base_itds = Vec::with_capacity(nodes.len());
+        for (i, node) in nodes.iter().enumerate() {
+            let kernel = lookup(node, base_radius, profile)?;
+            base_itds.push(kernel.itd);
+            for ear in 0..2 {
+                time.fill(0.);
+                let (mut dc, mut moment) = (0., 0.);
+                for (t, &v) in kernel.ears[ear].iter().enumerate() {
+                    let x = f64::from(v);
+                    time[t] = x;
+                    dc += x;
+                    moment += x * t as f64;
+                }
+                dc_sums[i][ear] = dc;
+                base_moments[i][ear] = moment;
+                fft.process_with_scratch(&mut time, &mut freq, &mut scratch)
+                    .map_err(|_| invalid("invalid binaural forward FFT"))?;
+                for (band, &h) in base_bins.iter_mut().zip(&freq) {
+                    band[i][ear] = h;
+                }
+            }
+        }
+        Ok(Self {
+            base_bins,
+            dc_sums,
+            base_moments,
+            base_itds,
+            base_radius,
+        })
+    }
+
+    fn half_itds(
+        &self,
+        nodes: &[Node],
+        radius: f32,
+        profile: Option<&dyn HrtfProvider>,
+        bilateral: bool,
+        out: &mut Vec<f64>,
+    ) -> Result<(), BinauralError> {
+        out.clear();
+        out.reserve(nodes.len());
+        let reuse_base = radius == self.base_radius;
+        for (i, node) in nodes.iter().enumerate() {
+            let itd = if reuse_base {
+                self.base_itds[i]
+            } else {
+                lookup_itd(node, radius, profile)?
+            };
             // Positive left means L arrives first. Remove exactly the
             // propagation restored by the per-ear encoder, in samples.
-            let mut half_itd = 0.5 * f64::from(kernel.itd);
+            let mut half_itd = 0.5 * f64::from(itd);
             if bilateral {
                 if profile.is_some() {
                     // The interaural slope includes the intrinsic DTF delay.
                     // Recover it via the provider's endpoint lookups, then
                     // reserve exactly the runtime head-radius adjustment.
-                    let low = lookup(node, 0.070, profile)?.itd;
-                    let high = lookup(node, 0.110, profile)?.itd;
+                    let low = lookup_itd(node, 0.070, profile)?;
+                    let high = lookup_itd(node, 0.110, profile)?;
                     let total = (high - low) * (PREPARED_RADIUS / (0.110 - 0.070));
-                    half_itd -= 0.5 * f64::from(prealignment(kernel.itd, total));
+                    half_itd -= 0.5 * f64::from(prealignment(itd, total));
                 } else {
                     half_itd -= f64::from(radius) * FS / SPEED * node.y[1];
                 }
             }
-            for (ear, advance) in [half_itd, -half_itd].into_iter().enumerate() {
-                time.fill(0.);
-                for (t, &v) in kernel.ears[ear].iter().enumerate() {
-                    time[t] = f64::from(v);
-                    moments[i][ear].re += time[t] * (t as f64 - advance);
-                }
-                fft.process_with_scratch(&mut time, &mut freq, &mut scratch)
-                    .map_err(|_| invalid("invalid binaural forward FFT"))?;
-                for (k, (band, &h)) in bins.iter_mut().zip(&freq).enumerate() {
-                    band[i][ear] = h * phase(k, advance);
-                }
+            out.push(half_itd);
+        }
+        Ok(())
+    }
+
+    fn materialize_into(&self, half_itds: &[f64], out: &mut Field) {
+        for (((out_m, &base_m), &dc), &half_itd) in out
+            .moments
+            .iter_mut()
+            .zip(&self.base_moments)
+            .zip(&self.dc_sums)
+            .zip(half_itds)
+        {
+            out_m[0] = C::new(base_m[0] - half_itd * dc[0], 0.);
+            out_m[1] = C::new(base_m[1] + half_itd * dc[1], 0.);
+        }
+        for (k, (dst_band, src_band)) in out.bins.iter_mut().zip(&self.base_bins).enumerate() {
+            for ((dst, &src), &half_itd) in dst_band.iter_mut().zip(src_band).zip(half_itds) {
+                let p = phase(k, half_itd);
+                dst[0] = src[0] * p;
+                dst[1] = src[1] * p.conj();
             }
         }
-        Ok(Self { bins, moments })
     }
 }
 
@@ -511,7 +628,7 @@ fn guide(predicted: C, measured: C) -> C {
 
 fn solve(
     projection: &Projection,
-    mut field: Field,
+    field: &mut Field,
     crossover_hz: f64,
     guided: bool,
     delay: usize,
@@ -633,7 +750,7 @@ fn solve(
         }
     }
     if guided {
-        match_upper_octave(projection, &field, &mut bands, &mut response, &mut target);
+        match_upper_octave(projection, field, &mut bands, &mut response, &mut target);
     }
     let inverse = planner.plan_fft_inverse(FFT);
     let mut spectrum = inverse.make_input_vec();
@@ -699,7 +816,32 @@ fn taper(impulse: &mut [f64], delay: usize, dc: f64, moment: f64) {
     }
 }
 
+fn validate_profile(profile: Option<&dyn HrtfProvider>) -> Result<(), BinauralError> {
+    if let Some(profile) = profile
+        && (profile.sample_rate() != SAMPLE_RATE_HZ
+            || !(1..=TAPS).contains(&profile.min_phase_taps()))
+    {
+        return Err(invalid("incompatible binaural profile rate or tap count"));
+    }
+    Ok(())
+}
+
+fn enforce_mirror_symmetry(filters: &mut [Vec<[f32; 2]>]) {
+    // The synthetic reference is exactly mirror-symmetric. Remove
+    // roundoff using both ears to allow exact-parity FIR dispatch.
+    // Never impose that symmetry on an individual SOFA.
+    for (acn, fir) in filters.iter_mut().enumerate() {
+        let n = acn.isqrt();
+        let parity = if acn < n * (n + 1) { -1. } else { 1. };
+        for [l, r] in fir {
+            *l = 0.5 * (*l + parity * *r);
+            *r = parity * *l;
+        }
+    }
+}
+
 /// Control thread only. The result is [ACN][tap][ear], for SN3D input.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn prepare(
     order: u8,
     radius: f32,
@@ -709,38 +851,74 @@ pub(crate) fn prepare(
     if !matches!(order, 3 | 4) || !(0.070..=0.110).contains(&radius) {
         return Err(invalid("invalid binaural decoder order or head radius"));
     }
-    if let Some(profile) = profile
-        && (profile.sample_rate() != SAMPLE_RATE_HZ
-            || !(1..=TAPS).contains(&profile.min_phase_taps()))
-    {
-        return Err(invalid("incompatible binaural profile rate or tap count"));
-    }
+    validate_profile(profile)?;
     let projection = Projection::new(order)?;
     let mut planner = RealFftPlanner::new();
-    let field = Field::sample(&projection, radius, profile, bilateral, &mut planner)?;
+    let mut field = Field::sample(&projection, radius, profile, bilateral, &mut planner)?;
     let delay = REFERENCE_DELAY - if bilateral { BILATERAL_BASE } else { 0 };
     let mut filters = solve(
         &projection,
-        field,
+        &mut field,
         crossover(order, f64::from(radius), bilateral),
         bilateral && profile.is_some(),
         delay,
         &mut planner,
     )?;
     if profile.is_none() {
-        // The synthetic reference is exactly mirror-symmetric. Remove
-        // roundoff using both ears to allow exact-parity FIR dispatch.
-        // Never impose that symmetry on an individual SOFA.
-        for (acn, fir) in filters.iter_mut().enumerate() {
-            let n = acn.isqrt();
-            let parity = if acn < n * (n + 1) { -1. } else { 1. };
-            for [l, r] in fir {
-                *l = 0.5 * (*l + parity * *r);
-                *r = parity * *l;
-            }
-        }
+        enforce_mirror_symmetry(&mut filters);
     }
     Ok(filters)
+}
+
+/// Control thread only. Synthesize 3OA and 4OA banks for every requested head
+/// radius while sharing the quadrature grid, DTF tap sampling, and forward
+/// 512-point FFTs across all orders and radii.
+pub(crate) fn prepare_banks(
+    radii: &[f32],
+    profile: Option<&dyn HrtfProvider>,
+    bilateral: bool,
+) -> Result<Vec<OrderPair>, BinauralError> {
+    for &radius in radii {
+        if !(0.070..=0.110).contains(&radius) {
+            return Err(invalid("invalid binaural decoder order or head radius"));
+        }
+    }
+    validate_profile(profile)?;
+    let Some(&base_radius) = radii.first() else {
+        return Ok(Vec::new());
+    };
+    let projections = [Projection::new(3)?, Projection::new(4)?];
+    let nodes = projections[0].nodes;
+    let mut planner = RealFftPlanner::new();
+    let sampled = SampledField::sample(nodes, base_radius, profile, &mut planner)?;
+    let delay = REFERENCE_DELAY - if bilateral { BILATERAL_BASE } else { 0 };
+    let guided = bilateral && profile.is_some();
+    let mut half_itds = Vec::with_capacity(nodes.len());
+    let mut field = Field::new(nodes.len());
+    let mut banks = Vec::with_capacity(radii.len());
+    for &radius in radii {
+        sampled.half_itds(nodes, radius, profile, bilateral, &mut half_itds)?;
+        let mut solve_order = |order: u8, projection: &Projection| -> Result<_, BinauralError> {
+            sampled.materialize_into(&half_itds, &mut field);
+            let mut filters = solve(
+                projection,
+                &mut field,
+                crossover(order, f64::from(radius), bilateral),
+                guided,
+                delay,
+                &mut planner,
+            )?;
+            if profile.is_none() {
+                enforce_mirror_symmetry(&mut filters);
+            }
+            Ok(filters)
+        };
+        banks.push([
+            solve_order(3, &projections[0])?,
+            solve_order(4, &projections[1])?,
+        ]);
+    }
+    Ok(banks)
 }
 
 /// Resolve the common phase ambiguity of independent MagLS-PC fits before
@@ -886,7 +1064,7 @@ mod tests {
             let order = usize::from(order);
             assert_eq!(pressure_kernel(order, 1.), n);
             for anchor in p.nodes.iter().step_by(131) {
-                for row in &p.nodes {
+                for row in p.nodes {
                     let x = (1..=3).map(|i| row.y[i] * anchor.y[i]).sum::<f64>();
                     let explicit = (0..p.inverse.len())
                         .map(|i| (2 * i.isqrt() + 1) as f64 * row.y[i] * anchor.y[i])
@@ -1262,6 +1440,133 @@ mod tests {
                     }
                     assert!(mass.abs() < 1e-6);
                     assert!(first.abs() < 1e-4);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prepare_banks_matches_prepare_across_radii_orders_and_modes() {
+        let profile =
+            crate::sofa::Profile::from_bytes(include_bytes!("../data/sadie-h7.sofa").to_vec())
+                .unwrap();
+        let cases: [(&str, Option<&dyn HrtfProvider>); 2] =
+            [("analytic", None), ("sofa_h7", Some(&profile))];
+        for (label, provider) in cases {
+            for (bilateral, radii) in [
+                (false, [0.070, RADIUS, 0.110].as_slice()),
+                (true, [RADIUS].as_slice()),
+            ] {
+                let batched = prepare_banks(radii, provider, bilateral).unwrap();
+                assert_eq!(batched.len(), radii.len());
+                for (r_idx, &radius) in radii.iter().enumerate() {
+                    for (o_idx, order) in [3, 4].into_iter().enumerate() {
+                        let single = prepare(order, radius, provider, bilateral).unwrap();
+                        assert_eq!(batched[r_idx][o_idx].len(), single.len());
+                        for (acn, (b_fir, s_fir)) in
+                            batched[r_idx][o_idx].iter().zip(&single).enumerate()
+                        {
+                            assert_eq!(b_fir.len(), s_fir.len());
+                            for (tap, (&b, &s)) in b_fir.iter().zip(s_fir).enumerate() {
+                                for ear in 0..2 {
+                                    let diff = (b[ear] - s[ear]).abs();
+                                    assert!(
+                                        diff < 1e-5,
+                                        "{label} bilateral={bilateral} r={radius} order={order} acn={acn} tap={tap} ear={ear} diff={diff}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prepare_banks_reuses_dtf_lookups_and_uses_delay_only_path() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingProvider<'a> {
+            inner: &'a crate::sofa::Profile,
+            dtf_calls: AtomicUsize,
+            itd_calls: AtomicUsize,
+        }
+
+        impl HrtfProvider for CountingProvider<'_> {
+            fn sample_rate(&self) -> u32 {
+                self.inner.sample_rate()
+            }
+            fn min_phase_taps(&self) -> usize {
+                self.inner.min_phase_taps()
+            }
+            fn lookup_dtf_min_phase(
+                &self,
+                az: f32,
+                el: f32,
+                radius: f32,
+                l: &mut [f32],
+                r: &mut [f32],
+            ) -> f32 {
+                self.dtf_calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.lookup_dtf_min_phase(az, el, radius, l, r)
+            }
+            fn lookup_itd_seconds(&self, az: f32, el: f32, radius: f32) -> f32 {
+                self.itd_calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.lookup_itd_seconds(az, el, radius)
+            }
+            fn magls_decoder_matrix(&self, order: u8) -> Option<&[f32]> {
+                self.inner.magls_decoder_matrix(order)
+            }
+        }
+
+        let profile =
+            crate::sofa::Profile::from_bytes(include_bytes!("../tests/data/phase0.sofa").to_vec())
+                .unwrap();
+
+        let single = CountingProvider {
+            inner: &profile,
+            dtf_calls: AtomicUsize::new(0),
+            itd_calls: AtomicUsize::new(0),
+        };
+        let mag_banks = prepare_banks(&[0.070, RADIUS, 0.110], Some(&single), false).unwrap();
+        assert_eq!(mag_banks.len(), 3);
+        assert_eq!(single.dtf_calls.load(Ordering::Relaxed), 1024);
+        assert_eq!(single.itd_calls.load(Ordering::Relaxed), 2048);
+
+        let bilateral = CountingProvider {
+            inner: &profile,
+            dtf_calls: AtomicUsize::new(0),
+            itd_calls: AtomicUsize::new(0),
+        };
+        let bi_banks = prepare_banks(&[RADIUS], Some(&bilateral), true).unwrap();
+        assert_eq!(bi_banks.len(), 1);
+        assert_eq!(bilateral.dtf_calls.load(Ordering::Relaxed), 1024);
+        assert_eq!(bilateral.itd_calls.load(Ordering::Relaxed), 2048);
+    }
+
+    #[test]
+    fn constant_profile_succeeds_in_both_decoder_modes() {
+        let profile = ConstantProfile(-0.75);
+        for (bilateral, radii) in [
+            (false, [0.070, RADIUS, 0.110].as_slice()),
+            (true, [RADIUS].as_slice()),
+        ] {
+            let banks = prepare_banks(radii, Some(&profile), bilateral).unwrap();
+            assert_eq!(banks.len(), radii.len());
+            for (r_idx, &radius) in radii.iter().enumerate() {
+                for (o_idx, order) in [3, 4].into_iter().enumerate() {
+                    let single = prepare(order, radius, Some(&profile), bilateral).unwrap();
+                    assert_eq!(banks[r_idx][o_idx].len(), single.len());
+                    for (a, b) in banks[r_idx][o_idx]
+                        .iter()
+                        .flatten()
+                        .zip(single.iter().flatten())
+                    {
+                        for ear in 0..2 {
+                            assert!((a[ear] - b[ear]).abs() < 1e-5);
+                        }
+                    }
                 }
             }
         }
