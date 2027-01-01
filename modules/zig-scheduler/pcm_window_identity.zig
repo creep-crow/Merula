@@ -5,11 +5,8 @@
 //! exactly one visible top-level HWND can produce a matched label. A window or
 //! process may change after return; this is an observation, not an audio lease.
 const std = @import("std");
-const c = @cImport({
-    @cDefine("_WIN32_WINNT", "0x0A00");
-    @cDefine("WIN32_LEAN_AND_MEAN", "1");
-    @cInclude("windows.h");
-});
+const u = @import("common.zig");
+const c = u.c;
 
 pub const ProcessKey = struct {
     pid: u32,
@@ -111,26 +108,18 @@ fn opaqueWindowHandle(handle: usize) c.HWND {
 }
 
 fn verifyProcess(process: c.HANDLE, key: ProcessKey, result: *Result) bool {
-    const wait = c.WaitForSingleObject(process, 0);
-    if (wait == c.WAIT_OBJECT_0) {
-        result.reason = .process_exited;
-        return false;
-    }
-    if (wait != c.WAIT_TIMEOUT) {
-        result.reason = .process_query_failed;
-        result.os_error = c.GetLastError();
-        return false;
-    }
-    var created: c.FILETIME = undefined;
-    var exited: c.FILETIME = undefined;
-    var kernel: c.FILETIME = undefined;
-    var user: c.FILETIME = undefined;
-    if (c.GetProcessTimes(process, &created, &exited, &kernel, &user) == 0) {
-        result.reason = .process_query_failed;
-        result.os_error = c.GetLastError();
-        return false;
-    }
-    const observed = (@as(u64, created.dwHighDateTime) << 32) | created.dwLowDateTime;
+    const observed = switch (u.probeProcessHandle(process)) {
+        .alive => |created| created,
+        .exited => {
+            result.reason = .process_exited;
+            return false;
+        },
+        .wait_failed, .query_failed => |os_error| {
+            result.reason = .process_query_failed;
+            result.os_error = os_error;
+            return false;
+        },
+    };
     result.observed_created_filetime = observed;
     if (observed != key.created_filetime) {
         result.reason = .process_generation_mismatch;
@@ -228,12 +217,14 @@ pub fn resolveBatch(allocator: std.mem.Allocator, keys: []const ProcessKey, resu
     var unique_count: usize = 0;
     for (keys, 0..) |key, i| {
         if (key.pid == 0 or key.created_filetime == 0) continue;
-        const process = c.OpenProcess(c.PROCESS_QUERY_LIMITED_INFORMATION | c.SYNCHRONIZE, 0, key.pid);
-        if (process == null) {
-            results[i].reason = .process_unavailable;
-            results[i].os_error = c.GetLastError();
-            continue;
-        }
+        const process = switch (u.openProcessForObservationRaw(key.pid)) {
+            .opened => |handle| handle,
+            .failed => |os_error| {
+                results[i].reason = .process_unavailable;
+                results[i].os_error = os_error;
+                continue;
+            },
+        };
         if (!verifyProcess(process, key, &results[i])) {
             _ = c.CloseHandle(process);
             continue;
@@ -323,12 +314,7 @@ test "missing generation is never accepted and PID reuse is rejected before wind
     var absent = try resolve(std.testing.allocator, .{ .pid = c.GetCurrentProcessId(), .created_filetime = 0 });
     defer absent.deinit(std.testing.allocator);
     try std.testing.expectEqual(Reason.invalid_identity, absent.reason);
-    var created: c.FILETIME = undefined;
-    var exited: c.FILETIME = undefined;
-    var kernel: c.FILETIME = undefined;
-    var user: c.FILETIME = undefined;
-    try std.testing.expect(c.GetProcessTimes(c.GetCurrentProcess(), &created, &exited, &kernel, &user) != 0);
-    const generation = (@as(u64, created.dwHighDateTime) << 32) | created.dwLowDateTime;
+    const generation = try u.processCreationTime(c.GetCurrentProcess());
     var reused = try resolve(std.testing.allocator, .{ .pid = c.GetCurrentProcessId(), .created_filetime = generation + 1 });
     defer reused.deinit(std.testing.allocator);
     try std.testing.expectEqual(State.unknown, reused.state);
@@ -348,12 +334,7 @@ test "native enumeration labels one owned window and rejects two identical title
     const first = c.CreateWindowExW(extended, class, title, style, -32000, -32000, 1, 1, null, null, c.GetModuleHandleW(null), null);
     try std.testing.expect(first != null);
     defer _ = c.DestroyWindow(first);
-    var created: c.FILETIME = undefined;
-    var exited: c.FILETIME = undefined;
-    var kernel: c.FILETIME = undefined;
-    var user: c.FILETIME = undefined;
-    try std.testing.expect(c.GetProcessTimes(c.GetCurrentProcess(), &created, &exited, &kernel, &user) != 0);
-    const key = ProcessKey{ .pid = c.GetCurrentProcessId(), .created_filetime = (@as(u64, created.dwHighDateTime) << 32) | created.dwLowDateTime };
+    const key = ProcessKey{ .pid = c.GetCurrentProcessId(), .created_filetime = try u.processCreationTime(c.GetCurrentProcess()) };
     var single = try resolve(std.testing.allocator, key);
     defer single.deinit(std.testing.allocator);
     try std.testing.expectEqual(State.matched, single.state);
@@ -422,12 +403,7 @@ test "resolveBatch skips EnumWindows when no active slots exist and matches reso
     try std.testing.expect(wnd != null);
     defer _ = c.DestroyWindow(wnd);
 
-    var created: c.FILETIME = undefined;
-    var exited: c.FILETIME = undefined;
-    var kernel: c.FILETIME = undefined;
-    var user: c.FILETIME = undefined;
-    try std.testing.expect(c.GetProcessTimes(c.GetCurrentProcess(), &created, &exited, &kernel, &user) != 0);
-    const generation = (@as(u64, created.dwHighDateTime) << 32) | created.dwLowDateTime;
+    const generation = try u.processCreationTime(c.GetCurrentProcess());
     const pid = c.GetCurrentProcessId();
 
     const keys = [_]ProcessKey{

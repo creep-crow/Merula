@@ -181,31 +181,6 @@ pub trait HrtfProvider: Send + Sync {
     fn magls_decoder_matrix(&self, order: u8) -> Option<&[f32]>;
 }
 
-/// Parametric near-field Distance Variation Function (Spagnol 2017 low-order IIR shelf).
-pub trait NearFieldDvf: Send {
-    fn reset(&mut self);
-    fn process_inplace(
-        &mut self,
-        distance_m: f32,
-        azimuth_rad: f32,
-        left: &mut [f32],
-        right: &mut [f32],
-    );
-}
-
-/// Path C decoupled early-reflection (SDN) + diffuse late-reverb (FDN/DVN) engine.
-pub trait RoomReverbEngine: Send {
-    fn reset(&mut self);
-    fn tail_frames(&self) -> usize;
-    fn process_add(
-        &mut self,
-        scene: &SceneFrame<'_>,
-        pose: &HeadPose,
-        out_l: &mut [f32],
-        out_r: &mut [f32],
-    );
-}
-
 impl Default for BinauralConfig {
     fn default() -> Self {
         Self {
@@ -538,10 +513,6 @@ impl BinauralEngine {
             MeasuredRoomState::Matrix(_) => BrirCompensation::Unknown,
             MeasuredRoomState::Scene(room) => room.compensation(),
         })
-    }
-
-    pub fn hptf_active_gain_range(&self) -> [f32; 2] {
-        self.hptf_active_gain_range_for_policy(0)
     }
 
     pub fn hptf_active_gain_range_for_policy(&self, policy: u32) -> [f32; 2] {

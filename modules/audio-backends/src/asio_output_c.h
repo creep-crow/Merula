@@ -79,6 +79,11 @@ NSP_ASIO_API int32_t nsp_asio_service(nsp_asio_handle handle);
  * Older v1 DLLs expose only nsp_asio_service (equivalent to timeout 0).
  */
 NSP_ASIO_API int32_t nsp_asio_service_wait(nsp_asio_handle handle, uint32_t timeout_ms);
+/* Optional additive v1 export. Thread-safe while the handle is open; signals
+ * the context's internal wake event to interrupt nsp_asio_service_wait.
+ * All other handle operations remain serialized on the STA owner thread.
+ */
+NSP_ASIO_API int32_t nsp_asio_signal_wake(nsp_asio_handle handle);
 NSP_ASIO_API int32_t nsp_asio_finish_input(nsp_asio_handle handle);
 /* Additive ABI v1 entry: silent callbacks retain source/ring during bounded
  * host rebuffering. No driver reopen or second Prime. Resume before EOF drain.

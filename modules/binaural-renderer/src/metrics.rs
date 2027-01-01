@@ -141,9 +141,6 @@ impl Iacc {
     }
 }
 
-/// Maximum lag used by the default IACC diagnostic window (80 ms at 48 kHz).
-pub const DEFAULT_IACC_MAX_LAG_FRAMES: usize = 3_840;
-
 fn effective_lag_bounds(length: usize, max_lag_frames: usize) -> Option<(usize, usize)> {
     if length < 2 {
         return None;

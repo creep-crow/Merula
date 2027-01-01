@@ -106,58 +106,61 @@ export class SofaLibraryClient {
       }
     }
   }
+  async #fetchWithSignals(url, fetchOptions, {signal: externalSignal, timeoutMs, abortCode = 'ScanCancelled'} = {}, parseResponse = asJson) {
+    const effectiveTimeoutMs = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? Number(timeoutMs) : 0;
+    if (!externalSignal && !effectiveTimeoutMs) {
+      return parseResponse(await this.#callFetch(url, fetchOptions));
+    }
+    const makeAbortError = () => Object.assign(new Error('Request cancelled'), {name: 'AbortError', code: abortCode});
+    const makeTimeoutError = () => Object.assign(new Error(`Request timed out after ${Math.round(effectiveTimeoutMs / 1000)}s`), {name: 'TimeoutError', code: 'RequestTimeout', timedOut: true, timeoutMs: effectiveTimeoutMs});
+    if (externalSignal?.aborted) throw makeAbortError();
+
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const effectiveSignal = controller ? controller.signal : externalSignal;
+    let timedOut = false;
+    let timerId = null;
+    let onExternalAbort = null;
+    let rejectOnAbort = null;
+
+    const abortPromise = new Promise((_, reject) => {
+      rejectOnAbort = reject;
+    });
+    // Prevent unhandled rejection if fetch settles before abort triggers.
+    abortPromise.catch(() => {});
+
+    const triggerAbort = (isTimeout) => {
+      if (isTimeout) timedOut = true;
+      try { controller?.abort?.(); } catch { /* ignore abort errors */ }
+      rejectOnAbort?.(isTimeout ? makeTimeoutError() : makeAbortError());
+    };
+
+    if (externalSignal) {
+      onExternalAbort = () => triggerAbort(false);
+      externalSignal.addEventListener?.('abort', onExternalAbort, {once: true});
+    }
+    if (effectiveTimeoutMs > 0) {
+      timerId = setTimeout(() => triggerAbort(true), effectiveTimeoutMs);
+    }
+
+    try {
+      const requestOptions = {...fetchOptions, ...(effectiveSignal ? {signal: effectiveSignal} : {})};
+      const fetchPromise = Promise.resolve().then(() => this.#callFetch(url, requestOptions));
+      const response = await Promise.race([fetchPromise, abortPromise]);
+      return await Promise.race([Promise.resolve().then(() => parseResponse(response)), abortPromise]);
+    } catch (error) {
+      if (timedOut) throw makeTimeoutError();
+      if (externalSignal?.aborted || error?.name === 'AbortError') throw makeAbortError();
+      throw error;
+    } finally {
+      if (timerId !== null) clearTimeout(timerId);
+      if (externalSignal && onExternalAbort) externalSignal.removeEventListener?.('abort', onExternalAbort);
+    }
+  }
   async request(path, options = {}) {
     const {signal: externalSignal, timeoutMs, ...restOptions} = options ?? {};
-    const effectiveTimeoutMs = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? Number(timeoutMs) : 0;
     return this.#withUnauthorizedRetry(async () => {
       const headers = this.headers(restOptions.body !== undefined ? {'Content-Type': 'application/json', ...restOptions.headers} : restOptions.headers);
-      if (!externalSignal && !effectiveTimeoutMs) {
-        return asJson(await this.#callFetch(`${this.base}${path}`, {...restOptions, headers}));
-      }
-      const makeAbortError = () => Object.assign(new Error('Request cancelled'), {name: 'AbortError', code: 'ScanCancelled'});
-      const makeTimeoutError = () => Object.assign(new Error(`Request timed out after ${Math.round(effectiveTimeoutMs / 1000)}s`), {name: 'TimeoutError', code: 'RequestTimeout', timedOut: true, timeoutMs: effectiveTimeoutMs});
-      if (externalSignal?.aborted) throw makeAbortError();
-
-      const controller = typeof AbortController === 'function' ? new AbortController() : null;
-      const effectiveSignal = controller ? controller.signal : externalSignal;
-      let timedOut = false;
-      let timerId = null;
-      let onExternalAbort = null;
-      let rejectOnAbort = null;
-
-      const abortPromise = new Promise((_, reject) => {
-        rejectOnAbort = reject;
-      });
-      // Prevent unhandled rejection if fetch settles before abort triggers.
-      abortPromise.catch(() => {});
-
-      const triggerAbort = (isTimeout) => {
-        if (isTimeout) timedOut = true;
-        try { controller?.abort?.(); } catch { /* ignore abort errors */ }
-        rejectOnAbort?.(isTimeout ? makeTimeoutError() : makeAbortError());
-      };
-
-      if (externalSignal) {
-        onExternalAbort = () => triggerAbort(false);
-        externalSignal.addEventListener?.('abort', onExternalAbort, {once: true});
-      }
-      if (effectiveTimeoutMs > 0) {
-        timerId = setTimeout(() => triggerAbort(true), effectiveTimeoutMs);
-      }
-
-      try {
-        const fetchOptions = {...restOptions, headers, ...(effectiveSignal ? {signal: effectiveSignal} : {})};
-        const fetchPromise = Promise.resolve().then(() => this.#callFetch(`${this.base}${path}`, fetchOptions));
-        const response = await Promise.race([fetchPromise, abortPromise]);
-        return await asJson(response);
-      } catch (error) {
-        if (timedOut) throw makeTimeoutError();
-        if (externalSignal?.aborted || error?.name === 'AbortError') throw makeAbortError();
-        throw error;
-      } finally {
-        if (timerId !== null) clearTimeout(timerId);
-        if (externalSignal && onExternalAbort) externalSignal.removeEventListener?.('abort', onExternalAbort);
-      }
+      return this.#fetchWithSignals(`${this.base}${path}`, {...restOptions, headers}, {signal: externalSignal, timeoutMs, abortCode: 'ScanCancelled'}, asJson);
     });
   }
   libraries() { return this.request('/libraries'); }
@@ -217,15 +220,22 @@ export class SofaLibraryClient {
   update(id, patch) { return this.request(`/libraries/${encodeLibraryId(id)}`, {method: 'PATCH', body: JSON.stringify(patch)}); }
   remove(id, {revision} = {}) { return this.request(`/libraries/${encodeLibraryId(id)}`, {method: 'DELETE', body: JSON.stringify({revision})}); }
   candidates(payload = {}) { return this.request('/selection/candidates', {method: 'POST', body: JSON.stringify(payload)}); }
-  async auditionAudio(payload = {}) {
+  async auditionAudio(payload = {}, options = {}) {
+    const {signal: externalSignal, timeoutMs} = options ?? {};
     return this.#withUnauthorizedRetry(async () => {
       const headers = this.headers({'Content-Type': 'application/json', Accept: 'audio/wav, application/json'});
-      const response = await this.#callFetch(`${this.base}/selection/audition-audio`, {method: 'POST', headers, body: JSON.stringify(payload)});
-      if (!response?.ok) {
-        const body = await response?.json?.().catch?.(() => null);
-        throw Object.assign(new Error(body?.error || `HTTP ${response?.status ?? 0}`), {status: response?.status, body, code: body?.error || (response?.status === 409 ? 'AuditionBusy' : 'RequestFailed')});
-      }
-      return response.arrayBuffer();
+      return this.#fetchWithSignals(
+        `${this.base}/selection/audition-audio`,
+        {method: 'POST', headers, body: JSON.stringify(payload)},
+        {signal: externalSignal, timeoutMs, abortCode: 'AuditionCancelled'},
+        async response => {
+          if (!response?.ok) {
+            const body = await response?.json?.().catch?.(() => null);
+            throw Object.assign(new Error(body?.error || `HTTP ${response?.status ?? 0}`), {status: response?.status, body, code: body?.error || (response?.status === 409 ? 'AuditionBusy' : 'RequestFailed')});
+          }
+          return response.arrayBuffer();
+        },
+      );
     });
   }
   previewProfile(payload = {}, options = {}) {

@@ -126,13 +126,14 @@ function flushBinaspectView() {
   if (!panel || !panel.open) return;
   const view = $('binaspectView');
   if (!view) return;
-  const {sample, meta, metaKey} = latestBinaspect;
+  const {sample, poseStatus, meta, metaKey} = latestBinaspect;
   const sequence = Number.isSafeInteger(sample.sequence) ? sample.sequence : null;
   const locale = getLanguage();
   if (
     sequence !== null &&
     lastRenderedBinaspect !== null &&
     lastRenderedBinaspect.sequence === sequence &&
+    lastRenderedBinaspect.poseStatus === poseStatus &&
     lastRenderedBinaspect.metaKey === metaKey &&
     lastRenderedBinaspect.locale === locale
   ) {
@@ -141,19 +142,21 @@ function flushBinaspectView() {
   const hasMeta = meta !== null && Object.keys(meta).length > 0;
   const payload = hasMeta ? {...sample, ...meta} : sample;
   renderBinaspectView(view, payload);
-  lastRenderedBinaspect = sequence !== null ? {sequence, metaKey, locale} : null;
+  lastRenderedBinaspect = sequence !== null ? {sequence, poseStatus, metaKey, locale} : null;
 }
 function updateBinaspect(sample, meta = null) {
   if (meta) {
     cachedBinaspectMeta = meta;
   }
   const activeMeta = cachedBinaspectMeta;
+  const poseStatus = binaspectPoseStatus(sample);
   const hoaInput = activeMeta.hoaInput !== undefined ? activeMeta.hoaInput : sample.hoaInput;
   const iamfIngress = activeMeta.iamfIngress !== undefined ? activeMeta.iamfIngress : sample.iamfIngress;
   const headphoneCalibration = activeMeta.headphoneCalibration !== undefined ? activeMeta.headphoneCalibration : sample.headphoneCalibration;
   const calibrationSource = activeMeta.calibrationSource !== undefined ? activeMeta.calibrationSource : sample.calibrationSource;
   latestBinaspect = {
     sample,
+    poseStatus,
     meta: activeMeta,
     metaKey: [
       binaspectMetaKey(hoaInput),
@@ -165,7 +168,7 @@ function updateBinaspect(sample, meta = null) {
   const panel = $('binaspectPanel');
   if (panel && panel.hidden) panel.hidden = false;
   const preview = $('binaspectPreview');
-  if (preview) setText(preview, 'binaspectPreview', formatBinaspectPoseStatus(binaspectPoseStatus(sample)));
+  if (preview) setText(preview, 'binaspectPreview', formatBinaspectPoseStatus(poseStatus));
   flushBinaspectView();
 }
 function resetUiDomCache() {

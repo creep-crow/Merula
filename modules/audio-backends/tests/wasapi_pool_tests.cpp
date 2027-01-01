@@ -52,6 +52,7 @@ HRESULT nsp_wasapi_last_open_error();
 
 namespace wasapi_pool_test {
 bool isDraining(void* context) noexcept;
+DWORD sharedWatchdogMsForPeriod(REFERENCE_TIME devicePeriod) noexcept;
 size_t renderRingCapacity() noexcept;
 void* createRenderRing();
 void destroyRenderRing(void* ring);
@@ -2823,9 +2824,23 @@ void testOversizedSharedBufferPrerollAndRecovery(uint32_t bufferFrames, uint32_t
              cfg.releaseBufferCalls.load(std::memory_order_acquire) >= 1,
          "Oversized shared device did not start");
 
-  // Wait past multiple 5 ms shared-mode poll timeouts with simPeriodBudget == 0 to verify padding >= targetFillFrames
-  // cleanly skips GetBuffer without over-requesting beyond prerollFrames.
+  // Confirm there are no spurious 5 ms shared-mode poll timeouts while parked at simPeriodBudget == 0,
+  // then wait past one period-bounded watchdog timeout (~200 ms) to verify padding >= targetFillFrames
+  // still cleanly skips GetBuffer without over-requesting beyond prerollFrames.
+  const uint64_t timeoutsBeforeIdle = cfg.deviceWaitTimeouts.load(std::memory_order_acquire);
   std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  expect(cfg.deviceWaitTimeouts.load(std::memory_order_acquire) == timeoutsBeforeIdle,
+         "Expected zero shared-mode 5 ms poll timeouts during 20 ms idle window");
+  expect(cfg.lastDeviceWaitTimeoutMs.load(std::memory_order_acquire) >= 200,
+         "Expected shared-mode watchdog timeout >= 200 ms");
+
+  const auto watchdogDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+  while (cfg.deviceWaitTimeouts.load(std::memory_order_acquire) <= timeoutsBeforeIdle &&
+         std::chrono::steady_clock::now() < watchdogDeadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  expect(cfg.deviceWaitTimeouts.load(std::memory_order_acquire) > timeoutsBeforeIdle,
+         "Expected bounded shared-mode watchdog timeout to probe stalled endpoint");
 
   const std::string startStats = getStatsJson(ctx);
   const uint64_t startWritten = parseJsonUint64(startStats, "writtenFrames");
@@ -3398,6 +3413,311 @@ void testLowLatencyTrackedExclusive128f() {
             << " callbacks=" << periods + 1 << " PASS\n";
 }
 
+// Regression: standby and steady shared-mode playback use bounded watchdogs (no 2/5/20 ms polling)
+// and run() emits exactly one post-seqlock SetEvent(inputReadyEvent) per rendered buffer.
+void testEventDrivenStandbyAndSharedWatchdogWakeups() {
+  // Verify period-bounded shared-mode watchdog clamping [200, 1000] ms.
+  expect(wasapi_pool_test::sharedWatchdogMsForPeriod(0) == 200, "0 period must default to 200 ms watchdog");
+  expect(wasapi_pool_test::sharedWatchdogMsForPeriod(-10000) == 200, "negative period must clamp to 200 ms");
+  expect(wasapi_pool_test::sharedWatchdogMsForPeriod(26667) == 200, "2.67 ms period must clamp to 200 ms");
+  expect(wasapi_pool_test::sharedWatchdogMsForPeriod(100000) == 200, "10 ms period must compute 200 ms");
+  expect(wasapi_pool_test::sharedWatchdogMsForPeriod(200000) == 400, "20 ms period must compute 400 ms");
+  expect(wasapi_pool_test::sharedWatchdogMsForPeriod(500000) == 1000, "50 ms period must compute 1000 ms");
+  expect(wasapi_pool_test::sharedWatchdogMsForPeriod(1000000) == 1000, "100 ms period must clamp to 1000 ms");
+  expect(wasapi_pool_test::sharedWatchdogMsForPeriod(INT64_MAX) == 1000, "overflow period must clamp to 1000 ms");
+
+  auto& cfg = wasapi_mock::config();
+  cfg.reset();
+  cfg.sampleRate = 48000;
+  cfg.periodFrames = 480;
+  cfg.bufferFrames = 960;
+  cfg.skewPpm = 0.0;
+  cfg.fastSimMode = true;
+  cfg.simPeriodBudget.store(0, std::memory_order_release);
+
+  void* ctx = nsp_wasapi_open_v2(L"{mock-endpoint}", 0, 480);
+  expect(ctx != nullptr, "open_v2 failed in standby/watchdog regression test");
+
+  // Wait until both resamplerThread (idle) and renderThread (pre-start) have entered their waits.
+  awaitMock([&] {
+    return cfg.inputReadyWaitCalls.load(std::memory_order_acquire) >= 1 &&
+           cfg.renderReadyWaitCalls.load(std::memory_order_acquire) >= 1;
+  }, "Standby threads did not enter event waits");
+
+  expect(cfg.lastInputReadyWaitTimeoutMs.load(std::memory_order_acquire) == 250,
+         "Expected resamplerRun() idle watchdog timeout == 250 ms");
+  expect(cfg.lastRenderReadyWaitTimeoutMs.load(std::memory_order_acquire) == 250,
+         "Expected run() pre-start watchdog timeout == 250 ms");
+
+  const uint64_t idleInputTimeouts0 = cfg.inputReadyWaitTimeouts.load(std::memory_order_acquire);
+  const uint64_t idleRenderTimeouts0 = cfg.renderReadyWaitTimeouts.load(std::memory_order_acquire);
+  std::this_thread::sleep_for(std::chrono::milliseconds(120));
+  const uint64_t idleInputTimeouts1 = cfg.inputReadyWaitTimeouts.load(std::memory_order_acquire);
+  const uint64_t idleRenderTimeouts1 = cfg.renderReadyWaitTimeouts.load(std::memory_order_acquire);
+  expect(idleInputTimeouts1 == idleInputTimeouts0,
+         "Expected zero resamplerRun() watchdog timeouts during 120 ms idle standby");
+  expect(idleRenderTimeouts1 == idleRenderTimeouts0,
+         "Expected zero run() pre-start watchdog timeouts during 120 ms standby");
+
+  // Feed 3 blocks so shared-mode playback starts immediately via renderReadyEvent.
+  TokenCounter tokens;
+  std::vector<float> block;
+  uint64_t srcFrame = 0;
+  for (int i = 0; i < 3; ++i) {
+    fillSineBlock(block, srcFrame, 480);
+    expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), 480, 2, 0, &tokens, releaseCallback) == 0,
+           "initial publish failed in standby/watchdog test");
+    srcFrame += 480;
+  }
+  awaitMock([&] {
+    return cfg.deviceStarted.load(std::memory_order_acquire) &&
+           cfg.releaseBufferCalls.load(std::memory_order_acquire) >= 1;
+  }, "Shared-mode device did not start in standby/watchdog test");
+
+  // Run 20 steady shared-mode periods and verify:
+  // 1) zero device wait timeouts and zero spurious mid-period GetCurrentPadding calls,
+  // 2) exactly one post-seqlock SetEvent(inputReadyEvent) per rendered buffer.
+  uint64_t completed = 0;
+  for (uint64_t p = 0; p < 20; ++p) {
+    fillSineBlock(block, srcFrame, 480);
+    expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), 480, 2, 0, &tokens, releaseCallback) == 0,
+           "steady publish failed in standby/watchdog test");
+    srcFrame += 480;
+
+    const uint64_t targetConsumed = cfg.resamplerPublishedBlocks.load(std::memory_order_acquire);
+    awaitMock([&] { return cfg.resamplerIdleConsumedBlocks.load(std::memory_order_acquire) >= targetConsumed; },
+              "Resampler did not ingest steady block in standby/watchdog test");
+
+    const uint64_t prevReleases = cfg.releaseBufferCalls.load(std::memory_order_acquire);
+    cfg.grantSimPeriods(1);
+    ++completed;
+    awaitMock([&] {
+      return cfg.simPeriodsCompleted.load(std::memory_order_acquire) >= completed &&
+             cfg.releaseBufferCalls.load(std::memory_order_acquire) >= prevReleases + 1;
+    }, "Steady shared-mode period did not complete in standby/watchdog test");
+  }
+
+  // Wait for the render thread to park on the device event after the last rendered buffer.
+  awaitMock([&] { return cfg.lastDeviceWaitTimeoutMs.load(std::memory_order_acquire) >= 200; },
+            "Render thread did not enter period-bounded shared watchdog wait");
+
+  const uint64_t releases = cfg.releaseBufferCalls.load(std::memory_order_acquire);
+  const uint64_t paddingCalls = cfg.getCurrentPaddingCalls.load(std::memory_order_acquire);
+  const uint64_t clockPosCalls = cfg.audioClockGetPositionCalls.load(std::memory_order_acquire);
+  const uint64_t renderSignals = cfg.renderThreadInputReadySignals.load(std::memory_order_acquire);
+  const uint64_t maxSignalsPerRelease = cfg.renderThreadMaxInputReadySignalsPerRelease.load(std::memory_order_acquire);
+  const uint64_t oddClockSignals = cfg.renderThreadInputReadyOddClockSeqSignals.load(std::memory_order_acquire);
+  const uint64_t preClockSignals = cfg.renderThreadInputReadyPreClockSignals.load(std::memory_order_acquire);
+  const uint64_t preSeqlockSignals = cfg.renderThreadInputReadyPreSeqlockSignals.load(std::memory_order_acquire);
+  const uint64_t deviceTimeouts = cfg.deviceWaitTimeouts.load(std::memory_order_acquire);
+  const DWORD sharedTimeoutMs = cfg.lastDeviceWaitTimeoutMs.load(std::memory_order_acquire);
+  const uint64_t rtAllocs = wasapi_mock::g_rtAllocCount.load(std::memory_order_acquire);
+  const std::string stats = getStatsJson(ctx);
+  nsp_wasapi_close(ctx);
+
+  std::cout << "[Event-Driven Standby & Shared Watchdog] releases=" << releases
+            << " paddingCalls=" << paddingCalls << " clockPosCalls=" << clockPosCalls
+            << " renderSignals=" << renderSignals << " maxPerRelease=" << maxSignalsPerRelease
+            << " sharedWatchdogMs=" << sharedTimeoutMs << " deviceTimeouts=" << deviceTimeouts
+            << " rtAllocs=" << rtAllocs << "\n";
+
+  expect(releases == 21, "Expected 21 rendered buffers (1 pre-start + 20 steady periods)");
+  expect(deviceTimeouts == 0, "Expected zero shared-mode wait timeouts during steady playback");
+  expect(paddingCalls == releases,
+         "Expected zero spurious mid-period GetCurrentPadding calls during steady shared playback");
+  expect(clockPosCalls == releases, "Expected IAudioClock::GetPosition once per rendered buffer");
+  expect(renderSignals == releases,
+         "Expected exactly one render-thread SetEvent(inputReadyEvent) per rendered buffer");
+  expect(maxSignalsPerRelease == 1,
+         "Expected max 1 SetEvent(inputReadyEvent) per ReleaseBuffer cycle");
+  expect(oddClockSignals == 0, "Expected SetEvent(inputReadyEvent) never called while clockSeq is odd");
+  expect(preClockSignals == 0, "Expected SetEvent(inputReadyEvent) never called before IAudioClock::GetPosition");
+  expect(preSeqlockSignals == 0, "Expected SetEvent(inputReadyEvent) strictly after clockSeq even release store");
+  expect(sharedTimeoutMs == 200, "Expected 10 ms shared-mode period to use 200 ms watchdog timeout");
+  expect(parseJsonUint64(stats, "silenceFrames") == 0, "Expected zero silenceFrames in steady shared playback");
+  expect(rtAllocs == 0, "Expected zero RT allocations in steady shared playback");
+}
+
+// Regression: recovering -> running wakes resamplerRun() promptly without waiting for 250 ms watchdog,
+// and terminal PoolState::faulted transitions wake and exit resamplerRun() promptly while keeping recovery
+// backoff wakeups <= 4 Hz.
+void testPromptRecoveryResumeAndFaultExitSignaling() {
+  // Part 1: recovering -> running prompt resume with zero watchdog timeouts during short recovery backoff.
+  {
+    auto& cfg = wasapi_mock::config();
+    cfg.reset();
+    cfg.sampleRate = 48000;
+    cfg.periodFrames = 480;
+    cfg.bufferFrames = 960;
+    cfg.fastSimMode = true;
+    cfg.simPeriodBudget.store(0, std::memory_order_release);
+
+    void* ctx = nsp_wasapi_open_v2(L"{mock-endpoint}", 0, 480);
+    expect(ctx != nullptr, "open_v2 failed in recovery resume signaling test");
+
+    TokenCounter tokens;
+    std::vector<float> block;
+    uint64_t srcFrame = 0;
+    for (int i = 0; i < 3; ++i) {
+      fillSineBlock(block, srcFrame, 480);
+      expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), 480, 2, 0, &tokens, releaseCallback) == 0,
+             "initial publish failed in recovery resume test");
+      srcFrame += 480;
+    }
+    awaitMock([&] {
+      return cfg.deviceStarted.load(std::memory_order_acquire) &&
+             cfg.releaseBufferCalls.load(std::memory_order_acquire) >= 1;
+    }, "Device did not start in recovery resume test");
+
+    // Fail 1 reopen attempt so recovery takes 25 + 50 = 75 ms (well below 250 ms watchdog).
+    cfg.failNextOpens.store(1, std::memory_order_release);
+    const uint64_t opensBefore = cfg.openCount.load(std::memory_order_acquire);
+    const uint64_t timeoutsBeforeRecover = cfg.inputReadyWaitTimeouts.load(std::memory_order_acquire);
+    cfg.injectPaddingError.store(AUDCLNT_E_DEVICE_INVALIDATED, std::memory_order_release);
+    cfg.grantSimPeriods(1);
+
+    awaitMock([&] { return nsp_wasapi_state(ctx) == 2; }, "Pool did not enter recovering state");
+    awaitMock([&] {
+      return cfg.openCount.load(std::memory_order_acquire) > opensBefore && nsp_wasapi_state(ctx) == 1;
+    }, "Pool did not recover to running state");
+
+    const uint64_t timeoutsAfterRecover = cfg.inputReadyWaitTimeouts.load(std::memory_order_acquire);
+    expect(timeoutsAfterRecover == timeoutsBeforeRecover,
+           "Expected zero 250 ms resampler watchdog timeouts during 75 ms recovery backoff");
+    expect(cfg.lastInputReadyWaitTimeoutMs.load(std::memory_order_acquire) == 250,
+           "Expected recovering state wait timeout == 250 ms");
+
+    // Publish post-recovery blocks and verify resampler + render restart promptly (< 100 ms).
+    const auto resumeStart = std::chrono::steady_clock::now();
+    const uint64_t releasesBefore = cfg.releaseBufferCalls.load(std::memory_order_acquire);
+    for (int i = 0; i < 3; ++i) {
+      fillSineBlock(block, srcFrame, 480);
+      expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), 480, 2, 0, &tokens, releaseCallback) == 0,
+             "post-recovery publish failed in recovery resume test");
+      srcFrame += 480;
+    }
+    awaitMock([&] {
+      return cfg.deviceStarted.load(std::memory_order_acquire) &&
+             cfg.releaseBufferCalls.load(std::memory_order_acquire) > releasesBefore;
+    }, "Device did not restart promptly after recovery");
+    const auto resumeMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - resumeStart)
+                              .count();
+    nsp_wasapi_close(ctx);
+    expect(resumeMs < 150,
+           "Expected prompt post-recovery resume (< 150 ms), got " + std::to_string(resumeMs) + " ms");
+  }
+
+  // Part 2: Non-recoverable error -> PoolState::faulted wakes and exits resamplerRun() promptly (< 100 ms).
+  {
+    auto& cfg = wasapi_mock::config();
+    cfg.reset();
+    cfg.sampleRate = 48000;
+    cfg.periodFrames = 480;
+    cfg.bufferFrames = 960;
+    cfg.fastSimMode = true;
+    cfg.simPeriodBudget.store(0, std::memory_order_release);
+
+    void* ctx = nsp_wasapi_open_v2(L"{mock-endpoint}", 0, 480);
+    expect(ctx != nullptr, "open_v2 failed in non-recoverable fault exit test");
+
+    TokenCounter tokens;
+    std::vector<float> block;
+    uint64_t srcFrame = 0;
+    for (int i = 0; i < 3; ++i) {
+      fillSineBlock(block, srcFrame, 480);
+      expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), 480, 2, 0, &tokens, releaseCallback) == 0,
+             "initial publish failed in non-recoverable fault test");
+      srcFrame += 480;
+    }
+    awaitMock([&] {
+      return cfg.deviceStarted.load(std::memory_order_acquire) &&
+             cfg.releaseBufferCalls.load(std::memory_order_acquire) >= 1 &&
+             cfg.resamplerIdleConsumedBlocks.load(std::memory_order_acquire) >= 3;
+    }, "Device/resampler did not reach idle started state in fault test");
+
+    const uint64_t timeoutsBeforeFault = cfg.inputReadyWaitTimeouts.load(std::memory_order_acquire);
+    const auto faultStart = std::chrono::steady_clock::now();
+    cfg.injectPaddingError.store(E_FAIL, std::memory_order_release);
+    cfg.grantSimPeriods(1);
+
+    awaitMock([&] { return nsp_wasapi_state(ctx) == 3 && cfg.resamplerExited.load(std::memory_order_acquire); },
+              "resamplerRun() did not exit promptly on non-recoverable PoolState::faulted");
+    const auto exitMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - faultStart)
+                            .count();
+    const uint64_t timeoutsAfterFault = cfg.inputReadyWaitTimeouts.load(std::memory_order_acquire);
+    nsp_wasapi_close(ctx);
+
+    expect(exitMs < 150,
+           "Expected resamplerRun() to exit promptly on fault (< 150 ms), got " + std::to_string(exitMs) + " ms");
+    expect(timeoutsAfterFault == timeoutsBeforeFault,
+           "Expected resamplerRun() to exit via inputReadyEvent rather than 250 ms watchdog timeout");
+  }
+
+  // Part 3: Exhausted recovery attempts -> PoolState::faulted exits resamplerRun() promptly,
+  // and recovery backoff (~1.275 s) stays at <= 4 Hz resampler wakeups.
+  {
+    auto& cfg = wasapi_mock::config();
+    cfg.reset();
+    cfg.sampleRate = 48000;
+    cfg.periodFrames = 480;
+    cfg.bufferFrames = 960;
+    cfg.fastSimMode = true;
+    cfg.simPeriodBudget.store(0, std::memory_order_release);
+
+    void* ctx = nsp_wasapi_open_v2(L"{mock-endpoint}", 0, 480);
+    expect(ctx != nullptr, "open_v2 failed in recovery-exhausted fault test");
+
+    TokenCounter tokens;
+    std::vector<float> block;
+    uint64_t srcFrame = 0;
+    for (int i = 0; i < 3; ++i) {
+      fillSineBlock(block, srcFrame, 480);
+      expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), 480, 2, 0, &tokens, releaseCallback) == 0,
+             "initial publish failed in recovery-exhausted test");
+      srcFrame += 480;
+    }
+    awaitMock([&] {
+      return cfg.deviceStarted.load(std::memory_order_acquire) &&
+             cfg.releaseBufferCalls.load(std::memory_order_acquire) >= 1;
+    }, "Device did not start in recovery-exhausted test");
+
+    // Exhaust all 8 recovery attempts (25+50+100+150+200+250+250+250 = 1275 ms).
+    cfg.failNextOpens.store(16, std::memory_order_release);
+    const uint64_t timeoutsBefore = cfg.inputReadyWaitTimeouts.load(std::memory_order_acquire);
+    cfg.injectPaddingError.store(AUDCLNT_E_DEVICE_INVALIDATED, std::memory_order_release);
+    cfg.grantSimPeriods(1);
+
+    const auto faultDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (nsp_wasapi_state(ctx) != 3 && std::chrono::steady_clock::now() < faultDeadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    expect(nsp_wasapi_state(ctx) == 3, "Pool did not reach faulted state after exhausted recovery");
+
+    const auto exitStart = std::chrono::steady_clock::now();
+    awaitMock([&] { return cfg.resamplerExited.load(std::memory_order_acquire); },
+              "resamplerRun() did not exit promptly after recovery-exhausted fault");
+    const auto exitAfterFaultMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      std::chrono::steady_clock::now() - exitStart)
+                                      .count();
+    const uint64_t recoveryTimeouts = cfg.inputReadyWaitTimeouts.load(std::memory_order_acquire) - timeoutsBefore;
+    nsp_wasapi_close(ctx);
+
+    std::cout << "[Recovery Resume & Fault Exit Signaling] recoveryBackoffTimeouts=" << recoveryTimeouts
+              << " exitAfterFaultMs=" << exitAfterFaultMs << " PASS\n";
+
+    expect(exitAfterFaultMs < 100,
+           "Expected prompt resampler exit after recovery-exhausted fault, got " +
+               std::to_string(exitAfterFaultMs) + " ms");
+    // Over ~1.275 s of recovery backoff, 250 ms watchdog produces ~5 timeouts (<= 8 with scheduling slack),
+    // vs ~255 timeouts under the old 5 ms (200 Hz) polling loop.
+    expect(recoveryTimeouts <= 8,
+           "Expected <= 8 resampler timeouts (~4 Hz) during recovery backoff, got " +
+               std::to_string(recoveryTimeouts));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -3432,6 +3752,8 @@ int main() {
   testOversizedSharedBufferPrerollAndRecovery(2048, 480, 480);
   testOversizedSharedBufferPrerollAndRecovery(1440, 128, 480);
   testOversizedSharedBufferDrainBeforeStart();
+  testEventDrivenStandbyAndSharedWatchdogWakeups();
+  testPromptRecoveryResumeAndFaultExitSignaling();
   testExclusiveControlFullCapacityWrite();
   testExclusivePaced480Producer128Consumer();
   testGapSilenceHeadroomPreservesUnreadAudio();
