@@ -41,7 +41,9 @@ assert.deepEqual(new Uint8Array(await extendedClient.auditionAudio({sofaPath: 'h
 await extendedClient.previewProfile({action: 'preview', previewId: 'preview-1', sofaPath: 'head.sofa'});
 await extendedClient.restorePreview('preview-1');
 await extendedClient.restorePreview('preview-1', {keepalive: true});
-const compiled = await extendedClient.compilePersonalL1({sensitivity: 'nominal', leftFiles: ['left.wav'], rightFiles: ['right.wav']});
+const fiveLeft = ['left1.wav', 'left2.wav', 'left3.wav', 'left4.wav', 'left5.wav'];
+const fiveRight = ['right1.wav', 'right2.wav', 'right3.wav', 'right4.wav', 'right5.wav'];
+const compiled = await extendedClient.compilePersonalL1({sensitivity: 'nominal', leftFiles: fiveLeft, rightFiles: fiveRight});
 assert.equal(compiled.digest.length, 64);
 assert.deepEqual(JSON.parse(calls[1].options.body), {sofaPath: 'head.sofa', mode: 'timbre'});
 assert.deepEqual(JSON.parse(calls[2].options.body), {action: 'preview', previewId: 'preview-1', sofaPath: 'head.sofa'});
@@ -50,7 +52,19 @@ assert.deepEqual(JSON.parse(calls[3].options.body), {action: 'restore', previewI
 assert.equal(calls[3].options.keepalive, true);
 assert.deepEqual(JSON.parse(calls[4].options.body), {action: 'restore', previewId: 'preview-1'});
 assert.equal(calls[4].options.keepalive, true);
-assert.deepEqual(JSON.parse(calls[5].options.body), {sensitivity: 'nominal', leftFiles: ['left.wav'], rightFiles: ['right.wav']});
+assert.deepEqual(JSON.parse(calls[5].options.body), {sensitivity: 'nominal', leftFiles: fiveLeft, rightFiles: fiveRight});
+let l1Http400Error;
+const l1ErrorClient = new SofaLibraryClient({
+  fetchImpl: async () => ({
+    ok: false,
+    status: 400,
+    json: async () => ({ok: false, error: 'InsufficientMeasurements', detail: 'exactly five reseatings are required per ear'}),
+  }),
+});
+try { await l1ErrorClient.compilePersonalL1({sensitivity: 'nominal', leftFiles: fiveLeft.slice(0, 4), rightFiles: fiveRight}); } catch (error) { l1Http400Error = error; }
+assert.equal(l1Http400Error?.status, 400);
+assert.equal(l1Http400Error?.code, 'InsufficientMeasurements');
+assert.equal(l1Http400Error?.body?.detail, 'exactly five reseatings are required per ear');
 let typedError;
 const failingClient = new SofaLibraryClient({fetchImpl: async () => ({ok: false, status: 409, json: async () => ({error: 'StalePreviewSession'})})});
 try { await failingClient.auditionAudio({sofaPath: null, mode: 'localization'}); } catch (error) { typedError = error; }

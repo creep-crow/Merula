@@ -617,26 +617,37 @@ fn render_binaural_clip(
     Ok((left, right))
 }
 
-fn compile_personal_l1(args: &[String]) -> i32 {
+fn personal_l1_error_json(code: &str, detail: impl AsRef<str>) -> String {
+    format!(
+        "{{\"ok\":false,\"error\":{},\"detail\":{}}}",
+        nsp_binaural::json::json_quote(code),
+        nsp_binaural::json::json_quote(detail.as_ref())
+    )
+}
+
+fn compile_personal_l1_inner(args: &[String]) -> (i32, String) {
     let request = match arg_value(args, "--request") {
         Some(p) => PathBuf::from(p),
         None => {
-            emit_error("--request is required");
-            return 2;
+            return (
+                2,
+                personal_l1_error_json("InvalidArguments", "--request is required"),
+            );
         }
     };
     let output = match arg_value(args, "--output") {
         Some(p) => PathBuf::from(p),
         None => {
-            emit_error("--output is required");
-            return 2;
+            return (
+                2,
+                personal_l1_error_json("InvalidArguments", "--output is required"),
+            );
         }
     };
     let root = match bounded_request(&request, 1024 * 1024) {
         Ok(v) => v,
         Err(e) => {
-            emit_error(e);
-            return 2;
+            return (2, personal_l1_error_json("InvalidRequest", e));
         }
     };
     let curves = |key: &str, files: &str| -> Result<Vec<FrequencyResponse>, String> {
@@ -645,48 +656,68 @@ fn compile_personal_l1(args: &[String]) -> i32 {
             Some(_) => curves_from_request(&root, key),
         }
     };
+    let classify_curve_err = |err: String| -> (&'static str, String) {
+        if err.contains("must contain five") {
+            ("InsufficientMeasurements", err)
+        } else {
+            ("InvalidMeasurements", err)
+        }
+    };
     let left = match curves("left", "leftFiles") {
         Ok(v) => v,
         Err(e) => {
-            emit_error(e);
-            return 2;
+            let (code, detail) = classify_curve_err(e);
+            return (2, personal_l1_error_json(code, detail));
         }
     };
     let right = match curves("right", "rightFiles") {
         Ok(v) => v,
         Err(e) => {
-            emit_error(e);
-            return 2;
+            let (code, detail) = classify_curve_err(e);
+            return (2, personal_l1_error_json(code, detail));
         }
     };
     if left.len() != 5 || right.len() != 5 {
-        emit_error("exactly five reseatings are required per ear");
-        return 2;
+        return (
+            2,
+            personal_l1_error_json(
+                "InsufficientMeasurements",
+                "exactly five reseatings are required per ear",
+            ),
+        );
     }
     let sensitivity = match text_field(&root, "sensitivity").as_deref() {
         Some("conservative") => 0.5,
         Some("nominal") | None => 1.0,
         Some("sensitive") => 1.5,
         Some(_) => {
-            emit_error("invalid sensitivity");
-            return 2;
+            return (
+                2,
+                personal_l1_error_json("InvalidOptions", "invalid sensitivity"),
+            );
         }
     };
     let beta = number_field(&root, "beta").unwrap_or(0.2);
     if !beta.is_finite() {
-        emit_error("invalid beta");
-        return 2;
+        return (2, personal_l1_error_json("InvalidOptions", "invalid beta"));
     }
     let taps_n = number_field(&root, "taps").unwrap_or(2048.);
     if !taps_n.is_finite() || taps_n.fract() != 0. || !(2.0..=65536.0).contains(&taps_n) {
-        emit_error("taps must be an integer from 2 through 65536");
-        return 2;
+        return (
+            2,
+            personal_l1_error_json(
+                "InvalidOptions",
+                "taps must be an integer from 2 through 65536",
+            ),
+        );
     }
     let taps = taps_n as usize;
     let sample_rate = number_field(&root, "sampleRate").unwrap_or(48_000.);
     if sample_rate != 48_000. {
-        emit_error("sampleRate must be 48000");
-        return 2;
+        return (
+            2,
+            personal_l1_error_json("InvalidOptions", "sampleRate must be 48000"),
+        );
     }
     let input = PersonalHpIrInput::new(left, right);
     let options = PersonalL1Options {
@@ -698,22 +729,25 @@ fn compile_personal_l1(args: &[String]) -> i32 {
     let calibration = match calibrate_personal_l1(&input, options) {
         Ok(v) => v,
         Err(e) => {
-            emit_error(e.to_string());
-            return 20;
+            return (
+                20,
+                personal_l1_error_json("CalibrationCompileFailed", e.to_string()),
+            );
         }
     };
     let loo = match evaluate_personal_loo(&input) {
         Ok(v) => v,
         Err(e) => {
-            emit_error(e.to_string());
-            return 20;
+            return (
+                20,
+                personal_l1_error_json("CalibrationCompileFailed", e.to_string()),
+            );
         }
     };
     let bytes = match write_wav_f32_stereo(&output, 48_000, &calibration.left, &calibration.right) {
         Ok(v) => v,
         Err(e) => {
-            emit_error(e);
-            return 20;
+            return (20, personal_l1_error_json("CalibrationCompileFailed", e));
         }
     };
     let min_db = calibration
@@ -728,8 +762,8 @@ fn compile_personal_l1(args: &[String]) -> i32 {
         .iter()
         .chain(&calibration.right_target.db)
         .fold(f32::NEG_INFINITY, |m, &v| m.max(v));
-    println!(
-        "{{\"firFile\":{},\"digest\":\"{}\",\"sampleRate\":48000,\"taps\":{},\"sealLeakLeft\":{},\"sealLeakRight\":{},\"loo\":{{\"leftRmsDb\":[{:.6},{:.6},{:.6},{:.6},{:.6}],\"rightRmsDb\":[{:.6},{:.6},{:.6},{:.6},{:.6}],\"meanLeftRmsDb\":{:.6},\"meanRightRmsDb\":{:.6}}},\"gainRangeDb\":{{\"minDb\":{:.6},\"maxDb\":{:.6}}}}}",
+    let json = format!(
+        "{{\"ok\":true,\"firFile\":{},\"digest\":\"{}\",\"sampleRate\":48000,\"taps\":{},\"sealLeakLeft\":{},\"sealLeakRight\":{},\"loo\":{{\"leftRmsDb\":[{:.6},{:.6},{:.6},{:.6},{:.6}],\"rightRmsDb\":[{:.6},{:.6},{:.6},{:.6},{:.6}],\"meanLeftRmsDb\":{:.6},\"meanRightRmsDb\":{:.6}}},\"gainRangeDb\":{{\"minDb\":{:.6},\"maxDb\":{:.6}}}}}",
         nsp_binaural::json::json_quote(&output.display().to_string()),
         sofa_library::sha256_hex(&bytes),
         calibration.left.len(),
@@ -750,7 +784,13 @@ fn compile_personal_l1(args: &[String]) -> i32 {
         min_db,
         max_db
     );
-    0
+    (0, json)
+}
+
+fn compile_personal_l1(args: &[String]) -> i32 {
+    let (code, json) = compile_personal_l1_inner(args);
+    println!("{json}");
+    code
 }
 
 fn apply_audition_hybrid_config(
@@ -1486,5 +1526,208 @@ mod tests {
             assert_eq!(reused_out.0, fresh_out.0, "left mismatch in mode={mode}");
             assert_eq!(reused_out.1, fresh_out.1, "right mismatch in mode={mode}");
         }
+    }
+
+    #[test]
+    fn compile_personal_l1_emits_structured_json_errors_and_ok_success() {
+        let dir = env::temp_dir().join(format!(
+            "merula-personal-l1-cli-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Missing arguments -> exit 2 with structured JSON error
+        let (code, json) = compile_personal_l1_inner(&[]);
+        assert_eq!(code, 2);
+        let parsed = sofa_library::parse_json_bounded(&json).unwrap();
+        assert_eq!(
+            field(&parsed, "ok"),
+            Some(&sofa_library::JsonValue::Bool(false))
+        );
+        assert_eq!(
+            text_field(&parsed, "error").as_deref(),
+            Some("InvalidArguments")
+        );
+        assert!(
+            text_field(&parsed, "detail")
+                .unwrap_or_default()
+                .contains("--request")
+        );
+
+        // Fewer than 5 reseatings -> exit 2 with InsufficientMeasurements
+        let curve = |offset: f32| {
+            format!(
+                r#"{{"frequenciesHz":[20,100,1000,10000,20000],"db":[{:.2},{:.2},{:.2},{:.2},{:.2}]}}"#,
+                0.0 + offset,
+                0.5 - offset * 0.5,
+                0.0 + offset * 0.3,
+                -0.5 + offset,
+                -1.0 - offset * 0.4
+            )
+        };
+        let four_curves = format!(
+            "[{},{},{},{}]",
+            curve(-0.4),
+            curve(-0.2),
+            curve(0.0),
+            curve(0.2)
+        );
+        let five_curves = format!(
+            "[{},{},{},{},{}]",
+            curve(-0.4),
+            curve(-0.2),
+            curve(0.0),
+            curve(0.25),
+            curve(0.45)
+        );
+        let copied_curves = format!(
+            "[{},{},{},{},{}]",
+            curve(0.0),
+            curve(0.0),
+            curve(0.0),
+            curve(0.0),
+            curve(0.0)
+        );
+        let req_four = dir.join("req-four.json");
+        let out_wav = dir.join("out.wav");
+        fs::write(
+            &req_four,
+            format!(r#"{{"left":{four_curves},"right":{five_curves},"sensitivity":"nominal"}}"#),
+        )
+        .unwrap();
+        let (code, json) = compile_personal_l1_inner(&[
+            "--request".into(),
+            req_four.display().to_string(),
+            "--output".into(),
+            out_wav.display().to_string(),
+        ]);
+        assert_eq!(code, 2);
+        let parsed = sofa_library::parse_json_bounded(&json).unwrap();
+        assert_eq!(
+            field(&parsed, "ok"),
+            Some(&sofa_library::JsonValue::Bool(false))
+        );
+        assert_eq!(
+            text_field(&parsed, "error").as_deref(),
+            Some("InsufficientMeasurements")
+        );
+        assert!(
+            text_field(&parsed, "detail")
+                .unwrap_or_default()
+                .contains("five reseatings")
+        );
+
+        // Invalid sensitivity -> exit 2 with InvalidOptions
+        let req_bad_opt = dir.join("req-bad-opt.json");
+        fs::write(
+            &req_bad_opt,
+            format!(r#"{{"left":{five_curves},"right":{five_curves},"sensitivity":"bogus"}}"#),
+        )
+        .unwrap();
+        let (code, json) = compile_personal_l1_inner(&[
+            "--request".into(),
+            req_bad_opt.display().to_string(),
+            "--output".into(),
+            out_wav.display().to_string(),
+        ]);
+        assert_eq!(code, 2);
+        let parsed = sofa_library::parse_json_bounded(&json).unwrap();
+        assert_eq!(
+            field(&parsed, "ok"),
+            Some(&sofa_library::JsonValue::Bool(false))
+        );
+        assert_eq!(
+            text_field(&parsed, "error").as_deref(),
+            Some("InvalidOptions")
+        );
+
+        // Valid 5x5 request -> exit 0 with ok:true and all existing fields preserved
+        let req_valid = dir.join("req-valid.json");
+        fs::write(
+            &req_valid,
+            format!(r#"{{"left":{five_curves},"right":{five_curves},"sensitivity":"nominal"}}"#),
+        )
+        .unwrap();
+        let (code, json) = compile_personal_l1_inner(&[
+            "--request".into(),
+            req_valid.display().to_string(),
+            "--output".into(),
+            out_wav.display().to_string(),
+        ]);
+        assert_eq!(code, 0, "expected success, got: {json}");
+        let parsed = sofa_library::parse_json_bounded(&json).unwrap();
+        assert_eq!(
+            field(&parsed, "ok"),
+            Some(&sofa_library::JsonValue::Bool(true))
+        );
+        for key in [
+            "firFile",
+            "digest",
+            "sampleRate",
+            "taps",
+            "sealLeakLeft",
+            "sealLeakRight",
+            "loo",
+            "gainRangeDb",
+        ] {
+            assert!(
+                field(&parsed, key).is_some(),
+                "missing backwards-compatible key {key} in {json}"
+            );
+        }
+
+        // Copied reseatings -> exit 20 with CalibrationCompileFailed
+        let req_copied = dir.join("req-copied.json");
+        fs::write(
+            &req_copied,
+            format!(
+                r#"{{"left":{copied_curves},"right":{copied_curves},"sensitivity":"nominal"}}"#
+            ),
+        )
+        .unwrap();
+        let (code, json) = compile_personal_l1_inner(&[
+            "--request".into(),
+            req_copied.display().to_string(),
+            "--output".into(),
+            out_wav.display().to_string(),
+        ]);
+        assert_eq!(code, 20);
+        let parsed = sofa_library::parse_json_bounded(&json).unwrap();
+        assert_eq!(
+            field(&parsed, "ok"),
+            Some(&sofa_library::JsonValue::Bool(false))
+        );
+        assert_eq!(
+            text_field(&parsed, "error").as_deref(),
+            Some("CalibrationCompileFailed")
+        );
+        assert!(
+            text_field(&parsed, "detail")
+                .unwrap_or_default()
+                .contains("variance")
+        );
+
+        // Unwritable output directory -> exit 20 with CalibrationCompileFailed
+        let bad_out = dir.join("nonexistent-dir").join("out.wav");
+        let (code, json) = compile_personal_l1_inner(&[
+            "--request".into(),
+            req_valid.display().to_string(),
+            "--output".into(),
+            bad_out.display().to_string(),
+        ]);
+        assert_eq!(code, 20);
+        let parsed = sofa_library::parse_json_bounded(&json).unwrap();
+        assert_eq!(
+            field(&parsed, "ok"),
+            Some(&sofa_library::JsonValue::Bool(false))
+        );
+        assert_eq!(
+            text_field(&parsed, "error").as_deref(),
+            Some("CalibrationCompileFailed")
+        );
+        assert!(!text_field(&parsed, "detail").unwrap_or_default().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
