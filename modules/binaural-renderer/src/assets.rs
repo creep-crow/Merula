@@ -145,15 +145,7 @@ impl Head {
         } else {
             &[0.070, PREPARED_RADIUS, 0.110]
         };
-        let mut banks = radii
-            .iter()
-            .map(|&radius| {
-                Ok::<_, BinauralError>([
-                    solver::prepare(3, radius, profile, bilateral)?,
-                    solver::prepare(4, radius, profile, bilateral)?,
-                ])
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut banks = solver::prepare_banks(radii, profile, bilateral)?;
         if !bilateral {
             // Independent MagLS phase choices are not safe to interpolate
             // between head sizes. Register neighbouring banks before use.
