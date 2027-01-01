@@ -4056,8 +4056,12 @@
       "sha256": "722e5ac5f0e22f9d71f0ca8ed010da546427e42f496d95559fe166ddcaa01336"
     },
     {
+      "path": "modules/visualization-frontend/dom-helpers.js",
+      "sha256": "2d26afd3edcefa2988de7abcfa16ecdf223539f769b8ce3a2833be4c73e08d75"
+    },
+    {
       "path": "modules/visualization-frontend/ear-selection-wizard.js",
-      "sha256": "7dcc38a52581abefd348c2222e9ad16d709e048ae6d2fe7688b0be26c956dd1e"
+      "sha256": "cd031b490bde0c861bdee4383f16450c186e003a7c847a8ef930c2be0e90f4bc"
     },
     {
       "path": "modules/visualization-frontend/ear-selection.js",
@@ -4089,7 +4093,7 @@
     },
     {
       "path": "modules/visualization-frontend/i18n-messages.js",
-      "sha256": "543fdfd6e4ce4b7b865293a4bc242d8ecb5033ea78effc5f7b5c38da387bfe92"
+      "sha256": "915867e030dba670f45e033080281955b1432648577409c9b872f0bcf3a46943"
     },
     {
       "path": "modules/visualization-frontend/i18n.js",
@@ -4193,7 +4197,7 @@
     },
     {
       "path": "modules/visualization-frontend/sofa-library-panel.js",
-      "sha256": "f24354b48fc2b2b1d6811da3a3c8b05ceab0f45ffbe52168b9c04b53cf281597"
+      "sha256": "913a7f86b4b8849598f7784a43e794acd0819c9838eaaf8143b43e948a4d21ff"
     },
     {
       "path": "modules/visualization-frontend/sofa-library.js",
@@ -4201,7 +4205,7 @@
     },
     {
       "path": "modules/visualization-frontend/sofa-wizard.css",
-      "sha256": "43bdfc6964ebbfa923b9fbaaea742def4f074819e77f455fb65ec4cf41137fc9"
+      "sha256": "aabc364e9661eda5be358ec7ac5e3348788efd9d93dcdcbcbd78ca0bb3098214"
     },
     {
       "path": "modules/visualization-frontend/spatial-pattern.js",
@@ -4325,7 +4329,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-sofa-library.js",
-      "sha256": "6ea1d9ada52656f63c28ab3cd546bf9f29f3a39fcd7dfc41942bb8e9fe20713a"
+      "sha256": "0c93f6289bbe9551d3b4d63d592f6bcdaddf086147cfb7edf7af6c3dbc093600"
     },
     {
       "path": "modules/visualization-frontend/test-spatial-pattern.js",
@@ -5116,5 +5120,5 @@
       "sha256": "9bbc0a87a7c53e20d46a73bdaf2c6c7e62da208569e5fecb134e813c71bdafba"
     }
   ],
-  "file_count": 1274
+  "file_count": 1276
 }
