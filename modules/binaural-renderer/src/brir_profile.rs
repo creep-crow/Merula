@@ -29,12 +29,6 @@ pub const IMPULCIFER_BEDS: [BedChannel; 7] = [
     BedChannel::SideRight,
 ];
 
-/// Number of samples included in the direct-arrival energy window for the
-/// passive DRR diagnostic. Five milliseconds covers the measured direct pulse
-/// and its fractional-delay guard while keeping the first early reflections in
-/// the reverberant bucket.
-pub const DEFAULT_DRR_DIRECT_WINDOW_FRAMES: usize = 240;
-
 /// Control-thread estimate of direct-to-reverberant energy.
 ///
 /// The estimate is derived from immutable prepared BRIR samples and is never
@@ -318,32 +312,6 @@ impl PreparedBrir {
             // A caller may extend or reorder a synthetic speaker set.
             _ => column_arrival(&entry.ir),
         }
-    }
-
-    /// Return a passive DRR estimate for the complete prepared profile.
-    ///
-    /// This walks the already-loaded response on the control/background side.
-    /// It has no connection to the audio callback and does not alter the
-    /// response or any renderer state. Per-emitter onset markers are retained
-    /// so a directional set with different propagation times is not biased by
-    /// the earliest column in the file.
-    pub fn drr_telemetry(&self) -> DrrTelemetry {
-        self.drr_telemetry_with_window(DEFAULT_DRR_DIRECT_WINDOW_FRAMES)
-    }
-
-    /// As [`PreparedBrir::drr_telemetry`], with an explicit direct-arrival
-    /// window useful for offline validation fixtures.
-    pub fn drr_telemetry_with_window(&self, direct_window_frames: usize) -> DrrTelemetry {
-        let window = direct_window_frames.max(1);
-        let mut direct = 0.;
-        let mut reverberant = 0.;
-        for (index, emitter) in self.emitters.iter().enumerate() {
-            let onset = self.column_onset(index).unwrap_or(self.onset);
-            let estimate = estimate_drr(&emitter.ir, onset, window);
-            direct += estimate.direct_power;
-            reverberant += estimate.reverberant_power;
-        }
-        DrrTelemetry::from_power(direct, reverberant, window)
     }
 
     pub fn load(path: &str, decay_trim_s: Option<f32>) -> Result<Self> {
