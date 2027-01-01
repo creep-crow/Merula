@@ -565,7 +565,7 @@
     },
     {
       "path": "modules/audio-backends/src/wasapi_pool.cpp",
-      "sha256": "53ff49b092a2c27af555fe4060287e3a1efe8e16c55c71fe38af1fcc0ca24747"
+      "sha256": "970e079705f16eeadce35758a7458fd59f02720c72d5a9066e2fe37d21056983"
     },
     {
       "path": "modules/audio-backends/src/wasapi_trace.h",
@@ -3455,7 +3455,7 @@
     },
     {
       "path": "modules/media-foundation/src/mft_path_guard.h",
-      "sha256": "eeeb6910d7dabc43535fdc75476e4b37fb1543eb5b1534ef0fbbf191cee65d92"
+      "sha256": "06e8d3963d131e29da7b64e2cf5f5338939eb03f80d79cb580238936c8f1b336"
     },
     {
       "path": "modules/media-foundation/src/mixer_test.cpp",
@@ -3475,7 +3475,7 @@
     },
     {
       "path": "modules/media-foundation/src/registration.h",
-      "sha256": "3b48a9a7127946fede24e3b91e7e5a17a869e1939e33b9d980ae649fe61c5fc4"
+      "sha256": "14bf38a8dbd3ff41516c687cf111cf0acf1161ac6b90b685579abb228d73e5f1"
     },
     {
       "path": "modules/media-foundation/src/route.cpp",

@@ -1190,13 +1190,6 @@ inline bool open_protected_log_file(const std::wstring &trusted_root,
   return true;
 }
 
-inline bool user_state_root(std::wstring &out) {
-  std::wstring local;
-  if (!get_env_dir(L"LOCALAPPDATA", local))
-    return false;
-  return canonicalize_lexical(local + L"\\Merula", out);
-}
-
 inline bool current_exe_dir(std::wstring &out) {
   wchar_t own[32768]{};
   const DWORD len = GetModuleFileNameW(nullptr, own, 32768);
