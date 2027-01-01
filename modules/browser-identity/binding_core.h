@@ -26,17 +26,19 @@ struct EdgeVtables {
 };
 constexpr EdgeVtables edge156Vtables{0x117ccc30,0x117cca30,0x117ccab0,0x117ccb50,0x117ccaf0};
 struct BrowserBindingCore{
- QueueProbe p;HANDLE client=nullptr,hostDup=nullptr;uintptr_t edgeBase=0;std::vector<Link>links;
+ QueueProbe p;HANDLE client=nullptr,hostDup=nullptr;uintptr_t edgeBase=0;uint64_t clientStarted=0;std::vector<Link>links;
  EdgeVtables vtables=edge156Vtables;
  CompareHandles compare=nullptr;
  QueryObject queryObject=nullptr;
 
+ template<class T>static T load_at(const BYTE*buf,size_t offset){T v{};memcpy(&v,buf+offset,sizeof(v));return v;}
  bool read(HANDLE process,uintptr_t at,void*out,size_t n){SIZE_T got=0;return ReadProcessMemory(process,(void*)at,out,n,&got)&&got==n;}
  template<class T>bool value(HANDLE process,uintptr_t at,T&out){return read(process,at,&out,sizeof(out));}
  void clear(){for(auto&l:links){if(l.clientCopy)CloseHandle(l.clientCopy);if(l.hostCopy)CloseHandle(l.hostCopy);}links.clear();}
  bool init(DWORD host,DWORD source,uintptr_t base,const wchar_t*endpoint){
-  p.host=host;p.source=source;p.endpoint=endpoint;edgeBase=base;
+  p.host=host;p.source=source;p.endpoint=endpoint;edgeBase=base;clientStarted=0;
   p.process=open_target(host,PROCESS_VM_READ|PROCESS_QUERY_LIMITED_INFORMATION);hostDup=open_target(host,PROCESS_QUERY_INFORMATION|PROCESS_DUP_HANDLE);client=open_target(source,PROCESS_VM_READ|PROCESS_QUERY_INFORMATION|PROCESS_DUP_HANDLE);
+  if(client){FILETIME c{},e{},k{},u{};if(GetProcessTimes(client,&c,&e,&k,&u)){ULARGE_INTEGER v{};v.LowPart=c.dwLowDateTime;v.HighPart=c.dwHighDateTime;clientStarted=v.QuadPart;}}
   // The module snapshot itself needs debug privilege for audiodg. Handle opens
   // above restore privileges, so do not depend on the scheduler's token state.
   HANDLE token=nullptr;TOKEN_PRIVILEGES old{},req{};DWORD oldSize=sizeof(old);bool changed=false;
@@ -56,6 +58,14 @@ struct BrowserBindingCore{
   BYTE info[1024]{};ULONG n=0;
   bool ok=queryObject(copy,2,info,sizeof(info),&n)>=0&&((UNICODE_STRING*)info)->Length==10&&!wcsncmp(((UNICODE_STRING*)info)->Buffer,L"Event",5);
   if(!ok){CloseHandle(copy);copy=nullptr;}return ok;
+ }
+ bool same_handle(HANDLE process,uintptr_t handle,HANDLE cached){
+  if(!handle||!cached||!compare)return false;
+  HANDLE copy=nullptr;
+  if(!DuplicateHandle(process,(HANDLE)handle,GetCurrentProcess(),&copy,0,FALSE,0))return false;
+  bool ok=compare(copy,cached)!=0;
+  CloseHandle(copy);
+  return ok;
  }
  std::vector<QueueInfo>queues(){
   IMMDeviceEnumerator*e=nullptr;CoCreateInstance(__uuidof(MMDeviceEnumerator),nullptr,CLSCTX_ALL,__uuidof(IMMDeviceEnumerator),(void**)&e);
@@ -81,19 +91,62 @@ struct BrowserBindingCore{
    }
   }return std::all_of(hits.begin(),hits.end(),[](unsigned n){return n==1;});
  }
- bool vt(uintptr_t address,uintptr_t rva){uintptr_t v=0;return value(client,address,v)&&v==edgeBase+rva;}
  bool graph(Link&l,bool initial){
-  uint64_t token[2]{};uintptr_t source=0,w1=0,w2=0,controller=0,ev=0,ac=0;
-  if(!read(client,l.physical.address,token,16)||token[0]!=l.physical.a||token[1]!=l.physical.b||!vt(l.physical.address-0x10,vtables.wasapiStream)||!value(client,l.physical.address+0x100,source)||!vt(source,vtables.converter)||!value(client,source+0x10,w1)||!vt(w1,vtables.wrapper1)||!value(client,w1+0x38,w2)||!vt(w2,vtables.wrapper2)||!value(client,w2+0x20,controller)||!value(client,l.physical.address+0x120,ev)||!value(client,l.physical.address+0x110,ac))return false;
-  if(!initial&&(source!=l.source||w1!=l.w1||w2!=l.w2||controller+0x18!=l.logical.address||ev!=l.clientEvent||ac!=l.clientPtr))return false;
-  if(initial){l.source=source;l.w1=w1;l.w2=w2;l.logical.address=controller+0x18;l.clientEvent=ev;l.clientPtr=ac;}
-  return vt(controller,vtables.controller);
+  if(l.physical.address<0x10)return false;
+  BYTE streamBuf[0x138]{};
+  if(!read(client,l.physical.address-0x10,streamBuf,sizeof(streamBuf)))return false;
+  const uintptr_t streamVt=load_at<uintptr_t>(streamBuf,0x00);
+  const uint64_t physA=load_at<uint64_t>(streamBuf,0x10);
+  const uint64_t physB=load_at<uint64_t>(streamBuf,0x18);
+  const uintptr_t source=load_at<uintptr_t>(streamBuf,0x110);
+  const uintptr_t ac=load_at<uintptr_t>(streamBuf,0x120);
+  const uintptr_t ev=load_at<uintptr_t>(streamBuf,0x130);
+  if(physA!=l.physical.a||physB!=l.physical.b||streamVt!=edgeBase+vtables.wasapiStream)return false;
+  if(!initial&&(source!=l.source||ev!=l.clientEvent||ac!=l.clientPtr))return false;
+
+  BYTE sourceBuf[0x18]{};
+  if(!read(client,source,sourceBuf,sizeof(sourceBuf)))return false;
+  const uintptr_t sourceVt=load_at<uintptr_t>(sourceBuf,0x00);
+  const uintptr_t w1=load_at<uintptr_t>(sourceBuf,0x10);
+  if(sourceVt!=edgeBase+vtables.converter||(!initial&&w1!=l.w1))return false;
+
+  BYTE w1Buf[0x40]{};
+  if(!read(client,w1,w1Buf,sizeof(w1Buf)))return false;
+  const uintptr_t w1Vt=load_at<uintptr_t>(w1Buf,0x00);
+  const uintptr_t w2=load_at<uintptr_t>(w1Buf,0x38);
+  if(w1Vt!=edgeBase+vtables.wrapper1||(!initial&&w2!=l.w2))return false;
+
+  BYTE w2Buf[0x28]{};
+  if(!read(client,w2,w2Buf,sizeof(w2Buf)))return false;
+  const uintptr_t w2Vt=load_at<uintptr_t>(w2Buf,0x00);
+  const uintptr_t controller=load_at<uintptr_t>(w2Buf,0x20);
+  if(w2Vt!=edgeBase+vtables.wrapper2||(!initial&&controller+0x18!=l.logical.address))return false;
+
+  BYTE ctrlBuf[0x28]{};
+  if(!read(client,controller,ctrlBuf,sizeof(ctrlBuf)))return false;
+  const uintptr_t ctrlVt=load_at<uintptr_t>(ctrlBuf,0x00);
+  if(ctrlVt!=edgeBase+vtables.controller)return false;
+  if(!initial){
+   const uint64_t logA=load_at<uint64_t>(ctrlBuf,0x18);
+   const uint64_t logB=load_at<uint64_t>(ctrlBuf,0x20);
+   if(logA!=l.logical.a||logB!=l.logical.b)return false;
+  }else{
+   l.source=source;l.w1=w1;l.w2=w2;l.logical.address=controller+0x18;l.clientEvent=ev;l.clientPtr=ac;
+  }
+  return true;
  }
  bool validate(){
   if(links.empty())return false;bool ok=true;
-  for(auto&l:links){uint64_t t[2]{};uintptr_t vtptr=0,mapping=0,control=0,ev=0;DWORD pid=0;
-   if(!graph(l,false)||!read(client,l.logical.address,t,16)||t[0]!=l.logical.a||t[1]!=l.logical.b||!value(p.process,l.queue.base+0x1e0,vtptr)||vtptr!=p.inputVtable||!value(p.process,l.queue.base+0x1cc,pid)||pid!=p.source||!value(p.process,l.queue.base+0x50,mapping)||mapping!=l.queue.mapping||!value(p.process,l.queue.base+0x58,control)||control!=l.queue.control||!value(p.process,l.queue.base+0x1b8,ev)||ev!=l.hostEvent){ok=false;break;}
-   HANDLE c=nullptr,h=nullptr;bool same=event(client,l.clientEvent,c)&&event(hostDup,l.hostEvent,h)&&compare(c,l.clientCopy)&&compare(h,l.hostCopy)&&compare(c,h);if(c)CloseHandle(c);if(h)CloseHandle(h);if(!same){ok=false;break;}
+  for(auto&l:links){
+   BYTE queueBuf[0x198]{};
+   if(!graph(l,false)||!read(p.process,l.queue.base+0x50,queueBuf,sizeof(queueBuf))){ok=false;break;}
+   const uintptr_t mapping=load_at<uintptr_t>(queueBuf,0x00);
+   const uintptr_t control=load_at<uintptr_t>(queueBuf,0x08);
+   const uintptr_t ev=load_at<uintptr_t>(queueBuf,0x168);
+   const DWORD pid=load_at<DWORD>(queueBuf,0x17c);
+   const uintptr_t vtptr=load_at<uintptr_t>(queueBuf,0x190);
+   if(vtptr!=p.inputVtable||pid!=p.source||mapping!=l.queue.mapping||control!=l.queue.control||ev!=l.hostEvent){ok=false;break;}
+   if(!same_handle(client,l.clientEvent,l.clientCopy)||!same_handle(hostDup,l.hostEvent,l.hostCopy)){ok=false;break;}
   }if(!ok)clear();return ok;
  }
  bool bind(std::vector<Token>tokens,size_t physicalCount,std::string&reason){

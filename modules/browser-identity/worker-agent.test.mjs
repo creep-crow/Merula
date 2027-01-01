@@ -5,7 +5,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 import crypto from 'node:crypto';
 import {fileURLToPath} from 'node:url';
-import {buildBindingKey, collectOwners, createBindingPublisher, createPeerConsumer, formatBackendPublishCommand, hasSameRouteState} from './agent.mjs';
+import {NATIVE_LEASE_MS, buildBindingKey, collectOwners, createBackendConsumer, createBindingPublisher, createPeerConsumer, formatBackendPublishCommand, hasSameRouteState} from './agent.mjs';
 import {selectLogicalOwners} from './media-internals-cache.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -2619,4 +2619,113 @@ test('worker bounds digest distinguishes undefined, null, and 0 so bounds transi
   for (const fn of worker.listeners.onBoundsChanged) fn({...zeroLeftWin});
   await worker.clock.advance(250);
   assert.equal(worker.sentMessages.length, sentAfterZero, 'identical bounds must still be deduplicated');
+});
+
+test('backend heartbeat frames refresh 500 ms lease and validatedQpcNs with zero publish calls, and missing heartbeats expire after 500 ms', () => {
+  assert.equal(NATIVE_LEASE_MS, 500);
+  let now = 10_000;
+  let publishCalls = 0;
+  let currentRecordsCalls = 0;
+  let buildBindingKeyCalls = 0;
+  const invalidations = [];
+  let invalidatedEvents = 0;
+  const responses = [];
+
+  const bindLinks = [
+    {
+      controller: '0123456789abcdef0123456789abcdef',
+      waos: 'fedcba9876543210fedcba9876543210',
+      queue: '4096',
+      mapping: '8192',
+      control: '12288',
+      sourcePid: 2002,
+      hostPid: 1001,
+      sourceStarted: '133800000000000000',
+    },
+  ];
+
+  const onPublish = () => {
+    publishCalls++;
+    currentRecordsCalls++;
+    buildBindingKeyCalls++;
+  };
+
+  const consumer = createBackendConsumer({
+    now: () => now,
+    onPublish,
+    onInvalidate: opts => invalidations.push(opts),
+    onInvalidatedEvent: () => {
+      invalidatedEvents++;
+    },
+    onResponse: r => responses.push(r),
+  });
+
+  // Initial bind response arrives as a seq response and establishes lastNative.
+  consumer.consume(
+    Buffer.from(
+      JSON.stringify({seq: 1, ok: true, wallMs: 3.2, reason: '', links: bindLinks, validatedQpcNs: '1000000000'}) + '\n',
+    ),
+  );
+  assert.equal(responses.length, 1);
+  consumer.setBound(responses[0]);
+  assert.equal(consumer.isLeaseFresh(), true);
+  assert.equal(consumer.getNative().validatedQpcNs, '1000000000');
+  assert.deepEqual(consumer.getNative().links, bindLinks);
+
+  // 20 steady 4 Hz (250 ms) compact heartbeat frames (5 seconds total) must keep the
+  // 500 ms lease fresh and advance validatedQpcNs with zero publish/currentRecords/buildBindingKey calls.
+  for (let tick = 1; tick <= 20; tick++) {
+    now += 250;
+    const qpc = String(1_000_000_000 + tick * 250_000_000);
+    // Split one frame across two TCP chunks to verify line framing.
+    const frame = JSON.stringify({event: 'heartbeat', validatedQpcNs: qpc}) + '\n';
+    if (tick === 5) {
+      consumer.consume(Buffer.from(frame.slice(0, 17)));
+      consumer.consume(Buffer.from(frame.slice(17)));
+    } else {
+      consumer.consume(Buffer.from(frame));
+    }
+    assert.equal(consumer.checkLease(), true, `lease must stay fresh at 4 Hz tick ${tick}`);
+    assert.equal(consumer.isLeaseFresh(), true);
+    assert.equal(consumer.getLastNativeAt(), now);
+    assert.equal(consumer.getNative().validatedQpcNs, qpc);
+    assert.deepEqual(consumer.getNative().links, bindLinks, 'heartbeat must preserve bound links');
+  }
+  assert.equal(publishCalls, 0, 'heartbeat frames must never call publish()');
+  assert.equal(currentRecordsCalls, 0, 'heartbeat frames must never call currentRecords()');
+  assert.equal(buildBindingKeyCalls, 0, 'heartbeat frames must never call buildBindingKey()');
+  assert.equal(invalidations.length, 0);
+
+  // Missing heartbeats: still valid at exactly 500 ms, expires at 501 ms.
+  now += 500;
+  assert.equal(consumer.isLeaseFresh(), true);
+  assert.equal(consumer.checkLease(), true);
+  assert.equal(invalidations.length, 0);
+
+  now += 1;
+  assert.equal(consumer.isLeaseFresh(), false);
+  assert.equal(consumer.checkLease(), false);
+  assert.equal(consumer.getNative(), null);
+  assert.equal(invalidations.length, 1);
+  assert.deepEqual(invalidations[0], {fromBackend: false});
+
+  // A stray heartbeat after lease expiry must NOT revive cleared native state or call publish().
+  now += 50;
+  consumer.consume(Buffer.from(JSON.stringify({event: 'heartbeat', validatedQpcNs: '9999999999'}) + '\n'));
+  assert.equal(consumer.getNative(), null);
+  assert.equal(consumer.isLeaseFresh(), false);
+  assert.equal(publishCalls, 0);
+
+  // Re-bind and verify immediate backend invalidation event.
+  consumer.setBound({ok: true, links: bindLinks, validatedQpcNs: '10000000000'});
+  assert.equal(consumer.isLeaseFresh(), true);
+  now += 100;
+  consumer.consume(
+    Buffer.from(JSON.stringify({event: 'invalidated', validatedQpcNs: '10100000000', links: []}) + '\n'),
+  );
+  assert.equal(invalidatedEvents, 1);
+  assert.equal(consumer.getNative(), null);
+  assert.equal(invalidations.length, 2);
+  assert.deepEqual(invalidations[1], {fromBackend: true});
+  assert.equal(publishCalls, 0);
 });

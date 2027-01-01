@@ -3,7 +3,7 @@
 #include <ws2tcpip.h>
 #include <fstream>
 #include "binding_core.h"
-static uint64_t started(HANDLE h){FILETIME c,e,k,u;if(!GetProcessTimes(h,&c,&e,&k,&u))return 0;ULARGE_INTEGER v;v.LowPart=c.dwLowDateTime;v.HighPart=c.dwHighDateTime;return v.QuadPart;}
+static constexpr double kValidationIntervalMs=250.0;
 static bool edge_matches(DWORD pid,uintptr_t expectedBase,EdgeVtables& vtables){
  HANDLE snap=CreateToolhelp32Snapshot(TH32CS_SNAPMODULE|TH32CS_SNAPMODULE32,pid);MODULEENTRY32W m{};m.dwSize=sizeof(m);std::wstring path;
  if(snap!=INVALID_HANDLE_VALUE){if(Module32FirstW(snap,&m))do{if(!_wcsicmp(m.szModule,L"msedge.dll")&&(uintptr_t)m.modBaseAddr==expectedBase){path=m.szExePath;break;}}while(Module32NextW(snap,&m));CloseHandle(snap);}if(path.empty())return false;
@@ -21,7 +21,7 @@ static bool edge_matches(DWORD pid,uintptr_t expectedBase,EdgeVtables& vtables){
  }
  return false;
 }
-static std::string links(BrowserBindingCore&b){std::ostringstream o;o<<"[";for(size_t i=0;i<b.links.size();i++){auto&l=b.links[i];if(i)o<<",";o<<"{\"controller\":\""<<l.logical.text<<"\",\"waos\":\""<<l.physical.text<<"\",\"queue\":\""<<l.queue.base<<"\",\"mapping\":\""<<l.queue.mapping<<"\",\"control\":\""<<l.queue.control<<"\",\"sourcePid\":"<<b.p.source<<",\"hostPid\":"<<b.p.host<<",\"sourceStarted\":\""<<started(b.client)<<"\"}";}o<<"]";return o.str();}
+static std::string links(BrowserBindingCore&b){std::ostringstream o;o<<"[";for(size_t i=0;i<b.links.size();i++){auto&l=b.links[i];if(i)o<<",";o<<"{\"controller\":\""<<l.logical.text<<"\",\"waos\":\""<<l.physical.text<<"\",\"queue\":\""<<l.queue.base<<"\",\"mapping\":\""<<l.queue.mapping<<"\",\"control\":\""<<l.queue.control<<"\",\"sourcePid\":"<<b.p.source<<",\"hostPid\":"<<b.p.host<<",\"sourceStarted\":\""<<b.clientStarted<<"\"}";}o<<"]";return o.str();}
 static bool send_line(SOCKET s,const std::string&text){size_t at=0;while(at<text.size()){int n=send(s,text.data()+at,(int)(text.size()-at),0);if(n<=0)return false;at+=n;}return true;}
 struct SharedIdentitySection{
  HANDLE mapping=nullptr;
@@ -93,7 +93,7 @@ int wmain(int argc,wchar_t**argv){
  if(bind(server,(sockaddr*)&a,sizeof(a))||listen(server,1))return 4;int len=sizeof(a);getsockname(server,(sockaddr*)&a,&len);
  {std::ofstream out(argv[4]);out<<"{\"port\":"<<ntohs(a.sin_port)<<",\"pid\":"<<GetCurrentProcessId()<<"}";}
  SOCKET peer=INVALID_SOCKET;double limit=nowms()+15000;while(nowms()<limit&&WaitForSingleObject(parentHandle,0)!=WAIT_OBJECT_0){fd_set r;FD_ZERO(&r);FD_SET(server,&r);timeval t{0,100000};if(select(0,&r,nullptr,nullptr,&t)>0){peer=accept(server,nullptr,nullptr);break;}}
- if(peer==INVALID_SOCKET)return 5;std::string buffer;bool running=true;double next=nowms()+100;
+ if(peer==INVALID_SOCKET)return 5;std::string buffer;bool running=true;double next=nowms()+kValidationIntervalMs;
  while(running&&WaitForSingleObject(parentHandle,0)!=WAIT_OBJECT_0){DWORD code=STILL_ACTIVE;if((GetExitCodeProcess(b.client,&code)&&code!=STILL_ACTIVE)||(GetExitCodeProcess(b.p.process,&code)&&code!=STILL_ACTIVE))break;fd_set r;FD_ZERO(&r);FD_SET(peer,&r);double wait=(std::max)(0.0,next-nowms());timeval tv{(long)(wait/1000),(long)((uint64_t)(wait*1000)%1000000)};
   int selected=select(0,&r,nullptr,nullptr,&tv);if(selected<0)break;if(selected>0){char chunk[8192];int n=recv(peer,chunk,sizeof(chunk),0);if(n<=0)break;buffer.append(chunk,n);if(buffer.size()>65536)break;size_t end;
    while((end=buffer.find('\n'))!=std::string::npos){auto line=buffer.substr(0,end);buffer.erase(0,end+1);std::istringstream in(line);std::string command;unsigned seq=0;in>>command>>seq;std::ostringstream out;out<<"{\"seq\":"<<seq;
@@ -115,7 +115,7 @@ int wmain(int argc,wchar_t**argv){
     }else if(command=="clear"){b.clear();shm.clear();out<<",\"ok\":true,\"links\":[]";}else if(command=="quit"){running=false;b.clear();shm.clear();out<<",\"ok\":true";}else out<<",\"ok\":false";
     out<<",\"validatedQpcNs\":\""<<pcm_qpc_ns()<<"\"}\n";if(!send_line(peer,out.str()))running=false;
    }
-  }if(nowms()>=next){if(!b.links.empty()){bool valid=b.validate();const uint64_t now=pcm_qpc_ns();if(valid)shm.touch_lease(now);else shm.clear();std::string event=std::string("{\"event\":\"")+(valid?"validated":"invalidated")+"\",\"validatedQpcNs\":\""+std::to_string(now)+"\",\"links\":"+links(b)+"}\n";if(!send_line(peer,event))break;}next=nowms()+100;}
+  }if(nowms()>=next){if(!b.links.empty()){bool valid=b.validate();const uint64_t now=pcm_qpc_ns();if(valid)shm.touch_lease(now);else shm.clear();std::string event=valid?("{\"event\":\"heartbeat\",\"validatedQpcNs\":\""+std::to_string(now)+"\"}\n"):("{\"event\":\"invalidated\",\"validatedQpcNs\":\""+std::to_string(now)+"\",\"links\":[]}\n");if(!send_line(peer,event))break;}next=nowms()+kValidationIntervalMs;}
  }
  b.clear();shm.close();closesocket(peer);closesocket(server);CloseHandle(parentHandle);WSACleanup();CoUninitialize();return 0;
 }
