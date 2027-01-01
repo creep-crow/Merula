@@ -1,27 +1,12 @@
 $ErrorActionPreference = 'Stop'
 
+$repoRoot = (Resolve-Path "$PSScriptRoot/../..").Path
 $helper = Join-Path $PSScriptRoot 'Build-CaptureFixtures.ps1'
-
-function Assert-Throws([scriptblock]$Action, [string[]]$ExpectedSubstrings, [string]$Message) {
-    $caught = $null
-    try {
-        & $Action | Out-Null
-    } catch {
-        $caught = $_.Exception.Message
-    }
-    if ($null -eq $caught) {
-        throw "$Message. Expected an exception, but none was thrown."
-    }
-    foreach ($needle in $ExpectedSubstrings) {
-        if ($caught -notlike "*$needle*") {
-            throw "$Message. Expected error to contain '$needle', got: $caught"
-        }
-    }
-}
+. (Join-Path $repoRoot 'tools/Test-Helpers.ps1')
 
 $savedLog = $env:NSP_FAKE_CLANG_LOG
 $savedFail = $env:NSP_FAKE_CLANG_FAIL_ON
-$tempRoot = Join-Path ([IO.Path]::GetTempPath()) ('nsp-build-fixtures-' + [Guid]::NewGuid().ToString('N'))
+$tempRoot = New-TestTempRoot 'nsp-build-fixtures'
 
 try {
     $fakeRoot = Join-Path $tempRoot 'repo'
@@ -129,7 +114,5 @@ exit 0
 } finally {
     $env:NSP_FAKE_CLANG_LOG = $savedLog
     $env:NSP_FAKE_CLANG_FAIL_ON = $savedFail
-    if (Test-Path -LiteralPath $tempRoot) {
-        Remove-Item -LiteralPath $tempRoot -Recurse -Force
-    }
+    Remove-TestTempRoot $tempRoot
 }

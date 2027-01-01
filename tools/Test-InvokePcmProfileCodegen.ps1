@@ -5,31 +5,7 @@ $ErrorActionPreference = 'Stop'
 
 $repoRoot = (Resolve-Path "$PSScriptRoot/..").Path
 $helper = Join-Path $repoRoot 'tools/Invoke-PcmProfileCodegen.ps1'
-
-function Assert-Throws([scriptblock]$Action, [string[]]$ExpectedSubstrings, [string]$Message) {
-    $caught = $null
-    try {
-        & $Action | Out-Null
-    } catch {
-        $caught = $_.Exception.Message
-    }
-    if ($null -eq $caught) {
-        throw "$Message. Expected an exception, but none was thrown."
-    }
-    foreach ($needle in $ExpectedSubstrings) {
-        if ($caught -notlike "*$needle*") {
-            throw "$Message. Expected error to contain '$needle', got: $caught"
-        }
-    }
-}
-
-function Assert-PathEqual([string]$Actual, [string]$Expected, [string]$Message) {
-    $normActual = (Resolve-Path -LiteralPath $Actual).Path
-    $normExpected = (Resolve-Path -LiteralPath $Expected).Path
-    if ($normActual -ne $normExpected) {
-        throw "$Message. Expected '$normExpected', got '$normActual'."
-    }
-}
+. (Join-Path $repoRoot 'tools/Test-Helpers.ps1')
 
 function Resolve-TestPython([string]$ExplicitPython) {
     if (-not [string]::IsNullOrWhiteSpace($ExplicitPython)) {
@@ -47,7 +23,7 @@ function Resolve-TestPython([string]$ExplicitPython) {
 $realPython = Resolve-TestPython $Python
 $savedPath = $env:PATH
 $savedStubLog = $env:NSP_CODEGEN_STUB_LOG
-$tempRoot = Join-Path ([IO.Path]::GetTempPath()) ('nsp-pcm-codegen-' + [Guid]::NewGuid().ToString('N'))
+$tempRoot = New-TestTempRoot 'nsp-pcm-codegen'
 
 try {
     New-Item -ItemType Directory -Path $tempRoot -Force | Out-Null
@@ -182,7 +158,5 @@ exit 0
 } finally {
     $env:PATH = $savedPath
     $env:NSP_CODEGEN_STUB_LOG = $savedStubLog
-    if (Test-Path -LiteralPath $tempRoot) {
-        Remove-Item -LiteralPath $tempRoot -Recurse -Force
-    }
+    Remove-TestTempRoot $tempRoot
 }

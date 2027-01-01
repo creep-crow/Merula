@@ -3571,7 +3571,7 @@
     },
     {
       "path": "modules/native-capture/Test-BuildCaptureFixtures.ps1",
-      "sha256": "2058f519072cbe61dc41dc840bc02814f11abc8c7557c6ae01cbbb7b8f466583"
+      "sha256": "de5d8287066a593dcac9379f5f812b6f4f9f89e9b1073e977248a9135e665789"
     },
     {
       "path": "modules/native-capture/profiles/capture-profiles.json",
@@ -3803,7 +3803,7 @@
     },
     {
       "path": "modules/semantic-separator/Test-StageOpenVinoRuntime.ps1",
-      "sha256": "40ec79bc722b6ffc546ae0c9a68697e6f1966076d60c3b638d2039dc1887464b"
+      "sha256": "fa01ceeefc4b0a36f6384c2cde1c51677a20e7abc9ea1fd09c30765f9d56a693"
     },
     {
       "path": "modules/semantic-separator/joint_deadline_probe.cpp",
@@ -4806,16 +4806,22 @@
       "sha256": "682fdbbe1c538b81a9f1f757336e48e6768b291121080f921e4d6d878d4e4b99"
     },
     {
+      "path": "tools/Test-Helpers.ps1",
+      "sha256": "e46d00a8b0ca74699595c2ab2d37ebcc01845072ad8954f89ec37d3d92634832",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+    },
+    {
       "path": "tools/Test-InvokePcmProfileCodegen.ps1",
-      "sha256": "c0f910de3a6c0de839f4b374040498d6b4f314ae6bc7a48df3ecf9983923ce2d"
+      "sha256": "11ed8ae3517d1cb30490dcbab5ce1545e0e08f077f2de6c29501de93dbea4222"
     },
     {
       "path": "tools/Test-MinHookSource.ps1",
-      "sha256": "a836cc596fbcb59d29abe27935991c2b93f837adb31fd8aa7d6deb807d3d46a4"
+      "sha256": "ef74e45d819fa9dcb204a58029d76fbe1ddc72e7ab76b5c29fd3e87f900ddae2"
     },
     {
       "path": "tools/Test-ResolveLlvmBin.ps1",
-      "sha256": "dff7b003d16cce482da7186ddd77976eeed50948ac615263b4233031fcd2a1c1"
+      "sha256": "ee553be8eaeff9c05c2aa50f2ccda1a492480727bcabdad85bf34a2943369ff0"
     },
     {
       "path": "tools/aoip/cargo-official-index.toml",
@@ -5035,7 +5041,7 @@
     },
     {
       "path": "tools/ci/test_docs_consistency.py",
-      "sha256": "b904003ea135610f644310069185c66f4db4e634ec8559183ba91514cb0c0231"
+      "sha256": "359afd6ef8fbd5dfc5d1bd0173ce3e7c6e0ac0759c98c12f56c5c3725ef52cbf"
     },
     {
       "path": "tools/ci/test_merula_identity.py",
