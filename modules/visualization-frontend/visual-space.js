@@ -20,17 +20,30 @@ export function referenceScale(objects){
   const radii=objects.filter(o=>o.kind==='dynamic'&&o.spatial.positionValid).map(o=>Math.hypot(...o.spatial.position)).filter(r=>r>1e-6).sort((a,b)=>a-b);
   return radii.length?radii[Math.floor(radii.length*.5)]:null;
 }
-export function mapPosition(p,scale){
-  if(!p||!p.every(Number.isFinite))return null;
-  const r=Math.hypot(...p);if(r<1e-6)return [0,0,0];
+export function mapPosition(p,scale,out){
+  if(!p||p.length!==3||!Number.isFinite(p[0])||!Number.isFinite(p[1])||!Number.isFinite(p[2]))return null;
+  const target=out||[0,0,0];
+  const x=p[0],y=p[1],z=p[2];
+  const r=Math.hypot(x,y,z);
+  if(r<1e-6){
+    target[0]=0;target[1]=0;target[2]=0;
+    return target;
+  }
   // Monotonic radial compression: different source radii never become one shell.
   const radius=1.15*Math.log1p(r/Math.max(scale||1,1e-6));
-  return p.map(x=>x/r*radius);
+  target[0]=x/r*radius;
+  target[1]=y/r*radius;
+  target[2]=z/r*radius;
+  return target;
 }
 // Visual priority only: the source coordinate has no calibrated metre scale.
-export function cloudDepthStyle(mappedRadius){
+export function cloudDepthStyle(mappedRadius,out){
   const outer=Math.max(0,Math.min(1,(mappedRadius-.12)/.6));
-  return {opacity:.18+.82*outer,size:.55+.45*outer,spread:.45+.55*outer};
+  const target=out||{opacity:0,size:0,spread:0};
+  target.opacity=.18+.82*outer;
+  target.size=.55+.45*outer;
+  target.spread=.45+.55*outer;
+  return target;
 }
 export function burstOffset(index,age,seed=0){
   const y=1-2*(index+.5)/18,r=Math.sqrt(1-y*y),a=index*2.39996+seed;

@@ -3951,7 +3951,7 @@
     },
     {
       "path": "modules/visualization-frontend/app.js",
-      "sha256": "1d494985f2d1ae0739342557cacede3b5c4e3b8a16c7a92f1099c71fb74fc404"
+      "sha256": "534d37b93494087690691db95b11e834484b91722d2b92e4983f7ddfeb95fb52"
     },
     {
       "path": "modules/visualization-frontend/assets/README.md",
@@ -4347,7 +4347,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-render-performance.js",
-      "sha256": "2fedf734d04600fe6abad4a426e99d477c4f12e68609c1c4694cb88a85766107"
+      "sha256": "3cd279220a1aa5647c3a7bfacc7b5463225a8f394efab48ad66f2823b16b9d46"
     },
     {
       "path": "modules/visualization-frontend/test-sofa-library.js",
@@ -4387,7 +4387,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-visual-space.js",
-      "sha256": "dfedaea8d79462047b684e2ed11e8b1bdbaae781140b440572a7bd789f2644f4"
+      "sha256": "49a951f5120340d533ee2851de95394839524d1c72becffdd306ef6bec451952"
     },
     {
       "path": "modules/visualization-frontend/test-voice-labels.js",
@@ -4395,7 +4395,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-voice-visual.js",
-      "sha256": "184698f701d5c43917148d72b4ea9d2c1b5320dbd48140813c80cdebb3317b82"
+      "sha256": "261d027c5fad81fce2ae6b658f93e840a85043e20a8f3c261b4c1de5e515a923"
     },
     {
       "path": "modules/visualization-frontend/test-weak-field.js",
@@ -4415,7 +4415,7 @@
     },
     {
       "path": "modules/visualization-frontend/visual-space.js",
-      "sha256": "adf4578a76bde5f825030820a6bea274243ee1136f79dcfeae6ccc5daf3f16f6"
+      "sha256": "290486848bba55a4128ff620e16fded0fc65e2669700fd4b206f2a51853021a5"
     },
     {
       "path": "modules/visualization-frontend/voice-labels.js",
@@ -4423,7 +4423,7 @@
     },
     {
       "path": "modules/visualization-frontend/voice-visual.js",
-      "sha256": "72d524c54a97f43cf74746ebf31cc5e9ad06fa9c17af92c87ccb36f71dd2feff"
+      "sha256": "2ca48aeff4cd6b109f1d9f17177e7c26d270c098215d4e66031456cf202d4487"
     },
     {
       "path": "modules/visualization-frontend/weak-field.js",
