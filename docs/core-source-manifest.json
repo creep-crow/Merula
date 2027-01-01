@@ -3643,7 +3643,7 @@
     },
     {
       "path": "modules/pcm-capture/pcm_scan_gate.h",
-      "sha256": "3340aa7ef67503980bc2c122916bdd8da1553c68c5f62f53c422896de88edeb2"
+      "sha256": "49b4982133330985a7c943747b90cd046e5c293453608f38276d1db93f3cade2"
     },
     {
       "path": "modules/pcm-capture/pcm_source_pool.h",
@@ -3663,7 +3663,7 @@
     },
     {
       "path": "modules/pcm-capture/scan_gate_test.cpp",
-      "sha256": "d39b97ae1e5faaace54faa2a372977062e17f8f4badc0e8d6738bd902e5da168"
+      "sha256": "6757192c4ca05c732f4884faa6c79dfb261363a8b0c09287068088d054941d23"
     },
     {
       "path": "modules/pcm-capture/test_multi_capture.cpp",

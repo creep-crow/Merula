@@ -51,6 +51,8 @@ inline bool pcm_enable_session_notifications(RegisterFn&& registerNotification,
 struct PcmScanGateConfig {
     uint32_t expiryCheckIntervalMs = 25;
     uint32_t emptyFastIntervalMs = 50;
+    uint32_t idleEmptyMaxMs = 2000;
+    uint32_t noHooksIdleEmptyMaxMs = 1000;
     uint32_t fastIntervalMs = 500;
     uint32_t steadyInitialMs = 4000;
     uint32_t steadyMaxMs = 60000;
@@ -64,6 +66,8 @@ struct PcmScanGate {
     PcmScanGateConfig config{};
     bool hasScanned = false;
     bool inSteadyBackoff = false;
+    bool inIdleBackoff = false;
+    bool lastAllowedEmpty = false;
     uint32_t currentBackoffMs = 0;
     uint64_t nextScanDueNs = 0;
     uint64_t scansRun = 0;
@@ -74,6 +78,7 @@ struct PcmScanGate {
 
     void reset_to_fast() {
         inSteadyBackoff = false;
+        inIdleBackoff = false;
         currentBackoffMs = config.fastIntervalMs;
         nextScanDueNs = 0;
     }
@@ -113,10 +118,25 @@ struct PcmScanGate {
 
         if (activeSlots == 0) {
             inSteadyBackoff = false;
-            currentBackoffMs = allowedEmpty ? config.emptyFastIntervalMs : config.fastIntervalMs;
+            const uint32_t initialMs = allowedEmpty ? config.emptyFastIntervalMs : config.fastIntervalMs;
+            const uint32_t maxMs = allowedEmpty
+                ? (sessionHooksAvailable ? config.idleEmptyMaxMs : config.noHooksIdleEmptyMaxMs)
+                : (sessionHooksAvailable
+                       ? config.steadyMaxMs
+                       : (multi ? config.noHooksMultiMaxMs : config.noHooksSingleMaxMs));
+            if (!inIdleBackoff || allowedEmpty != lastAllowedEmpty || wakeFlags != PCM_WAKE_NONE) {
+                inIdleBackoff = true;
+                lastAllowedEmpty = allowedEmpty;
+                currentBackoffMs = (std::min)(initialMs, maxMs);
+            } else {
+                const uint64_t doubled = static_cast<uint64_t>(currentBackoffMs) * 2ULL;
+                currentBackoffMs = static_cast<uint32_t>((std::min)(doubled, static_cast<uint64_t>(maxMs)));
+            }
             nextScanDueNs = nowNs + static_cast<uint64_t>(currentBackoffMs) * ns_per_ms;
             return;
         }
+
+        inIdleBackoff = false;
 
         // If a new session notification woke discovery before the app started
         // committing PCM frames, schedule one fast follow-up probe before backing off.
@@ -147,10 +167,10 @@ struct PcmScanGate {
     uint32_t wait_timeout_ms(uint64_t nowNs, uint32_t activeSlots) const {
         if (!hasScanned || nowNs >= nextScanDueNs) return 0;
         const uint64_t remainingNs = nextScanDueNs - nowNs;
-        const uint64_t remainingMs = (remainingNs + ns_per_ms - 1) / ns_per_ms;
+        const uint64_t remainingMs = remainingNs / ns_per_ms + ((remainingNs % ns_per_ms) ? 1ULL : 0ULL);
         if (activeSlots > 0) {
             return static_cast<uint32_t>((std::min)(remainingMs, static_cast<uint64_t>(config.expiryCheckIntervalMs)));
         }
-        return static_cast<uint32_t>((std::min)(remainingMs, static_cast<uint64_t>(config.fastIntervalMs)));
+        return static_cast<uint32_t>((std::min)(remainingMs, static_cast<uint64_t>(UINT32_MAX)));
     }
 };
