@@ -8,24 +8,13 @@ from pathlib import Path
 import threading
 import time
 
-from .rig_session import EventTail, TRACKERS, ROOT, atomic_json
-
-LAB = (
-    ROOT
-    / "work/lsac-binaries/LabRecorder-1.18.0/LabRecorder-1.18.0-Win_amd64/LabRecorderCLI.exe"
+from .capture_runner import (
+    DEFAULT_AUDIO,
+    LAB,
+    load_tap_policy,
+    run_capture_session,
 )
-DEFAULT_AUDIO = dict(
-    endpoint_id="{0.0.1.00000000}.{324d001e-318b-4f8c-b208-5cc6a9324821}",
-    rate=48000,
-    channels=4,
-    container_bits=24,
-    valid_bits=24,
-    format="PCM",
-    mode="exclusive",
-    channel_order_verified=False,
-    normalization="unverified",
-    mic_position="unchanged_not_read",
-)
+from .rig_session import EventTail, TRACKERS
 
 
 def live_state(folder, max_age=3):
@@ -76,7 +65,6 @@ def run(
     play_on_marker=None,
     stop_after_playback=False,
 ):
-    from .session import Session, replay_check
     from .windows import capture
 
     if not 0 < seconds <= 3600:
@@ -132,11 +120,7 @@ def run(
         time.sleep(0.1)
         state = live_state(source)
     settings = json.loads((source / "rig.json").read_text(encoding="utf-8"))
-    policy = json.loads(
-        (Path(__file__).resolve().parents[1] / "tap-policy.json").read_text(
-            encoding="utf-8"
-        )
-    )
+    policy = load_tap_policy()
     user_config = dict(config or {})
     user_config.update(
         schema=1,
@@ -168,96 +152,73 @@ def run(
             trigger_operator_marker=play_on_marker,
             timestamp_basis="API_QPC_not_acoustic_DAC_start",
         )
-    session = Session(out, user_config, LAB)
-    ready = threading.Event()
     trigger = threading.Event()
     counts = Counter()
     device_counts = Counter()
     last_pose_lsl = {}
-    failures = []
-    # Session may spend seconds waiting for LabRecorder subscriptions. Start
-    # following only now: replaying that backlog can overflow the live queue
-    # before audio has even started and can falsely satisfy readiness.
-    tail = EventTail(source / "events.jsonl", at_end=True)
-
-    def submit(e, raw=None):
-        counts[e["kind"]] += 1
-        if e.get("serial") in TRACKERS.values() and (
-            e["kind"] != "pose" or e.get("valid")
-        ):
-            device_counts[(e["serial"], e["kind"])] += 1
-        if e.get("serial") in TRACKERS.values() and e["kind"] == "pose":
-            last_pose_lsl[e["serial"]] = (
-                e.get("arrival_lsl") if e.get("valid") else None
-            )
-        return session.submit(e, raw)
-
-    def guard(fn):
-        def target():
-            try:
-                fn()
-            except BaseException as exc:
-                failures.append(repr(exc))
-                session.stop.set()
-
-        thread = threading.Thread(target=target)
-        thread.start()
-        return thread
-
-    def forward():
-        last_check = 0
-        while not session.stop.is_set():
-            for e in tail.read():
-                e["source_world_id"] = settings["world_id"]
-                if (
-                    play_on_marker is not None
-                    and e.get("kind") == "operator_marker"
-                    and e.get("label") == play_on_marker
-                ):
-                    trigger.set()
-                if not submit(e):
-                    return
-            if time.monotonic() - last_check > 1:
-                fresh = live_state(source)
-                if fresh["world_id"] != settings["world_id"]:
-                    raise ValueError("Rig world changed during capture")
-                last_check = time.monotonic()
-            session.stop.wait(0.005)
-
-    tracker = guard(forward)
-    audio = guard(lambda: capture(user_config["audio"], session.stop, submit, ready))
-    started = None
-    playback_thread = None
     playback_result = {}
     render_stop = threading.Event()
     operator_finished = False
     finish_at = None
-    try:
-        deadline = time.monotonic() + 15
-        while not session.stop.is_set() and time.monotonic() < deadline:
-            if ready.is_set() and streams_ready(
-                counts,
-                device_counts,
-                last_pose_lsl,
-                session.lsl.local_clock(),
-                required_serials,
+    playback_done_at = None
+    submit_fn = None
+
+    def start_producers(ctx):
+        nonlocal submit_fn
+        # Session may spend seconds waiting for LabRecorder subscriptions. Start
+        # following only now: replaying that backlog can overflow the live queue
+        # before audio has even started and can falsely satisfy readiness.
+        tail = EventTail(source / "events.jsonl", at_end=True)
+
+        def submit(e, raw=None):
+            counts[e["kind"]] += 1
+            if e.get("serial") in TRACKERS.values() and (
+                e["kind"] != "pose" or e.get("valid")
             ):
-                break
-            time.sleep(0.05)
-        else:
-            raise RuntimeError(
-                "Audio/tracker streams failed readiness: " + repr(failures)
-            )
-        started = time.time()
-        deadline = time.monotonic() + seconds
+                device_counts[(e["serial"], e["kind"])] += 1
+            if e.get("serial") in TRACKERS.values() and e["kind"] == "pose":
+                last_pose_lsl[e["serial"]] = (
+                    e.get("arrival_lsl") if e.get("valid") else None
+                )
+            return ctx.session.submit(e, raw)
+
+        submit_fn = submit
+
+        def forward():
+            last_check = 0
+            while not ctx.session.stop.is_set():
+                for e in tail.read():
+                    e["source_world_id"] = settings["world_id"]
+                    if (
+                        play_on_marker is not None
+                        and e.get("kind") == "operator_marker"
+                        and e.get("label") == play_on_marker
+                    ):
+                        trigger.set()
+                    if not submit(e):
+                        return
+                if time.monotonic() - last_check > 1:
+                    fresh = live_state(source)
+                    if fresh["world_id"] != settings["world_id"]:
+                        raise ValueError("Rig world changed during capture")
+                    last_check = time.monotonic()
+                ctx.session.stop.wait(0.005)
+
+        tracker = ctx.guard(forward)
+        audio = ctx.guard(
+            lambda: capture(user_config["audio"], ctx.session.stop, submit, ctx.ready)
+        )
+        return audio, tracker
+
+    def on_ready(ctx, started):
         if playback_plan is not None:
             from .playback import play
 
             def render():
                 while play_on_marker is not None and not trigger.wait(0.05):
-                    if session.stop.is_set() or render_stop.is_set():
+                    if ctx.session.stop.is_set() or render_stop.is_set():
                         return
-                if render_stop.wait(playback_delay) or session.stop.is_set():
+                if render_stop.wait(playback_delay) or ctx.session.stop.is_set():
                     return
                 playback_result.update(
                     play(
@@ -267,77 +228,56 @@ def run(
                         mode="shared",
                         confirm_playback=True,
                         stop=render_stop,
-                        submit=submit,
+                        submit=submit_fn,
                         prepared_reference=prepared_reference,
                     )
                 )
 
-            playback_thread = guard(render)
-        print("READY_FOR_USER_ACTION", flush=True)
-        playback_done_at = None
-        while (
-            not session.stop.is_set()
-            and time.monotonic() < deadline
-            and not (out / "STOP").exists()
-        ):
-            atomic_json(
-                out / "live-status.json",
-                dict(
-                    phase="ready",
-                    purpose=purpose,
-                    ready_unix=started,
-                    elapsed_seconds=time.time() - started,
-                    counts=dict(counts),
-                    failures=failures,
-                    playback_triggered=trigger.is_set(),
-                    playback_status=playback_result.get("status"),
-                    operator_finishing=operator_finished,
-                ),
-            )
-            if (out / "FINISH.json").exists() and finish_at is None:
-                request = json.loads((out / "FINISH.json").read_text(encoding="utf-8"))
-                if request.get("kind") != "operator_finish":
-                    raise ValueError("Unknown finish request")
-                operator_finished = True
-                finish_at = time.monotonic()
-                render_stop.set()
-                submit(
-                    dict(
-                        kind="operator_finish",
-                        arrival_lsl=session.lsl.local_clock(),
-                        request_unix=request.get("request_unix"),
-                    )
-                )
-            if finish_at is not None and time.monotonic() - finish_at >= 3:
-                break
-            if (
-                stop_after_playback
-                and playback_result.get("status")
-                == "completed_not_acoustically_verified"
-            ):
-                if playback_done_at is None:
-                    playback_done_at = time.monotonic()
-                if time.monotonic() - playback_done_at >= 3:
-                    break
-            time.sleep(0.2)
-    except BaseException as exc:
-        failures.append(repr(exc))
-        raise
-    finally:
-        render_stop.set()
-        session.stop.set()
-        audio.join(timeout=8)
-        tracker.join(timeout=8)
-        if playback_thread:
-            playback_thread.join(timeout=8)
-        if audio.is_alive() or tracker.is_alive():
-            failures.append("producer_not_stopped")
-        if playback_thread and playback_thread.is_alive():
-            failures.append("playback_not_stopped")
-        result = session.close()
-        result.update(
-            capture_failures=failures, ready_unix=started, world_id=settings["world_id"]
+            ctx.playback_thread = ctx.guard(render)
+
+    def build_live_status(ctx, started):
+        return dict(
+            phase="ready",
+            purpose=purpose,
+            ready_unix=started,
+            elapsed_seconds=time.time() - started,
+            counts=dict(counts),
+            failures=ctx.failures,
+            playback_triggered=trigger.is_set(),
+            playback_status=playback_result.get("status"),
+            operator_finishing=operator_finished,
         )
+
+    def on_poll_tick(ctx):
+        nonlocal operator_finished, finish_at, playback_done_at
+        if (out / "FINISH.json").exists() and finish_at is None:
+            request = json.loads((out / "FINISH.json").read_text(encoding="utf-8"))
+            if request.get("kind") != "operator_finish":
+                raise ValueError("Unknown finish request")
+            operator_finished = True
+            finish_at = time.monotonic()
+            render_stop.set()
+            submit_fn(
+                dict(
+                    kind="operator_finish",
+                    arrival_lsl=ctx.session.lsl.local_clock(),
+                    request_unix=request.get("request_unix"),
+                )
+            )
+        if finish_at is not None and time.monotonic() - finish_at >= 3:
+            return True
+        if (
+            stop_after_playback
+            and playback_result.get("status") == "completed_not_acoustically_verified"
+        ):
+            if playback_done_at is None:
+                playback_done_at = time.monotonic()
+            if time.monotonic() - playback_done_at >= 3:
+                return True
+        return False
+
+    def finalize_result(result, failures):
+        result["world_id"] = settings["world_id"]
         if playback_plan is not None:
             result["playback"] = playback_result
             outcome = playback_outcome(playback_result, operator_finished)
@@ -347,18 +287,36 @@ def run(
                 failures.append("playback_incomplete")
             if outcome == "operator_finished_before_playback" and not failures:
                 result["status"] = "recorded_background_only"
-        if failures:
-            result["status"] = "incomplete"
-        atomic_json(out / "result.json", result)
-        atomic_json(
-            out / "live-status.json",
-            dict(phase="closed", counts=dict(counts), failures=failures),
-        )
-    result["replay"] = replay_check(out)
-    if result["replay"]["errors"]:
-        result["status"] = "incomplete"
-    atomic_json(out / "result.json", result)
-    return result
+
+    return run_capture_session(
+        out,
+        user_config,
+        seconds,
+        start_producers=start_producers,
+        is_ready=lambda session: streams_ready(
+            counts,
+            device_counts,
+            last_pose_lsl,
+            session.lsl.local_clock(),
+            required_serials,
+        ),
+        readiness_failure_message=lambda failures: (
+            "Audio/tracker streams failed readiness: " + repr(failures)
+        ),
+        ready_marker="READY_FOR_USER_ACTION",
+        build_live_status=build_live_status,
+        get_closed_counts=lambda: counts,
+        poll_interval=0.2,
+        audio_join_timeout=8,
+        tracker_join_timeout=8,
+        playback_join_timeout=8,
+        producer_not_stopped_message="producer_not_stopped",
+        on_ready=on_ready,
+        on_poll_tick=on_poll_tick,
+        on_shutdown=render_stop.set,
+        finalize_result=finalize_result,
+        labrecorder=LAB,
+    )
 
 
 def main():

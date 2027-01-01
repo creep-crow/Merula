@@ -502,6 +502,85 @@ class BinauralStackTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing call from .*retain_active"):
             self.run_gate(symbols, records, rdata)
 
+    def test_process_with_handoff_decode_and_outlined_closure_symbols(self):
+        symbols, records, rdata = fixture(
+            phase2=True,
+            inline_decode=False,
+            outlined_poll=True,
+        )
+        by_name = {stack.logical_name(fn.name): i for i, fn in symbols.items()}
+        decode_addr = by_name[stack.DECODE + f"<{stack.STAGE}::{{closure#0}}>"]
+        no_handoff_closure = (
+            f"{stack.STAGE_PROCESS_HANDOFF}<{stack.STAGE_NO_HANDOFF}>::{{closure#0}}"
+        )
+        symbols[decode_addr].name = f"{stack.DECODE}<{no_handoff_closure}>"
+
+        def add_synthetic(addr, name, callees, size=40):
+            immediate = size.to_bytes(4, "little").hex(" ")
+            insns = [(f"48 81 ec {immediate}", "subq", f"${size:#x}, %rsp")]
+            for target in callees:
+                insns.append(("e8 00 00 00 00", "callq", hex(target)))
+            insns.extend(
+                [
+                    (f"48 81 c4 {immediate}", "addq", f"${size:#x}, %rsp"),
+                    ("c3", "retq", ""),
+                ]
+            )
+            asm = [f"{addr:016x} <{name}>:"]
+            pc = addr
+            for raw, op, arg in insns:
+                asm.append(f"{pc:x}: {raw}\t{op}\t{arg}")
+                pc += len(bytes.fromhex(raw))
+            parsed_symbols = stack.disassembly(asm)
+            parsed_records = stack.unwind_records(
+                "Format: COFF-x86-64\n" + record(addr, pc - addr, size)
+            )
+            symbols.update(parsed_symbols)
+            records.update(parsed_records)
+
+        # Add an unreachable sibling decode_sources for render_jit_subblocks's
+        # FnSubblockHandoff specialization; Stage::process must not treat it as
+        # a missing Stage::process ingest path.
+        jit_addr = max(symbols) + 0x100
+        add_synthetic(
+            jit_addr,
+            (
+                f"{stack.DECODE}<{stack.STAGE_PROCESS_HANDOFF}"
+                "<nsp_croksor::packet::binaural::FnSubblockHandoff<"
+                "nsp_croksor::packet::render_binaural_jit_block::{closure#0}"
+                ">>::{closure#0}>"
+            ),
+            [],
+        )
+        self.assertEqual(self.run_gate(symbols, records, rdata), 19 * 48)
+
+        # Outlining the process_with_handoff<NoSubblockHandoff> render closure
+        # under decode_sources must also be accepted and counted in the stack.
+        transition_addr = by_name[stack.TRANSITION]
+        poll_addr = by_name[stack.POLL]
+        closure_addr = jit_addr + 0x100
+        add_synthetic(
+            closure_addr,
+            f"{stack.STAGE_PROCESS_HANDOFF}::<{stack.STAGE_NO_HANDOFF}>::{{closure#0}}",
+            [poll_addr, transition_addr],
+        )
+        add_synthetic(
+            decode_addr,
+            symbols[decode_addr].name,
+            [closure_addr],
+        )
+        self.assertEqual(self.run_gate(symbols, records, rdata), 20 * 48)
+
+        # A FnSubblockHandoff closure cannot satisfy Stage::process's edge.
+        symbols[closure_addr].name = (
+            f"{stack.STAGE_PROCESS_HANDOFF}::"
+            "<nsp_croksor::packet::binaural::FnSubblockHandoff<()>>::{closure#0}"
+        )
+        with self.assertRaisesRegex(
+            ValueError, "missing SceneIngest -> Transition::render edge"
+        ):
+            self.run_gate(symbols, records, rdata)
+
     def test_phase2_timing_room_and_all_tiers_obey_the_same_combined_limit(self):
         for name, depth in (
             (stack.RETAIN, 5),
