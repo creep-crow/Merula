@@ -751,7 +751,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/bin/merula_binaural_inspect.rs",
-      "sha256": "08c2ed595624389cb3ef0eb73f889bde9651467e9991366e9b9e5d8277ea4373"
+      "sha256": "24c5ed07df094cb679b497e2bd56e175f840eca3c264a8c415b2160dd9a62300"
     },
     {
       "path": "modules/binaural-renderer/src/brir.rs",
@@ -4719,7 +4719,7 @@
     },
     {
       "path": "modules/zig-scheduler/sofa_library_web.zig",
-      "sha256": "5bf2d7012ab0d160db3481ca7cfeb1735a3d2daa42cca2b8c8beda76b579a4e7"
+      "sha256": "c6dd89019b845e7a55ee2094cfb323b159895fe82c13ac62fe347f8757b277cb"
     },
     {
       "path": "modules/zig-scheduler/stop_proof.zig",
