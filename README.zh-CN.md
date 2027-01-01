@@ -37,7 +37,7 @@ python .\modules\visualization-frontend\serve.py
 | 环节 | 功能与使用条件 |
 | --- | --- |
 | 捕获与渲染 | 支持 44.1、48 和 96 kHz PCM 输入，渲染端统一使用 48 kHz。扬声器路径将支持的扩展声床折叠为 7.1.4。Croksor 可使用[带 Merula OLR 补丁的 ROAR 1.2.1](modules/croksor/README.md#roar-speaker-rendering)，也可选用独立的 LIRA 后端。 |
-| [双耳耳机](modules/binaural-renderer/README.md) | 通过 WASAPI 或 ASIO 双声道输出，选择参考串音、动态房间或实测控制室。播放时可切换耳模和房间文件，也可[连接头部追踪器](docs/user-guide.zh-CN.md#头部追踪与重复空间化)。实测范围和待测硬件见[验证记录](docs/binaural/VALIDATION.md)。 |
+| [双耳耳机](modules/binaural-renderer/README.zh-CN.md) | 通过 WASAPI 或 ASIO 双声道输出，选择参考串音、动态房间或实测控制室。播放时可切换耳模和房间文件，也可[连接头部追踪器](docs/user-guide.zh-CN.md#头部追踪与重复空间化)。实测范围和待测硬件见[验证记录](docs/binaural/VALIDATION.md)。 |
 | ASIO | 需安装设备厂商驱动。时钟跟踪会处理缓冲欠载，进入静音和恢复输出时会平滑调整增益。 |
 | Inferno AoIP | 需按网络环境配置接收端订阅。自适应重采样可补偿收发端之间的时钟偏差。 |
 | WASAPI | 实验性的 LSAC 路径使用与回放环境匹配的测量滤波器，将 7.1.4 声道渲染为立体声。独占模式支持 128–1920 帧的周期。 |
