@@ -242,6 +242,51 @@ static void test_parse_and_mapping(void) {
     assert(!strcmp(ini_fault_cat,"LsacFilterUnavailable"));
     assert(nsp_parse_hook_status_ini_fault_category("[NSP]\nFaultCategory=config_invalid\n[OTHER]\nFaultCode=LsacFilterInvalid\n",ini_fault_cat,sizeof(ini_fault_cat)));
     assert(!strcmp(ini_fault_cat,"config_invalid"));
+
+    /* Duplicate-key semantics: status parser uses last-valid-wins and fails immediately on invalid Code/CheckedAt. */
+    assert(nsp_parse_hook_status_ini(
+        "\xEF\xBB\xBF; leading comment\r\n# hash comment\r\n[NSP]\r\n"
+        "Code=10\r\nCheckedAt=100\r\nRequestId=first\r\n"
+        ";Code=999\r\n#CheckedAt=bad\r\n"
+        "Code=0\r\nCheckedAt=200\r\nRequestId=second\r\n"
+        "Code=\r\nCheckedAt=\r\nRequestId=\r\n",
+        &ini_code,&ini_checked,ini_req,sizeof(ini_req)));
+    assert(ini_code==0 && ini_checked==200ULL && !strcmp(ini_req,"second"));
+    assert(!nsp_parse_hook_status_ini("[NSP]\nCode=10\nCode=999\nCheckedAt=123\nRequestId=abc\n",&ini_code,&ini_checked,ini_req,sizeof(ini_req)));
+    assert(!nsp_parse_hook_status_ini("[NSP]\nCode=10\nCheckedAt=123\nCheckedAt=bad\nRequestId=abc\n",&ini_code,&ini_checked,ini_req,sizeof(ini_req)));
+    char small_req[8]={0};
+    assert(nsp_parse_hook_status_ini("[NSP]\nCode=10\nCheckedAt=123\nRequestId=ok\nRequestId=toolongreq\n",&ini_code,&ini_checked,small_req,sizeof(small_req)));
+    assert(!strcmp(small_req,"ok"));
+
+    /* Duplicate-key semantics: fault parser uses first-occurrence-wins for both FaultCategory and FaultCode. */
+    assert(nsp_parse_hook_status_ini_fault_category(
+        "\xEF\xBB\xBF; comment\r\n# comment\r\n[nsp]\r\n"
+        "FaultCategory = config_invalid\r\nFaultCategory = hook_activation\r\nFaultCategory =\r\n"
+        "FaultCode = LsacFilterInvalid\r\nFaultCode = LsacFilterUnavailable\r\n",
+        ini_fault_cat,sizeof(ini_fault_cat)));
+    assert(!strcmp(ini_fault_cat,"LsacFilterInvalid"));
+    /* Empty or oversized first FaultCategory must fail rather than falling through to a later valid FaultCategory. */
+    assert(!nsp_parse_hook_status_ini_fault_category("[NSP]\nFaultCategory=\nFaultCategory=hook_activation\n",ini_fault_cat,sizeof(ini_fault_cat)));
+    assert(ini_fault_cat[0]==0);
+    char small_cat[8]="stale";
+    assert(!nsp_parse_hook_status_ini_fault_category("[NSP]\nFaultCategory=oversized_cat\nFaultCategory=ok\n",small_cat,sizeof(small_cat)));
+    assert(small_cat[0]==0);
+    /* Empty or oversized (>=64) first FaultCode must skip filtering rather than reading a later FaultCode. */
+    assert(nsp_parse_hook_status_ini_fault_category(
+        "[NSP]\nFaultCategory=config_invalid\nFaultCode=\nFaultCode=LsacFilterInvalid\n",
+        ini_fault_cat,sizeof(ini_fault_cat)));
+    assert(!strcmp(ini_fault_cat,"config_invalid"));
+    assert(nsp_parse_hook_status_ini_fault_category(
+        "[NSP]\nFaultCode=0123456789012345678901234567890123456789012345678901234567890123\n"
+        "FaultCode=LsacFilterUnavailable\nFaultCategory=config_invalid\n",
+        ini_fault_cat,sizeof(ini_fault_cat)));
+    assert(!strcmp(ini_fault_cat,"config_invalid"));
+    /* NULL text must still clear out[0] before returning 0. */
+    strcpy(ini_fault_cat,"stale");
+    assert(!nsp_parse_hook_status_ini_fault_category(NULL,ini_fault_cat,sizeof(ini_fault_cat)));
+    assert(ini_fault_cat[0]==0);
+    assert(!nsp_parse_hook_status_ini_fault_category("[NSP]\nFaultCategory=ok\n",NULL,sizeof(ini_fault_cat)));
+    assert(!nsp_parse_hook_status_ini_fault_category("[NSP]\nFaultCategory=ok\n",ini_fault_cat,1));
 #ifdef _WIN32
     assert(nsp_fault_text_id(L"LsacFilterInvalid")==TXT_NSP_LSAC_INVALID);
     assert(nsp_fault_text_id(L"LsacFilterUnavailable")==TXT_NSP_LSAC_UNAVAILABLE);
