@@ -27,7 +27,6 @@ use std::{
     thread,
 };
 
-pub const INDEX_VERSION: u32 = 1;
 const ERB_BANDS: usize = 28;
 const ERB_LOW: f64 = 700.0;
 const ERB_HIGH: f64 = 18_000.0;
@@ -139,14 +138,6 @@ pub struct ClusterCandidate {
     pub cluster_id: usize,
     pub eligible_elevation: bool,
     pub horizontal_ring_only: bool,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct InspectionSummary {
-    pub scanned: usize,
-    pub accepted: usize,
-    pub rejected: usize,
-    pub duplicates: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -275,9 +266,6 @@ pub fn sha256_hex(content: &[u8]) -> String {
 pub fn inspect_file(path: &Path) -> Result<SofaLibraryEntry, String> {
     inspect_file_with_features(path, true)
 }
-pub fn inspect_file_metadata(path: &Path) -> Result<SofaLibraryEntry, String> {
-    inspect_file_with_features(path, false)
-}
 fn inspect_file_with_features(
     path: &Path,
     compute_auditory_features: bool,
@@ -290,9 +278,6 @@ fn inspect_file_with_features(
         &bytes,
         compute_auditory_features,
     )
-}
-pub fn inspect_path(path: &Path) -> Result<SofaLibraryEntry, String> {
-    inspect_file(path)
 }
 
 /// Inspect a sorted batch of SOFA paths in parallel while preserving exact
@@ -354,10 +339,6 @@ pub fn inspect_paths_parallel(
         .into_iter()
         .map(|slot| slot.unwrap_or_else(|| Err("SOFA worker panicked".into())))
         .collect()
-}
-
-pub fn inspect_bytes(path: String, bytes: &[u8]) -> Result<SofaLibraryEntry, String> {
-    inspect_bytes_inner(path, bytes, true)
 }
 
 fn inspect_bytes_inner(
@@ -647,30 +628,153 @@ fn compute_features(
     }
 }
 
-fn auditory_distance_one_way(first: &SofaLibraryEntry, second: &SofaLibraryEntry) -> Option<f32> {
-    let (Some(first_features), Some(second_features)) = (&first.features, &second.features) else {
-        return None;
+const UNIT_NORM_SQ_TOL: f64 = 1e-3;
+// Upper bound on chord length for two unit-ish vectors (|norm^2 - 1| <= 1e-3)
+// within MATCH_TOLERANCE_DEG (5 deg): sqrt(2 * (1 - cos(5 deg) + 1e-3)) ~= 0.09804.
+// Using cell size 0.105 > 0.09804 guarantees every valid match lies within the
+// 3x3x3 neighborhood of the query direction's cell.
+const SPATIAL_CELL_SIZE: f64 = 0.105;
+// For norm^2 <= 1 + 1e-3, |coord| <= sqrt(1.001) < 1.0005, so
+// floor(coord / 0.105) is in [-10, 9]; shifting by +10 maps into 0..20.
+const SPATIAL_GRID_OFFSET: i32 = 10;
+const SPATIAL_GRID_DIM: usize = 20;
+const SPATIAL_GRID_CELLS: usize = SPATIAL_GRID_DIM * SPATIAL_GRID_DIM * SPATIAL_GRID_DIM;
+const SPATIAL_INDEX_MIN_DIRS: usize = 32;
+
+fn is_unit_direction(dir: [f32; 3]) -> bool {
+    let x = f64::from(dir[0]);
+    let y = f64::from(dir[1]);
+    let z = f64::from(dir[2]);
+    if !(x.is_finite() && y.is_finite() && z.is_finite()) {
+        return false;
+    }
+    let norm_sq = x * x + y * y + z * z;
+    (norm_sq - 1.0).abs() <= UNIT_NORM_SQ_TOL
+}
+
+fn all_unit_directions(cells: &[DirectionalFeatures]) -> bool {
+    cells.iter().all(|cell| is_unit_direction(cell.direction))
+}
+
+fn spatial_cell_coords(dir: [f32; 3]) -> (usize, usize, usize) {
+    let axis = |v: f32| -> usize {
+        let bin = (f64::from(v) / SPATIAL_CELL_SIZE).floor() as i32 + SPATIAL_GRID_OFFSET;
+        bin.clamp(0, (SPATIAL_GRID_DIM - 1) as i32) as usize
     };
+    (axis(dir[0]), axis(dir[1]), axis(dir[2]))
+}
+
+fn spatial_cell_id(cx: usize, cy: usize, cz: usize) -> usize {
+    (cx * SPATIAL_GRID_DIM + cy) * SPATIAL_GRID_DIM + cz
+}
+
+struct DirectionSpatialIndex {
+    offsets: Vec<usize>,
+    indices: Vec<usize>,
+}
+
+impl DirectionSpatialIndex {
+    fn build(cells: &[DirectionalFeatures], is_unit: bool) -> Option<Self> {
+        if !is_unit || cells.len() < SPATIAL_INDEX_MIN_DIRS {
+            return None;
+        }
+        let mut counts = vec![0usize; SPATIAL_GRID_CELLS];
+        for cell in cells {
+            let (cx, cy, cz) = spatial_cell_coords(cell.direction);
+            counts[spatial_cell_id(cx, cy, cz)] += 1;
+        }
+        let mut offsets = Vec::with_capacity(SPATIAL_GRID_CELLS + 1);
+        let mut sum = 0usize;
+        for &count in &counts {
+            offsets.push(sum);
+            sum += count;
+        }
+        offsets.push(sum);
+        let mut cursor = offsets[..SPATIAL_GRID_CELLS].to_vec();
+        let mut indices = vec![0usize; cells.len()];
+        for (idx, cell) in cells.iter().enumerate() {
+            let (cx, cy, cz) = spatial_cell_coords(cell.direction);
+            let id = spatial_cell_id(cx, cy, cz);
+            indices[cursor[id]] = idx;
+            cursor[id] += 1;
+        }
+        Some(Self { offsets, indices })
+    }
+}
+
+fn match_direction_pairs(
+    first_cells: &[DirectionalFeatures],
+    second_cells: &[DirectionalFeatures],
+    first_is_unit: bool,
+    second_index: Option<&DirectionSpatialIndex>,
+) -> Vec<(usize, usize)> {
     let cos_limit = MATCH_TOLERANCE_DEG.to_radians().cos() - 1e-12;
-    let mut candidates = Vec::new();
-    for (first_index, first_cell) in first_features.direction_features.iter().enumerate() {
-        let fx = f64::from(first_cell.direction[0]);
-        let fy = f64::from(first_cell.direction[1]);
-        let fz = f64::from(first_cell.direction[2]);
-        let mut best: Option<(usize, f64)> = None;
-        for (second_index, second_cell) in second_features.direction_features.iter().enumerate() {
-            let dot = (fx * f64::from(second_cell.direction[0])
-                + fy * f64::from(second_cell.direction[1])
-                + fz * f64::from(second_cell.direction[2]))
-            .clamp(-1., 1.);
-            if dot >= cos_limit && best.is_none_or(|(_, best_dot)| dot > best_dot) {
-                best = Some((second_index, dot));
+    let mut candidates = Vec::with_capacity(first_cells.len());
+    if let Some(index) = second_index.filter(|_| first_is_unit) {
+        for (first_index, first_cell) in first_cells.iter().enumerate() {
+            let fx = f64::from(first_cell.direction[0]);
+            let fy = f64::from(first_cell.direction[1]);
+            let fz = f64::from(first_cell.direction[2]);
+            let (cx, cy, cz) = spatial_cell_coords(first_cell.direction);
+            let x_lo = cx.saturating_sub(1);
+            let x_hi = (cx + 1).min(SPATIAL_GRID_DIM - 1);
+            let y_lo = cy.saturating_sub(1);
+            let y_hi = (cy + 1).min(SPATIAL_GRID_DIM - 1);
+            let z_lo = cz.saturating_sub(1);
+            let z_hi = (cz + 1).min(SPATIAL_GRID_DIM - 1);
+            let mut best: Option<(usize, f64)> = None;
+            for nx in x_lo..=x_hi {
+                let x_base = nx * SPATIAL_GRID_DIM;
+                for ny in y_lo..=y_hi {
+                    let xy_base = (x_base + ny) * SPATIAL_GRID_DIM;
+                    for nz in z_lo..=z_hi {
+                        let cell_id = xy_base + nz;
+                        let start = index.offsets[cell_id];
+                        let end = index.offsets[cell_id + 1];
+                        for &second_index in &index.indices[start..end] {
+                            let second_cell = &second_cells[second_index];
+                            let dot = (fx * f64::from(second_cell.direction[0])
+                                + fy * f64::from(second_cell.direction[1])
+                                + fz * f64::from(second_cell.direction[2]))
+                            .clamp(-1., 1.);
+                            if dot >= cos_limit
+                                && best.is_none_or(|(best_idx, best_dot)| {
+                                    dot > best_dot || (dot == best_dot && second_index < best_idx)
+                                })
+                            {
+                                best = Some((second_index, dot));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((second_index, best_dot)) = best {
+                let angle = best_dot.acos().to_degrees();
+                if angle <= MATCH_TOLERANCE_DEG {
+                    candidates.push((angle, first_index, second_index));
+                }
             }
         }
-        if let Some((second_index, best_dot)) = best {
-            let angle = best_dot.acos().to_degrees();
-            if angle <= MATCH_TOLERANCE_DEG {
-                candidates.push((angle, first_index, second_index));
+    } else {
+        for (first_index, first_cell) in first_cells.iter().enumerate() {
+            let fx = f64::from(first_cell.direction[0]);
+            let fy = f64::from(first_cell.direction[1]);
+            let fz = f64::from(first_cell.direction[2]);
+            let mut best: Option<(usize, f64)> = None;
+            for (second_index, second_cell) in second_cells.iter().enumerate() {
+                let dot = (fx * f64::from(second_cell.direction[0])
+                    + fy * f64::from(second_cell.direction[1])
+                    + fz * f64::from(second_cell.direction[2]))
+                .clamp(-1., 1.);
+                if dot >= cos_limit && best.is_none_or(|(_, best_dot)| dot > best_dot) {
+                    best = Some((second_index, dot));
+                }
+            }
+            if let Some((second_index, best_dot)) = best {
+                let angle = best_dot.acos().to_degrees();
+                if angle <= MATCH_TOLERANCE_DEG {
+                    candidates.push((angle, first_index, second_index));
+                }
             }
         }
     }
@@ -680,24 +784,34 @@ fn auditory_distance_one_way(first: &SofaLibraryEntry, second: &SofaLibraryEntry
             .then(left.1.cmp(&right.1))
             .then(left.2.cmp(&right.2))
     });
-    let mut used_first = std::collections::BTreeSet::new();
-    let mut used_second = std::collections::BTreeSet::new();
-    let pairs = candidates
+    let mut used_first = vec![false; first_cells.len()];
+    let mut used_second = vec![false; second_cells.len()];
+    candidates
         .into_iter()
         .filter_map(|(_, first_index, second_index)| {
-            if used_first.insert(first_index) && used_second.insert(second_index) {
+            let first_unused = !used_first[first_index];
+            used_first[first_index] = true;
+            if first_unused && !used_second[second_index] {
+                used_second[second_index] = true;
                 Some((first_index, second_index))
             } else {
                 None
             }
         })
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+fn auditory_distance_one_way_with_pairs(
+    first_features: &HrtfFeatures,
+    second_features: &HrtfFeatures,
+    pairs: &[(usize, usize)],
+) -> Option<f32> {
     let total_first: f32 = first_features.weights.iter().copied().sum();
     let total_second: f32 = second_features.weights.iter().copied().sum();
     let shared_weight: f32 = pairs
         .iter()
-        .map(|(first_index, second_index)| {
-            first_features.weights[*first_index].min(second_features.weights[*second_index])
+        .map(|&(first_index, second_index)| {
+            first_features.weights[first_index].min(second_features.weights[second_index])
         })
         .sum();
     if pairs.len() < 3 || shared_weight / total_first.max(total_second).max(1e-6) < 0.10 {
@@ -705,7 +819,7 @@ fn auditory_distance_one_way(first: &SofaLibraryEntry, second: &SofaLibraryEntry
     }
     let mut sum = 0.;
     let mut weight = 0.;
-    for (first_index, second_index) in pairs {
+    for &(first_index, second_index) in pairs {
         let first_cell = &first_features.direction_features[first_index];
         let second_cell = &second_features.direction_features[second_index];
         let mut d = ((first_cell.itd_us - second_cell.itd_us) / 50.0).powi(2)
@@ -733,6 +847,27 @@ fn auditory_distance_one_way(first: &SofaLibraryEntry, second: &SofaLibraryEntry
     let coverage = weight.max(1e-6);
     let shared = shared_weight / total_first.max(total_second).max(1e-6);
     Some((sum / coverage).sqrt() + ((1. - shared).max(0.) * 10.))
+}
+
+fn auditory_distance_one_way(first: &SofaLibraryEntry, second: &SofaLibraryEntry) -> Option<f32> {
+    let (Some(first_features), Some(second_features)) = (&first.features, &second.features) else {
+        return None;
+    };
+    let first_is_unit = all_unit_directions(&first_features.direction_features);
+    let second_index =
+        if first_is_unit && first_features.direction_features.len() >= SPATIAL_INDEX_MIN_DIRS {
+            let second_is_unit = all_unit_directions(&second_features.direction_features);
+            DirectionSpatialIndex::build(&second_features.direction_features, second_is_unit)
+        } else {
+            None
+        };
+    let pairs = match_direction_pairs(
+        &first_features.direction_features,
+        &second_features.direction_features,
+        first_is_unit,
+        second_index.as_ref(),
+    );
+    auditory_distance_one_way_with_pairs(first_features, second_features, &pairs)
 }
 
 pub fn auditory_distance(first: &SofaLibraryEntry, second: &SofaLibraryEntry) -> Option<f32> {
@@ -784,7 +919,134 @@ pub fn cluster_candidates(
             reason: "insufficient eligible candidates".into(),
         };
     }
+    if pool.iter().any(|entry| entry.features.is_none()) {
+        return ClusterPlan::Bypassed {
+            reason: "insufficient shared measured-cell coverage".into(),
+        };
+    }
     let n = pool.len();
+    let mut grid_map: std::collections::HashMap<Vec<[u32; 3]>, usize> =
+        std::collections::HashMap::new();
+    let mut unique_grid_owners: Vec<usize> = Vec::new();
+    let mut subject_grid_ids: Vec<usize> = Vec::with_capacity(n);
+    for (idx, entry) in pool.iter().enumerate() {
+        let features = entry.features.as_ref().expect("checked non-None above");
+        let key: Vec<[u32; 3]> = features
+            .direction_features
+            .iter()
+            .map(|cell| {
+                [
+                    cell.direction[0].to_bits(),
+                    cell.direction[1].to_bits(),
+                    cell.direction[2].to_bits(),
+                ]
+            })
+            .collect();
+        let grid_id = *grid_map.entry(key).or_insert_with(|| {
+            let id = unique_grid_owners.len();
+            unique_grid_owners.push(idx);
+            id
+        });
+        subject_grid_ids.push(grid_id);
+    }
+    let num_grids = unique_grid_owners.len();
+    let grid_is_unit: Vec<bool> = unique_grid_owners
+        .iter()
+        .map(|&owner| {
+            let features = pool[owner]
+                .features
+                .as_ref()
+                .expect("checked non-None above");
+            all_unit_directions(&features.direction_features)
+        })
+        .collect();
+    let grid_indices: Vec<Option<DirectionSpatialIndex>> = unique_grid_owners
+        .iter()
+        .enumerate()
+        .map(|(grid_id, &owner)| {
+            let features = pool[owner]
+                .features
+                .as_ref()
+                .expect("checked non-None above");
+            DirectionSpatialIndex::build(&features.direction_features, grid_is_unit[grid_id])
+        })
+        .collect();
+    let total_grid_pairs = num_grids * num_grids;
+    type GridPairMatch = (usize, Vec<(usize, usize)>);
+    let cached_pairs: Vec<Vec<(usize, usize)>> = if total_grid_pairs >= 6 {
+        let workers = thread::available_parallelism()
+            .map(|c| c.get())
+            .unwrap_or(1)
+            .clamp(1, 8)
+            .min(total_grid_pairs);
+        let next = AtomicUsize::new(0);
+        let shards: Vec<Vec<GridPairMatch>> = thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut local = Vec::new();
+                        loop {
+                            let idx = next.fetch_add(1, AtomicOrdering::Relaxed);
+                            if idx >= total_grid_pairs {
+                                break;
+                            }
+                            let g1 = idx / num_grids;
+                            let g2 = idx % num_grids;
+                            let f1 = pool[unique_grid_owners[g1]]
+                                .features
+                                .as_ref()
+                                .expect("checked non-None above");
+                            let f2 = pool[unique_grid_owners[g2]]
+                                .features
+                                .as_ref()
+                                .expect("checked non-None above");
+                            let matched = match_direction_pairs(
+                                &f1.direction_features,
+                                &f2.direction_features,
+                                grid_is_unit[g1],
+                                grid_indices[g2].as_ref(),
+                            );
+                            local.push((idx, matched));
+                        }
+                        local
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap_or_default())
+                .collect()
+        });
+        let mut flat = vec![Vec::new(); total_grid_pairs];
+        for shard in shards {
+            for (idx, value) in shard {
+                flat[idx] = value;
+            }
+        }
+        flat
+    } else {
+        (0..total_grid_pairs)
+            .map(|idx| {
+                let g1 = idx / num_grids;
+                let g2 = idx % num_grids;
+                let f1 = pool[unique_grid_owners[g1]]
+                    .features
+                    .as_ref()
+                    .expect("checked non-None above");
+                let f2 = pool[unique_grid_owners[g2]]
+                    .features
+                    .as_ref()
+                    .expect("checked non-None above");
+                match_direction_pairs(
+                    &f1.direction_features,
+                    &f2.direction_features,
+                    grid_is_unit[g1],
+                    grid_indices[g2].as_ref(),
+                )
+            })
+            .collect()
+    };
+
     let mut dist = vec![0.0f32; n * n];
     let mut pairs = Vec::with_capacity(n * (n - 1) / 2);
     for left in 0..n {
@@ -792,6 +1054,23 @@ pub fn cluster_candidates(
             pairs.push((left, right));
         }
     }
+    let distance_cached = |left: usize, right: usize| -> Option<f32> {
+        let f_left = pool[left].features.as_ref()?;
+        let f_right = pool[right].features.as_ref()?;
+        let g_left = subject_grid_ids[left];
+        let g_right = subject_grid_ids[right];
+        let lr = auditory_distance_one_way_with_pairs(
+            f_left,
+            f_right,
+            &cached_pairs[g_left * num_grids + g_right],
+        )?;
+        let rl = auditory_distance_one_way_with_pairs(
+            f_right,
+            f_left,
+            &cached_pairs[g_right * num_grids + g_left],
+        )?;
+        Some((lr + rl) * 0.5)
+    };
     let pair_distances: Vec<Option<f32>> = if pairs.len() >= 6 {
         let workers = thread::available_parallelism()
             .map(|c| c.get())
@@ -810,7 +1089,7 @@ pub fn cluster_candidates(
                                 break;
                             }
                             let (left, right) = pairs[idx];
-                            local.push((idx, auditory_distance(&pool[left], &pool[right])));
+                            local.push((idx, distance_cached(left, right)));
                         }
                         local
                     })
@@ -831,7 +1110,7 @@ pub fn cluster_candidates(
     } else {
         pairs
             .iter()
-            .map(|&(left, right)| auditory_distance(&pool[left], &pool[right]))
+            .map(|&(left, right)| distance_cached(left, right))
             .collect()
     };
     for (&(left, right), value) in pairs.iter().zip(pair_distances) {
@@ -844,26 +1123,113 @@ pub fn cluster_candidates(
         dist[right * n + left] = d;
     }
     for i in 0..n {
-        dist[i * n + i] = auditory_distance(&pool[i], &pool[i]).unwrap_or(f32::MAX);
+        let features = pool[i].features.as_ref().expect("checked non-None above");
+        let g = subject_grid_ids[i];
+        let self_pairs = &cached_pairs[g * num_grids + g];
+        dist[i * n + i] = auditory_distance_one_way_with_pairs(features, features, self_pairs)
+            .map(|value| (value + value) * 0.5)
+            .unwrap_or(f32::MAX);
     }
     let cluster_count = max_candidates.min(n);
     let mut medoid_indices: Vec<usize> = (0..cluster_count).collect();
+    let mut is_medoid = vec![false; n];
+    let mut nearest_slot = vec![0usize; n];
+    let mut d_nearest = vec![0.0_f32; n];
+    let mut d_second = vec![0.0_f32; n];
+    let mut slot_deltas = vec![0.0_f64; cluster_count];
+    let mut slot_unprunable = vec![false; cluster_count];
+    let mut trial = vec![0usize; cluster_count];
     loop {
         let current_cost = pam_cost(&dist, n, &medoid_indices);
-        let mut best = (current_cost, medoid_indices.clone());
-        for medoid_slot in 0..medoid_indices.len() {
-            for candidate in 0..n {
-                if medoid_indices.contains(&candidate) {
-                    continue;
+        is_medoid.fill(false);
+        for &medoid in &medoid_indices {
+            is_medoid[medoid] = true;
+        }
+        let mut current_cost_f64 = 0.0_f64;
+        let mut base_unprunable = !current_cost.is_finite();
+        for o in 0..n {
+            let base = o * n;
+            let mut first_dist = f32::MAX;
+            let mut first_slot = 0usize;
+            let mut second_dist = f32::MAX;
+            for (slot, &medoid) in medoid_indices.iter().enumerate() {
+                let d = dist[base + medoid];
+                if d < first_dist {
+                    second_dist = first_dist;
+                    first_dist = d;
+                    first_slot = slot;
+                } else if d < second_dist {
+                    second_dist = d;
                 }
-                let mut trial = medoid_indices.clone();
+            }
+            nearest_slot[o] = first_slot;
+            d_nearest[o] = first_dist;
+            d_second[o] = second_dist;
+            if first_dist == f32::MAX || !first_dist.is_finite() {
+                base_unprunable = true;
+            } else {
+                current_cost_f64 += f64::from(first_dist);
+            }
+        }
+        let mut best = (current_cost, medoid_indices.clone());
+        let mut best_keys: Option<Vec<(String, [u8; 32])>> = None;
+        let mut best_pair: Option<(usize, usize)> = None;
+        for candidate in 0..n {
+            if is_medoid[candidate] {
+                continue;
+            }
+            let mut base_delta = 0.0_f64;
+            slot_deltas.fill(0.0_f64);
+            slot_unprunable.fill(base_unprunable);
+            if !base_unprunable {
+                for o in 0..n {
+                    let d_oc = dist[o * n + candidate];
+                    let dn = d_nearest[o];
+                    if d_oc < dn {
+                        base_delta += f64::from(d_oc) - f64::from(dn);
+                    } else {
+                        let new_d = d_oc.min(d_second[o]);
+                        if new_d == f32::MAX || !new_d.is_finite() {
+                            slot_unprunable[nearest_slot[o]] = true;
+                        } else {
+                            slot_deltas[nearest_slot[o]] += f64::from(new_d) - f64::from(dn);
+                        }
+                    }
+                }
+            }
+            for medoid_slot in 0..cluster_count {
+                if !slot_unprunable[medoid_slot] {
+                    let est_cost = current_cost_f64 + base_delta + slot_deltas[medoid_slot];
+                    let scale = est_cost.abs().max(f64::from(best.0).abs()).max(1.0);
+                    let tol = (n as f64) * f64::from(f32::EPSILON) * 4.0 * scale;
+                    if est_cost > f64::from(best.0) + tol {
+                        continue;
+                    }
+                }
+                trial.copy_from_slice(&medoid_indices);
                 trial[medoid_slot] = candidate;
                 trial.sort_unstable();
                 let cost = pam_cost(&dist, n, &trial);
-                if cost < best.0
-                    || (cost == best.0 && medoid_keys(&pool, &trial) < medoid_keys(&pool, &best.1))
-                {
-                    best = (cost, trial);
+                if cost < best.0 {
+                    best = (cost, trial.clone());
+                    best_keys = None;
+                    best_pair = Some((medoid_slot, candidate));
+                } else if cost == best.0 {
+                    let trial_keys = medoid_keys(&pool, &trial);
+                    let current_best_keys =
+                        best_keys.get_or_insert_with(|| medoid_keys(&pool, &best.1));
+                    let tie_wins = match trial_keys.cmp(current_best_keys) {
+                        Ordering::Less => true,
+                        Ordering::Equal => {
+                            best_pair.is_some_and(|pair| (medoid_slot, candidate) < pair)
+                        }
+                        Ordering::Greater => false,
+                    };
+                    if tie_wins {
+                        best = (cost, trial.clone());
+                        *current_best_keys = trial_keys;
+                        best_pair = Some((medoid_slot, candidate));
+                    }
                 }
             }
         }
@@ -1423,21 +1789,6 @@ pub fn build_candidates_json_with_options(
     }
     out.push_str("]}");
     Ok(out)
-}
-
-pub fn build_candidates_json(
-    contents: &str,
-    max: usize,
-    current: Option<&str>,
-) -> Result<String, String> {
-    build_candidates_json_with_options(
-        contents,
-        &CandidateOptions {
-            max_candidates: max,
-            current_path: current.map(PathBuf::from),
-            ..CandidateOptions::default()
-        },
-    )
 }
 
 pub fn validate_binaural_json(
@@ -2412,12 +2763,123 @@ mod tests {
         }
 
         // Verify exact ClusterPlan parity across multiple max_candidates and current exclusions.
-        for max_candidates in [2, 3, 4] {
+        for max_candidates in [1, 2, 3, 4] {
             for current in [None, Some(entries[0].sha256_hex.as_str())] {
                 let fast_plan = cluster_candidates(&entries, max_candidates, current);
                 let ref_plan = uncached_cluster_candidates(&entries, max_candidates, current);
                 assert_cluster_plans_equal(&fast_plan, &ref_plan);
             }
+        }
+
+        // Verify shared-grid parity (single unique grid across all subjects, D >= 32).
+        let shared_entries: Vec<SofaLibraryEntry> = (0..8)
+            .map(|idx| {
+                let cluster = idx % 3;
+                let (itd, ild, erb) = match idx {
+                    6 | 7 => (90.0, 2.0, 3.0),
+                    _ => (
+                        (cluster as f32) * 70.0 + (idx as f32) * 6.0,
+                        (cluster as f32) * 2.0 + (idx as f32) * 0.35,
+                        (cluster as f32) * 2.5 - (idx as f32) * 0.25,
+                    ),
+                };
+                synthetic_subject(20 + idx, &base_grid, itd, ild, erb)
+            })
+            .collect();
+        for left in 0..shared_entries.len() {
+            for right in 0..shared_entries.len() {
+                let fast = auditory_distance(&shared_entries[left], &shared_entries[right]);
+                let reference =
+                    unprefiltered_auditory_distance(&shared_entries[left], &shared_entries[right]);
+                assert_eq!(
+                    fast.map(f32::to_bits),
+                    reference.map(f32::to_bits),
+                    "shared-grid distance mismatch for pair ({left}, {right})"
+                );
+            }
+        }
+        for max_candidates in [1, 2, 3, 4] {
+            let fast_plan = cluster_candidates(&shared_entries, max_candidates, None);
+            let ref_plan = uncached_cluster_candidates(&shared_entries, max_candidates, None);
+            assert_cluster_plans_equal(&fast_plan, &ref_plan);
+        }
+
+        // Verify duplicate-direction parity (exact equal-dot tie-breaking and non-zero self-distance).
+        let mut dup_grid = sphere_grid(60, 0.0);
+        for dup_idx in 0..6 {
+            dup_grid.push(dup_grid[dup_idx]);
+        }
+        let mut dup_jitter_grid = sphere_grid(60, 1.5);
+        for dup_idx in 0..6 {
+            dup_jitter_grid.push(dup_jitter_grid[dup_idx]);
+        }
+        let dup_entries: Vec<SofaLibraryEntry> = (0..6)
+            .map(|idx| {
+                let grid = if idx % 2 == 0 {
+                    &dup_grid
+                } else {
+                    &dup_jitter_grid
+                };
+                synthetic_subject(
+                    40 + idx,
+                    grid,
+                    (idx as f32) * 35.0,
+                    (idx as f32) * 1.2,
+                    (idx as f32) * 1.5,
+                )
+            })
+            .collect();
+        for left in 0..dup_entries.len() {
+            for right in 0..dup_entries.len() {
+                let fast = auditory_distance(&dup_entries[left], &dup_entries[right]);
+                let reference =
+                    unprefiltered_auditory_distance(&dup_entries[left], &dup_entries[right]);
+                assert_eq!(
+                    fast.map(f32::to_bits),
+                    reference.map(f32::to_bits),
+                    "duplicate-direction distance mismatch for pair ({left}, {right})"
+                );
+            }
+        }
+        for max_candidates in [1, 2, 3] {
+            let fast_plan = cluster_candidates(&dup_entries, max_candidates, None);
+            let ref_plan = uncached_cluster_candidates(&dup_entries, max_candidates, None);
+            assert_cluster_plans_equal(&fast_plan, &ref_plan);
+        }
+
+        // Verify non-unit direction fallback parity on D >= 32 grids (norm outside 1 +/- 1e-3).
+        let scaled_down_grid: Vec<[f32; 3]> = base_grid
+            .iter()
+            .map(|&[x, y, z]| [x * 0.99, y * 0.99, z * 0.99])
+            .collect();
+        let scaled_up_grid: Vec<[f32; 3]> = base_grid
+            .iter()
+            .map(|&[x, y, z]| [x * 1.01, y * 1.01, z * 1.01])
+            .collect();
+        let non_unit_entries = vec![
+            synthetic_subject(60, &base_grid, 0.0, 0.0, 0.0),
+            synthetic_subject(61, &scaled_down_grid, 45.0, 1.5, 2.0),
+            synthetic_subject(62, &scaled_up_grid, 90.0, 3.0, 4.0),
+            synthetic_subject(63, &scaled_down_grid, -40.0, -1.5, -2.0),
+        ];
+        for left in 0..non_unit_entries.len() {
+            for right in 0..non_unit_entries.len() {
+                let fast = auditory_distance(&non_unit_entries[left], &non_unit_entries[right]);
+                let reference = unprefiltered_auditory_distance(
+                    &non_unit_entries[left],
+                    &non_unit_entries[right],
+                );
+                assert_eq!(
+                    fast.map(f32::to_bits),
+                    reference.map(f32::to_bits),
+                    "non-unit distance mismatch for pair ({left}, {right})"
+                );
+            }
+        }
+        for max_candidates in [1, 2] {
+            let fast_plan = cluster_candidates(&non_unit_entries, max_candidates, None);
+            let ref_plan = uncached_cluster_candidates(&non_unit_entries, max_candidates, None);
+            assert_cluster_plans_equal(&fast_plan, &ref_plan);
         }
 
         // Verify early ClusterPlan::Bypassed when a subject has <3 directions (self-distance=None).

@@ -1,6 +1,7 @@
 // Adapted from BestGreed/NativeSpatialPipe, 2026-12-27.
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import {
  prepare,numeric,parseConfigJson,checkedNumber,decimalKey,finish,setPath,orders,updateSourceSelection,
  outputLayouts,migrateLayout,switchRenderer,switchDeviceRate,switchTrackerSource,deviceChannels,layoutFor,hasStructuralChanges,
@@ -769,11 +770,32 @@ console.log('PASS measured decay trim preserves null and zero and rejects invali
  badDigest.outputProcessing.headphoneCalibration.digest='not-a-digest';
  assert.equal(binauralErrors(badDigest)[0]?.code,'DigestMismatch');
  const safeLibrary=structuredClone(base);
- safeLibrary.binaural.sofaLibrary=['C:/head.sofa',{path:'D:/room.sofa'}];
+ safeLibrary.binaural.sofaLibrary=[{path:'C:/head.sofa',role:'listener'},{path:'D:/room.sofa',role:'room'}];
  assert.deepEqual(binauralErrors(safeLibrary),[]);
+ safeLibrary.binaural.sofaLibrary=['C:/head.sofa'];
+ assert.equal(binauralErrors(safeLibrary)[0]?.field,'binaural.sofaLibrary');
+ safeLibrary.binaural.sofaLibrary=[{path:'D:/room.sofa'}];
+ assert.equal(binauralErrors(safeLibrary)[0]?.field,'binaural.sofaLibrary.role');
  safeLibrary.binaural.sofaLibrary=['//server/head.sofa'];
  assert.equal(binauralErrors(safeLibrary)[0]?.field,'binaural.sofaLibrary');
  console.log('PASS HpTF live classification and calibration/library validation');
+}
+
+{
+ const parityFixturePath=new URL('../zig-scheduler/binaural_validation_parity_fixtures.json',import.meta.url);
+ const {cases}=JSON.parse(fs.readFileSync(parityFixturePath,'utf8'));
+ assert.ok(Array.isArray(cases)&&cases.length>0,'shared binaural parity fixtures must be non-empty');
+ for(const item of cases){
+  const preparedCase=prepare(item.config,'playback');
+  const errs=binauralErrors(preparedCase);
+  if(item.valid){
+   assert.deepEqual(errs,[],`expected valid parity fixture: ${item.name}`);
+  }else{
+   assert.ok(errs.length>0,`expected invalid parity fixture: ${item.name}`);
+   assert.equal(errs[0].field,item.expectedField,`unexpected failing field for parity fixture: ${item.name}`);
+  }
+ }
+ console.log(`PASS shared binaural validation parity fixtures (${cases.length} cases)`);
 }
 
 {
