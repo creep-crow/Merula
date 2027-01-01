@@ -1,5 +1,7 @@
 #pragma once
-#ifdef NSP_VOCAL_OPENVINO
+#ifdef NSP_VOCAL_CUSTOM_MODEL
+// Unit tests supply a deterministic VocalModel before including joint_pipeline.h.
+#elif defined(NSP_VOCAL_OPENVINO)
 #ifdef NSP_VOCAL_SHARED_OUTPUT
 #include "vocal_model_shared_npu.h"
 #else

@@ -119,6 +119,7 @@ struct Joint {
  uint64_t inferenceCpuTicks=0,postCpuTicks=0;
  unsigned fsDelay=0;uint64_t write=0;int64_t srcDelay=0;std::string failure;
  Joint(const wchar_t*path,const wchar_t*fsPath,bool verify=false,bool trace=false):model(path),traceEnabled(trace){
+  if(!event||!postEvent){if(event){CloseHandle(event);event=nullptr;}if(postEvent){CloseHandle(postEvent);postEvent=nullptr;}throw std::runtime_error("Worker event creation failed");}
 #ifdef NSP_JOINT_DUAL_WORKER
   if(trace)throw std::runtime_error("Detailed trace currently targets the original single-worker path");
 #endif
@@ -212,8 +213,8 @@ struct Joint {
   hopFile<<"hop,inputFirst,inputFrames,submittedNs,workerBeginNs,inferBeginNs,inferEndNs\n";for(const auto&h:hopTraces)hopFile<<h.id<<','<<h.inputFirst<<','<<B<<','<<h.submitted-origin<<','<<h.workerBegin-origin<<','<<h.inferBegin-origin<<','<<h.inferEnd-origin<<'\n';
   pubFile<<"first,frames,hop,fsBeginNs,fsEndNs,readyNs\n";for(const auto&p:publicationTraces)pubFile<<p.first<<','<<p.frames<<','<<p.hop<<','<<p.fsBegin-origin<<','<<p.fsEnd-origin<<','<<p.ready-origin<<'\n';
  }
- void finishWorkers(){stop=true;SetEvent(event);if(worker.joinable())worker.join();postStop=true;SetEvent(postEvent);if(postWorker.joinable())postWorker.join();}
- ~Joint(){finishWorkers();if(auto ready=resultEvent.load())CloseHandle(ready);if(referenceFs)referenceClose(referenceFs);if(fs)fsClose(fs);if(fsModule)FreeLibrary(fsModule);CloseHandle(event);CloseHandle(postEvent);}
+ void finishWorkers(){stop=true;if(event)SetEvent(event);if(worker.joinable())worker.join();postStop=true;if(postEvent)SetEvent(postEvent);if(postWorker.joinable())postWorker.join();}
+ ~Joint(){finishWorkers();if(auto ready=resultEvent.load())CloseHandle(ready);if(referenceFs)referenceClose(referenceFs);if(fs)fsClose(fs);if(fsModule)FreeLibrary(fsModule);if(event)CloseHandle(event);if(postEvent)CloseHandle(postEvent);}
  void recordFailure(const std::exception&e){std::lock_guard<std::mutex>lock(failureMutex);failure=e.what();errors++;}
  void enqueueVocal(uint64_t origin,uint64_t firstUp,const float*l,const float*r,unsigned frames,unsigned epoch,bool steady){
   if(frames>512)throw std::runtime_error("Vocal handoff capacity");auto&job=postQueue[postWrite%postQueue.size()];if(job.ready.load(std::memory_order_acquire)){postDrops++;throw std::runtime_error("Vocal handoff queue full");}
@@ -232,7 +233,7 @@ struct Joint {
 #ifdef NSP_VOCAL_SHARED_OUTPUT
   uint64_t activeResyncSeq=0;
 #endif
-  while(true){const uint64_t safeOrigin=workerOrigin.load(std::memory_order_acquire);auto&job=postQueue[read%postQueue.size()];if(!job.ready.load(std::memory_order_acquire)){advanceRawConsumed(safeOrigin);if(postStop.load())break;WaitForSingleObject(postEvent,5);continue;}
+  while(true){const uint64_t safeOrigin=workerOrigin.load(std::memory_order_acquire);auto&job=postQueue[read%postQueue.size()];if(!job.ready.load(std::memory_order_acquire)){advanceRawConsumed(safeOrigin);if(postStop.load(std::memory_order_acquire))break;if(WaitForSingleObject(postEvent,INFINITE)!=WAIT_OBJECT_0){recordFailure(std::runtime_error("Post worker event wait failed"));break;}continue;}
 #ifdef NSP_VOCAL_SHARED_OUTPUT
    if(job.sharedL&&job.resyncSeq<activeResyncSeq){
     // Discard stale shared jobs queued before run() re-anchored for this resync.
@@ -342,7 +343,7 @@ struct Joint {
   uint64_t seenResyncSeq=0;
 #endif
   std::array<float,512>dl{},dr{},ul{},ur{};std::array<float,256>chunk{};
-  while(!stop){auto&s=queue[read%Q];if(!s.ready.load(std::memory_order_acquire)){WaitForSingleObject(event,5);continue;}
+  while(!stop.load(std::memory_order_acquire)){auto&s=queue[read%Q];if(!s.ready.load(std::memory_order_acquire)){if(stop.load(std::memory_order_acquire))break;if(WaitForSingleObject(event,INFINITE)!=WAIT_OBJECT_0){recordFailure(std::runtime_error("Inference worker event wait failed"));break;}continue;}
    const auto workerBegin=nowNs();
    const bool steady=s.frame>=48000;if(steady)queueUs.add((nowNs()-s.submittedNs)*1e-3);
    try{
