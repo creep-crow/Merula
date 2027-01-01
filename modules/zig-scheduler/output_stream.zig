@@ -70,6 +70,7 @@ pub const Stream = struct {
     pub const slots = 32;
     pub const samples = frames * channels;
     pub const Release = *const fn (?*anyopaque) callconv(.C) void;
+    pub const WakeCallback = *const fn (?*anyopaque) void;
     pub const Lease = struct {
         pcm: [*]const f32,
         frames: u32,
@@ -79,6 +80,9 @@ pub const Stream = struct {
     channel_count: u32 = 12,
     allocator: std.mem.Allocator,
     mutex: std.Thread.Mutex = .{},
+    wake_mutex: std.Thread.Mutex = .{},
+    wake_callback: ?WakeCallback = null,
+    wake_context: ?*anyopaque = null,
     leases: [slots]Lease = undefined,
     head: usize = 0,
     count: usize = 0,
@@ -116,17 +120,31 @@ pub const Stream = struct {
         const allocator = self.allocator;
         allocator.destroy(self);
     }
+    pub fn setWakeCallback(self: *Stream, callback: ?WakeCallback, context: ?*anyopaque) void {
+        self.wake_mutex.lock();
+        defer self.wake_mutex.unlock();
+        self.wake_callback = callback;
+        self.wake_context = context;
+    }
+    fn notifyWake(self: *Stream) void {
+        self.wake_mutex.lock();
+        defer self.wake_mutex.unlock();
+        if (self.wake_callback) |cb| cb(self.wake_context);
+    }
     pub fn pushLease(self: *Stream, first: u64, lease: Lease, tail: bool) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        if (self.eof or self.status.state == .faulted or self.status.state == .done) return error.OutputClosed;
-        if (lease.frames == 0 or lease.frames > frames or first != self.status.received_frames + self.status.dsp_tail_frames or
-            (!tail and self.status.dsp_tail_frames != 0) or first > std.math.maxInt(u64) - @as(u64, lease.frames)) return error.OutputDiscontinuity;
-        if (self.count == slots) return error.OutputQueueFull;
-        self.leases[(self.head + self.count) % slots] = lease;
-        self.count += 1;
-        if (tail) self.status.dsp_tail_frames += lease.frames else self.status.received_frames += lease.frames;
-        self.status.pool_blocks_received += 1;
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            if (self.eof or self.status.state == .faulted or self.status.state == .done) return error.OutputClosed;
+            if (lease.frames == 0 or lease.frames > frames or first != self.status.received_frames + self.status.dsp_tail_frames or
+                (!tail and self.status.dsp_tail_frames != 0) or first > std.math.maxInt(u64) - @as(u64, lease.frames)) return error.OutputDiscontinuity;
+            if (self.count == slots) return error.OutputQueueFull;
+            self.leases[(self.head + self.count) % slots] = lease;
+            self.count += 1;
+            if (tail) self.status.dsp_tail_frames += lease.frames else self.status.received_frames += lease.frames;
+            self.status.pool_blocks_received += 1;
+        }
+        self.notifyWake();
     }
     pub fn popLease(self: *Stream) ?Lease {
         self.mutex.lock();
@@ -155,9 +173,12 @@ pub const Stream = struct {
         return true;
     }
     pub fn finish(self: *Stream) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        self.eof = true;
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            self.eof = true;
+        }
+        self.notifyWake();
     }
     pub fn ended(self: *Stream) bool {
         self.mutex.lock();

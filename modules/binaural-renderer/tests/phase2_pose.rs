@@ -229,6 +229,74 @@ fn irregular_reports_never_amplify_a_jump_or_recenter() {
 }
 
 #[test]
+fn mid_range_jumps_above_540_deg_per_sec_are_rejected_without_extrapolation() {
+    for speed_deg_per_sec in [541., 600., 1000.] {
+        let slot = AtomicHeadPoseSlot::new();
+        let mut timeline = PoseTimeline::default();
+        assert!(slot.publish(yaw(0., START)));
+        check_yaw(timeline.sample(&slot, START, 15_000_000, 120), 0.);
+        assert_eq!(timeline.status().prediction_ns, 0);
+
+        // A jump in the 540..=1080 deg/s band at 400 Hz with 15 ms lookahead
+        // must be rejected without amplifying the jump.
+        let jump_deg = speed_deg_per_sec / 400.;
+        let t1 = START + STEP;
+        assert!(slot.publish(yaw(jump_deg, t1)));
+        check_yaw(timeline.sample(&slot, t1, 15_000_000, 120), jump_deg);
+        assert_eq!(
+            timeline.status().prediction_ns,
+            0,
+            "expected {speed_deg_per_sec} deg/s jump to reject prediction"
+        );
+
+        // Also reject when a jump occurs after valid motion has initialized velocity.
+        let t2 = t1 + STEP;
+        let steady_deg = jump_deg + 0.5; // 200 deg/s
+        assert!(slot.publish(yaw(steady_deg, t2)));
+        let predicted = timeline.sample(&slot, t2, 15_000_000, 120);
+        assert!(timeline.status().prediction_ns > 0);
+        assert!(bearing(predicted) > steady_deg);
+
+        let t3 = t2 + STEP;
+        let second_jump_deg = steady_deg + jump_deg;
+        assert!(slot.publish(yaw(second_jump_deg, t3)));
+        check_yaw(timeline.sample(&slot, t3, 15_000_000, 120), second_jump_deg);
+        assert_eq!(
+            timeline.status().prediction_ns,
+            0,
+            "expected {speed_deg_per_sec} deg/s jump after motion to reject prediction"
+        );
+    }
+}
+
+#[test]
+fn velocity_within_quantization_tolerance_clamps_to_540_deg_per_sec() {
+    let slot = AtomicHeadPoseSlot::new();
+    let mut timeline = PoseTimeline::default();
+    let horizon = 0.025 * (1. - (-0.015_f64 / 0.025).exp());
+    // 540.05 deg/s is ~4.36e-4 half-angle rad/s above 1.5 * PI (inside the 1e-3
+    // quantization tolerance), so it is accepted but must clamp to 540.0 deg/s.
+    let step_deg = 540.05 / 400.;
+
+    assert!(slot.publish(yaw(0., START)));
+    check_yaw(timeline.sample(&slot, START, 15_000_000, 120), 0.);
+
+    // Initial seeding branch must clamp stored velocity to 540.0 deg/s.
+    let t1 = START + STEP;
+    assert!(slot.publish(yaw(step_deg, t1)));
+    let seeded = timeline.sample(&slot, t1, 15_000_000, 120);
+    assert!(timeline.status().prediction_ns > 0);
+    check_yaw(seeded, step_deg + 540. * horizon);
+
+    // Direction reversal branch must also clamp stored velocity to 540.0 deg/s.
+    let t2 = t1 + STEP;
+    assert!(slot.publish(yaw(0., t2)));
+    let reversed = timeline.sample(&slot, t2, 15_000_000, 120);
+    assert!(timeline.status().prediction_ns > 0);
+    check_yaw(reversed, -540. * horizon);
+}
+
+#[test]
 fn stale_and_reconnected_reports_follow_audio_time_across_partial_slices() {
     let slot = AtomicHeadPoseSlot::new();
     let mut timeline = PoseTimeline::default();

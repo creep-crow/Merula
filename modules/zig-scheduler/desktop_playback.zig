@@ -1287,15 +1287,10 @@ fn parseLiveBinaural(arena: std.mem.Allocator, request: std.json.Value, current:
     return .{ .settings = next, .params = native };
 }
 
-pub fn applyLiveDspReload(
-    pipelines: anytype,
-    request_val: std.json.Value,
-    labels: []const []const u8,
-    expected_channels: u32,
-    convolution_supported: bool,
-) !void {
-    _ = try applyLiveOutputReload(pipelines, request_val, labels, expected_channels, convolution_supported, null);
-}
+pub const PcmGainChange = struct {
+    session: *@import("pcm_capture.zig").Session,
+    db: f64,
+};
 
 /// Prepares all pipelines from a single convolution snapshot before committing any
 /// change. If loading the snapshot or preparing any pipeline fails, all prepared
@@ -1304,40 +1299,6 @@ pub fn applyLiveDspReload(
 /// skip snapshot loading so the currently loaded IR is preserved without re-reading
 /// disk files, while persistent requests with an omitted or disabled `convolution`
 /// section still apply an explicit bypass for legacy presets.
-pub fn applyLiveOutputReload(
-    pipelines: anytype,
-    request_val: std.json.Value,
-    labels: []const []const u8,
-    expected_channels: u32,
-    convolution_supported: bool,
-    startup: ?live_binaural.Settings,
-) !processing.Config {
-    return applyLiveOutputReloadWithPcm(pipelines, request_val, labels, expected_channels, convolution_supported, startup, null);
-}
-
-pub const PcmGainChange = struct {
-    session: *@import("pcm_capture.zig").Session,
-    db: f64,
-};
-
-pub fn applyLiveOutputReloadWithPcm(
-    pipelines: anytype,
-    request_val: std.json.Value,
-    labels: []const []const u8,
-    expected_channels: u32,
-    convolution_supported: bool,
-    startup: ?live_binaural.Settings,
-    gain: ?PcmGainChange,
-) !processing.Config {
-    var ignored_snapshot: ?*anyopaque = null;
-    const config = try applyLiveOutputReloadWithPcmAndHptf(pipelines, request_val, labels, expected_channels, convolution_supported, startup, gain, null, .{}, &ignored_snapshot);
-    if (ignored_snapshot) |snapshot| {
-        const Pipeline = @typeInfo(@TypeOf(pipelines[0].?)).Pointer.child;
-        if (@hasDecl(Pipeline, "hptfSnapshotDestroy")) pipelines[0].?.hptfSnapshotDestroy(snapshot);
-    }
-    return config;
-}
-
 pub fn applyLiveOutputReloadWithPcmAndHptf(
     pipelines: anytype,
     request_val: std.json.Value,
@@ -1406,18 +1367,6 @@ pub fn PreparedOutput(comptime Pipeline: type) type {
                 }
             }
             self.arena.deinit();
-        }
-
-        pub fn prepare(
-            self: *Self,
-            pipelines: []const ?*Pipeline,
-            request: std.json.Value,
-            labels: []const []const u8,
-            expected_channels: u32,
-            convolution_supported: bool,
-            current: ?live_binaural.Settings,
-        ) !void {
-            return self.prepareWithPrevious(pipelines, request, labels, expected_channels, convolution_supported, current, null, .{});
         }
 
         pub fn prepareWithPrevious(
