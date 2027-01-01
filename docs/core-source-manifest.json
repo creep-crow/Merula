@@ -3951,7 +3951,7 @@
     },
     {
       "path": "modules/visualization-frontend/app.js",
-      "sha256": "534d37b93494087690691db95b11e834484b91722d2b92e4983f7ddfeb95fb52"
+      "sha256": "0f94a3a800f5afe472ad1ac39d4bbdf0e22c34d2feae677bac214d5b556e653f"
     },
     {
       "path": "modules/visualization-frontend/assets/README.md",
@@ -4303,7 +4303,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-live-default-ui.js",
-      "sha256": "543e38bc873b6a2f6a83b06cfb90bfccf298b53effdb9b788f5fd4a49f5a04e4"
+      "sha256": "cca9b6043a9a50ca192bee45f4144a2e794485bbe67146014af21cfaa9be1ab9"
     },
     {
       "path": "modules/visualization-frontend/test-meters.js",

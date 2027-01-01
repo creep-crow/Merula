@@ -252,6 +252,12 @@ for(const [backend,adapter,metrics] of [
   });
   try{
     assert.equal(session.getEl('signalPath').hidden,false);
+    const pathPanel=session.getEl('signalPath');
+    const diagPanel=session.getEl('signalPathDiagnostics');
+    pathPanel.open=true;
+    pathPanel.dispatch('toggle');
+    diagPanel.open=true;
+    diagPanel.dispatch('toggle');
     const readRows=id=>new Map(session.getEl(id).children.map(row=>row.children.map(cell=>cell.textContent)));
     const rows=readRows('signalPathRows');
     const chain=readRows('signalPathSummary').get('Output chain');
@@ -367,6 +373,12 @@ for(const locale of ['en','zh']){
     },
   });
   try{
+    const pathPanel=session.getEl('signalPath');
+    const diagPanel=session.getEl('signalPathDiagnostics');
+    pathPanel.open=true;
+    pathPanel.dispatch('toggle');
+    diagPanel.open=true;
+    diagPanel.dispatch('toggle');
     const cells=()=>new Map(session.getEl('signalPathRows').children.map(({children:[key,value]})=>[key.textContent,value]));
     const read=key=>cells().get(key)?.textContent;
     const update=async changes=>{
@@ -1806,6 +1818,141 @@ for(const expected of [
     assert.equal(trackingBar.dataset.tone,'');
     assert.equal(recenterBtn.disabled,true);
     assert.match(feedback.textContent,/Crossfeed stays fixed/);
+  }finally{
+    session.cleanup();
+  }
+}
+
+// Scenario: Collapsed signal-path disclosures defer summary/diagnostics DOM writes and flush immediately on toggle or programmatic open.
+{
+  let pollTick=0;
+  let failFetch=false;
+  const makeSignalPathPayload=tick=>({
+    rendererLayout:'7.1.4',
+    deviceLayout:'2.0',
+    outputBackend:'wasapi',
+    adapter:'Binaural',
+    deviceSampleRate:48000,
+    binauralMetrics:{mode:1,direct:8,overflow:0,beds:12,fading:0,age_us:500+tick,ild_db:-1.5,ic:0.75},
+    binauralSettings:{mode:'hrtf',profile:'sadie-h7',decoder:'magls-pc',nearFieldDvf:false},
+    headTracking:{source:'opentrack',fresh:true,fault:null,faultDetail:null,recenteredUs:null,frames:100+tick,dropped:0},
+    rendererInstances:1,
+    input:{spatialBlocks:[100+tick*10],pcmBlocks:50+tick,pcmUpmixLoaded:false,discardedBlocks:0,queueRejected:0},
+    output:{state:'running',spatialAudio:tick>=2?{format:'WindowsSonic',maxDynamicObjects:16,countMismatch:false,doubleSpatialization:true}:null,stats:{writtenFrames:480*(tick+1),mode:'shared'}},
+    postDsp:{frames:48000*(tick+1),overFrames:0,peak:tick===0?0.5:0.75,maxPeak:0.875},
+  });
+  const session=await runAppSession({
+    locale:'en',
+    fetchHandler:async url=>{
+      if(url.endsWith('/v1/capabilities'))return {ok:true,status:200,json:async()=>makeCaps('native-route')};
+      if(url.endsWith('/layout'))return {ok:true,status:200,json:async()=>structuredClone(layout714Json)};
+      if(url.endsWith('/signal-path')){
+        if(failFetch)throw new Error('network error');
+        return {ok:true,status:200,json:async()=>makeSignalPathPayload(pollTick)};
+      }
+      if(url==='/api/web/bootstrap')return {ok:true,status:200,json:async()=>({token:'obs-tok'})};
+      if(url==='/api/web/head-tracking/recenter')return {ok:true,status:200,json:async()=>({queued:true,revisionUs:9100})};
+      return {ok:false,status:404};
+    },
+  });
+  try{
+    const pathPanel=session.getEl('signalPath');
+    const diagPanel=session.getEl('signalPathDiagnostics');
+    const summaryEl=session.getEl('signalPathSummary');
+    const diagMetaEl=session.getEl('signalPathDiagMeta');
+    const rowsEl=session.getEl('signalPathRows');
+    const previewEl=session.getEl('signalPathPreview');
+    const warningEl=session.getEl('signalSpatialWarning');
+    const trackingBar=session.getEl('signalPathTracking');
+
+    assert.equal(pathPanel.hidden,false,'signalPath is visible');
+    assert.equal(pathPanel.open,false,'signalPath starts closed under compact viewport');
+    assert.equal(diagPanel.open,false,'signalPathDiagnostics starts closed');
+    assert.equal(summaryEl.children.length,0,'initial collapsed poll does not populate signalPathSummary');
+    assert.equal(diagMetaEl.textContent,'','initial collapsed poll does not populate signalPathDiagMeta');
+    assert.equal(rowsEl.children.length,0,'initial collapsed poll does not populate signalPathRows');
+    assert.match(previewEl.textContent,/WASAPI.*−6\.0 dBFS/,'visible preview updates while collapsed');
+    assert.equal(trackingBar.hidden,false,'tracking bar still updates while collapsed');
+
+    let summaryMutations=0;
+    let rowsMutations=0;
+    const origSummaryReplace=summaryEl.replaceChildren.bind(summaryEl);
+    summaryEl.replaceChildren=(...nodes)=>{summaryMutations++;return origSummaryReplace(...nodes);};
+    const origSummaryAppend=summaryEl.append.bind(summaryEl);
+    summaryEl.append=(...nodes)=>{summaryMutations++;return origSummaryAppend(...nodes);};
+    const origRowsReplace=rowsEl.replaceChildren.bind(rowsEl);
+    rowsEl.replaceChildren=(...nodes)=>{rowsMutations++;return origRowsReplace(...nodes);};
+    const origRowsAppend=rowsEl.append.bind(rowsEl);
+    rowsEl.append=(...nodes)=>{rowsMutations++;return origRowsAppend(...nodes);};
+
+    // Poll multiple ticks while both disclosures stay collapsed.
+    for(const tick of [1,2,3]){
+      pollTick=tick;
+      await session.pollSignalPath();
+    }
+    assert.equal(summaryMutations,0,'zero signalPathSummary DOM mutations across collapsed poll ticks');
+    assert.equal(rowsMutations,0,'zero signalPathRows DOM mutations across collapsed poll ticks');
+    assert.equal(diagMetaEl.textContent,'','signalPathDiagMeta remains untouched while signalPath is closed');
+    assert.equal(warningEl.hidden,false,'spatial audio warning still updates while collapsed');
+    assert.match(previewEl.textContent,/WASAPI.*−2\.5 dBFS/,'preview tracks latest collapsed poll tick');
+
+    // Opening outer signalPath flushes summary & diagMeta immediately with accurate Active state, leaving signalPathRows untouched.
+    pathPanel.open=true;
+    pathPanel.dispatch('toggle');
+    assert.ok(summaryMutations>0,'toggle open populates signalPathSummary immediately');
+    assert.equal(rowsMutations,0,'signalPathRows stays untouched while signalPathDiagnostics is still closed');
+    assert.match(diagMetaEl.textContent,/WASAPI.*48,000 Hz/,'toggle open populates signalPathDiagMeta');
+    const summaryMap=new Map(summaryEl.children.map(row=>row.children.map(cell=>cell.textContent)));
+    assert.match(summaryMap.get('Spatial stream'),/Active.*130/,'snapshotted previous preserves exact Active state on deferred flush');
+    assert.equal(summaryMap.get('Windows spatial sound'),'Windows Sonic');
+
+    // Another poll tick with same spatial count while diagnostics stays closed updates summary to Idle without touching signalPathRows.
+    await session.pollSignalPath();
+    assert.equal(rowsMutations,0,'signalPathRows remains untouched across polls while diagnostics is closed');
+    const idleSummaryMap=new Map(summaryEl.children.map(row=>row.children.map(cell=>cell.textContent)));
+    assert.match(idleSummaryMap.get('Spatial stream'),/Idle.*130/,'summary updates to Idle on unchanged count');
+
+    // Opening signalPathDiagnostics immediately flushes signalPathRows with accurate Idle state.
+    diagPanel.open=true;
+    diagPanel.dispatch('toggle');
+    assert.ok(rowsMutations>0,'toggle open on signalPathDiagnostics populates signalPathRows immediately');
+    const diagMap=new Map(rowsEl.children.map(row=>row.children.map(cell=>cell.textContent)));
+    assert.match(diagMap.get('Spatial stream'),/Idle.*130/,'diagnostics flush uses snapshotted previous');
+    assert.equal(diagMap.get('Device frames written'),(480*4).toLocaleString());
+
+    // Closing both disclosures and opening via Ctrl+Alt+H flushes summary programmatically.
+    diagPanel.open=false;
+    diagPanel.dispatch('toggle');
+    pathPanel.open=false;
+    pathPanel.dispatch('toggle');
+    summaryEl.replaceChildren();
+    summaryMutations=0;
+    rowsMutations=0;
+    pollTick=4;
+    await session.pollSignalPath();
+    assert.equal(summaryMutations,0,'closed signalPath skips summary mutations after close');
+    assert.equal(rowsMutations,0,'closed diagnostics skips rows mutations after close');
+    await session.dispatchWindow('keydown',{key:'h',ctrlKey:true,altKey:true,target:{tagName:'BODY'},preventDefault(){}});
+    assert.equal(pathPanel.open,true,'Ctrl+Alt+H opens signalPath');
+    assert.ok(summaryMutations>0,'Ctrl+Alt+H programmatically flushes signalPathSummary');
+    assert.equal(rowsMutations,0,'Ctrl+Alt+H does not touch closed signalPathDiagnostics');
+
+    // Fetch error clears cached state so toggling open afterwards does not render stale rows.
+    pathPanel.open=false;
+    pathPanel.dispatch('toggle');
+    summaryEl.replaceChildren();
+    rowsEl.replaceChildren();
+    summaryMutations=0;
+    rowsMutations=0;
+    failFetch=true;
+    await session.pollSignalPath();
+    assert.equal(pathPanel.hidden,true,'fetch error hides signalPath');
+    pathPanel.open=true;
+    pathPanel.dispatch('toggle');
+    diagPanel.open=true;
+    diagPanel.dispatch('toggle');
+    assert.equal(summaryMutations,0,'no stale summary flushed after fetch error');
+    assert.equal(rowsMutations,0,'no stale diagnostics flushed after fetch error');
   }finally{
     session.cleanup();
   }
