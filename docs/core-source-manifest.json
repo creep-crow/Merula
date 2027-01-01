@@ -413,7 +413,7 @@
     },
     {
       "path": "modules/audio-backends/src/asio_backend.cpp",
-      "sha256": "3fbbbe22f4cf905061a1ebd03533fb3416314cd63c28b2da06c95e11a3a3518f"
+      "sha256": "85bf303b524830c47f540bb49ddc8b3e0982fc1cdcb092a38e64365ef06309ee"
     },
     {
       "path": "modules/audio-backends/src/asio_backend.h",
@@ -505,11 +505,11 @@
     },
     {
       "path": "modules/audio-backends/src/sinc_resampler.cpp",
-      "sha256": "23ff68005919b0c2ae5cd8032de11bd619d07aa0d524c599b783b9170ad741dd"
+      "sha256": "c447ce18b30556d684e0e184ef22ff8952d6c6b6d5fb490303e099e0e8d918d3"
     },
     {
       "path": "modules/audio-backends/src/sinc_resampler.h",
-      "sha256": "bda61eec1fdf3ece7fbf010017e689413996cdfb60bd0b0f5258d5114ca54fb7"
+      "sha256": "621b9b9caa69aea37d53424bbdcef64d2ae50f8381425785644271b353ffb9ff"
     },
     {
       "path": "modules/audio-backends/src/sinc_resampler_avx2.cpp",
@@ -573,7 +573,7 @@
     },
     {
       "path": "modules/audio-backends/tests/asio_c_api_tests.cpp",
-      "sha256": "09042c43aad7eed4474d13c4981a700f725c9d5cb099c396f4f5c93b4d1965f1"
+      "sha256": "b2c64201c231a582360ffc49cd4e47c45ff57dfa9cb39b2db78a8bcbadbd5d3a"
     },
     {
       "path": "modules/audio-backends/tests/asio_c_header_test.c",
@@ -593,7 +593,7 @@
     },
     {
       "path": "modules/audio-backends/tests/asio_runtime_tests.cpp",
-      "sha256": "58620354f3795967cee5d490e72012c1878748aff315f1de245f232f192512b4"
+      "sha256": "108233335a8decee2c7c9b125025bca4f1594d35f198b1c5ba61b84ad4ad001b"
     },
     {
       "path": "modules/audio-backends/tests/asio_test_driver.h",
@@ -609,7 +609,7 @@
     },
     {
       "path": "modules/audio-backends/tests/sinc_resampler_tests.cpp",
-      "sha256": "9782281d2a29222d88e6244f5b696133a629117b6323c2f39d9d25f872e54441"
+      "sha256": "bc91455280fa71c4db24e652df1366c3eacced0f07cb0c671e662c786688ba4e"
     },
     {
       "path": "modules/audio-backends/tests/spatial_endpoint_guard_tests.cpp",
