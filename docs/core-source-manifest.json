@@ -53,7 +53,7 @@
     },
     {
       "path": "MODIFICATIONS.md",
-      "sha256": "74f7eb24f57c4d92494062bec95a9b9150965085435b532b787092befa58bece"
+      "sha256": "5b00499a6cacc2290e376a64a9078af9b06ff276a3846ecd555063dad99d26a0"
     },
     {
       "path": "NOTICE",
@@ -1324,10 +1324,6 @@
       "sha256": "47eeb34c1968416b4b18114d8d23900175f163549c409787673f2155a627759b"
     },
     {
-      "path": "modules/croksor/Test-LiraOutputPool.py",
-      "sha256": "a16f867c7763c79bd4f37efc0b1a3603ed4f4728ac1d5e55bbf6480aaea13cc1"
-    },
-    {
       "path": "modules/croksor/Test-ObjectOutput.py",
       "sha256": "a584b17f7d2be1dd40f1c5a952d29cdf6a9a79d9e67b4afa91788e6c0e621f29"
     },
@@ -1346,10 +1342,6 @@
     {
       "path": "modules/croksor/Test-RecordingIsolation.py",
       "sha256": "e673606929695ad97828ca609b1866160d38d2aefcd093e9476fb18570f16741"
-    },
-    {
-      "path": "modules/croksor/Test-RendererBoundary.py",
-      "sha256": "67fbbb1c514e235c01d3badef1c0888a183650c68133887df047c695f182cd31"
     },
     {
       "path": "modules/croksor/Test-SharedGeometry.py",
