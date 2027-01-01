@@ -845,7 +845,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/hptf.rs",
-      "sha256": "c8e17e09e2699ba2bd8b6af1096f89ddd3022f07474626e945daf237192d969a"
+      "sha256": "22635df28ff9768d5c075ba0cf8f9c273c245c31611d57cab733aa65f1503d63"
     },
     {
       "path": "modules/binaural-renderer/src/hptf/fir_finalize.rs",
@@ -857,7 +857,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/hptf/l1_personal.rs",
-      "sha256": "56a11e989ff9f48804890f20e1bc9948805bccb7457ae4b0da625696ea2e21d2"
+      "sha256": "a3398d82fb19791da5a9601b0b9a15145abc691d77283cd3ddc670f86340e6ec"
     },
     {
       "path": "modules/binaural-renderer/src/hrtf.rs",
@@ -1517,7 +1517,7 @@
     },
     {
       "path": "modules/croksor/src/packet.rs",
-      "sha256": "61c16147bedcd53fe3deb899e361cc2cd6548170112798ce19505b9f06dd19f1"
+      "sha256": "da8b9db7dd92a609da9eb92d69981abd6314372d3f9debfd0f590fae8d927f12"
     },
     {
       "path": "modules/croksor/src/render/backend.rs",
