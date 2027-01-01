@@ -1257,4 +1257,131 @@ for(const hz of [60,75,120,144]){
   console.log(`Canvas CSS dimension cache 30-frame check: ${observedReadsAcross30Frames} steady-state layout reads with ResizeObserver vs ${fallbackReadsAcross30Frames} without`);
 }
 
+// Test 10: Dense-scene draw-loop buffer reuse (voice arcs, clouds, positionAt, spectrum wireframe, O(1) channel lookup).
+{
+  const h=await runHarness({enableLiveSocket:true});
+  try{
+    assert.equal(h.sockets.length,1,'dense-scene harness opens one WebSocket');
+    const ws=h.sockets[0];
+    ws.readyState=1;
+    ws.onopen();
+    ws.onmessage({data:JSON.stringify(negotiatedJson)});
+    ws.onmessage({data:JSON.stringify(layout714Json)});
+
+    const makeObj=(slot,db,pos,{voice=false,positionValid=true}={})=>{
+      const rms=10**(db/20),peak=10**((db+6)/20);
+      const r=pos&&pos.every(Number.isFinite)?(Math.hypot(...pos)||1):1;
+      return {
+        objectKey:{sessionId:'dense-sess',streamEpoch:0,slot,generation:1},
+        sourceIdent:100+slot,
+        kind:'dynamic',
+        staticType:null,
+        spatial:{
+          position:pos,
+          positionValid,
+          coordinateSystem:'listener-relative-x-right-y-up-z-back',
+          provenance:'raw',
+          units:'source-unverified',
+          rendererPosition:pos&&pos.every(Number.isFinite)?[pos[0]/r,-pos[2]/r,pos[1]/r]:null,
+          rendererTransform:'normalize-x-negz-y',
+        },
+        meter:{sampleCount:4800,sumSquares:rms*rms*4800,meanSquare:rms*rms,samplePeak:peak,rmsDbfs:db,peakDbfs:db+6,silent:false,overFullScale:false},
+        activeDurationUs:100000,
+        applicationName:null,
+        sourceCategory:voice?'voice':null,
+      };
+    };
+
+    const makeSnap=(seq,objects,channels=null)=>{
+      const m=structuredClone(silenceJson);
+      m.routeId='fixture-route';
+      m.sessionId='dense-sess';
+      m.streamEpoch=0;
+      m.telemetrySeq=seq;
+      m.sourceSequenceRange={start:seq*10,endExclusive:(seq+1)*10};
+      m.audioSampleRange={start:seq*4800,endExclusive:(seq+1)*4800};
+      m.sourceTimeUs=(seq+1)*100000;
+      m.publishedTimeUs=m.sourceTimeUs+1000;
+      for(const name of Object.keys(m.taps)){const tap=m.taps[name];tap.coverage={expectedSamples:4800,validSamples:4800,ratio:1};m.coverage[name]={...tap.coverage};}
+      m.taps['decoded-input'].objects=objects;
+      if(channels){
+        m.taps['render-ready'].channels=channels;
+      }else{
+        for(const ch of m.taps['render-ready'].channels){
+          const mean=0.5*0.5/2;
+          ch.meter={sampleCount:4800,sumSquares:mean*4800,meanSquare:mean,samplePeak:0.5,rmsDbfs:10*Math.log10(mean),peakDbfs:20*Math.log10(0.5),silent:false,overFullScale:false};
+          ch.validDurationUs=100000;
+        }
+      }
+      return m;
+    };
+
+    const buildDenseObjects=(seq)=>{
+      const objs=[];
+      // 12 voice objects (cap is 8 voices -> 8 * 32 * 2 = 512 line vertices).
+      for(let i=0;i<12;i++){
+        const a=i*Math.PI/6+seq*0.03;
+        objs.push(makeObj(i+1,-12-i,[Math.cos(a)*4,0.3*(i%3-1),Math.sin(a)*4],{voice:true}));
+      }
+      // 52 sustained cloud objects (cap is 48 anchors -> 48 * 4 = 192 puffs).
+      for(let i=0;i<52;i++){
+        const a=i*Math.PI/26+seq*0.02;
+        objs.push(makeObj(20+i,-18-(i%12),[Math.cos(a)*3.5,((i%5)-2)*0.4,Math.sin(a)*3.5]));
+      }
+      // 1 object that starts valid and drops to position: null on seq 8 (must not leak stale positionBuf),
+      // plus 1 object with position: null throughout.
+      objs.push(seq<8?makeObj(90,-20,[2,0,-2]):makeObj(90,-20,null,{positionValid:false}));
+      objs.push(makeObj(91,-20,null,{positionValid:false}));
+      return objs;
+    };
+
+    // Ramp 8 snapshots so clouds mature and interpolation is active.
+    for(let seq=1;seq<=8;seq++){
+      h.setNow(1000+seq*100);
+      ws.onmessage({data:JSON.stringify(makeSnap(seq,buildDenseObjects(seq)))});
+    }
+    // Tick mid-interpolation (1834ms is 34ms after seq 8 at 1800ms).
+    h.tick(1834);
+    assert(h.gl.draws.length>0,'dense navigation scene emits WebGL draws');
+    for(const d of h.gl.draws){
+      for(let i=0;i<d.count*7;i++)assert(Number.isFinite(d.data[i]),'dense scene vertex is finite');
+    }
+    const voiceLineDrawsDense=h.gl.draws.filter(d=>d.mode===h.gl.LINES&&d.count===8*32*2);
+    assert.equal(voiceLineDrawsDense.length,1,'dense navigation scene caps voice arcs to 8 voices (512 line vertices)');
+    const cloudDrawsDense=h.gl.draws.filter(d=>d.mode===h.gl.POINTS&&d.count===48*4);
+    assert(cloudDrawsDense.length>=1,'dense navigation scene caps cloud anchors to 48 (192 puffs)');
+
+    // Shrink scene to 1 voice + 2 cloud objects to verify pooled arrays clear cleanly with zero stale entries.
+    h.setNow(1900);
+    ws.onmessage({data:JSON.stringify(makeSnap(9,[
+      makeObj(1,-14,[3,0,-3],{voice:true}),
+      makeObj(20,-18,[-3,0,-2]),
+      makeObj(21,-20,[2,1,2]),
+    ]))});
+    h.tick(1934);
+    const voiceLineDrawsSmall=h.gl.draws.filter(d=>d.mode===h.gl.LINES&&d.count===32*2);
+    assert.equal(voiceLineDrawsSmall.length,1,'shrunk scene renders exactly 1 voice arc (64 line vertices) with no stale pooled entries');
+    assert(!h.gl.draws.some(d=>d.mode===h.gl.LINES&&d.count===8*32*2),'previous 8-voice draw count does not persist');
+    const maxCloudDraw=Math.max(0,...h.gl.draws.filter(d=>d.mode===h.gl.POINTS).map(d=>d.count));
+    assert(maxCloudDraw<=12,'shrunk scene clears pooled cloud anchors and puffs cleanly');
+
+    // Switch to spectrum mode: verify precomputed wireframe emits exactly (3*96 + 2)*2 = 580 line vertices.
+    h.modeButtons[1].click();
+    h.tick(2000);
+    const wireframeDraw=h.gl.draws.find(d=>d.mode===h.gl.LINES&&d.count===580);
+    assert(wireframeDraw,'spectrum mode emits precomputed wireframe with exact 580 line vertices');
+    for(let i=0;i<580*7;i++)assert(Number.isFinite(wireframeDraw.data[i]),'spectrum wireframe vertex is finite');
+    assert(Math.abs(wireframeDraw.data[5]-0.33)<1e-5,'spectrum ring alpha is 0.33');
+    assert(Math.abs(wireframeDraw.data[576*7+5]-0.31)<1e-5,'spectrum axis line alpha is 0.31');
+
+    // Verify O(1) channel meter lookup handles empty channels cleanly without stale meters from prior frame.
+    h.setNow(2100);
+    ws.onmessage({data:JSON.stringify(makeSnap(10,[],[]))});
+    h.tick(2134);
+    assert(h.gl.draws.some(d=>d.mode===h.gl.LINES&&d.count===580),'spectrum wireframe renders consistently on subsequent frames');
+  }finally{
+    h.cleanup();
+  }
+}
+
 console.log('render performance, 30 Hz cadence, calibration and dirty-gating tests passed');
