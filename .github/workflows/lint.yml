@@ -97,6 +97,8 @@ jobs:
         run: python -m unittest discover -s tools/edid-probe -p 'test_*.py' -v
       - name: Run visualization-contract Python unit tests
         run: python -m unittest discover -s modules/visualization-contract -p 'test_*.py' -v
+      - name: Run capture-profile PE helper Python unit tests
+        run: python -m unittest discover -s tools/capture-profile -p 'test_pe_helpers.py' -v
       - name: Run visualization-frontend offline Node tests
         working-directory: modules/visualization-frontend
         env:
