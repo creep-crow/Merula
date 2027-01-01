@@ -1539,16 +1539,7 @@ def run(
                             contract.validate(value)
                         raw_body = encode(value)
                         history_cache.put(
-                            (
-                                history_snapshot["epoch"],
-                                history_snapshot["origin"],
-                                history_snapshot["base"],
-                                history_snapshot["last_end"],
-                                history_snapshot["window"],
-                                history_snapshot["band"],
-                                history_snapshot["start"],
-                                history_snapshot["request_end"],
-                            ),
+                            engine.history_cache_key_for_snapshot(history_snapshot),
                             raw_body,
                         )
                 else:

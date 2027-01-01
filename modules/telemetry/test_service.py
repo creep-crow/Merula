@@ -2056,7 +2056,7 @@ class ServiceTests(unittest.TestCase):
 
         parent, child = multiprocessing.Pipe()
         secret = b"C" * 32
-        clock_offset = [0.0]
+        fixed_since_base_us = [None]
         snapshot_calls = []
         build_calls = []
         real_snapshot_history = SoundscapeEngine.snapshot_history
@@ -2071,8 +2071,10 @@ class ServiceTests(unittest.TestCase):
             build_calls.append((snapshot["window"], snapshot["band"]))
             return real_build_history(engine_self, snapshot)
 
-        def shifted_us(engine_self):
-            return real_us(engine_self) + int(clock_offset[0] * 1_000_000)
+        def controlled_us(engine_self):
+            if fixed_since_base_us[0] is not None:
+                return engine_self.base + fixed_since_base_us[0]
+            return real_us(engine_self)
 
         with (
             mock.patch.object(
@@ -2091,7 +2093,7 @@ class ServiceTests(unittest.TestCase):
                 SoundscapeEngine,
                 "us",
                 autospec=True,
-                side_effect=shifted_us,
+                side_effect=controlled_us,
             ),
         ):
             worker = threading.Thread(
@@ -2164,14 +2166,38 @@ class ServiceTests(unittest.TestCase):
                 self.assertEqual(parsed_d["streamEpoch"], 3)
                 self.assertEqual(parsed_d["coverage"]["validSamples"], 480)
 
-                # 5. Clock-driven window shift past all retained buckets invalidates cache.
-                clock_offset[0] = 1200.0
-                body_600_stale = fetch_raw("window=600&band=all")
-                parsed_stale = json.loads(body_600_stale)
+                # 5. Clock-driven window shift past all retained buckets invalidates cache,
+                #    and consecutive stale-window requests within the same 1s min_tag bucket
+                #    build only once even as engine.us() advances microsecond-by-microsecond.
+                fixed_since_base_us[0] = 1_200_100_000
+                body_600_stale_a = fetch_raw("window=600&band=all")
+                parsed_stale = json.loads(body_600_stale_a)
                 self.assertEqual(len(snapshot_calls), 5)
                 self.assertEqual(len(build_calls), 5)
                 self.assertIsNone(parsed_stale["actualRangeUs"])
                 self.assertEqual(parsed_stale["coverage"]["validSamples"], 0)
+
+                fixed_since_base_us[0] = 1_200_100_001
+                body_600_stale_b = fetch_raw("window=600&band=all")
+                fixed_since_base_us[0] = 1_200_999_999
+                body_600_stale_c = fetch_raw("window=600&band=all")
+                self.assertEqual(body_600_stale_b, body_600_stale_a)
+                self.assertEqual(body_600_stale_c, body_600_stale_a)
+                self.assertEqual(len(snapshot_calls), 5)
+                self.assertEqual(len(build_calls), 5)
+
+                # Crossing the next 1s min_tag boundary rebuilds once, then hits cache again.
+                fixed_since_base_us[0] = 1_201_000_001
+                body_600_stale_next_a = fetch_raw("window=600&band=all")
+                self.assertEqual(len(snapshot_calls), 6)
+                self.assertEqual(len(build_calls), 6)
+                self.assertNotEqual(body_600_stale_next_a, body_600_stale_a)
+
+                fixed_since_base_us[0] = 1_201_500_000
+                body_600_stale_next_b = fetch_raw("window=600&band=all")
+                self.assertEqual(body_600_stale_next_b, body_600_stale_next_a)
+                self.assertEqual(len(snapshot_calls), 6)
+                self.assertEqual(len(build_calls), 6)
             finally:
                 udp.close()
                 try:

@@ -336,19 +336,31 @@ class Engine:
         )
         start = max(0, end - window * 1000000)
         request_end = start + window * 1000000
-        return epoch, origin, base, last_end, now_us, start, request_end
+        min_tag = (start + 999999) // 1000000
+        return epoch, origin, base, last_end, now_us, start, request_end, min_tag
+
+    @staticmethod
+    def history_cache_key_for_snapshot(snapshot):
+        return (
+            snapshot["epoch"],
+            snapshot["origin"],
+            snapshot["base"],
+            snapshot["last_end"],
+            snapshot["window"],
+            snapshot["band"],
+            snapshot["min_tag"],
+        )
 
     def history_cache_key(self, window=600, band="all"):
-        epoch, origin, base, last_end, _, start, request_end = self._history_window(
+        epoch, origin, base, last_end, _, _, _, min_tag = self._history_window(
             window, band
         )
-        return (epoch, origin, base, last_end, window, band, start, request_end)
+        return (epoch, origin, base, last_end, window, band, min_tag)
 
     def snapshot_history(self, window=600, band="all"):
-        epoch, origin, base, last_end, now_us, start, request_end = (
+        epoch, origin, base, last_end, now_us, start, request_end, min_tag = (
             self._history_window(window, band)
         )
-        min_tag = (start + 999999) // 1000000
         max_end_seq = origin + request_end // 10000
 
         if not self.buckets:

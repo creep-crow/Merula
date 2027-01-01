@@ -378,7 +378,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(e.build_history(snap3600), e.build_history(legacy_snap))
 
         # Stale stream: advance clock past all retained buckets so window is empty.
-        now[0] = 5000.0
+        now[0] = 5000.1
         stale_snap = e.snapshot_history(600)
         self.assertEqual(stale_snap["buckets"], [])
         stale_history = e.build_history(stale_snap)
@@ -389,6 +389,17 @@ class Tests(unittest.TestCase):
             self.assertEqual(channel["sumSquares"], 0.0)
             self.assertIsNone(channel["samplePeak"])
             self.assertIsNone(channel["meanSquare"])
+
+        # Cache key stays quantized by min_tag across sub-second clock ticks in a stale window
+        # and only advances when crossing the next 1-second bucket boundary.
+        stale_key = e.history_cache_key(600, "all")
+        self.assertEqual(stale_key, Engine.history_cache_key_for_snapshot(stale_snap))
+        now[0] = 5000.100001
+        self.assertEqual(e.history_cache_key(600, "all"), stale_key)
+        now[0] = 5000.999999
+        self.assertEqual(e.history_cache_key(600, "all"), stale_key)
+        now[0] = 5001.000001
+        self.assertNotEqual(e.history_cache_key(600, "all"), stale_key)
 
 
 if __name__ == "__main__":
