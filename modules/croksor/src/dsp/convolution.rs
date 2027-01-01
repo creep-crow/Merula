@@ -407,208 +407,50 @@ pub struct WavImpulse {
     pub channels: Vec<Vec<f32>>,
 }
 
-const WAVE_FORMAT_PCM: u16 = 0x0001;
-const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003;
-const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+const CONVOLUTION_ALLOWED_CHANNELS: [u16; MAX_CONVOLUTION_CHANNELS] = {
+    let mut channels = [0u16; MAX_CONVOLUTION_CHANNELS];
+    let mut i = 0;
+    while i < MAX_CONVOLUTION_CHANNELS {
+        channels[i] = (i + 1) as u16;
+        i += 1;
+    }
+    channels
+};
 
-const KSDATAFORMAT_SUBTYPE_PCM: [u8; 16] = [
-    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
-];
-const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: [u8; 16] = [
-    0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
-];
+const CONVOLUTION_WAVE_POLICY: nsp_binaural::wav::WavePolicy<'static> =
+    nsp_binaural::wav::WavePolicy {
+        max_bytes: nsp_binaural::profile_file::MAX_PROFILE_BYTES as usize,
+        allowed_channels: &CONVOLUTION_ALLOWED_CHANNELS,
+        sample_rate_range: CONVOLUTION_SAMPLE_RATE..=CONVOLUTION_SAMPLE_RATE,
+        frame_count_range: 1..=MAX_CONVOLUTION_TAPS,
+        float_validation: nsp_binaural::wav::FloatValidation::FiniteOnly,
+    };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SampleFormat {
-    Pcm16,
-    Pcm24,
-    Pcm32,
-    Float32,
+fn map_wave_error(err: nsp_binaural::wav::WaveError) -> ConvolutionError {
+    use nsp_binaural::wav::WaveError;
+    let code = match err {
+        WaveError::InvalidContainer(_)
+        | WaveError::InvalidFormat(_)
+        | WaveError::UnsupportedFrameCount(0)
+        | WaveError::ChannelOutOfRange
+        | WaveError::BufferLengthMismatch => ERR_INVALID_WAV,
+        WaveError::UnsupportedFormat(_) => ERR_UNSUPPORTED_FORMAT,
+        WaveError::UnsupportedChannelCount(_) => ERR_CHANNEL_MISMATCH,
+        WaveError::UnsupportedSampleRate(_) => ERR_UNSUPPORTED_SAMPLE_RATE,
+        WaveError::UnsupportedFrameCount(_) => ERR_INVALID_TAP_COUNT,
+        WaveError::NonFiniteSample | WaveError::InvalidSample(_) => ERR_NON_FINITE_SAMPLE,
+    };
+    ConvolutionError::new(code, err.to_string())
 }
 
 /// Parses and validates a 48 kHz WAV impulse response from raw bytes on the control thread.
 pub fn parse_wav_bytes(bytes: &[u8]) -> Result<WavImpulse, ConvolutionError> {
-    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        return Err(ConvolutionError::new(
-            ERR_INVALID_WAV,
-            "Invalid WAV header: expected RIFF/WAVE",
-        ));
-    }
-
-    let mut fmt_channels: Option<usize> = None;
-    let mut fmt_sample_format: Option<SampleFormat> = None;
-    let mut fmt_block_align: Option<usize> = None;
-    let mut data_slice: Option<&[u8]> = None;
-
-    let mut pos = 12usize;
-    while pos + 8 <= bytes.len() {
-        let chunk_id = &bytes[pos..pos + 4];
-        let chunk_size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
-        let payload_start = pos + 8;
-        let payload_end = payload_start.saturating_add(chunk_size);
-        if payload_end > bytes.len() {
-            return Err(ConvolutionError::new(
-                ERR_INVALID_WAV,
-                "Truncated WAV chunk payload",
-            ));
-        }
-        let payload = &bytes[payload_start..payload_end];
-
-        if chunk_id == b"fmt " {
-            if payload.len() < 16 {
-                return Err(ConvolutionError::new(
-                    ERR_INVALID_WAV,
-                    "WAV fmt chunk too short",
-                ));
-            }
-            let format_tag = u16::from_le_bytes(payload[0..2].try_into().unwrap());
-            let channels = u16::from_le_bytes(payload[2..4].try_into().unwrap()) as usize;
-            let sample_rate = u32::from_le_bytes(payload[4..8].try_into().unwrap());
-            let block_align = u16::from_le_bytes(payload[12..14].try_into().unwrap()) as usize;
-            let bits_per_sample = u16::from_le_bytes(payload[14..16].try_into().unwrap());
-
-            if channels == 0 || channels > MAX_CONVOLUTION_CHANNELS {
-                return Err(ConvolutionError::new(
-                    ERR_CHANNEL_MISMATCH,
-                    format!("Unsupported WAV channel count: {channels}"),
-                ));
-            }
-            if sample_rate != CONVOLUTION_SAMPLE_RATE {
-                return Err(ConvolutionError::new(
-                    ERR_UNSUPPORTED_SAMPLE_RATE,
-                    format!(
-                        "Unsupported WAV sample rate {sample_rate} Hz (expected {CONVOLUTION_SAMPLE_RATE} Hz)"
-                    ),
-                ));
-            }
-
-            let effective_tag = if format_tag == WAVE_FORMAT_EXTENSIBLE {
-                if payload.len() < 40 {
-                    return Err(ConvolutionError::new(
-                        ERR_INVALID_WAV,
-                        "WAVEFORMATEXTENSIBLE fmt chunk too short",
-                    ));
-                }
-                let subformat: [u8; 16] = payload[24..40].try_into().unwrap();
-                if subformat == KSDATAFORMAT_SUBTYPE_PCM {
-                    WAVE_FORMAT_PCM
-                } else if subformat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT {
-                    WAVE_FORMAT_IEEE_FLOAT
-                } else {
-                    return Err(ConvolutionError::new(
-                        ERR_UNSUPPORTED_FORMAT,
-                        "Unsupported WAVEFORMATEXTENSIBLE subformat",
-                    ));
-                }
-            } else {
-                format_tag
-            };
-
-            let sample_format = match (effective_tag, bits_per_sample) {
-                (WAVE_FORMAT_PCM, 16) => SampleFormat::Pcm16,
-                (WAVE_FORMAT_PCM, 24) => SampleFormat::Pcm24,
-                (WAVE_FORMAT_PCM, 32) => SampleFormat::Pcm32,
-                (WAVE_FORMAT_IEEE_FLOAT, 32) => SampleFormat::Float32,
-                _ => {
-                    return Err(ConvolutionError::new(
-                        ERR_UNSUPPORTED_FORMAT,
-                        format!(
-                            "Unsupported WAV format tag {effective_tag} with {bits_per_sample}-bit samples (supported: 16/24/32-bit PCM, 32-bit IEEE float)"
-                        ),
-                    ));
-                }
-            };
-
-            let bytes_per_sample = (bits_per_sample as usize) / 8;
-            if block_align != channels * bytes_per_sample {
-                return Err(ConvolutionError::new(
-                    ERR_INVALID_WAV,
-                    "WAV block_align does not match channels * bytes_per_sample",
-                ));
-            }
-
-            fmt_channels = Some(channels);
-            fmt_sample_format = Some(sample_format);
-            fmt_block_align = Some(block_align);
-        } else if chunk_id == b"data" {
-            data_slice = Some(payload);
-        }
-
-        // RIFF chunks are word-aligned (padded to even byte count).
-        pos = payload_end + (chunk_size & 1);
-    }
-
-    let channels = fmt_channels.ok_or_else(|| {
-        ConvolutionError::new(ERR_INVALID_WAV, "WAV file is missing required fmt chunk")
-    })?;
-    let sample_format = fmt_sample_format.unwrap();
-    let block_align = fmt_block_align.unwrap();
-    let data = data_slice.ok_or_else(|| {
-        ConvolutionError::new(ERR_INVALID_WAV, "WAV file is missing required data chunk")
-    })?;
-
-    if data.is_empty() || !data.len().is_multiple_of(block_align) {
-        return Err(ConvolutionError::new(
-            ERR_INVALID_WAV,
-            "WAV data chunk size is empty or not a multiple of frame size",
-        ));
-    }
-
-    let taps = data.len() / block_align;
-    if taps == 0 || taps > MAX_CONVOLUTION_TAPS {
-        return Err(ConvolutionError::new(
-            ERR_INVALID_TAP_COUNT,
-            format!("WAV impulse length {taps} taps is out of range (1..={MAX_CONVOLUTION_TAPS})"),
-        ));
-    }
-
-    let mut planar = vec![Vec::with_capacity(taps); channels];
-    let bytes_per_sample = block_align / channels;
-
-    for frame in data.chunks_exact(block_align) {
-        for (ch, dst) in planar.iter_mut().enumerate() {
-            let off = ch * bytes_per_sample;
-            let sample = match sample_format {
-                SampleFormat::Pcm16 => {
-                    let v = i16::from_le_bytes([frame[off], frame[off + 1]]);
-                    v as f32 / 32768.0
-                }
-                SampleFormat::Pcm24 => {
-                    let b0 = frame[off] as u32;
-                    let b1 = (frame[off + 1] as u32) << 8;
-                    let b2 = (frame[off + 2] as u32) << 16;
-                    let raw = b0 | b1 | b2;
-                    let signed = if (raw & 0x0080_0000) != 0 {
-                        (raw | 0xFF00_0000) as i32
-                    } else {
-                        raw as i32
-                    };
-                    signed as f32 / 8_388_608.0
-                }
-                SampleFormat::Pcm32 => {
-                    let v = i32::from_le_bytes([
-                        frame[off],
-                        frame[off + 1],
-                        frame[off + 2],
-                        frame[off + 3],
-                    ]);
-                    (v as f64 / 2_147_483_648.0) as f32
-                }
-                SampleFormat::Float32 => {
-                    f32::from_le_bytes([frame[off], frame[off + 1], frame[off + 2], frame[off + 3]])
-                }
-            };
-            if !sample.is_finite() {
-                return Err(ConvolutionError::new(
-                    ERR_NON_FINITE_SAMPLE,
-                    format!("Non-finite sample detected in WAV channel {ch}"),
-                ));
-            }
-            dst.push(sample);
-        }
-    }
-
-    Ok(WavImpulse { channels: planar })
+    let parsed = nsp_binaural::wav::parse_riff_wave(bytes, &CONVOLUTION_WAVE_POLICY)
+        .map_err(map_wave_error)?;
+    let channels = parsed
+        .decode_planar(CONVOLUTION_WAVE_POLICY.float_validation)
+        .map_err(map_wave_error)?;
+    Ok(WavImpulse { channels })
 }
 
 /// Reads and validates a 48 kHz WAV impulse response from disk on the control thread.
@@ -1957,6 +1799,19 @@ impl Drop for ConvolutionLiveControl {
 mod tests {
     use super::*;
 
+    const WAVE_FORMAT_PCM: u16 = 0x0001;
+    const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003;
+    const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+
+    const KSDATAFORMAT_SUBTYPE_PCM: [u8; 16] = [
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B,
+        0x71,
+    ];
+    const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: [u8; 16] = [
+        0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B,
+        0x71,
+    ];
+
     /// Helper to encode a WAV byte buffer for tests.
     fn encode_wav(
         sample_rate: u32,
@@ -2154,6 +2009,115 @@ mod tests {
             .err()
             .expect("excessive L1 gain must fail");
         assert_eq!(gain_err.code, ERR_EXCESSIVE_GAIN);
+    }
+
+    #[test]
+    fn wav_parser_enforces_shared_container_and_fmt_invariants_and_ffi_codes() {
+        let ir = vec![vec![0.5_f32, -0.25]];
+        let base = encode_wav(48_000, &ir, WAVE_FORMAT_PCM, 16, false);
+        assert!(parse_wav_bytes(&base).is_ok());
+
+        // Mismatched RIFF size -> ERR_INVALID_WAV
+        let mut bad_riff = base.clone();
+        let wrong_size = ((bad_riff.len() - 8) as u32) + 4;
+        bad_riff[4..8].copy_from_slice(&wrong_size.to_le_bytes());
+        assert_eq!(
+            parse_wav_bytes(&bad_riff).unwrap_err().code,
+            ERR_INVALID_WAV
+        );
+
+        // Duplicate fmt chunk -> ERR_INVALID_WAV
+        let mut dup_fmt = base.clone();
+        dup_fmt.extend_from_slice(&base[12..36]);
+        let size = (dup_fmt.len() - 8) as u32;
+        dup_fmt[4..8].copy_from_slice(&size.to_le_bytes());
+        assert_eq!(parse_wav_bytes(&dup_fmt).unwrap_err().code, ERR_INVALID_WAV);
+
+        // Duplicate data chunk -> ERR_INVALID_WAV
+        let mut dup_data = base.clone();
+        dup_data.extend_from_slice(b"data\x04\x00\x00\x00\x00\x00\x00\x00");
+        let size = (dup_data.len() - 8) as u32;
+        dup_data[4..8].copy_from_slice(&size.to_le_bytes());
+        assert_eq!(
+            parse_wav_bytes(&dup_data).unwrap_err().code,
+            ERR_INVALID_WAV
+        );
+
+        // Odd chunk missing pad byte -> ERR_INVALID_WAV
+        let mut missing_pad = base.clone();
+        missing_pad.extend_from_slice(b"JUNK\x01\x00\x00\x00x");
+        let size = (missing_pad.len() - 8) as u32;
+        missing_pad[4..8].copy_from_slice(&size.to_le_bytes());
+        assert_eq!(
+            parse_wav_bytes(&missing_pad).unwrap_err().code,
+            ERR_INVALID_WAV
+        );
+
+        // Inconsistent byte_rate -> ERR_INVALID_WAV
+        let mut bad_byte_rate = base.clone();
+        bad_byte_rate[28..32].copy_from_slice(&1234_u32.to_le_bytes());
+        assert_eq!(
+            parse_wav_bytes(&bad_byte_rate).unwrap_err().code,
+            ERR_INVALID_WAV
+        );
+
+        // Inconsistent block_align -> ERR_INVALID_WAV
+        let mut bad_block_align = base.clone();
+        bad_block_align[32..34].copy_from_slice(&4_u16.to_le_bytes());
+        assert_eq!(
+            parse_wav_bytes(&bad_block_align).unwrap_err().code,
+            ERR_INVALID_WAV
+        );
+
+        // Invalid cbSize in WAVEFORMATEXTENSIBLE -> ERR_INVALID_WAV
+        let ext = encode_wav(48_000, &ir, WAVE_FORMAT_PCM, 24, true);
+        let mut bad_cb = ext.clone();
+        bad_cb[36..38].copy_from_slice(&20_u16.to_le_bytes());
+        assert_eq!(parse_wav_bytes(&bad_cb).unwrap_err().code, ERR_INVALID_WAV);
+
+        // Invalid valid_bits_per_sample (0 and > bits) -> ERR_INVALID_WAV
+        let mut zero_valid = ext.clone();
+        zero_valid[38..40].copy_from_slice(&0_u16.to_le_bytes());
+        assert_eq!(
+            parse_wav_bytes(&zero_valid).unwrap_err().code,
+            ERR_INVALID_WAV
+        );
+        let mut high_valid = ext.clone();
+        high_valid[38..40].copy_from_slice(&32_u16.to_le_bytes());
+        assert_eq!(
+            parse_wav_bytes(&high_valid).unwrap_err().code,
+            ERR_INVALID_WAV
+        );
+
+        // Unsupported WAVEFORMATEXTENSIBLE subtype -> ERR_UNSUPPORTED_FORMAT
+        let mut bad_subtype = ext;
+        bad_subtype[44] = 0x99;
+        assert_eq!(
+            parse_wav_bytes(&bad_subtype).unwrap_err().code,
+            ERR_UNSUPPORTED_FORMAT
+        );
+
+        // Empty data chunk -> ERR_INVALID_WAV (not ERR_INVALID_TAP_COUNT)
+        let empty = encode_wav(48_000, &[vec![]], WAVE_FORMAT_IEEE_FLOAT, 32, false);
+        assert_eq!(parse_wav_bytes(&empty).unwrap_err().code, ERR_INVALID_WAV);
+
+        // Channel count 0 and > MAX_CONVOLUTION_CHANNELS -> ERR_CHANNEL_MISMATCH
+        let mut zero_ch = base;
+        zero_ch[22..24].copy_from_slice(&0_u16.to_le_bytes());
+        assert_eq!(
+            parse_wav_bytes(&zero_ch).unwrap_err().code,
+            ERR_CHANNEL_MISMATCH
+        );
+        let too_many_ch = vec![vec![0.0_f32; 2]; MAX_CONVOLUTION_CHANNELS + 1];
+        let ch_err = parse_wav_bytes(&encode_wav(
+            48_000,
+            &too_many_ch,
+            WAVE_FORMAT_IEEE_FLOAT,
+            32,
+            false,
+        ))
+        .unwrap_err();
+        assert_eq!(ch_err.code, ERR_CHANNEL_MISMATCH);
     }
 
     #[test]

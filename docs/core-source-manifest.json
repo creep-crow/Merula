@@ -995,7 +995,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/wav.rs",
-      "sha256": "6dcf4e150183c8a8ca20aef6dc48042f37a8cbd28d230d273f11bc86014a5a4f"
+      "sha256": "b67574a3a3a6ecb9bce12fba2a1e13323d9184beed62efe16fc4a1d6e2dc434c"
     },
     {
       "path": "modules/binaural-renderer/tests/data/MREN-IRE.sofa",
@@ -1447,7 +1447,7 @@
     },
     {
       "path": "modules/croksor/src/dsp/convolution.rs",
-      "sha256": "7982dd5a286b72c991cba639ab7b39c3e9b69ba6d5ab11bdee8d3b07949b4c04"
+      "sha256": "40685c55667ca80dd966ac361ec63f8adb5dac67e5f33127caf0d92f8e1c3f0e"
     },
     {
       "path": "modules/croksor/src/dsp/joint.rs",
