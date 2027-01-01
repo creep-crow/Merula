@@ -36,15 +36,27 @@ const _: () = assert!(ROUTE_SLOTS < u16::MAX as usize);
 
 /// Nominal 50 ms early/late mixing boundary on the fixed 48 kHz source
 /// timeline. Mode 3 renders the complete measured response through one unified
-/// `Nupols` convolver so no middle FFT tier is duplicated.
+/// `Nupols` convolver so no middle FFT tier is duplicated. Direction and head
+/// pose updates are applied only at the convolver inputs (identical to the
+/// prior split convolver, where both early and late partitions consumed the
+/// same projected `planes`), so already-propagating reflections and late tail
+/// energy remain invariant to subsequent head rotations.
 pub const T_MIX_FRAMES: usize = 2_400;
 
+/// Late-tail execution mode for [`BrirRoom`].
+///
+/// Mode 3 always executes deterministically through the single unified
+/// [`Nupols`] convolver on the calling thread. [`LateTailMode::Background`] is
+/// intentionally retained as a source-compatibility alias for
+/// [`LateTailMode::Synchronous`]: no background worker thread is spawned, no
+/// hold-frame smearing occurs, and [`BrirRoom::late_overruns`] remains `0`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LateTailMode {
-    /// Deterministic control-thread processing, used by default and tests.
+    /// Deterministic synchronous processing on the calling thread (default).
     Synchronous,
-    /// Retained for source compatibility; Mode 3 executes through the unified
-    /// synchronous convolver without spawning a background copy thread.
+    /// Source-compatibility alias for [`Self::Synchronous`]. Executes through
+    /// the unified synchronous convolver without spawning a background worker
+    /// thread or incrementing overrun counters.
     Background,
 }
 
@@ -202,14 +214,23 @@ impl BrirRoom {
         self.compensation
     }
 
+    /// Current configured late-tail mode. Both variants execute through the
+    /// unified synchronous `Nupols` convolver.
     pub fn late_mode(&self) -> LateTailMode {
         self.late_mode
     }
 
+    /// Record the requested late-tail mode for API compatibility.
+    ///
+    /// [`LateTailMode::Background`] intentionally executes through the same
+    /// unified synchronous convolver as [`LateTailMode::Synchronous`] without
+    /// spawning a background thread.
     pub fn set_late_mode(&mut self, mode: LateTailMode) {
         self.late_mode = mode;
     }
 
+    /// Count of late-tail worker overruns. Always `0` under the unified
+    /// synchronous `Nupols` convolver.
     pub fn late_overruns(&self) -> u64 {
         self.late_overruns.load(Ordering::Relaxed)
     }
@@ -676,6 +697,295 @@ mod route_table_tests {
                 }
             }
             assert_eq!(room.late_overruns(), 0);
+        }
+    }
+
+    fn yaw_pose(rad: f64) -> HeadPose {
+        let half = 0.5 * rad;
+        HeadPose {
+            flags: 1,
+            quat_xyzw: [0., 0., half.sin() as f32, half.cos() as f32],
+            ..HeadPose::default()
+        }
+    }
+
+    fn make_multi_orientation_profile(taps: usize) -> PreparedBrir {
+        use crate::{
+            brir_profile::BrirEmitter,
+            sofa::{Measurement, Pose},
+        };
+        let dirs = [[-1., 0., 0.], [1., 0., 0.]];
+        let mut emitters = Vec::new();
+        for measurement in 0..2 {
+            for (i, direction) in dirs.into_iter().enumerate() {
+                let ir = [0, 1].map(|ear| {
+                    let mut h = vec![0.0_f32; taps];
+                    let sign = if measurement == 0 { 1.0 } else { -1.0 };
+                    h[0] = if ear == i { 0.45 } else { 0.12 };
+                    h[120 + i * 10 + measurement * 5 + ear] = 0.08 * sign;
+                    h[T_MIX_FRAMES - 1] = 0.04 * (ear as f32 + 1.0) * sign;
+                    h[T_MIX_FRAMES] = -0.03 * (ear as f32 + 1.0) * sign;
+                    h[T_MIX_FRAMES + 17 + measurement * 3] = 0.025 * sign;
+                    if taps > 8_500 {
+                        h[8_500 + i * 13 + measurement * 7 + ear] = 0.02 * sign;
+                    }
+                    h[taps - 1] = 0.01 * sign;
+                    h
+                });
+                emitters.push(BrirEmitter {
+                    direction,
+                    ir,
+                    measurement,
+                    emitter: i,
+                });
+            }
+        }
+        let mut profile = PreparedBrir::from_emitters(emitters, None).unwrap();
+        let make_measurement = |view: [f32; 3]| Measurement {
+            listener: Pose {
+                position_m: [0., 0., 0.],
+                view,
+                up: [0., 0., 1.],
+            },
+            source: Pose {
+                position_m: [0., 0., 0.],
+                view: [1., 0., 0.],
+                up: [0., 0., 1.],
+            },
+            receiver_positions_m: [[0., 0.09, 0.], [0., -0.09, 0.]],
+            reversed_ears: false,
+            corrected_ari_positions: false,
+            sample_rate_hz: 48_000,
+            frames: taps,
+        };
+        profile.measurements = vec![
+            make_measurement([1., 0., 0.]),
+            make_measurement([0., 1., 0.]),
+        ];
+        profile
+    }
+
+    fn split_ir_reference(ir: &[[Vec<f32>; 2]], early: bool) -> Vec<[Vec<f32>; 2]> {
+        ir.iter()
+            .map(|pair| {
+                std::array::from_fn(|ear| {
+                    let src = &pair[ear];
+                    let cut = src.len().min(T_MIX_FRAMES);
+                    if early {
+                        src[..cut].to_vec()
+                    } else {
+                        let mut response = src.clone();
+                        response[..cut].fill(0.);
+                        response
+                    }
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn pose_changes_preserve_late_tail_invariance_and_match_split_reference() {
+        use crate::ObjectSlice;
+        let taps = 10_000;
+        let total_frames = taps + 240;
+
+        for block in [120, 64] {
+            // Part A: Once an impulse/burst enters the convolver at pose P0,
+            // aggressive head rotations during the decaying response (both
+            // before and after T_MIX_FRAMES) must leave the entire tail
+            // bit-for-bit invariant, including in multi-orientation rooms where
+            // projection.distribute(pose, ...) is active.
+            let mut fixed_room =
+                BrirRoom::new(make_multi_orientation_profile(taps), block).unwrap();
+            let mut turning_room =
+                BrirRoom::new(make_multi_orientation_profile(taps), block).unwrap();
+
+            let mut burst = vec![0.0_f32; block];
+            burst[0] = 1.0;
+            for (i, sample) in burst.iter_mut().enumerate().skip(1) {
+                *sample = ((i as f32) * 0.21).sin() * 0.2;
+            }
+            let silence = vec![0.0_f32; block];
+            let mut fixed_out = Vec::with_capacity(total_frames);
+            let mut turning_out = Vec::with_capacity(total_frames);
+
+            let mut offset = 0;
+            let mut step = 0usize;
+            while offset < total_frames {
+                let n = (total_frames - offset).min(block);
+                let pcm = if step == 0 {
+                    &burst[..n]
+                } else {
+                    &silence[..n]
+                };
+                let obj = [ObjectSlice {
+                    slot_id: 0,
+                    generation: 1,
+                    gain: 1.0,
+                    raw_xyz_m: [-1.0, 0.0, 0.0],
+                    pcm,
+                }];
+                let scene = SceneFrame {
+                    frames: n,
+                    seq: step as u64,
+                    discontinuity: false,
+                    objects: &obj,
+                    beds: &[],
+                    lfe: None,
+                };
+                let fixed_pose = HeadPose::default();
+                let turning_pose = if step == 0 {
+                    HeadPose::default()
+                } else {
+                    yaw_pose((step as f64) * 0.35)
+                };
+                let mut out_fixed = vec![[0.0_f32; 2]; n];
+                let mut out_turning = vec![[0.0_f32; 2]; n];
+                assert!(fixed_room.process_scene(&scene, &fixed_pose, &mut out_fixed));
+                assert!(turning_room.process_scene(&scene, &turning_pose, &mut out_turning));
+                fixed_out.extend_from_slice(&out_fixed);
+                turning_out.extend_from_slice(&out_turning);
+                offset += n;
+                step += 1;
+            }
+
+            assert_eq!(
+                turning_out, fixed_out,
+                "block={block}: head rotation altered already-emitted reflections/late tail"
+            );
+            assert!(fixed_out[T_MIX_FRAMES - 1][0].abs() > 1e-3);
+            assert!(fixed_out[T_MIX_FRAMES][0].abs() > 1e-3);
+            assert!(fixed_out[8_500][0].abs() > 1e-3);
+            assert!(fixed_out[taps - 1][0].abs() > 1e-3);
+
+            // Part B: Under continuous head rotation with active audio in a
+            // multi-orientation room (exercising both pan(pose, ...) and
+            // projection.distribute(pose, ...) every block), the unified
+            // convolver must match the prior split early+late Nupols pair
+            // within 1e-6 across early, T_MIX_FRAMES, and late tail.
+            let (_, raw_ir) = Projection::prepare(make_multi_orientation_profile(taps)).unwrap();
+            let mut early_ref =
+                Nupols::new_for_block(&split_ir_reference(&raw_ir, true), block).unwrap();
+            let mut late_ref =
+                Nupols::new_for_block(&split_ir_reference(&raw_ir, false), block).unwrap();
+            let mut room = BrirRoom::new(make_multi_orientation_profile(taps), block).unwrap();
+
+            let signal: Vec<f32> = (0..total_frames)
+                .map(|i| ((i as f32) * 0.07).sin() * 0.3 + ((i as f32) * 0.19).cos() * 0.15)
+                .collect();
+
+            let mut offset = 0;
+            let mut step = 0usize;
+            let mut max_err = 0.0_f32;
+            while offset < total_frames {
+                let end = (offset + block).min(total_frames);
+                let n = end - offset;
+                let pose = yaw_pose((step as f64) * 0.12);
+                let obj = [ObjectSlice {
+                    slot_id: 0,
+                    generation: 1,
+                    gain: 1.0,
+                    raw_xyz_m: [-1.0, 0.0, 0.0],
+                    pcm: &signal[offset..end],
+                }];
+                let scene = SceneFrame {
+                    frames: n,
+                    seq: step as u64,
+                    discontinuity: false,
+                    objects: &obj,
+                    beds: &[],
+                    lfe: None,
+                };
+                let mut out_room = vec![[0.0_f32; 2]; n];
+                assert!(room.process_scene(&scene, &pose, &mut out_room));
+
+                let mut out_early = vec![[0.0_f32; 2]; n];
+                let mut out_late = vec![[0.0_f32; 2]; n];
+                assert!(early_ref.process_planar(&room.planes, &mut out_early));
+                assert!(late_ref.process_planar(&room.planes, &mut out_late));
+                for frame in 0..n {
+                    for ear in 0..2 {
+                        let expected = out_early[frame][ear] + out_late[frame][ear];
+                        let err = (out_room[frame][ear] - expected).abs();
+                        max_err = max_err.max(err);
+                        assert!(
+                            err <= 1e-6,
+                            "block={block} frame={} ear={ear} room={} split_ref={} err={err}",
+                            offset + frame,
+                            out_room[frame][ear],
+                            expected
+                        );
+                    }
+                }
+                offset = end;
+                step += 1;
+            }
+            assert!(max_err <= 1e-6);
+        }
+    }
+
+    #[test]
+    fn background_late_mode_matches_synchronous_across_full_tail_with_zero_overruns() {
+        use crate::ObjectSlice;
+        let taps = 10_000;
+        let total_frames = taps + 240;
+        let mut signal = vec![0.0_f32; total_frames];
+        signal[0] = 1.0;
+        for (i, sample) in signal.iter_mut().enumerate().take(180).skip(1) {
+            *sample = ((i as f32) * 0.17).sin() * 0.25;
+        }
+
+        for block in [120, 64] {
+            let mut sync_room = BrirRoom::new(make_room_profile(taps), block).unwrap();
+            let mut bg_room = BrirRoom::new(make_room_profile(taps), block).unwrap();
+            bg_room.set_late_mode(LateTailMode::Background);
+            assert_eq!(sync_room.late_mode(), LateTailMode::Synchronous);
+            assert_eq!(bg_room.late_mode(), LateTailMode::Background);
+
+            let pose = HeadPose::default();
+            let mut sync_out = Vec::with_capacity(total_frames);
+            let mut bg_out = Vec::with_capacity(total_frames);
+            let mut offset = 0;
+            let mut step = 0usize;
+            while offset < total_frames {
+                let end = (offset + block).min(total_frames);
+                let n = end - offset;
+                let obj = [ObjectSlice {
+                    slot_id: 0,
+                    generation: 1,
+                    gain: 1.0,
+                    raw_xyz_m: [-1.0, 0.0, 0.0],
+                    pcm: &signal[offset..end],
+                }];
+                let scene = SceneFrame {
+                    frames: n,
+                    seq: step as u64,
+                    discontinuity: false,
+                    objects: &obj,
+                    beds: &[],
+                    lfe: None,
+                };
+                let mut out_sync = vec![[0.0_f32; 2]; n];
+                let mut out_bg = vec![[0.0_f32; 2]; n];
+                assert!(sync_room.process_scene(&scene, &pose, &mut out_sync));
+                assert!(bg_room.process_scene(&scene, &pose, &mut out_bg));
+                sync_out.extend_from_slice(&out_sync);
+                bg_out.extend_from_slice(&out_bg);
+                offset = end;
+                step += 1;
+            }
+
+            assert_eq!(
+                bg_out, sync_out,
+                "block={block}: Background mode must match Synchronous bit-for-bit"
+            );
+            assert_eq!(bg_room.late_overruns(), 0);
+            assert_eq!(sync_room.late_overruns(), 0);
+
+            // Toggling back to Synchronous preserves clean state and zero overruns.
+            bg_room.set_late_mode(LateTailMode::Synchronous);
+            assert_eq!(bg_room.late_mode(), LateTailMode::Synchronous);
+            assert_eq!(bg_room.late_overruns(), 0);
         }
     }
 }
