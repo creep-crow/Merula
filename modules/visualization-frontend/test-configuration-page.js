@@ -101,6 +101,7 @@ let compileResponse={ok:true,source:'model-5128',firFile:'D:/compiled/fixture.wa
 let compileNextError=null;
 const l1CompilePosts=[];
 let l1CompileResponse={ok:true,result:{firFile:'D:/compiled/personal-l1.wav',digest:'1'.repeat(64),sealLeakLeft:'ok',sealLeakRight:'ok',loo:{meanLeftRmsDb:0.42,meanRightRmsDb:0.38},gainRangeDb:{minDb:-4.5,maxDb:3.2}}};
+let l1CompileNextError=null;
 let holdNextL1Compile=null;
 const previewRequests=[];
 let holdNextPreviewStart=null;
@@ -188,6 +189,7 @@ globalThis.fetch=async(url,options={})=>{
   assert.equal(options.method,'POST');
   l1CompilePosts.push({url,body:JSON.parse(options.body)});
   if(holdNextL1Compile){const gate=holdNextL1Compile;holdNextL1Compile=null;await gate;}
+  if(l1CompileNextError){const error=l1CompileNextError;l1CompileNextError=null;return {ok:false,status:error.status??400,json:async()=>error.body};}
   body=structuredClone(l1CompileResponse);
  }
  else if(url.endsWith('/dsp/apply')){
@@ -2190,6 +2192,19 @@ try{
   assert.equal(input('outputProcessing.headphoneCalibration.digest').value,'1'.repeat(64));
   assert.equal(l1Result.dataset.tone,'live');
   assert.match(l1Result.textContent,/LOO RMS L 0\.42 dB/);
+  // Personal L1 error localization: known backend codes resolve via formatBinauralError(), unknown CamelCase falls back to config.l1.failed.
+  l1CompileNextError={status:504,body:{error:'CalibrationCompilerTimeout'}};
+  await l1Compile.listeners.click();
+  assert.equal(l1Result.dataset.tone,'error');
+  assert.equal(l1Result.textContent,t('config.err.CalibrationCompilerTimeout'));
+  l1CompileNextError={status:400,body:{error:'InvalidPath'}};
+  await l1Compile.listeners.click();
+  assert.equal(l1Result.dataset.tone,'error');
+  assert.equal(l1Result.textContent,t('config.err.InvalidPath'));
+  l1CompileNextError={status:500,body:{error:'UnknownCompilerCode'}};
+  await l1Compile.listeners.click();
+  assert.equal(l1Result.dataset.tone,'error');
+  assert.equal(l1Result.textContent,t('config.l1.failed'));
   // Restore profile to default sadie-h7 for subsequent assertions.
   chooseProfile('sadie-h7');
   assert.equal(input('binaural.sofaLibrary').value,'');

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {EAR_DIRECTION_OPTIONS,EarSelection,mulberry32} from './ear-selection.js';
 import {EarSelectionWizard} from './ear-selection-wizard.js';
-import {getLanguage, setLanguage} from './i18n.js';
+import {getLanguage, setLanguage, t} from './i18n.js';
 assert.deepEqual(EAR_DIRECTION_OPTIONS.map(option => option.value), [
   'front-left', 'front', 'front-right', 'left', 'right',
   'back-left', 'back', 'back-right', 'elevated-front', 'elevated-back', 'below',
@@ -266,7 +266,7 @@ console.log('PASS wizard candidate playback, direction capture, and key-handler 
     }).mount();
     assert.equal(await fetchErrWizard.start(7, 'wav'), null);
     assert.equal(fetchErrWizard.view, 'empty');
-    assert.equal(fetchErrHost.querySelector('.ear-wizard-notice')?.textContent, 'CatalogServiceOffline');
+    assert.equal(fetchErrHost.querySelector('.ear-wizard-notice')?.textContent, t('config.earWizard.playFailed'));
 
     // 3. Setup form submit catches non-BinauralPreviewUnavailable errors without unhandled rejections
     const submitHost = makeNode('div');
@@ -288,7 +288,7 @@ console.log('PASS wizard candidate playback, direction capture, and key-handler 
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(unhandled.length, 0, 'Form submit must not leak unhandled rejections');
     assert.equal(submitWizard.view, 'setup');
-    assert.equal(submitHost.querySelector('.ear-wizard-notice')?.textContent, 'PreviewTransportBroken');
+    assert.equal(submitHost.querySelector('.ear-wizard-notice')?.textContent, t('config.earWizard.playFailed'));
     assert.ok(submitHost.querySelector('[data-ear-wizard-action="start"]'));
     assert.ok(submitHost.querySelector('[data-ear-wizard-action="cancel"]'));
 
@@ -1253,6 +1253,24 @@ console.log('PASS generation-checked WAV decode and generation-aware busy state'
   assert.ok(errNotice, 'unexpected error notice is rendered');
   assert.equal(errNotice.dataset.tone, 'error');
   assert.match(errNotice.textContent, /Audio engine disconnected/);
+
+  // Backend CamelCase error codes in setup and play flows resolve to localized messages.
+  for (const code of ['AuditionBusy', 'BinauralInspectTimeout']) {
+    const codeClient = {
+      previewProfile: async () => { throw Object.assign(new Error(code), {code}); },
+      selectionSummary: async () => {},
+    };
+    const codeWiz = new EarSelectionWizard({
+      container,
+      client: codeClient,
+      candidates: [{clusterId: 'c0', sofaPath: '/a.sofa'}, {clusterId: 'c1', sofaPath: '/b.sofa'}],
+      candidatesFromServer: true,
+    }).mount();
+    const res = await codeWiz.start(6, 'live-preview');
+    assert.equal(res, null);
+    const notice = container.querySelector('[data-ear-wizard-notice]');
+    assert.ok(notice && notice.textContent === t(`config.err.${code}`) && !notice.textContent.includes(code), `setup error must localize ${code}`);
+  }
 
   delete globalThis.document;
   delete globalThis.window;

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {SofaLibraryClient, isLibraryEntryAccepted, libraryEntryRoleLabel, libraryEntryStatusLabel, normalizeImportEntry, normalizeLibraryEntryRole, summarizeScanResults} from './sofa-library.js';
 import {SofaLibraryPanel, isLibraryRoleApplicableForMode} from './sofa-library-panel.js';
-import {getLanguage, setLanguage} from './i18n.js';
+import {getLanguage, setLanguage, t} from './i18n.js';
 
 assert.deepEqual(normalizeImportEntry('C:/耳机/test.sofa'), {path: 'C:/耳机/test.sofa', kind: 'file'});
 assert.deepEqual(normalizeImportEntry({path: 'C:/rooms', directory: true}), {path: 'C:/rooms', kind: 'directory', size: undefined});
@@ -774,3 +774,67 @@ assert.match(
   'Expected @media (max-width: 640px) rule constraining .sofa-library-import and wrapping .sofa-library-controls',
 );
 console.log('SOFA library mobile overflow DOM and CSS regression tests passed');
+
+// Regression: local SOFA library errors use neutral fallback (never CatalogDownloadFailed) and render role="alert"
+{
+  const prevLang = getLanguage();
+  const prevDoc = globalThis.document;
+  const makeNode = (tag) => ({
+    tagName: tag.toUpperCase(),
+    className: '',
+    textContent: '',
+    children: [],
+    attrs: {},
+    dataset: {},
+    append(...items) { for (const item of items) if (item && typeof item === 'object') this.children.push(item); },
+    replaceChildren(...items) { this.children = []; this.append(...items); },
+    setAttribute(name, value) { this.attrs[name] = String(value); },
+    getAttribute(name) { return this.attrs[name] ?? null; },
+    addEventListener() {},
+    querySelectorAll(cls) {
+      const out = [];
+      const walk = (n) => {
+        for (const c of n.children) {
+          if (c.className.split(/\s+/).includes(cls.slice(1))) out.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    },
+  });
+  globalThis.document = {createElement: makeNode};
+  try {
+    for (const locale of ['en', 'zh']) {
+      setLanguage(locale);
+      for (const code of ['InvalidPath', 'NotFound', 'InvalidLibraryPatch', 'InvalidLibraryFile', 'BackendUnavailable']) {
+        const container = makeNode('div');
+        const panel = new SofaLibraryPanel({container, client: {catalog: async () => ({packs: []})}});
+        panel.error = Object.assign(new Error(code), {code});
+        panel.catalogError = Object.assign(new Error('UnknownCatalogToken'), {code: 'UnknownCatalogToken'});
+        panel.render();
+        const errs = container.querySelectorAll('.sofa-library-error');
+        assert.equal(errs.length, 2, `${locale}: expected local and catalog error paragraphs`);
+        assert.equal(errs[0].getAttribute('role'), 'alert', `${locale}: local error must have role="alert"`);
+        assert.equal(errs[1].getAttribute('role'), 'alert', `${locale}: catalog error must have role="alert"`);
+        assert.ok(errs[0].textContent.includes(t(`config.err.${code}`, {}, locale)), `${locale}: local error must localize ${code}`);
+        assert.ok(!errs[0].textContent.includes(code), `${locale}: local error must not leak ${code}`);
+        assert.ok(!errs[0].textContent.includes(t('config.err.CatalogDownloadFailed', {}, locale)), `${locale}: local error must not show CatalogDownloadFailed`);
+        assert.ok(errs[1].textContent.includes(t('config.err.CatalogDownloadFailed', {}, locale)), `${locale}: catalog error must fall back to CatalogDownloadFailed`);
+      }
+      const unknownContainer = makeNode('div');
+      const unknownPanel = new SofaLibraryPanel({container: unknownContainer, client: {}});
+      unknownPanel.error = Object.assign(new Error('UnknownLocalFailure'), {code: 'UnknownLocalFailure'});
+      unknownPanel.render();
+      const [localErr] = unknownContainer.querySelectorAll('.sofa-library-error');
+      assert.equal(localErr.getAttribute('role'), 'alert');
+      assert.ok(localErr.textContent.includes(t('config.err.LibraryOperationFailed', {}, locale)));
+      assert.ok(!localErr.textContent.includes('UnknownLocalFailure'));
+      assert.ok(!localErr.textContent.includes(t('config.err.CatalogDownloadFailed', {}, locale)));
+    }
+  } finally {
+    setLanguage(prevLang);
+    globalThis.document = prevDoc;
+  }
+}
+console.log('SOFA library local error localization and role="alert" regression tests passed');

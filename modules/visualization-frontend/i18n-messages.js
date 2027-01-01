@@ -1625,6 +1625,17 @@ const en = Object.freeze({
   'config.err.CalibrationCompilerTimeout': 'The calibration compiler timed out. Try again or use a smaller FR measurement file.',
   'config.err.InvalidRequest': 'The request payload is invalid. Review your inputs and try again.',
   'config.err.MethodNotAllowed': 'This operation is not supported by the endpoint.',
+  'config.err.InvalidPath': 'The selected file or folder path is invalid or outside the allowed user directory.',
+  'config.err.NotFound': 'The requested SOFA library entry or download job was not found. Refresh and try again.',
+  'config.err.InvalidLibraryPatch': 'The SOFA library update request is invalid. Refresh the library list and try again.',
+  'config.err.InvalidLibraryFile': 'The saved SOFA library index is unreadable or corrupted. Rescan the library folder to rebuild it.',
+  'config.err.BackendUnavailable': 'The local Merula audio service is unavailable. Check that Merula is running and try again.',
+  'config.err.InvalidPack': 'The selected SOFA catalog pack is not recognized. Refresh the catalog and choose a valid pack.',
+  'config.err.LicenseAcknowledgementRequired': 'Acknowledge the catalog pack license terms before starting the download.',
+  'config.err.DownloadThreadFailed': 'Could not start the background SOFA catalog download task. Try again shortly.',
+  'config.err.InvalidDownloadId': 'The SOFA catalog download identifier is invalid. Refresh and start the download again.',
+  'config.err.InvalidSummary': 'The ear selection summary payload is invalid and could not be saved.',
+  'config.err.LibraryOperationFailed': 'The SOFA library operation could not be completed. Check the path and try again.',
 
 });
 
@@ -3252,6 +3263,17 @@ const zh = Object.freeze({
   'config.err.CalibrationCompilerTimeout': '校准编译器执行超时。请重试或使用较小的频响测量文件。',
   'config.err.InvalidRequest': '请求参数无效，请检查输入后重试。',
   'config.err.MethodNotAllowed': '当前接口不支持此操作方法。',
+  'config.err.InvalidPath': '所选文件或文件夹路径无效，或超出了允许的用户目录范围。',
+  'config.err.NotFound': '未找到请求的 SOFA 库条目或下载任务。请刷新后重试。',
+  'config.err.InvalidLibraryPatch': 'SOFA 库更新请求无效。请刷新库列表后重试。',
+  'config.err.InvalidLibraryFile': '已保存的 SOFA 库索引无法读取或已损坏。请重新扫描目录以重建索引。',
+  'config.err.BackendUnavailable': '本地 Merula 音频服务不可用。请确认 Merula 正在运行后重试。',
+  'config.err.InvalidPack': '无法识别所选的 SOFA 扩展包。请刷新扩展库列表后重新选择。',
+  'config.err.LicenseAcknowledgementRequired': '开始下载前请先确认同意该扩展包的许可条款。',
+  'config.err.DownloadThreadFailed': '无法启动后台 SOFA 扩展库下载任务。请稍后重试。',
+  'config.err.InvalidDownloadId': 'SOFA 扩展库下载任务标识无效。请刷新后重新开始下载。',
+  'config.err.InvalidSummary': '耳廓/HRTF 盲测摘要数据无效，无法保存。',
+  'config.err.LibraryOperationFailed': '无法完成 SOFA 库操作。请检查路径后重试。',
 
 });
 
