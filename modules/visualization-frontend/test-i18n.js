@@ -564,17 +564,18 @@ const rawDirectionSlugs = [
 
 // 10. Zig-to-JS backend error code parity for modules/zig-scheduler/sofa_library_web.zig
 const sofaLibraryWebSource = readFileSync(new URL('../zig-scheduler/sofa_library_web.zig', import.meta.url), 'utf8');
+const sofaLibraryWebProdSource = sofaLibraryWebSource.split(/\r?\ntest\s+"/)[0];
 const zigSofaErrorCodes = new Set();
-for (const match of sofaLibraryWebSource.matchAll(/\.@"error"\s*=\s*"([A-Z][A-Za-z0-9]+)"/g)) {
+for (const match of sofaLibraryWebProdSource.matchAll(/\.@"error"\s*=\s*"([A-Z][A-Za-z0-9]+)"/g)) {
   zigSofaErrorCodes.add(match[1]);
 }
-for (const match of sofaLibraryWebSource.matchAll(/writeStatus\("failed"[^)]*"([A-Z][A-Za-z0-9]+)"\)/g)) {
+for (const match of sofaLibraryWebProdSource.matchAll(/writeStatus\("failed"[^)]*"([A-Z][A-Za-z0-9]+)"\)/g)) {
   zigSofaErrorCodes.add(match[1]);
 }
-for (const match of sofaLibraryWebSource.matchAll(/error_code\s*=\s*"([A-Z][A-Za-z0-9]+)"/g)) {
+for (const match of sofaLibraryWebProdSource.matchAll(/error_code\s*=\s*"([A-Z][A-Za-z0-9]+)"/g)) {
   zigSofaErrorCodes.add(match[1]);
 }
-for (const match of sofaLibraryWebSource.matchAll(/err\s*==\s*error\.([A-Z][A-Za-z0-9]+)/g)) {
+for (const match of sofaLibraryWebProdSource.matchAll(/err\s*==\s*error\.([A-Z][A-Za-z0-9]+)/g)) {
   zigSofaErrorCodes.add(match[1]);
 }
 assert.ok(zigSofaErrorCodes.size >= 25, `Expected comprehensive Zig error code extraction, got ${zigSofaErrorCodes.size}`);
