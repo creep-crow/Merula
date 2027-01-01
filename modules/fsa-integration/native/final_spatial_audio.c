@@ -9,6 +9,7 @@
 #include <shellapi.h>
 #include <shobjidl.h>
 #include <commdlg.h>
+#include <dbt.h>
 #include <tlhelp32.h>
 #include <process.h>
 #include "tray_spinner.h"
@@ -27,6 +28,12 @@
 #define WM_SPATIAL_NOTICE (WM_APP+12)
 static int spatial_balloon;
 static LONG exit_requested,exit_verified;
+/* A display-driver restart may preserve the endpoint ID while invalidating
+   the spatial-policy COM provider.  The window thread sets this flag and the
+   worker recreates the provider before refreshing capabilities. */
+static LONG spatial_rebind_requested;
+static HDEVNOTIFY display_device_notify;
+static const GUID monitor_device_interface={0xe6f07b5f,0xee97,0x4a90,{0xb0,0x76,0x33,0xf5,0x7b,0xf4,0xea,0x7d}};
 static const wchar_t *names[]={L"Stereo",L"5.1",L"7.1",L"Dolby Atmos",L"DTS:X",L"Windows Sonic",L"Merula",L"Dolby Atmos Headphones",L"Dolby Atmos Speakers",L"DTS Headphone:X",L"DTS:X Ultra"};
 static const GUID encoders[3]={{0xa289735d,0xfa3e,0x4e35,{0x9d,0x7d,0xb6,0xf8,0x96,0xac,0xb2,0xe7}},{0x10201b4a,0x3322,0x4967,{0xbf,0x40,0x2c,0xaa,0x9b,0xaf,0xca,0x44}},{0xb53d940c,0xb846,0x4831,{0x9f,0x76,0xd1,0x02,0xb9,0xb7,0x25,0xa0}}};
 static HWND window;
@@ -115,6 +122,14 @@ static wchar_t exes[MAX_RULES][MAX_PATH];
 static int rule_count,fallback=MODE_STEREO;
 static unsigned debounce_ms=500;
 static void log_line(const wchar_t *message,HRESULT hr);
+
+static HRESULT recreate_spatial_policy(SpatialPolicy **policy) {
+    if(!policy)return E_INVALIDARG;
+    HRESULT hr=spatial_policy_recreate(policy);
+    if(FAILED(hr))log_line(L"Spatial interface rebind failed",hr);
+    else log_line(L"Spatial interface rebound",S_OK);
+    return hr;
+}
 #include "nsp_control.h"
 static int nsp_playback_output_ready(const wchar_t *configuration) {
     wchar_t path[1024];
@@ -142,7 +157,9 @@ static int nsp_playback_output_ready(const wchar_t *configuration) {
     return ready;
 }
 #include "capture_profile.h"
+#define NSP_PIPELINE_REBIND_REQUEST() InterlockedExchange(&spatial_rebind_requested,1)
 #include "pipeline_init.h"
+#undef NSP_PIPELINE_REBIND_REQUEST
 #include "edid_menu.h"
 #include "web_host.h"
 #include "films_tv.h"
@@ -544,16 +561,22 @@ static HRESULT read_spatial(SpatialPolicy *p,SpatialSettings *out) {
     WAVEFORMATEX *f=NULL; SpatialSettings *s=NULL; BYTE *d=NULL; UINT32 n=0;
     HRESULT hr=p->v->get(p,profiles[0].endpoint,FALSE,&f,&s,&n,&d);
     if(SUCCEEDED(hr)) { if(s) *out=*s; else hr=E_UNEXPECTED; }
+    if(FAILED(hr) && spatial_policy_hr_needs_rebind(hr))
+        InterlockedExchange(&spatial_rebind_requested,1);
     CoTaskMemFree(f); CoTaskMemFree(s); CoTaskMemFree(d); return hr;
 }
 static HRESULT spatial_select(SpatialPolicy *p,int mode) {
     if(mode>MODE_SONIC)return E_INVALIDARG;
     if(!p)return mode<MODE_ATMOS?S_OK:E_NOINTERFACE;
-    if(mode>=MODE_ATMOS && (spatial_captured&(1u<<(mode-MODE_ATMOS))))
-        return p->v->set(p,profiles[0].endpoint,&spatial_settings[mode-MODE_ATMOS],NULL);
+    if(mode>=MODE_ATMOS && (spatial_captured&(1u<<(mode-MODE_ATMOS)))) {
+        HRESULT captured=p->v->set(p,profiles[0].endpoint,&spatial_settings[mode-MODE_ATMOS],NULL);
+        if(FAILED(captured) && spatial_policy_hr_needs_rebind(captured))
+            InterlockedExchange(&spatial_rebind_requested,1);
+        return captured;
+    }
     WAVEFORMATEX *f=NULL; SpatialSettings *s=NULL; BYTE *d=NULL; UINT32 n=0;
     HRESULT hr=p->v->get(p,profiles[0].endpoint,FALSE,&f,&s,&n,&d);
-    if(FAILED(hr) || !s) { if(SUCCEEDED(hr)) hr=E_UNEXPECTED; goto done; }
+    if(FAILED(hr) || !s) { if(SUCCEEDED(hr)) hr=E_UNEXPECTED; if(spatial_policy_hr_needs_rebind(hr)) InterlockedExchange(&spatial_rebind_requested,1); goto done; }
     if(mode<MODE_ATMOS) {
         s->words[0]=0; memset(&s->words[3],0,16); s->words[17]=0;
     } else {
@@ -566,6 +589,7 @@ static HRESULT spatial_select(SpatialPolicy *p,int mode) {
         s->words[15]=1; uint32_t flag; memcpy(&flag,selected+0x318,4); s->words[17]=flag!=0;
     }
     hr=p->v->set(p,profiles[0].endpoint,s,NULL);
+    if(FAILED(hr) && spatial_policy_hr_needs_rebind(hr)) InterlockedExchange(&spatial_rebind_requested,1);
 done:
     CoTaskMemFree(f); CoTaskMemFree(s); CoTaskMemFree(d); return hr;
 }
@@ -725,8 +749,9 @@ static unsigned __stdcall worker(void *unused) {
     if(FAILED(hr))log_line(L"Device enumerator unavailable at startup",hr);
     al_set_worker_enumerator(&enumerator);
     SpatialPolicy *p=NULL;
-    hr=CoCreateInstance(&spatial_policy_class,NULL,CLSCTX_ALL,&spatial_policy_iid,(void**)&p);
+    hr=recreate_spatial_policy(&p);
     if(FAILED(hr))log_line(L"Spatial interface unavailable; PCM only",hr);
+    ULONGLONG spatial_rebind_retry_due=FAILED(hr)?GetTickCount64()+5000:0;
     int first=0;
     int profiles_ready=initialize_profiles(&first);
     FSA_SweepState sweep={0,GetTickCount64()+30000,0,0,1};
@@ -756,14 +781,18 @@ static unsigned __stdcall worker(void *unused) {
     NSP_SpatialFormat previous_spatial_format=NSP_SPATIAL_FMT_NONE;
     HANDLE events[]={stop,wake};
     while(WaitForSingleObject(stop,0)!=WAIT_OBJECT_0) {
+        ULONGLONG rebind_now=GetTickCount64();
+        if(!p && rebind_now>=spatial_rebind_retry_due) {
+            InterlockedExchange(&spatial_rebind_requested,1);
+            spatial_rebind_retry_due=rebind_now+5000;
+        }
         films_tv_tick();
         web_publish();
         if(edid_process){
             DWORD result=1;
             if(WaitForSingleObject(edid_process,0)==WAIT_TIMEOUT){fsa_edid_wait_step(stop,wake,edid_process,250);continue;}
             GetExitCodeProcess(edid_process,&result);CloseHandle(edid_process);edid_process=NULL;
-            if(p)p->v->release(p);p=NULL;
-            CoCreateInstance(&spatial_policy_class,NULL,CLSCTX_ALL,&spatial_policy_iid,(void**)&p);
+            recreate_spatial_policy(&p);
             InterlockedExchange(&edid_busy,0);check_capabilities(p);audit=0;sweep.capability_due=GetTickCount64()+30000;sweep.have_pipeline_mask=0;
             int verified=result==0 && (InterlockedCompareExchange(&edid_menu_state,0,0)&FSA_EDID_SUPPORTED);
             log_line(L"Manual EDID initialization and verification",verified?S_OK:E_FAIL);
@@ -835,6 +864,22 @@ static unsigned __stdcall worker(void *unused) {
             WaitForMultipleObjects(2,events,FALSE,capture_profile_process?250:1000);
             continue;
         }
+        if(InterlockedExchange(&spatial_rebind_requested,0)) {
+            HRESULT rebound=recreate_spatial_policy(&p);
+            if(SUCCEEDED(rebound)) {
+                spatial_rebind_retry_due=0;
+            } else {
+                spatial_rebind_retry_due=GetTickCount64()+5000;
+            }
+            if(SUCCEEDED(rebound) && profiles_ready) {
+                check_capabilities(p);
+                sweep.capability_due=GetTickCount64()+30000;
+                sweep.pipeline_due=0;sweep.have_pipeline_mask=0;
+                InterlockedExchange(&pipeline_requested,3);
+                audit=0;
+                PostMessageW(window,WM_STATUS,0,0);
+            }
+        }
         /* Sync FSA snapshots before any idle-session hook/query/menu work.
            An active Merula session keeps its original endpoint until it stops. */
         if(!nsp_locked){
@@ -850,6 +895,7 @@ static unsigned __stdcall worker(void *unused) {
                     publish(-1,UI(TXT_INIT_FAILED));WaitForMultipleObjects(2,events,FALSE,1000);continue;
                 }
                 log_line(L"Merula active endpoint snapshots synchronized",S_OK);
+                recreate_spatial_policy(&p);
                 check_capabilities(p);sweep.capability_due=GetTickCount64()+30000;
                 sweep.pipeline_first=1;sweep.pipeline_due=0;sweep.have_pipeline_mask=0;
                 InterlockedExchange(&pipeline_requested,3);
@@ -1030,6 +1076,12 @@ static unsigned __stdcall worker(void *unused) {
         if(now>=audit) {
             AL_Snapshot actual;SpatialSettings settings;
             hr=read_actual(p,&actual,&settings,&cached);
+            if(FAILED(hr) && spatial_policy_hr_needs_rebind(hr)) {
+                /* Audio service/provider teardown can race a display restart.
+                   Rebind once and retry the read before surfacing a fault. */
+                if(SUCCEEDED(recreate_spatial_policy(&p)))
+                    hr=read_actual(p,&actual,&settings,&cached);
+            }
             if(SUCCEEDED(hr)) {
                 if(have_baseline && !actual_equal(&actual,&settings,&baseline,&baseline_spatial)) {
                     AcquireSRWLockExclusive(&state_lock);automatic=0;manual=-1;ReleaseSRWLockExclusive(&state_lock);
@@ -1039,6 +1091,10 @@ static unsigned __stdcall worker(void *unused) {
                 baseline=actual;baseline_spatial=settings;have_baseline=1;verified=matches_profile(cached,&actual,&settings)?cached:-1;
             } else {cached=-1;verified=-1;have_baseline=0;}
             if(fsa_sweep_capability_due(&sweep,now)){
+                /* Recreate the COM provider periodically.  A display driver
+                   restart can invalidate the old provider without changing
+                   the endpoint id or emitting a usable endpoint transition. */
+                recreate_spatial_policy(&p);
                 check_capabilities_with_mask(p,sweep.have_pipeline_mask && now<sweep.pipeline_due,sweep.last_pipeline_mask);
                 sweep.capability_due=now+30000;
             }
@@ -1534,6 +1590,19 @@ static LRESULT CALLBACK wndproc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
             ShellExecuteW(hwnd,L"open",fsa_web_route_url((FSA_WebRoute)w),NULL,NULL,SW_SHOWNORMAL);
         return 0;
     }
+    if((msg==WM_DEVICECHANGE &&
+       (w==DBT_DEVNODES_CHANGED || w==DBT_DEVICEARRIVAL ||
+        w==DBT_DEVICEREMOVECOMPLETE || w==DBT_DEVICEREMOVEPENDING)) ||
+       msg==WM_DISPLAYCHANGE) {
+        /* A monitor reboot can leave the default PCM endpoint ID unchanged
+           while AudioHandlers re-registers its spatial policy provider.  Wake
+           the worker so it can release and recreate that COM object instead
+           of continuing to use a stale provider. */
+        InterlockedExchange(&spatial_rebind_requested,1);
+        InterlockedExchange(&pipeline_requested,3);
+        SetEvent(wake);
+        return 0;
+    }
     if(msg==WM_SETTINGCHANGE || msg==WM_DPICHANGED) {
         if(load_mode_icons((HINSTANCE)GetWindowLongPtrW(hwnd,GWLP_HINSTANCE))) update_tray();
         return 0;
@@ -1543,7 +1612,11 @@ static LRESULT CALLBACK wndproc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
     if(msg==WM_TIMER && w==3) {KillTimer(hwnd,3);menu();return 0;}
     if(msg==WM_CLOSE) {request_exit();return 0;}
     if(msg==WM_EXIT_READY) {if(InterlockedCompareExchange(&exit_verified,0,0))DestroyWindow(hwnd);return 0;}
-    if(msg==WM_DESTROY) {KillTimer(hwnd,TIMER_NSP_SPIN);spin_timer=0;SetEvent(stop); Shell_NotifyIconW(NIM_DELETE,&tray); PostQuitMessage(0); return 0; }
+    if(msg==WM_DESTROY) {
+        KillTimer(hwnd,TIMER_NSP_SPIN);spin_timer=0;SetEvent(stop);
+        if(display_device_notify){UnregisterDeviceNotification(display_device_notify);display_device_notify=NULL;}
+        Shell_NotifyIconW(NIM_DELETE,&tray); PostQuitMessage(0); return 0;
+    }
     return DefWindowProcW(hwnd,msg,w,l);
 }
 int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,LPWSTR cmd,int show) {
@@ -1619,6 +1692,12 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,LPWSTR cmd,int show) {
     window=CreateWindowExW(0,wc.lpszClassName,L"Merula",0,0,0,0,0,NULL,NULL,instance,NULL);
     if(!window) return 1;
     SendMessageW(window,WM_SETICON,ICON_SMALL,(LPARAM)app_icon_small);
+    DEV_BROADCAST_DEVICEINTERFACE_W display_filter={0};
+    display_filter.dbcc_size=sizeof(display_filter);
+    display_filter.dbcc_devicetype=DBT_DEVTYP_DEVICEINTERFACE;
+    display_filter.dbcc_classguid=monitor_device_interface;
+    display_device_notify=RegisterDeviceNotificationW(window,&display_filter,DEVICE_NOTIFY_WINDOW_HANDLE);
+    if(!display_device_notify)log_line(L"Monitor device notification unavailable",HRESULT_FROM_WIN32(GetLastError()));
     tray.cbSize=sizeof(tray); tray.hWnd=window; tray.uID=1; tray.uFlags=NIF_ICON|NIF_MESSAGE|NIF_TIP;
     tray.uCallbackMessage=WM_TRAY; tray.hIcon=mode_icons[MODE_STEREO]; swprintf(tray.szTip,128,L"Merula (%ls)",UI(TXT_MANUAL));
     if(!Shell_NotifyIconW(NIM_ADD,&tray)) { log_line(L"Tray creation failed",HRESULT_FROM_WIN32(GetLastError())); DestroyWindow(window); return 1; }

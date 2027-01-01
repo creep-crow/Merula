@@ -1775,7 +1775,7 @@
     },
     {
       "path": "modules/fsa-integration/native/final_spatial_audio.c",
-      "sha256": "55d4aee805d96c774efb38f7413a168dbce695a019807b1c298cb6adb088b160"
+      "sha256": "77ec5d2ec5963f3e2dbd784ce70dcc5ce4b7e812ef154a404eccbd028add5402"
     },
     {
       "path": "modules/fsa-integration/native/final_spatial_audio.manifest",
@@ -1875,7 +1875,7 @@
     },
     {
       "path": "modules/fsa-integration/native/pipeline_init.h",
-      "sha256": "9a2f8ddae82cd256417b495dd4af58b65a94cc8616a122d3d3112cb0f0d5aed5"
+      "sha256": "760b26edfcdb9f0a8972af49274070f3f9b7ac6ad596d5153aec57eea63ee792"
     },
     {
       "path": "modules/fsa-integration/native/playback_location_test.c",
@@ -1887,7 +1887,7 @@
     },
     {
       "path": "modules/fsa-integration/native/probe_budget_test.c",
-      "sha256": "fa9bf466cf5e376f2ca52c074b181b384ea4c542eda388158fadf066752dbb43"
+      "sha256": "5cad439dde4be1e2683dce7572b1857c353fd56e5b668c19a574d81759203e07"
     },
     {
       "path": "modules/fsa-integration/native/profile_store.h",
@@ -1911,7 +1911,7 @@
     },
     {
       "path": "modules/fsa-integration/native/spatial_policy.c",
-      "sha256": "b5db2f29e3cba9fb5223ee5ac5f9490cc294d12a85f6ce34eea33fe15c6ef368"
+      "sha256": "33006ad246a7d053ba70d338dcae8f4ab056f1107d153805dbc6a80bae435dc6"
     },
     {
       "path": "modules/fsa-integration/native/stock_icon.h",

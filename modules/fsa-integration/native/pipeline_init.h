@@ -3,6 +3,9 @@
 #ifndef NSP_PIPELINE_INIT_H
 #define NSP_PIPELINE_INIT_H
 #include "nsp_path_guard.h"
+#ifndef NSP_PIPELINE_REBIND_REQUEST
+#define NSP_PIPELINE_REBIND_REQUEST() ((void)0)
+#endif
 typedef struct {
     DWORD seq,magic,version,state,pid,flags;
     ULONGLONG heartbeat,created;
@@ -58,6 +61,8 @@ static unsigned pipeline_query_capabilities_mask(SpatialPolicy *p,const wchar_t 
     if(p){
         WAVEFORMATEX *f=NULL;SpatialSettings *s=NULL;BYTE *d=NULL;UINT32 n=0;
         HRESULT hr=p->v->get(p,endpoint,FALSE,&f,&s,&n,&d);
+        if(FAILED(hr) && spatial_policy_hr_needs_rebind(hr))
+            NSP_PIPELINE_REBIND_REQUEST();
         if(SUCCEEDED(hr) && n<=128 && d)for(UINT32 i=0;i<n;i++){
             DWORD supported=0;memcpy(&supported,d+i*0x342+0x310,4);
             for(int j=0;j<7;j++){GUID g;if(supported && SUCCEEDED(CLSIDFromString(pipeline_guids[j],&g)) && !memcmp(d+i*0x342+0x300,&g,16))flags|=1u<<pipeline_modes[j];}

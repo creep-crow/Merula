@@ -151,6 +151,21 @@ static unsigned simulate_pipeline_action(FSA_SweepState *sweep,ULONGLONG now,LON
 
 int wmain(void){
     const wchar_t *endpoint=L"{0.0.0.00000000}.{probe-budget-test-endpoint}";
+
+    /* A monitor/display restart may invalidate the spatial-policy COM proxy
+       while leaving the MMDevice endpoint id unchanged.  The worker must
+       classify those provider errors as a rebind request, while leaving
+       permanent argument/unsupported errors alone. */
+    assert(spatial_policy_hr_needs_rebind(RPC_E_DISCONNECTED));
+    assert(spatial_policy_hr_needs_rebind(CO_E_OBJNOTCONNECTED));
+    assert(spatial_policy_hr_needs_rebind(AUDCLNT_E_DEVICE_INVALIDATED));
+    assert(spatial_policy_hr_needs_rebind(AUDCLNT_E_SERVICE_NOT_RUNNING));
+    assert(spatial_policy_hr_needs_rebind(E_FAIL));
+    assert(spatial_policy_hr_needs_rebind(E_NOINTERFACE));
+    assert(!spatial_policy_hr_needs_rebind(S_OK));
+    assert(!spatial_policy_hr_needs_rebind(E_INVALIDARG));
+    assert(!spatial_policy_hr_needs_rebind(HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)));
+
     AL_Snapshot base={0};
     wcscpy(base.endpoint,endpoint);
     default_profile(&base,3,&profiles[0]);
@@ -322,6 +337,17 @@ int wmain(void){
     assert(simulate_pipeline_action(&sweep,140000,1,1u<<1,0)==1);
     assert(simulate_pipeline_action(&sweep,145000,2,0,0)==1);
     assert(simulate_pipeline_action(&sweep,150000,3,1u<<1,1)==1);
+
+    /* The display-interface notification path must wake the worker even when
+       the MMDevice id is unchanged.  This is the signal used after a monitor
+       reboot to release and recreate the spatial-policy provider. */
+    wake=CreateEventW(NULL,FALSE,FALSE,NULL);
+    assert(wake);
+    spatial_rebind_requested=0;
+    assert(wndproc(NULL,WM_DEVICECHANGE,DBT_DEVNODES_CHANGED,0)==0);
+    assert(InterlockedCompareExchange(&spatial_rebind_requested,0,0)==1);
+    assert(WaitForSingleObject(wake,0)==WAIT_OBJECT_0);
+    CloseHandle(wake);wake=NULL;
 
     UnmapViewOfFile(tag);
     CloseHandle(map);

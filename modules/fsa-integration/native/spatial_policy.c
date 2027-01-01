@@ -22,6 +22,37 @@ _Static_assert(sizeof(SpatialSettings)==72,"SpatialSettings ABI");
 _Static_assert(offsetof(SpatialPolicyVtable,get)==0x110,"get ABI");
 _Static_assert(offsetof(SpatialPolicyVtable,set)==0x118,"set ABI");
 
+/* The spatial-policy provider is owned by the Windows audio service.  A
+   display/driver restart can tear down that COM server while keeping the
+   default endpoint's identity unchanged.  Calls through the old interface
+   then fail with one of the transient disconnect/device HRESULTs below.  Keep
+   this classification in the ABI adapter so the worker and its tests use the
+   same policy when deciding whether to rebind. */
+static int spatial_policy_hr_needs_rebind(HRESULT hr) {
+    if(SUCCEEDED(hr))return 0;
+    if(hr==RPC_E_DISCONNECTED || hr==RPC_E_SERVER_DIED || hr==RPC_E_SERVER_DIED_DNE ||
+       hr==CO_E_OBJNOTCONNECTED || hr==AUDCLNT_E_DEVICE_INVALIDATED ||
+       hr==AUDCLNT_E_SERVICE_NOT_RUNNING || hr==AUDCLNT_E_RESOURCES_INVALIDATED ||
+       hr==HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED) ||
+       hr==HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE))return 1;
+    /* The provider reports a plain E_FAIL/E_NOINTERFACE while its backing
+       endpoint is being recreated on some Windows audio stacks.  A single
+       rebind is safe for these failures and avoids retaining a dead COM
+       proxy.  Permanent argument/unsupported errors are deliberately left
+       out so a user request is not retried as a different operation. */
+    return hr==E_FAIL || hr==E_NOINTERFACE || hr==E_UNEXPECTED;
+}
+
+static HRESULT spatial_policy_recreate(SpatialPolicy **policy) {
+    if(!policy)return E_POINTER;
+    if(*policy){
+        (*policy)->v->release(*policy);
+        *policy=NULL;
+    }
+    return CoCreateInstance(&spatial_policy_class,NULL,CLSCTX_ALL,
+                            &spatial_policy_iid,(void**)policy);
+}
+
 #ifndef SPATIAL_POLICY_NO_MAIN
 int wmain(int argc,wchar_t **argv) {
     int disable=argc==2 && !wcscmp(argv[1],L"off");
