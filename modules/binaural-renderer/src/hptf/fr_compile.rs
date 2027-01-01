@@ -10,7 +10,9 @@ use super::{
     calibrate_5128,
 };
 use crate::json::{JsonLimits, JsonValue, json_object_field, json_quote, parse_json_with_limits};
-use crate::profile_file::{ProfileKind, read_local_file};
+use crate::profile_file::{
+    ProfileKind, canonicalize_allowed_root, read_local_file, read_local_file_confined,
+};
 use crate::sofa_library::sha256_hex;
 use std::fmt;
 use std::fs;
@@ -1170,8 +1172,12 @@ fn curve_for_input(
     Ok((curve, source, reference, warnings))
 }
 
-fn read_input_path(path: &str) -> Result<String, FrCompileError> {
-    let bytes = read_local_file(path, MAX_FILE_BYTES, &["csv", "txt"]).map_err(|error| {
+fn read_input_path(path: &str, allowed_root: Option<&Path>) -> Result<String, FrCompileError> {
+    let bytes = match allowed_root {
+        Some(root) => read_local_file_confined(path, root, MAX_FILE_BYTES, &["csv", "txt"]),
+        None => read_local_file(path, MAX_FILE_BYTES, &["csv", "txt"]),
+    }
+    .map_err(|error| {
         FrCompileError::new(
             "InvalidOptions",
             format!("cannot read local .csv/.txt input path: {error}"),
@@ -1186,6 +1192,7 @@ fn text_or_path(
     path: &Option<String>,
     filename: Option<&str>,
     role: &str,
+    allowed_root: Option<&Path>,
 ) -> Result<(String, Option<String>), FrCompileError> {
     match (text, path) {
         (Some(text), None) => {
@@ -1198,7 +1205,7 @@ fn text_or_path(
             Ok((text.clone(), filename.map(str::to_owned)))
         }
         (None, Some(path)) => Ok((
-            read_input_path(path)?,
+            read_input_path(path, allowed_root)?,
             filename.map(str::to_owned).or_else(|| Some(path.clone())),
         )),
         (Some(_), Some(_)) => Err(FrCompileError::new(
@@ -1230,17 +1237,22 @@ fn is_reparse_point(metadata: &fs::Metadata) -> bool {
 
 fn output_dir_path(raw: &Path) -> Result<PathBuf, FrCompileError> {
     let text = raw.to_string_lossy();
-    if text.trim().is_empty()
-        || text.starts_with("\\\\")
-        || text.starts_with("//")
-        || text.bytes().any(|byte| byte < 0x20)
+    #[cfg(windows)]
+    let normalized_text = crate::profile_file::normalize_windows_verbatim_drive(text.as_ref());
+    #[cfg(not(windows))]
+    let normalized_text = text.as_ref();
+    if normalized_text.trim().is_empty()
+        || normalized_text.starts_with("\\\\")
+        || normalized_text.starts_with("//")
+        || normalized_text.bytes().any(|byte| byte < 0x20)
     {
         return Err(FrCompileError::new(
             "InvalidOptions",
             "output-dir must be a non-empty local path and may not be a UNC path",
         ));
     }
-    if raw
+    let check_path = Path::new(normalized_text);
+    if check_path
         .components()
         .any(|component| component == Component::ParentDir)
     {
@@ -1249,13 +1261,13 @@ fn output_dir_path(raw: &Path) -> Result<PathBuf, FrCompileError> {
             "output-dir may not contain parent traversal segments",
         ));
     }
-    fs::create_dir_all(raw).map_err(|error| {
+    fs::create_dir_all(check_path).map_err(|error| {
         FrCompileError::new(
             "InvalidOptions",
             format!("cannot create output-dir: {error}"),
         )
     })?;
-    let symlink_meta = fs::symlink_metadata(raw).map_err(|error| {
+    let symlink_meta = fs::symlink_metadata(check_path).map_err(|error| {
         FrCompileError::new(
             "InvalidOptions",
             format!("cannot inspect output-dir: {error}"),
@@ -1267,7 +1279,7 @@ fn output_dir_path(raw: &Path) -> Result<PathBuf, FrCompileError> {
             "output-dir must be a local directory and may not be a link",
         ));
     }
-    let canonical = fs::canonicalize(raw).map_err(|error| {
+    let canonical = fs::canonicalize(check_path).map_err(|error| {
         FrCompileError::new(
             "InvalidOptions",
             format!("cannot resolve output-dir: {error}"),
@@ -1311,20 +1323,22 @@ fn sanitize_stem(value: &str) -> String {
 
 fn strip_verbatim_prefix(path: &Path) -> Result<String, FrCompileError> {
     let value = path.to_string_lossy().into_owned();
-    if value.len() >= 8 && value[..8].eq_ignore_ascii_case("\\\\?\\UNC\\") {
+    if let Some(rest) = value.strip_prefix(r"\\?\") {
+        if matches!(rest.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic()) {
+            return Ok(rest.to_owned());
+        }
         return Err(FrCompileError::new(
             "InvalidOptions",
-            "output-dir may not resolve to a UNC share",
+            "output-dir may not resolve to a UNC or device path",
         ));
     }
-    let stripped = value.strip_prefix("\\\\?\\").unwrap_or(&value);
-    if stripped.starts_with("\\\\") || stripped.starts_with("//") {
+    if value.starts_with("\\\\") || value.starts_with("//") {
         return Err(FrCompileError::new(
             "InvalidOptions",
-            "output-dir may not resolve to a UNC share",
+            "output-dir may not resolve to a UNC or device path",
         ));
     }
-    Ok(stripped.to_owned())
+    Ok(value)
 }
 
 fn clean_reference(value: &str) -> String {
@@ -1550,18 +1564,35 @@ pub fn compile_hptf_fr(
     request: &CompileRequest,
     output_dir: &Path,
 ) -> Result<CompileResult, FrCompileError> {
+    compile_hptf_fr_with_allowed_root(request, output_dir, None)
+}
+
+/// Compile one or two FR curves into a shared-preamp, minimum-phase FIR WAV,
+/// optionally confining any filesystem FR input paths strictly inside `allowed_root`.
+pub fn compile_hptf_fr_with_allowed_root(
+    request: &CompileRequest,
+    output_dir: &Path,
+    allowed_root: Option<&Path>,
+) -> Result<CompileResult, FrCompileError> {
     if request.taps < 2 || request.taps > 65_536 {
         return Err(FrCompileError::new(
             "InvalidOptions",
             "taps must be between 2 and 65536",
         ));
     }
+    let validated_allowed_root = match allowed_root {
+        Some(root) => Some(canonicalize_allowed_root(root).map_err(|error| {
+            FrCompileError::new("InvalidOptions", format!("invalid allowed-root: {error}"))
+        })?),
+        None => None,
+    };
     let output_dir = output_dir_path(output_dir)?;
     let (left_text, left_filename) = text_or_path(
         &request.left_text,
         &request.left_path,
         request.left_filename.as_deref(),
         "left input",
+        validated_allowed_root.as_deref(),
     )?;
     let left = parse_fr_input_internal(&left_text, &request.format, left_filename.as_deref())?;
     let right = match (&request.right_text, &request.right_path) {
@@ -1572,6 +1603,7 @@ pub fn compile_hptf_fr(
                 &request.right_path,
                 request.right_filename.as_deref(),
                 "right input",
+                validated_allowed_root.as_deref(),
             )?;
             Some(parse_fr_input_internal(
                 &text,
@@ -1592,7 +1624,7 @@ pub fn compile_hptf_fr(
                 (text.clone(), request.target_filename.clone())
             }
             (None, Some(path)) => (
-                read_input_path(path)?,
+                read_input_path(path, validated_allowed_root.as_deref())?,
                 request
                     .target_filename
                     .clone()
@@ -1948,5 +1980,186 @@ mod tests {
         .unwrap();
         assert_eq!(request.name.as_deref(), Some("HD 🎧"));
         assert_eq!(request.taps, 256);
+    }
+
+    #[test]
+    fn allowed_root_confines_left_right_and_target_paths_and_allows_inline() {
+        let base =
+            std::env::temp_dir().join(format!("merula-fr-compile-confined-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let base_canon = fs::canonicalize(&base).unwrap();
+        let home = base_canon.join("home");
+        let outside = base_canon.join("outside");
+        let out_dir = home.join("headphone-calibrations");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let inside_left = home.join("left-5128.csv");
+        let inside_right = home.join("right-5128.csv");
+        let inside_target = home.join("target-5128.csv");
+        let outside_file = outside.join("escape-5128.csv");
+        fs::write(&inside_left, FR).unwrap();
+        fs::write(&inside_right, FR).unwrap();
+        fs::write(&inside_target, FR).unwrap();
+        fs::write(&outside_file, FR).unwrap();
+
+        // Valid in-root left, right, and target paths succeed.
+        let ok_req = CompileRequest {
+            curve_mode: "raw-custom-target".into(),
+            left_path: Some(inside_left.to_str().unwrap().into()),
+            right_path: Some(inside_right.to_str().unwrap().into()),
+            target_path: Some(inside_target.to_str().unwrap().into()),
+            taps: 256,
+            ..CompileRequest::default()
+        };
+        let compiled = compile_hptf_fr_with_allowed_root(&ok_req, &out_dir, Some(&home)).unwrap();
+        assert_eq!(compiled.channels, 2);
+
+        // Inline FR text still works with allowed_root set.
+        let inline_req = CompileRequest {
+            left_text: Some(FR.into()),
+            left_filename: Some("inline-5128.csv".into()),
+            taps: 256,
+            ..CompileRequest::default()
+        };
+        assert!(compile_hptf_fr_with_allowed_root(&inline_req, &out_dir, Some(&home)).is_ok());
+
+        // Outside-root leftPath, rightPath, and targetPath are all rejected.
+        let bad_left = CompileRequest {
+            left_path: Some(outside_file.to_str().unwrap().into()),
+            taps: 256,
+            ..CompileRequest::default()
+        };
+        assert_eq!(
+            compile_hptf_fr_with_allowed_root(&bad_left, &out_dir, Some(&home))
+                .unwrap_err()
+                .code,
+            "InvalidOptions"
+        );
+
+        let bad_right = CompileRequest {
+            left_path: Some(inside_left.to_str().unwrap().into()),
+            right_path: Some(outside_file.to_str().unwrap().into()),
+            taps: 256,
+            ..CompileRequest::default()
+        };
+        assert_eq!(
+            compile_hptf_fr_with_allowed_root(&bad_right, &out_dir, Some(&home))
+                .unwrap_err()
+                .code,
+            "InvalidOptions"
+        );
+
+        let bad_target = CompileRequest {
+            curve_mode: "raw-custom-target".into(),
+            left_path: Some(inside_left.to_str().unwrap().into()),
+            target_path: Some(outside_file.to_str().unwrap().into()),
+            taps: 256,
+            ..CompileRequest::default()
+        };
+        assert_eq!(
+            compile_hptf_fr_with_allowed_root(&bad_target, &out_dir, Some(&home))
+                .unwrap_err()
+                .code,
+            "InvalidOptions"
+        );
+
+        // Linked directory escape inside allowed_root is rejected.
+        let linked = home.join("linked");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let home_str = home.to_str().unwrap();
+            let home_cmd = home_str.strip_prefix(r"\\?\").unwrap_or(home_str);
+            let outside_str = outside.to_str().unwrap();
+            let outside_cmd = outside_str.strip_prefix(r"\\?\").unwrap_or(outside_str);
+            let status = std::process::Command::new("cmd.exe")
+                .current_dir(home_cmd)
+                .args(["/d", "/c", "mklink", "/J", "linked", outside_cmd])
+                .creation_flags(0x0800_0000)
+                .output()
+                .unwrap();
+            assert!(status.status.success(), "{status:?}");
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &linked).unwrap();
+
+        let bad_link = CompileRequest {
+            left_path: Some(linked.join("escape-5128.csv").to_str().unwrap().into()),
+            taps: 256,
+            ..CompileRequest::default()
+        };
+        assert_eq!(
+            compile_hptf_fr_with_allowed_root(&bad_link, &out_dir, Some(&home))
+                .unwrap_err()
+                .code,
+            "InvalidOptions"
+        );
+
+        // Without allowed_root, standalone CLI remains backward-compatible for local files.
+        assert!(compile_hptf_fr(&bad_left, &out_dir).is_ok());
+
+        #[cfg(windows)]
+        let _ = fs::remove_dir(&linked);
+        #[cfg(unix)]
+        let _ = fs::remove_file(&linked);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn strip_verbatim_prefix_allows_local_drives_and_rejects_unc_and_device_paths() {
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\C:\Users\merula\calibrations")).unwrap(),
+            r"C:\Users\merula\calibrations"
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\d:\calibrations")).unwrap(),
+            r"d:\calibrations"
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"C:\Users\merula\calibrations")).unwrap(),
+            r"C:\Users\merula\calibrations"
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new("/tmp/merula/calibrations")).unwrap(),
+            "/tmp/merula/calibrations"
+        );
+        // Non-ASCII UTF-8 POSIX paths where byte offset 8 falls mid-character
+        // (`/tmp/` = 5 bytes, `é` = 2 bytes -> byte 8 is inside the second `é`).
+        assert_eq!(
+            strip_verbatim_prefix(Path::new("/tmp/éé")).unwrap(),
+            "/tmp/éé"
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new("/tmp/校准/output")).unwrap(),
+            "/tmp/校准/output"
+        );
+
+        let non_ascii_dir =
+            std::env::temp_dir().join(format!("merula-fr-utf8-éé-校准-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&non_ascii_dir);
+        fs::create_dir_all(&non_ascii_dir).expect("create non-ASCII output dir");
+        let resolved = output_dir_path(&non_ascii_dir).expect("resolve non-ASCII output_dir");
+        assert!(resolved.ends_with(non_ascii_dir.file_name().unwrap()));
+        let _ = fs::remove_dir_all(&non_ascii_dir);
+
+        for rejected in [
+            r"\\?\UNC\server\share\calibrations",
+            r"\\?\unc\server\share\calibrations",
+            r"\\?\Volume{12345678-1234-1234-1234-1234567890ab}\calibrations",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\calibrations",
+            r"\\?\pipe\merula",
+            r"\\?\C:relative\calibrations",
+            r"\\?\C:/forward/calibrations",
+            r"\\.\C:\Users\merula\calibrations",
+            r"\\.\PhysicalDrive0",
+            r"\\server\share\calibrations",
+            "//server/share/calibrations",
+        ] {
+            let err = strip_verbatim_prefix(Path::new(rejected))
+                .expect_err(&format!("expected rejection for {rejected}"));
+            assert_eq!(err.code, "InvalidOptions", "unexpected code for {rejected}");
+        }
     }
 }

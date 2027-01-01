@@ -751,7 +751,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/bin/merula_binaural_inspect.rs",
-      "sha256": "a0c361e25145c3be5cf0ec224cd449f3a04495a566f2801e06d138b3bde42a56"
+      "sha256": "24c5ed07df094cb679b497e2bd56e175f840eca3c264a8c415b2160dd9a62300"
     },
     {
       "path": "modules/binaural-renderer/src/brir.rs",
@@ -859,7 +859,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/hptf/fr_compile.rs",
-      "sha256": "55eb539c36e2c196f788faa3408a40a00081a6d5149d7071ecc2d56d023a75b5"
+      "sha256": "b16242b798d44cc3e8486b134d46453dd89a2c763a56b6c163507479b571a3cd"
     },
     {
       "path": "modules/binaural-renderer/src/hptf/l1_personal.rs",
@@ -903,7 +903,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/profile_file.rs",
-      "sha256": "77edde8d9f0833ab855ea27a028bd2619e23566e887aa05a19d7c4246761f68d"
+      "sha256": "f33569a03bb84ded3f389922861c793fa1f03c292d1745dc2d76a85b7426766c"
     },
     {
       "path": "modules/binaural-renderer/src/room.rs",
@@ -1083,7 +1083,7 @@
     },
     {
       "path": "modules/binaural-renderer/tests/fr_compile_tests.rs",
-      "sha256": "c8f185b062dc4401e2e878fbac1838f3e9b3b1d65690875e3870cbcc5d08ff7e"
+      "sha256": "fb536bc1549f0ad769ac82b3e48fa89d2e6c747f41db20adb01ef903ad29260c"
     },
     {
       "path": "modules/binaural-renderer/tests/mode_alignment.rs",
@@ -4435,7 +4435,7 @@
     },
     {
       "path": "modules/zig-scheduler/Download-SofaCatalog.ps1",
-      "sha256": "d8762ca9ba35cb59d500fb41f97693c643e4df0af64c7e9723307e778ae0bc2b"
+      "sha256": "0c79c8df475a9c92c8ed8e4a864d41a648ca2033a79244e22762c957c8db8981"
     },
     {
       "path": "modules/zig-scheduler/README.md",
@@ -4459,7 +4459,7 @@
     },
     {
       "path": "modules/zig-scheduler/Test-WebHost.py",
-      "sha256": "b141a8dc55213bcfd3fb4882a4314d7014ded4091442b4eb91d0224ad1c8ee7c"
+      "sha256": "02e9a536b41560d6c968e471e160496d4e03dad67675537e20de00113580ba50"
     },
     {
       "path": "modules/zig-scheduler/_scheduler_test_support.py",
@@ -4495,7 +4495,7 @@
     },
     {
       "path": "modules/zig-scheduler/common.zig",
-      "sha256": "8c28bcc589e4ce5a79a1e6e30e1cb4db5592f27256da744bb64eb9deac0b5645"
+      "sha256": "2936c935e3a5970ba4806ff0563ed244951993868c3799d4158dfa13d896bad0"
     },
     {
       "path": "modules/zig-scheduler/config_document.zig",
@@ -4571,7 +4571,7 @@
     },
     {
       "path": "modules/zig-scheduler/module_guard.zig",
-      "sha256": "8f74462c49eafe7f4462229ea6d712710f304311aadedfe2a6b04c670cee2a2c"
+      "sha256": "039a30867d252ddda369c9774839f323c2b2615449e36550a836da1d73845906"
     },
     {
       "path": "modules/zig-scheduler/native.zig",
@@ -4719,7 +4719,7 @@
     },
     {
       "path": "modules/zig-scheduler/sofa_library_web.zig",
-      "sha256": "6af98ed9c8905c073ab51a342e65261d17deb2a6500d8b56fd2f8a012f736fe7"
+      "sha256": "c6dd89019b845e7a55ee2094cfb323b159895fe82c13ac62fe347f8757b277cb"
     },
     {
       "path": "modules/zig-scheduler/stop_proof.zig",
@@ -4803,7 +4803,7 @@
     },
     {
       "path": "tools/Test-DownloadSofaCatalog.ps1",
-      "sha256": "841af21fb6fc67c79b0ca565d10dfaa82b16f1ec84505d89fbdc5586a90c9b0a"
+      "sha256": "682fdbbe1c538b81a9f1f757336e48e6768b291121080f921e4d6d878d4e4b99"
     },
     {
       "path": "tools/Test-InvokePcmProfileCodegen.ps1",

@@ -717,15 +717,19 @@ def test_binaural_library_routes(host_executable, root):
             "        args[2],\n"
             "        '--output-dir',\n"
             "        args[4],\n"
-            "    ]\n"
+            "        '--allowed-root',\n"
+            "        args[6],\n"
+            "    ] if len(args) >= 7 else []\n"
             "    request_path = Path(args[2])\n"
             "    output_dir = Path(args[4])\n"
+            "    allowed_root = Path(args[6]) if len(args) >= 7 else None\n"
             "    expected = Path(os.environ['MERULA_COMPILE_EXPECTED']).read_bytes()\n"
             "    record = {\n"
             "        'argv': args,\n"
             "        'expected_args': expected_args,\n"
             "        'request_file': str(request_path),\n"
             "        'output_dir': str(output_dir),\n"
+            "        'allowed_root': str(allowed_root) if allowed_root else None,\n"
             "        'body_matches': request_path.read_bytes() == expected,\n"
             "        'request_exists_during_compile': request_path.is_file(),\n"
             "    }\n"
@@ -803,13 +807,16 @@ def test_binaural_library_routes(host_executable, root):
                 {**headers, "Content-Type": "text/plain"},
             )
             assert code == 415, code
-            code, payload, _ = request("POST", compile_path, "{bad", headers=headers)
-            invalid = json.loads(payload)
-            assert (
-                code == 400
-                and invalid["ok"] is False
-                and invalid["error"] == "InvalidRequest"
-            ), (code, invalid)
+            for bad_json_body in ("{bad", "[]", "null", "1"):
+                code, payload, _ = request(
+                    "POST", compile_path, bad_json_body, headers=headers
+                )
+                invalid = json.loads(payload)
+                assert (
+                    code == 400
+                    and invalid["ok"] is False
+                    and invalid["error"] == "InvalidRequest"
+                ), (bad_json_body, code, invalid)
 
             fr_curve = "0.0,-20.0\n" * 7500
             compile_body = json.dumps(

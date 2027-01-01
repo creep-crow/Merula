@@ -4,7 +4,7 @@
 use std::{
     fs::File,
     io::{self, Read},
-    path::Path,
+    path::{Component, Path, PathBuf},
 };
 
 pub const MAX_PROFILE_BYTES: u64 = 128 * 1024 * 1024;
@@ -37,6 +37,20 @@ fn reserved_device(component: &str) -> bool {
     )
 }
 
+/// On Windows, strips a valid verbatim local-drive prefix (`\\?\X:\` where `X`
+/// is an ASCII drive letter followed by `\`) and returns `X:\...`.
+/// Leaves `\\?\UNC\...`, `\\?\Volume{...}\...`, `\\.\...`, and `\\server\share`
+/// unchanged so they remain rejected by local drive validation.
+#[cfg(windows)]
+pub(crate) fn normalize_windows_verbatim_drive(path: &str) -> &str {
+    if let Some(rest) = path.strip_prefix(r"\\?\")
+        && matches!(rest.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic())
+    {
+        return rest;
+    }
+    path
+}
+
 fn validate_local_path(
     path: &str,
     extensions: &[&str],
@@ -45,6 +59,8 @@ fn validate_local_path(
     if path.len() > 1024 || !Path::new(path).is_absolute() || path.starts_with("//") {
         return Err(unsafe_path());
     }
+    #[cfg(windows)]
+    let path = normalize_windows_verbatim_drive(path);
     #[cfg(windows)]
     let relative = match path.as_bytes() {
         [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => &path[3..],
@@ -102,6 +118,180 @@ pub fn read_local_file(path: &str, max_bytes: u64, extensions: &[&str]) -> io::R
     read_bounded_max(open_profile(path)?, max_bytes)
 }
 
+fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+#[cfg(windows)]
+fn normalize_canonical_windows(path: &Path) -> Option<String> {
+    let raw = path.to_str()?;
+    if raw.starts_with(r"\\?\UNC\") || raw.starts_with(r"\\?\unc\") {
+        return None;
+    }
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+    let mut normalized = stripped.replace('/', "\\");
+    while normalized.len() > 3 && normalized.ends_with('\\') {
+        normalized.pop();
+    }
+    Some(normalized.to_ascii_lowercase())
+}
+
+fn is_strictly_within_root(canonical_root: &Path, canonical_path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let (Some(root), Some(cand)) = (
+            normalize_canonical_windows(canonical_root),
+            normalize_canonical_windows(canonical_path),
+        ) else {
+            return false;
+        };
+        if cand.len() <= root.len() || !cand.starts_with(&root) {
+            return false;
+        }
+        root.ends_with('\\') || cand.as_bytes()[root.len()] == b'\\'
+    }
+    #[cfg(not(windows))]
+    {
+        let (Some(mut root), Some(mut cand)) = (canonical_root.to_str(), canonical_path.to_str())
+        else {
+            return false;
+        };
+        while root.len() > 1 && root.ends_with('/') {
+            root = &root[..root.len() - 1];
+        }
+        while cand.len() > 1 && cand.ends_with('/') {
+            cand = &cand[..cand.len() - 1];
+        }
+        if root.is_empty()
+            || !root.starts_with('/')
+            || !cand.starts_with('/')
+            || cand.len() <= root.len()
+            || !cand.starts_with(root)
+        {
+            return false;
+        }
+        root.ends_with('/') || cand.as_bytes()[root.len()] == b'/'
+    }
+}
+
+/// Validate that `allowed_root` is an existing local, non-reparse directory
+/// and return its canonical path.
+pub fn canonicalize_allowed_root(allowed_root: &Path) -> io::Result<PathBuf> {
+    let Some(raw) = allowed_root.to_str() else {
+        return Err(unsafe_path());
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 1024 {
+        return Err(unsafe_path());
+    }
+    #[cfg(windows)]
+    let trimmed = normalize_windows_verbatim_drive(trimmed);
+    if trimmed.is_empty()
+        || trimmed.starts_with(r"\\")
+        || trimmed.starts_with("//")
+        || trimmed.bytes().any(|byte| byte < 0x20)
+        || !Path::new(trimmed).is_absolute()
+    {
+        return Err(unsafe_path());
+    }
+    #[cfg(windows)]
+    {
+        match trimmed.as_bytes() {
+            [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => {
+                if !nsp_profile_windows::is_local_drive(*drive) {
+                    return Err(unsafe_path());
+                }
+            }
+            _ => return Err(unsafe_path()),
+        }
+    }
+    if Path::new(trimmed)
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(unsafe_path());
+    }
+    // Strip trailing separators (except filesystem/drive root) before checking
+    // symlink_metadata so a symlinked directory with a trailing slash is not followed.
+    let mut normalized = trimmed;
+    #[cfg(windows)]
+    while normalized.len() > 3 && (normalized.ends_with('\\') || normalized.ends_with('/')) {
+        normalized = &normalized[..normalized.len() - 1];
+    }
+    #[cfg(not(windows))]
+    while normalized.len() > 1 && normalized.ends_with('/') {
+        normalized = &normalized[..normalized.len() - 1];
+    }
+
+    let check_path = Path::new(normalized);
+    let mut cursor = Some(check_path);
+    while let Some(current) = cursor {
+        if current.as_os_str().is_empty() {
+            break;
+        }
+        #[cfg(windows)]
+        {
+            if let Some(text) = current.to_str()
+                && text.len() <= 3
+            {
+                break;
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            if current == Path::new("/") {
+                break;
+            }
+        }
+        let meta = std::fs::symlink_metadata(current)?;
+        if is_reparse_or_symlink(&meta) {
+            return Err(unsafe_path());
+        }
+        let next = current.parent();
+        if next == Some(current) {
+            break;
+        }
+        cursor = next;
+    }
+    let root_meta = std::fs::symlink_metadata(check_path)?;
+    if !root_meta.is_dir() || is_reparse_or_symlink(&root_meta) {
+        return Err(unsafe_path());
+    }
+    std::fs::canonicalize(check_path)
+}
+
+/// Securely read an absolute local file strictly confined inside `allowed_root`,
+/// without following links or reparse points or exceeding `max_bytes`.
+pub fn read_local_file_confined(
+    path: &str,
+    allowed_root: &Path,
+    max_bytes: u64,
+    extensions: &[&str],
+) -> io::Result<Vec<u8>> {
+    validate_local_file(path, extensions)?;
+    let canonical_root = canonicalize_allowed_root(allowed_root)?;
+    let (file, handle_path) = open_profile_with_handle_path(path)?;
+    if !is_strictly_within_root(&canonical_root, &handle_path) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Local file path is outside allowed root",
+        ));
+    }
+    read_bounded_max(file, max_bytes)
+}
+
 /// Read a regular non-reparse CLI input file with a strict byte cap on the opened handle.
 pub fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
     let meta = std::fs::symlink_metadata(path)?;
@@ -130,10 +320,17 @@ pub fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<
     };
     #[cfg(not(windows))]
     let file = {
-        let file = File::open(path)?;
+        let file = open_readonly_nofollow(path)?;
         let opened = file.metadata()?;
         if !opened.is_file() {
             return Err(unsafe_path());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if opened.dev() != meta.dev() || opened.ino() != meta.ino() {
+                return Err(unsafe_path());
+            }
         }
         file
     };
@@ -214,6 +411,11 @@ fn same_profile_name(expected: &str, normalized: &str, short: &str) -> bool {
 
 #[cfg(windows)]
 fn open_profile(path: &str) -> io::Result<File> {
+    open_profile_with_handle_path(path).map(|(file, _)| file)
+}
+
+#[cfg(windows)]
+fn open_profile_with_handle_path(path: &str) -> io::Result<(File, PathBuf)> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     const FILE_LIST_DIRECTORY: u32 = 0x0001;
     const FILE_READ_ATTRIBUTES: u32 = 0x80;
@@ -223,6 +425,7 @@ fn open_profile(path: &str) -> io::Result<File> {
     const FILE_SHARE_READ: u32 = 1;
     const FILE_SHARE_WRITE: u32 = 2;
 
+    let path = normalize_windows_verbatim_drive(path);
     if !nsp_profile_windows::is_local_drive(path.as_bytes()[0]) {
         return Err(unsafe_path());
     }
@@ -274,34 +477,122 @@ fn open_profile(path: &str) -> io::Result<File> {
             return Err(unsafe_path());
         }
     }
-    Ok(file)
+    Ok((file, PathBuf::from(actual)))
+}
+
+#[cfg(not(windows))]
+fn open_readonly_nofollow(path: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+        const O_NOFOLLOW: i32 = 0o100_000;
+        #[cfg(all(
+            target_os = "linux",
+            not(any(target_arch = "aarch64", target_arch = "arm"))
+        ))]
+        const O_NOFOLLOW: i32 = 0o400_000;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        ))]
+        const O_NOFOLLOW: i32 = 0x0100;
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        )))]
+        const O_NOFOLLOW: i32 = 0;
+
+        File::options()
+            .read(true)
+            .custom_flags(O_NOFOLLOW)
+            .open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        File::open(path)
+    }
+}
+
+#[cfg(not(windows))]
+fn verify_no_symlink_ancestors(path: &Path) -> io::Result<()> {
+    let mut cursor = Some(path);
+    while let Some(current) = cursor {
+        if current.as_os_str().is_empty() || current == Path::new("/") {
+            break;
+        }
+        let meta = std::fs::symlink_metadata(current)?;
+        if meta.file_type().is_symlink() {
+            return Err(unsafe_path());
+        }
+        let next = current.parent();
+        if next == Some(current) {
+            break;
+        }
+        cursor = next;
+    }
+    Ok(())
 }
 
 #[cfg(not(windows))]
 fn open_profile(path: &str) -> io::Result<File> {
+    open_profile_with_handle_path(path).map(|(file, _)| file)
+}
+
+#[cfg(not(windows))]
+fn open_profile_with_handle_path(path: &str) -> io::Result<(File, PathBuf)> {
     use std::fs;
     let path = Path::new(path);
+    verify_no_symlink_ancestors(path)?;
     if fs::canonicalize(path)? != path || !fs::symlink_metadata(path)?.is_file() {
         return Err(unsafe_path());
     }
-    let file = File::open(path)?;
+    let file = open_readonly_nofollow(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let info = file.metadata()?;
         let expected = fs::symlink_metadata(path)?;
-        if info.nlink() != 1 || info.dev() != expected.dev() || info.ino() != expected.ino() {
+        if !info.is_file()
+            || !expected.is_file()
+            || info.nlink() != 1
+            || info.dev() != expected.dev()
+            || info.ino() != expected.ino()
+        {
             return Err(unsafe_path());
         }
     }
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
-        if fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))? != path {
+        use std::os::unix::fs::MetadataExt;
+        let fd_path = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+        if fd_path != path {
             return Err(unsafe_path());
         }
+        let info = file.metadata()?;
+        let verified = fs::symlink_metadata(&fd_path)?;
+        if !verified.is_file()
+            || info.nlink() != 1
+            || info.dev() != verified.dev()
+            || info.ino() != verified.ino()
+        {
+            return Err(unsafe_path());
+        }
+        return Ok((file, fd_path));
     }
-    Ok(file)
+    #[cfg(not(target_os = "linux"))]
+    {
+        if fs::canonicalize(path)? != path {
+            return Err(unsafe_path());
+        }
+        Ok((file, path.to_path_buf()))
+    }
 }
 
 #[cfg(test)]
@@ -366,10 +657,24 @@ mod tests {
             r"C:relative.sofa",
             r"\\server\share\test.sofa",
             "//server/share/test.sofa",
-            r"\\?\C:\test.sofa",
+            r"\\?\UNC\server\share\test.sofa",
+            r"\\?\Volume{00000000-0000-0000-0000-000000000000}\test.sofa",
             r"\\.\C:\test.sofa",
         ] {
             assert!(ProfileKind::Sofa.validate(name).is_err(), "{name}");
+            assert!(validate_local_file(name, &["sofa"]).is_err(), "{name}");
+        }
+        #[cfg(windows)]
+        {
+            assert!(ProfileKind::Sofa.validate(r"\\?\C:\test.sofa").is_ok());
+            assert!(validate_local_file(r"\\?\C:\test.csv", &["csv"]).is_ok());
+            assert!(validate_local_file(r"\\?\C:\sub\..\escape.csv", &["csv"]).is_err());
+            assert!(validate_local_file(r"\\?\C:\test.csv:ads", &["csv"]).is_err());
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(ProfileKind::Sofa.validate(r"\\?\C:\test.sofa").is_err());
+            assert!(validate_local_file(r"\\?\C:\test.csv", &["csv"]).is_err());
         }
         for name in [
             "sub/../file",
@@ -522,7 +827,16 @@ mod tests {
                 "//server/share/test.wav",
                 "//server/share/test.csv",
             ),
-            (r"\\?\C:\test.sofa", r"\\?\C:\test.wav", r"\\?\C:\test.csv"),
+            (
+                r"\\?\UNC\server\share\test.sofa",
+                r"\\?\UNC\server\share\test.wav",
+                r"\\?\UNC\server\share\test.csv",
+            ),
+            (
+                r"\\?\Volume{00000000-0000-0000-0000-000000000000}\test.sofa",
+                r"\\?\Volume{00000000-0000-0000-0000-000000000000}\test.wav",
+                r"\\?\Volume{00000000-0000-0000-0000-000000000000}\test.csv",
+            ),
             (r"\\.\C:\test.sofa", r"\\.\C:\test.wav", r"\\.\C:\test.csv"),
             (
                 too_long_sofa.as_str(),
@@ -694,5 +1008,205 @@ mod tests {
         fs::remove_file(target.join("a.sofa")).unwrap();
         fs::remove_dir(target).unwrap();
         fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn read_local_file_confined_enforces_root_and_rejects_escapes_and_links() {
+        let base = working_dir("confined-fr");
+        let base_canon = fs::canonicalize(&base).unwrap();
+        let allowed = base_canon.join("home");
+        let nested = allowed.join("curves");
+        let outside = base_canon.join("outside");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let inside_file = nested.join("hd600.csv");
+        let outside_file = outside.join("secret.csv");
+        fs::write(&inside_file, b"frequency,raw\n20,0\n1000,0\n20000,0\n").unwrap();
+        fs::write(&outside_file, b"frequency,raw\n20,1\n1000,0\n20000,-1\n").unwrap();
+
+        let bytes = read_local_file_confined(
+            inside_file.to_str().unwrap(),
+            &allowed,
+            1024,
+            &["csv", "txt"],
+        )
+        .unwrap();
+        assert!(bytes.starts_with(b"frequency,raw"));
+
+        // Outside allowed root must be rejected.
+        let outside_err = read_local_file_confined(
+            outside_file.to_str().unwrap(),
+            &allowed,
+            1024,
+            &["csv", "txt"],
+        )
+        .unwrap_err();
+        assert_eq!(outside_err.kind(), io::ErrorKind::PermissionDenied);
+
+        // Sibling directory sharing the allowed-root string prefix (e.g. `home-evil` vs `home`)
+        // must be rejected.
+        let sibling_prefix_dir = base_canon.join("home-evil");
+        fs::create_dir_all(&sibling_prefix_dir).unwrap();
+        let sibling_prefix_file = sibling_prefix_dir.join("secret.csv");
+        fs::write(
+            &sibling_prefix_file,
+            b"frequency,raw\n20,2\n1000,0\n20000,-2\n",
+        )
+        .unwrap();
+        let sibling_prefix_err = read_local_file_confined(
+            sibling_prefix_file.to_str().unwrap(),
+            &allowed,
+            1024,
+            &["csv", "txt"],
+        )
+        .unwrap_err();
+        assert_eq!(sibling_prefix_err.kind(), io::ErrorKind::PermissionDenied);
+
+        // Traversal back outside allowed root must be rejected.
+        let traversal = format!("{}/../outside/secret.csv", allowed.to_str().unwrap());
+        assert!(read_local_file_confined(&traversal, &allowed, 1024, &["csv", "txt"]).is_err());
+
+        // Linked directory inside allowed root pointing outside must be rejected.
+        let linked_dir = allowed.join("linked-outside");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let allowed_cmd = normalize_windows_verbatim_drive(allowed.to_str().unwrap());
+            let outside_cmd = normalize_windows_verbatim_drive(outside.to_str().unwrap());
+            let status = std::process::Command::new("cmd.exe")
+                .current_dir(allowed_cmd)
+                .args(["/d", "/c", "mklink", "/J", "linked-outside", outside_cmd])
+                .creation_flags(0x0800_0000)
+                .output()
+                .unwrap();
+            assert!(status.status.success(), "{status:?}");
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &linked_dir).unwrap();
+
+        assert!(
+            read_local_file_confined(
+                linked_dir.join("secret.csv").to_str().unwrap(),
+                &allowed,
+                1024,
+                &["csv", "txt"],
+            )
+            .is_err()
+        );
+
+        // Linked allowed root itself must be rejected.
+        let linked_root = base_canon.join("linked-home");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let base_cmd = normalize_windows_verbatim_drive(base_canon.to_str().unwrap());
+            let allowed_cmd = normalize_windows_verbatim_drive(allowed.to_str().unwrap());
+            let status = std::process::Command::new("cmd.exe")
+                .current_dir(base_cmd)
+                .args(["/d", "/c", "mklink", "/J", "linked-home", allowed_cmd])
+                .creation_flags(0x0800_0000)
+                .output()
+                .unwrap();
+            assert!(status.status.success(), "{status:?}");
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&allowed, &linked_root).unwrap();
+
+        assert!(
+            read_local_file_confined(
+                inside_file.to_str().unwrap(),
+                &linked_root,
+                1024,
+                &["csv", "txt"],
+            )
+            .is_err()
+        );
+
+        // Hardlink inside allowed root pointing to an outside file must be rejected.
+        let hardlink_file = allowed.join("hardlinked.csv");
+        fs::hard_link(&outside_file, &hardlink_file).unwrap();
+        assert!(
+            read_local_file_confined(
+                hardlink_file.to_str().unwrap(),
+                &allowed,
+                1024,
+                &["csv", "txt"],
+            )
+            .is_err()
+        );
+        let _ = fs::remove_file(&hardlink_file);
+
+        // On POSIX, case-mismatched sibling directories must not match allowed root.
+        #[cfg(unix)]
+        {
+            let upper_root = base_canon.join("Home");
+            let lower_sibling = base_canon.join("home");
+            if fs::create_dir(&upper_root).is_ok() && fs::create_dir(&lower_sibling).is_ok() {
+                let sibling_file = lower_sibling.join("secret.csv");
+                fs::write(&sibling_file, b"20,9\n").unwrap();
+                let err = read_local_file_confined(
+                    sibling_file.to_str().unwrap(),
+                    &upper_root,
+                    1024,
+                    &["csv", "txt"],
+                )
+                .unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            }
+        }
+
+        #[cfg(windows)]
+        {
+            let _ = fs::remove_dir(&linked_dir);
+            let _ = fs::remove_dir(&linked_root);
+        }
+        #[cfg(unix)]
+        {
+            let _ = fs::remove_file(&linked_dir);
+            let _ = fs::remove_file(&linked_root);
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn canonicalize_allowed_root_terminates_at_posix_filesystem_root() {
+        let canonical = canonicalize_allowed_root(Path::new("/")).unwrap();
+        assert_eq!(canonical, PathBuf::from("/"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn is_strictly_within_root_enforces_posix_separator_boundary() {
+        assert!(is_strictly_within_root(
+            Path::new("/tmp/home"),
+            Path::new("/tmp/home/ok.csv"),
+        ));
+        assert!(is_strictly_within_root(
+            Path::new("/tmp/home/"),
+            Path::new("/tmp/home/ok.csv"),
+        ));
+        assert!(is_strictly_within_root(
+            Path::new("/"),
+            Path::new("/ok.csv"),
+        ));
+        assert!(!is_strictly_within_root(
+            Path::new("/tmp/home"),
+            Path::new("/tmp/home-evil/secret.csv"),
+        ));
+        assert!(!is_strictly_within_root(
+            Path::new("/tmp/home/"),
+            Path::new("/tmp/home-evil/secret.csv"),
+        ));
+        assert!(!is_strictly_within_root(
+            Path::new("/tmp/home"),
+            Path::new("/tmp/home"),
+        ));
+        assert!(!is_strictly_within_root(
+            Path::new("/tmp/home/"),
+            Path::new("/tmp/home"),
+        ));
+        assert!(!is_strictly_within_root(Path::new("/"), Path::new("/")));
     }
 }
