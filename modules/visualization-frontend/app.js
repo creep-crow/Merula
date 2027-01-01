@@ -16,7 +16,7 @@ import {Navigation,VisualHeading,rotation,unit,norm,direction,rad} from './navig
 import {NavigationForecast} from './navigation-forecast.js';
 import {SpatialPattern} from './spatial-pattern.js';
 import {updateWeakField,weakBlockFlash,weakConnectionBrightness,weakFilamentBrightness,WeakInertia,WeakGeometryPool,WeakTopologyCache,growWeakFilamentsInto,exploreWeakConnectionInto,swimWeakPointsInPlaceFlat,createWeakEcho,sampleWeakEchoInto,emitWeakMembraneBetweenFlat,emitWeakMembraneFromFilamentsFlat} from './weak-field.js';
-import {isVoiceCategory,visualLayer,voiceArcVisible,voiceArcRadius,voiceArcSegments} from './voice-visual.js';
+import {isVoiceCategory,visualLayer,voiceArcVisible,voiceArcRadius,writeVoiceArcSegments} from './voice-visual.js';
 import {createVoiceOverlay} from './voice-labels.js';
 import {listenerLines,listenerFaces,listenerConeFaces,listenerCore} from './assets/toilet-wire.js';
 import {ListenerFollow,DirectPoseState,listenerBoundsCenter,listenerTransform} from './listener-follow.js';
@@ -440,7 +440,7 @@ function accept(m,{validated=false}={}){
       const echo=createWeakEcho({p,from,intervalMs:previous.interval,weakField:previous.weakField,slot:o.objectKey.slot,startUs:m.sourceTimeUs});
       if(echo)setWeakEcho(k,echo);
     }
-    setObjectEntry(k,{object:o,seen:state.received,trail,from:continuous?previous.object.spatial.position:o.spatial.position,interval,sustained,visualEnergy,weakField,cloud,cloudFrom:continuous?previous.cloud?.mix||0:0});}
+    setObjectEntry(k,{object:o,seen:state.received,trail,from:continuous?previous.object.spatial.position:o.spatial.position,interval,sustained,visualEnergy,weakField,cloud,cloudFrom:continuous?previous.cloud?.mix||0:0,positionBuf:previous?.positionBuf||[0,0,0]});}
   if(tap.snapshotComplete&&tap.quality==='live')for(const [k,v] of state.objects)if(!seen.has(k)){
     const p=v.object.spatial.positionValid?mapPosition(v.object.spatial.position,spaceScale):null;
     const from=v.from?mapPosition(v.from,spaceScale):null;
@@ -886,8 +886,34 @@ function posedReference(){
     cone:listenerConeFaces.map(face=>face.map(pose))};
   return listenerMesh;
 }
-const tintScratch=[0,0,0],ringPrev=[0,0,0],ringCurr=[0,0,0],burstPoint=[0,0,0];
+const tintScratch=[0,0,0],ringPrev=[0,0,0],ringCurr=[0,0,0],burstPoint=[0,0,0],positionScratch=[0,0,0];
 const cloudPuffPool=Array.from({length:192},()=>({x:0,y:0,depth:0,energy:0,size:0,opacity:0,r:0,g:0,b:0}));
+const cloudAnchorPool=[],cloudAnchors=[],cloudPuffs=[];
+const compareCloudAnchor=(a,b)=>b.energy*b.envelope-a.energy*a.envelope;
+const compareCloudPuff=(a,b)=>b.depth-a.depth;
+const voiceCandidatePool=[],voiceCandidates=[],voiceNormal=[0,0,0],voiceArcBuf=new Float64Array(32*7);
+const compareVoiceCandidate=(a,b)=>b.energy-a.energy;
+const channelMeterById=new Map();
+const spectrumWireframe=(()=>{
+  const buf=new Float32Array((3*96+2)*2*4);
+  let o=0;
+  const pushSeg=(ax,ay,az,bx,by,bz,alpha)=>{
+    buf[o++]=ax;buf[o++]=ay;buf[o++]=az;buf[o++]=alpha;
+    buf[o++]=bx;buf[o++]=by;buf[o++]=bz;buf[o++]=alpha;
+  };
+  for(let ring=0;ring<3;ring++){
+    for(let i=0;i<96;i++){
+      const a=i*Math.PI/48,b=(i+1)*Math.PI/48;
+      const ca=Math.cos(a),sa=Math.sin(a),cb=Math.cos(b),sb=Math.sin(b);
+      if(ring===0)pushSeg(ca,0,sa,cb,0,sb,.33);
+      else if(ring===1)pushSeg(ca,sa,0,cb,sb,0,.33);
+      else pushSeg(0,sa,ca,0,sb,cb,.33);
+    }
+  }
+  pushSeg(-1.4,0,0,1.4,0,0,.31);
+  pushSeg(0,0,-1.4,0,0,1.4,.31);
+  return buf;
+})();
 function vertexXYZ(x,y,z,r,g,b,a,size=1){
   frameProject.xyz(x,y,z,projected);
   vertexScreen(projected[0],projected[1],r,g,b,a,size);
@@ -940,11 +966,19 @@ function flush(points){
 }
 function positionAt(v,now){
   const p=v.object.spatial.position;
-  if(!p)return null;
+  if(!p){v.positionTime=now;v.position=null;return null;}
   if(v.positionTime===now)return v.position;
   v.positionTime=now;
   const f=state.reduced?1:clamp((now-v.seen)/v.interval);
-  v.position=mapPosition(f<1&&v.from?v.from.map((x,i)=>x+(p[i]-x)*f):p,pausedFrame?.scale??spaceScale);
+  let src=p;
+  if(f<1&&v.from){
+    positionScratch[0]=v.from[0]+(p[0]-v.from[0])*f;
+    positionScratch[1]=v.from[1]+(p[1]-v.from[1])*f;
+    positionScratch[2]=v.from[2]+(p[2]-v.from[2])*f;
+    src=positionScratch;
+  }
+  const buf=v.positionBuf||(v.positionBuf=[0,0,0]);
+  v.position=mapPosition(src,pausedFrame?.scale??spaceScale,buf);
   return v.position;
 }
 function ring(p,r,alpha,cr,cg,cb){const n=norm(p)>1e-6?unit(p):[-Math.sin(state.yaw)*Math.cos(state.tilt),Math.sin(state.tilt),Math.cos(state.yaw)*Math.cos(state.tilt)],u=unit(Math.abs(n[1])<.9?[n[2],0,-n[0]]:[1,0,0]),v=[n[1]*u[2]-n[2]*u[1],n[2]*u[0]-n[0]*u[2],n[0]*u[1]-n[1]*u[0]];const px=p[0],py=p[1],pz=p[2];ringPrev[0]=px+r*u[0];ringPrev[1]=py+r*u[1];ringPrev[2]=pz+r*u[2];for(let i=1;i<=24;i++){const a=i*Math.PI/12,ca=Math.cos(a),sa=Math.sin(a);ringCurr[0]=px+r*(ca*u[0]+sa*v[0]);ringCurr[1]=py+r*(ca*u[1]+sa*v[1]);ringCurr[2]=pz+r*(ca*u[2]+sa*v[2]);line(ringPrev,ringCurr,cr,cg,cb,alpha);ringPrev[0]=ringCurr[0];ringPrev[1]=ringCurr[1];ringPrev[2]=ringCurr[2];}}
@@ -1120,49 +1154,82 @@ function drawWeakField(now,dpr,alpha,haloKeys){
 }
 function drawCloud(now,dpr,alpha,haloKeys){
   const state=presented();
-  const anchors=[],puffs=[];
+  cloudAnchors.length=0;
+  cloudPuffs.length=0;
+  let anchorCount=0;
   for(const [key,v] of state.objects.entries()){
     if(v.object.kind!=='dynamic'||visualLayer(v.object)==='voice'||!v.cloud?.visible||!v.object.spatial.positionValid||haloKeys.has(key)||(state.transientUntil.get(key)||0)>state.snapshot.sourceTimeUs)continue;
     const p=positionAt(v,now),energy=(v.visualEnergy||0)*(1-.9*(v.weakField?.mix||0));
     if(!p||energy<.08)continue;
     const f=clamp((now-v.seen)/v.interval),envelope=v.cloudFrom+(v.cloud.mix-v.cloudFrom)*f;
     if(envelope<.02)continue;
-    anchors.push({p,energy,envelope,slot:v.object.objectKey.slot,sustain:clamp(v.sustained/700),depth:cloudDepthStyle(Math.hypot(...p))});
+    let a=cloudAnchorPool[anchorCount];
+    if(!a){a={p:null,energy:0,envelope:0,slot:0,sustain:0,depth:{opacity:0,size:0,spread:0}};cloudAnchorPool[anchorCount]=a;}
+    a.p=p;a.energy=energy;a.envelope=envelope;a.slot=v.object.objectKey.slot;a.sustain=clamp(v.sustained/700);
+    cloudDepthStyle(Math.hypot(p[0],p[1],p[2]),a.depth);
+    cloudAnchors[anchorCount++]=a;
   }
-  anchors.sort((a,b)=>b.energy*b.envelope-a.energy*a.envelope);anchors.length=Math.min(48,anchors.length);
+  cloudAnchors.length=anchorCount;
+  cloudAnchors.sort(compareCloudAnchor);
+  const usedAnchors=Math.min(48,anchorCount);
+  cloudAnchors.length=usedAnchors;
   let puffIndex=0;
-  for(const a of anchors)for(let i=0;i<4;i++){
-    const phase=a.slot*2.39996+i*1.7,spread=(.08+i*.065)*a.depth.spread;
-    const px=a.p[0]+Math.sin(phase)*spread,py=a.p[1]+Math.sin(phase+2.1)*spread,pz=a.p[2]+Math.sin(phase+4.2)*spread;
-    frameProject.xyz(px,py,pz,projected);
-    const puff=cloudPuffPool[puffIndex++],color=palette.secondary;
-    puff.x=projected[0];puff.y=projected[1];puff.depth=projected[2];
-    puff.energy=a.energy*(.55+.45*a.sustain);puff.size=(115+70*a.energy+15*i)*a.depth.size*(.82+.18*a.envelope);puff.opacity=.095*a.depth.opacity*a.envelope;
-    puff.r=color[0];puff.g=color[1];puff.b=color[2];
-    puffs.push(puff);
+  const color=palette.secondary;
+  for(let ai=0;ai<usedAnchors;ai++){
+    const a=cloudAnchors[ai];
+    for(let i=0;i<4;i++){
+      const phase=a.slot*2.39996+i*1.7,spread=(.08+i*.065)*a.depth.spread;
+      const px=a.p[0]+Math.sin(phase)*spread,py=a.p[1]+Math.sin(phase+2.1)*spread,pz=a.p[2]+Math.sin(phase+4.2)*spread;
+      frameProject.xyz(px,py,pz,projected);
+      const puff=cloudPuffPool[puffIndex++];
+      puff.x=projected[0];puff.y=projected[1];puff.depth=projected[2];
+      puff.energy=a.energy*(.55+.45*a.sustain);puff.size=(115+70*a.energy+15*i)*a.depth.size*(.82+.18*a.envelope);puff.opacity=.095*a.depth.opacity*a.envelope;
+      puff.r=color[0];puff.g=color[1];puff.b=color[2];
+      cloudPuffs[puffIndex-1]=puff;
+    }
   }
-  puffs.sort((a,b)=>b.depth-a.depth);
+  cloudPuffs.length=puffIndex;
+  cloudPuffs.sort(compareCloudPuff);
   const sizeScale=clamp(frameProject.scale*stage.h/440,.42,1.2);
-  for(const p of puffs){const perspective=clamp(3.9/Math.max(.5,3.9+p.depth),.45,1.7);vertexScreen(p.x,p.y,p.r,p.g,p.b,p.opacity*p.energy*alpha,Math.min(240,p.size*perspective)*sizeScale*dpr);}
+  for(let i=0;i<puffIndex;i++){const p=cloudPuffs[i],perspective=clamp(3.9/Math.max(.5,3.9+p.depth),.45,1.7);vertexScreen(p.x,p.y,p.r,p.g,p.b,p.opacity*p.energy*alpha,Math.min(240,p.size*perspective)*sizeScale*dpr);}
+  cloudAnchors.length=0;
+  cloudPuffs.length=0;
   flush('cloud');
 }
 function drawVoiceArcs(now,alpha){
   const state=presented();
-  const voices=[];
+  voiceCandidates.length=0;
+  let voiceCount=0;
   for(const v of state.objects.values()){
     if(!voiceArcVisible(v.object,v.visualEnergy)||!v.object.spatial.positionValid)continue;
-    const p=positionAt(v,now);if(p)voices.push({p,object:v.object,energy:v.visualEnergy||0});
+    const p=positionAt(v,now);
+    if(!p)continue;
+    let c=voiceCandidatePool[voiceCount];
+    if(!c){c={p:null,energy:0};voiceCandidatePool[voiceCount]=c;}
+    c.p=p;c.energy=v.visualEnergy||0;
+    voiceCandidates[voiceCount++]=c;
   }
-  voices.sort((a,b)=>b.energy-a.energy);
-  const normal=[-Math.sin(state.yaw)*Math.cos(state.tilt),Math.sin(state.tilt),Math.cos(state.yaw)*Math.cos(state.tilt)];
-  for(const v of voices.slice(0,8)){
+  voiceCandidates.length=voiceCount;
+  voiceCandidates.sort(compareVoiceCandidate);
+  voiceNormal[0]=-Math.sin(state.yaw)*Math.cos(state.tilt);
+  voiceNormal[1]=Math.sin(state.tilt);
+  voiceNormal[2]=Math.cos(state.yaw)*Math.cos(state.tilt);
+  const limit=Math.min(8,voiceCount);
+  const mr=palette.main[0],mg=palette.main[1],mb=palette.main[2];
+  for(let vi=0;vi<limit;vi++){
+    const v=voiceCandidates[vi];
     const q=frameProject.into(v.p,spectrumPoint);
     const pixelsPerUnit=frameProject.scale*stage.h*.5*3.9/Math.max(.5,3.9+q[2]);
     const radius=clamp(.2*voiceArcRadius(-60+60*v.energy),10/pixelsPerUnit,23/pixelsPerUnit);
     const opacity=(.36+.49*v.energy)*alpha;
-    for(const s of voiceArcSegments(v.p,radius,0,normal))
-      line(s.a,s.b,...palette.main,opacity*s.opacity);
+    const segCount=writeVoiceArcSegments(v.p,radius,0,voiceNormal,voiceArcBuf);
+    for(let si=0,o=0;si<segCount;si++,o+=7){
+      const a=opacity*voiceArcBuf[o+6];
+      vertexXYZ(voiceArcBuf[o],voiceArcBuf[o+1],voiceArcBuf[o+2],mr,mg,mb,a);
+      vertexXYZ(voiceArcBuf[o+3],voiceArcBuf[o+4],voiceArcBuf[o+5],mr,mg,mb,a);
+    }
   }
+  voiceCandidates.length=0;
   flush(false);
 }
 function navigationStep(now){
@@ -1335,9 +1402,12 @@ function draw(now){
     vertex(core,...focus,.9,6*dpr);
     flush(true);
   }
-  if(state.mode==='spectrum')for(let ring=0;ring<3;ring++)for(let i=0;i<96;i++){const a=i*Math.PI/48,b=(i+1)*Math.PI/48;
-    const p=t=>ring===0?[Math.cos(t),0,Math.sin(t)]:ring===1?[Math.cos(t),Math.sin(t),0]:[0,Math.sin(t),Math.cos(t)];line(p(a),p(b),...muted,.33);}
-  if(state.mode==='spectrum'){line([-1.4,0,0],[1.4,0,0],...muted,.31);line([0,0,-1.4],[0,0,1.4],...muted,.31);}
+  if(state.mode==='spectrum'){
+    const mr=muted[0],mg=muted[1],mb=muted[2];
+    for(let i=0;i<spectrumWireframe.length;i+=4){
+      vertexXYZ(spectrumWireframe[i],spectrumWireframe[i+1],spectrumWireframe[i+2],mr,mg,mb,spectrumWireframe[i+3]);
+    }
+  }
   flush(false);
   if(!m){
     // The loaded layout is a passive reference while waiting for the first
@@ -1406,11 +1476,19 @@ function draw(now){
       for(const e of events){const t=(sourceNow-e.sourceTimeUs)/(e.expiresTimeUs-e.sourceTimeUs),p=mapPosition(e.spatial.position,spaceScale);vertex(p,...ink,Math.exp(-t*6),(12+44*Math.exp(-t*9))*dpr);for(let i=0;i<18;i++){const offset=burstOffset(i,t,e.objectKey.slot);burstPoint[0]=p[0]+offset[0];burstPoint[1]=p[1]+offset[1];burstPoint[2]=p[2]+offset[2];vertex(burstPoint,...ink,(1-t)*(1-t)*.8,(2+4*(1-t))*dpr);}}
     }
   }
-  if(layout)for(const channel of layout.channels){
-    if(channel.channelId==='LFE'||!channel.direction)continue;
-    const meter=channels.find(c=>c.channelId===channel.channelId)?.meter;
-    const node=stage.marker(channel.channelId,channel.direction,meter,alpha);
-    vertexScreen(node.q[0],node.q[1],...ink,.15*node.strength*alpha,20*dpr);
+  if(layout){
+    channelMeterById.clear();
+    for(let i=0;i<channels.length;i++){
+      const c=channels[i];
+      if(!channelMeterById.has(c.channelId))channelMeterById.set(c.channelId,c.meter);
+    }
+    for(const channel of layout.channels){
+      if(channel.channelId==='LFE'||!channel.direction)continue;
+      const meter=channelMeterById.get(channel.channelId);
+      const node=stage.marker(channel.channelId,channel.direction,meter,alpha);
+      vertexScreen(node.q[0],node.q[1],ink[0],ink[1],ink[2],.15*node.strength*alpha,20*dpr);
+    }
+    channelMeterById.clear();
   }
   flush(true);
   stage.paint();
