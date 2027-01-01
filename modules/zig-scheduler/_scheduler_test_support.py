@@ -27,6 +27,7 @@ __all__ = (
     "FLAGS",
     "WebHostClient",
     "is_windows_elevated",
+    "managed_fixture_host",
     "managed_serve_host",
     "managed_web_host",
     "reserve_loopback_port",
@@ -310,3 +311,60 @@ def managed_web_host(
         finally:
             if process.stderr is not None and not process.stderr.closed:
                 process.stderr.close()
+
+
+@contextmanager
+def managed_fixture_host(
+    root,
+    sample_path,
+    packet_count,
+    *,
+    exit_timeout=5,
+):
+    """Launch ``nsp_fixture_host.exe``, verify its ``ready`` handshake, and tear it down."""
+    root_path = Path(root)
+    source = subprocess.Popen(
+        [
+            str(root_path / "build/native-hook-managed-v2/nsp_fixture_host.exe"),
+            str(root_path / "build/capture-fixture/nsp_fixture.dll"),
+            str(sample_path),
+            str(packet_count),
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        **FLAGS,
+    )
+    try:
+        ready = source.stdout.readline().strip()
+        if ready != "ready":
+            stderr_text = ""
+            if (
+                source.poll() is not None
+                and source.stderr is not None
+                and not source.stderr.closed
+            ):
+                stderr_text = source.stderr.read().strip()
+            detail = f"; stderr={stderr_text!r}" if stderr_text else ""
+            raise AssertionError(
+                f"Expected fixture host 'ready' handshake, got {ready!r}{detail}"
+            )
+        yield source
+    finally:
+        try:
+            if source.poll() is None:
+                source.stdin.write("quit\n")
+                source.stdin.flush()
+                try:
+                    source.wait(timeout=exit_timeout)
+                except subprocess.TimeoutExpired:
+                    _reap_host(source, exit_timeout)
+                    raise
+        finally:
+            for stream in (source.stdin, source.stdout, source.stderr):
+                if stream is not None and not stream.closed:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
