@@ -152,6 +152,7 @@ export class EarSelectionWizard {
     this.eventWindow = null;
     this.mounted = false;
     this.playBusy = null;
+    this.applyPromise = null;
     this.previewGeneration += 1;
     this.#clearAuditionState({clearCache: true});
     try { void this.audioContext?.close?.()?.catch?.(() => {}); } catch { /* ignore audio context close errors */ }
@@ -186,6 +187,7 @@ export class EarSelectionWizard {
   }
   async start(rounds = 7, auditionMode = 'wav', lockHptf = false, seed = null) {
     const generation = ++this.previewGeneration;
+    this.applyPromise = null;
     this.#clearAuditionState({clearCache: true});
     const wasMounted = this.mounted;
     const isStale = () => generation !== this.previewGeneration || (wasMounted && !this.mounted);
@@ -405,6 +407,7 @@ export class EarSelectionWizard {
   }
   async cancel({keepalive = false} = {}) {
     this.previewGeneration += 1;
+    this.applyPromise = null;
     this.#clearAuditionState({clearCache: true});
     this.playBusy = null;
     const previewId = (this.livePreview || this.previewPending) ? this.previewId : null;
@@ -428,7 +431,8 @@ export class EarSelectionWizard {
   async apply() {
     if (this.applyPromise) return this.applyPromise;
     const run = async () => {
-      this.previewGeneration += 1;
+      const generation = ++this.previewGeneration;
+      const wasMounted = this.mounted;
       this.#clearAuditionState({clearCache: true});
       this.playBusy = null;
       const previewId = (this.livePreview || this.previewPending) ? this.previewId : null;
@@ -439,15 +443,17 @@ export class EarSelectionWizard {
       const canApply = this.selection?.decision === 'select-candidate' && Boolean(winner);
       this.view = 'setup';
       if (previewId) await this.#restorePreview(previewId, {keepalive: true});
+      if (generation !== this.previewGeneration || (wasMounted && !this.mounted)) return null;
       if (canApply) this.onApply(winner);
       this.unmount();
       return winner;
     };
-    this.applyPromise = run();
+    const promise = run();
+    this.applyPromise = promise;
     try {
-      return await this.applyPromise;
+      return await promise;
     } finally {
-      this.applyPromise = null;
+      if (this.applyPromise === promise) this.applyPromise = null;
     }
   }
   renderNotice() {

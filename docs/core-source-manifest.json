@@ -4063,8 +4063,8 @@
     },
     {
       "path": "modules/visualization-frontend/ear-selection-wizard.js",
-      "sha256": "37e3e3e4dc6aadb1bcb0a6dac948ac9763ecbdcadf815d96a63eb714715f4a1e",
-      "bytes": 30513
+      "sha256": "4c89f750386ddfcaf3d98c0c851666825f9a9859c2d40b135a3b61e6f4c853c6",
+      "bytes": 30807
     },
     {
       "path": "modules/visualization-frontend/ear-selection.js",
@@ -4274,8 +4274,8 @@
     },
     {
       "path": "modules/visualization-frontend/test-ear-selection.js",
-      "sha256": "889958adb10a261892b3b9a4d632979c17d6e93ad0988c5810cbafa171b2e942",
-      "bytes": 91806
+      "sha256": "83892ee923ebf9d99c513dd0daf70fea447af8642b9c6d27aaea59e2b6e9a53c",
+      "bytes": 97302
     },
     {
       "path": "modules/visualization-frontend/test-eq-probe.js",

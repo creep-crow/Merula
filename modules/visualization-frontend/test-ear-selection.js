@@ -1711,6 +1711,105 @@ console.log('PASS grouped reveal score columns and disabled Apply on keep-curren
     assert.equal(failWinner?.sofaPath, '/a.sofa');
     assert.equal(failApplied.length, 1, 'Failed restore does not block onApply');
     assert.equal(failWiz.mounted, false, 'Failed restore does not leave wizard mounted');
+
+    // 8e. Apply -> Keep race while restorePreview is pending must not invoke onApply after cancel
+    const keepRaceGate = deferred();
+    const keepRaceRestores = [];
+    const keepRaceApplied = [];
+    const keepRaceCancelled = [];
+    const keepRaceContainer = doc.createElement('div');
+    doc.body.append(keepRaceContainer);
+    const keepRaceWiz = new EarSelectionWizard({
+      container: keepRaceContainer,
+      client: {
+        previewProfile: async payload => ({ok: true, previewId: payload.previewId}),
+        restorePreview: (previewId, options) => {
+          keepRaceRestores.push({previewId, options});
+          return keepRaceGate.promise.then(() => ({ok: true}));
+        },
+        selectionSummary: async () => {},
+      },
+      candidates: [{clusterId: 'c0', sofaPath: '/a.sofa'}, {clusterId: 'c1', sofaPath: '/b.sofa'}],
+      current: {clusterId: 'control', sofaPath: '/current.sofa'},
+      candidatesFromServer: true,
+      seed: 17,
+      onApply: winner => { keepRaceApplied.push(winner); },
+      onCancel: baseline => { keepRaceCancelled.push(baseline); },
+    }).mount();
+    await keepRaceWiz.start(6, 'live-preview');
+    const keepRacePreviewId = keepRaceWiz.previewId;
+    finishWithWinner(keepRaceWiz, 'c0');
+    const keepRaceApplyBtn = keepRaceContainer.querySelector('[data-ear-wizard-action="apply"]');
+    const keepRaceKeepBtn = keepRaceContainer.querySelector('[data-ear-wizard-action="keep"]');
+    assert.ok(keepRaceApplyBtn && keepRaceKeepBtn);
+    keepRaceApplyBtn.click();
+    const keepRaceApplyPromise = keepRaceWiz.applyPromise;
+    assert.ok(keepRaceApplyPromise, 'Apply click starts in-flight applyPromise');
+    assert.equal(keepRaceRestores.length, 1);
+    assert.deepEqual(keepRaceRestores[0], {previewId: keepRacePreviewId, options: {keepalive: true}});
+    // Click Keep while restorePreview is still pending
+    keepRaceKeepBtn.click();
+    for (let i = 0; i < 4; i += 1) await Promise.resolve();
+    assert.equal(keepRaceCancelled.length, 1, 'Keep click invokes onCancel while restore is pending');
+    assert.equal(keepRaceWiz.mounted, false, 'Keep click unmounts wizard while restore is pending');
+    assert.equal(keepRaceWiz.applyPromise, null, 'Keep click clears applyPromise');
+    assert.equal(keepRaceRestores.length, 1, 'Keep click does not duplicate restorePreview');
+    // Now resolve pending restorePreview; stale apply() must NOT invoke onApply
+    keepRaceGate.resolve();
+    const keepRaceResult = await keepRaceApplyPromise;
+    assert.equal(keepRaceResult, null, 'Cancelled apply() resolves to null after restore completes');
+    assert.equal(keepRaceApplied.length, 0, 'Cancelled apply() must never invoke onApply');
+    assert.equal(keepRaceCancelled.length, 1);
+    assert.equal(keepRaceWiz.mounted, false);
+
+    // 8f. Apply -> Escape race while restorePreview is pending must not invoke onApply after cancel
+    const escRaceGate = deferred();
+    const escRaceRestores = [];
+    const escRaceApplied = [];
+    const escRaceCancelled = [];
+    const escRaceContainer = doc.createElement('div');
+    doc.body.append(escRaceContainer);
+    const escRaceWiz = new EarSelectionWizard({
+      container: escRaceContainer,
+      client: {
+        previewProfile: async payload => ({ok: true, previewId: payload.previewId}),
+        restorePreview: (previewId, options) => {
+          escRaceRestores.push({previewId, options});
+          return escRaceGate.promise.then(() => ({ok: true}));
+        },
+        selectionSummary: async () => {},
+      },
+      candidates: [{clusterId: 'c0', sofaPath: '/a.sofa'}, {clusterId: 'c1', sofaPath: '/b.sofa'}],
+      current: {clusterId: 'control', sofaPath: '/current.sofa'},
+      candidatesFromServer: true,
+      seed: 17,
+      onApply: winner => { escRaceApplied.push(winner); },
+      onCancel: baseline => { escRaceCancelled.push(baseline); },
+    }).mount();
+    await escRaceWiz.start(6, 'live-preview');
+    const escRacePreviewId = escRaceWiz.previewId;
+    finishWithWinner(escRaceWiz, 'c0');
+    const escRaceApplyBtn = escRaceContainer.querySelector('[data-ear-wizard-action="apply"]');
+    assert.ok(escRaceApplyBtn);
+    escRaceApplyBtn.click();
+    const escRaceApplyPromise = escRaceWiz.applyPromise;
+    assert.ok(escRaceApplyPromise, 'Apply click starts in-flight applyPromise');
+    assert.equal(escRaceRestores.length, 1);
+    assert.deepEqual(escRaceRestores[0], {previewId: escRacePreviewId, options: {keepalive: true}});
+    // Press Escape while restorePreview is still pending
+    assert.equal(win.dispatchKeydown({key: 'Escape', target: escRaceApplyBtn}), true);
+    for (let i = 0; i < 4; i += 1) await Promise.resolve();
+    assert.equal(escRaceCancelled.length, 1, 'Escape invokes onCancel while restore is pending');
+    assert.equal(escRaceWiz.mounted, false, 'Escape unmounts wizard while restore is pending');
+    assert.equal(escRaceWiz.applyPromise, null, 'Escape clears applyPromise');
+    assert.equal(escRaceRestores.length, 1, 'Escape does not duplicate restorePreview');
+    // Now resolve pending restorePreview; stale apply() must NOT invoke onApply
+    escRaceGate.resolve();
+    const escRaceResult = await escRaceApplyPromise;
+    assert.equal(escRaceResult, null, 'Escape-cancelled apply() resolves to null after restore completes');
+    assert.equal(escRaceApplied.length, 0, 'Escape-cancelled apply() must never invoke onApply');
+    assert.equal(escRaceCancelled.length, 1);
+    assert.equal(escRaceWiz.mounted, false);
   } finally {
     delete globalThis.document;
     delete globalThis.window;
