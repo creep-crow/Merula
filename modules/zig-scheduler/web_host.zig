@@ -684,6 +684,7 @@ const TestHooks = struct {
     active_write_locks: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     total_lock_acquires: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     ipc_saw_lock_held: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    resolve_log_path_calls: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     status_fn: ?*const fn (Context) ?[]u8 = null,
     reload_fn: ?*const fn (Context, playback.Config, []const u8, bool) anyerror![]u8 = null,
 
@@ -691,6 +692,7 @@ const TestHooks = struct {
         self.active_write_locks.store(0, .release);
         self.total_lock_acquires.store(0, .release);
         self.ipc_saw_lock_held.store(false, .release);
+        self.resolve_log_path_calls.store(0, .release);
         self.status_fn = null;
         self.reload_fn = null;
     }
@@ -1999,6 +2001,9 @@ fn resolveStatusFault(alloc: std.mem.Allocator, ctx: Context, observed: ?u.Value
 }
 
 fn resolveLogPath(alloc: std.mem.Allocator, ctx: Context, observed: ?u.Value, active_fault: ?fault_mod.Fault) ?[]const u8 {
+    if (builtin.is_test) {
+        _ = test_hooks.resolve_log_path_calls.fetchAdd(1, .acq_rel);
+    }
     if (active_fault) |info| {
         if (info.logPath.len > 0) {
             if (module_guard.resolveConfinedFileNoReparse(alloc, ctx.home, info.logPath) catch null) |verified| return verified;
@@ -2149,8 +2154,8 @@ fn status(ctx: Context, stream: std.net.Stream) !void {
     const pending_revision: ?[]const u8 = if (session_active) u.string(u.field(u.field(observed.?.value, "session"), "pendingConfigurationRevision")) catch null else null;
     const dsp_reload_error: ?[]const u8 = if (session_active) u.string(u.field(u.field(observed.?.value, "session"), "dspReloadError")) catch null else null;
     const active_fault = resolveStatusFault(alloc, ctx, obs_val);
-    const log_path = resolveLogPath(alloc, ctx, obs_val, active_fault);
     const is_faulted = std.mem.eql(u8, session_state, "faulted") or std.mem.eql(u8, session_state, "recovery-required") or active_fault != null;
+    const log_path = if (is_faulted) resolveLogPath(alloc, ctx, obs_val, active_fault) else null;
     const rollback = if (dsp_reload_error != null and pending_revision == null)
         ctx.profiles.lastRollback(u.string(u.field(u.field(observed.?.value, "session"), "id")) catch "")
     else
@@ -3431,5 +3436,195 @@ test "PlaybackApplyResponse serializes flat JSON keys and explicit nulls for all
         try std.testing.expectEqualStrings("rev-2", obj.get("activeConfigurationRevision").?.string);
         try std.testing.expectEqualStrings("rev-3", obj.get("pendingConfigurationRevision").?.string);
         try std.testing.expectEqualStrings("DspReloadFailed", obj.get("dspReloadError").?.string);
+    }
+}
+
+fn invokeStatusJson(ctx: Context) !std.json.Parsed(u.Value) {
+    const pair = try testLoopbackPair();
+    defer pair.client_stream.close();
+    {
+        defer pair.server_stream.close();
+        try status(ctx, pair.server_stream);
+    }
+    const resp = try readHttpResponseAlloc(pair.client_stream);
+    defer a.free(resp);
+    try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 "));
+    const split = std.mem.indexOf(u8, resp, "\r\n\r\n") orelse return error.InvalidHttpResponse;
+    return u.parse(resp[split + 4 ..]);
+}
+
+test "status skips resolveLogPath on healthy polls even when stale logs exist" {
+    test_hooks.reset();
+    defer test_hooks.reset();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(root);
+    const home = try u.join(&.{ root, "home" });
+    defer a.free(home);
+    try std.fs.cwd().makePath(home);
+    const ini = try u.join(&.{ root, "fsa.ini" });
+    defer a.free(ini);
+    try u.write(ini, "[NSP]\nScheduler=Zig\n");
+
+    // Seed stale log artifacts in ctx.home to prove healthy polls do not probe them.
+    const backend_log = try u.join(&.{ home, "backend.log" });
+    defer a.free(backend_log);
+    try u.write(backend_log, "stale backend log\n");
+    const last_error = try u.join(&.{ home, "last-error.json" });
+    defer a.free(last_error);
+    try u.write(last_error, "{\"error\":\"PreviousFault\"}");
+
+    const HealthyHook = struct {
+        var status_body: ?[]const u8 = null;
+
+        fn statusHook(_: Context) ?[]u8 {
+            const body = status_body orelse return null;
+            return a.dupe(u8, body) catch null;
+        }
+    };
+    test_hooks.status_fn = HealthyHook.statusHook;
+
+    var profiles = ProfileReload{};
+    defer profiles.deinit();
+    var preset_cache = PresetMetadataCache.init(a);
+    defer preset_cache.deinit();
+    const ctx = makeTestContext(root, home, ini, &profiles, &preset_cache);
+
+    const healthy_payloads = [_]?[]const u8{
+        "{\"sessionState\":\"running\",\"session\":{\"id\":\"s1\",\"outputDirectory\":\"C:/merula/sessions/s1\"}}",
+        "{\"sessionState\":\"idle\"}",
+        "{\"sessionState\":\"stopped\"}",
+        null,
+    };
+
+    for (healthy_payloads) |payload| {
+        HealthyHook.status_body = payload;
+        test_hooks.resolve_log_path_calls.store(0, .release);
+
+        var parsed = try invokeStatusJson(ctx);
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        const recovery = obj.get("recovery").?.object;
+        try std.testing.expectEqual(@as(usize, 0), test_hooks.resolve_log_path_calls.load(.acquire));
+        try std.testing.expectEqual(false, recovery.get("available").?.bool);
+        try std.testing.expectEqual(false, recovery.get("requiresDesktopControl").?.bool);
+        try std.testing.expectEqual(false, recovery.get("canOpenLog").?.bool);
+        try std.testing.expect(obj.get("fault").? == .null);
+    }
+
+    // On-demand POST /api/web/session/open-log must still resolve log files when healthy.
+    HealthyHook.status_body = healthy_payloads[0];
+    test_hooks.resolve_log_path_calls.store(0, .release);
+    {
+        const pair = try testLoopbackPair();
+        defer pair.client_stream.close();
+        {
+            defer pair.server_stream.close();
+            try sessionOpenLog(ctx, pair.server_stream);
+        }
+        const resp = try readHttpResponseAlloc(pair.client_stream);
+        defer a.free(resp);
+        try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 "));
+        const split = std.mem.indexOf(u8, resp, "\r\n\r\n") orelse return error.InvalidHttpResponse;
+        var parsed = try u.parse(resp[split + 4 ..]);
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(usize, 1), test_hooks.resolve_log_path_calls.load(.acquire));
+        try std.testing.expectEqual(true, parsed.value.object.get("opened").?.bool);
+    }
+}
+
+test "status probes resolveLogPath on faulted sessions and reports canOpenLog accurately" {
+    test_hooks.reset();
+    defer test_hooks.reset();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(root);
+    const home = try u.join(&.{ root, "home" });
+    defer a.free(home);
+    try std.fs.cwd().makePath(home);
+    const ini = try u.join(&.{ root, "fsa.ini" });
+    defer a.free(ini);
+    try u.write(ini, "[NSP]\nScheduler=Zig\n");
+
+    const FaultHook = struct {
+        var status_body: ?[]const u8 = null;
+
+        fn statusHook(_: Context) ?[]u8 {
+            const body = status_body orelse return null;
+            return a.dupe(u8, body) catch null;
+        }
+    };
+    test_hooks.status_fn = FaultHook.statusHook;
+
+    var profiles = ProfileReload{};
+    defer profiles.deinit();
+    var preset_cache = PresetMetadataCache.init(a);
+    defer preset_cache.deinit();
+    const ctx = makeTestContext(root, home, ini, &profiles, &preset_cache);
+
+    // 1. Faulted session without any log file: probes once, reports canOpenLog == false.
+    FaultHook.status_body = "{\"sessionState\":\"faulted\",\"error\":\"SessionFaulted\"}";
+    test_hooks.resolve_log_path_calls.store(0, .release);
+    {
+        var parsed = try invokeStatusJson(ctx);
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        const recovery = obj.get("recovery").?.object;
+        try std.testing.expectEqual(@as(usize, 1), test_hooks.resolve_log_path_calls.load(.acquire));
+        try std.testing.expectEqual(true, recovery.get("available").?.bool);
+        try std.testing.expectEqual(true, recovery.get("requiresDesktopControl").?.bool);
+        try std.testing.expectEqual(false, recovery.get("canOpenLog").?.bool);
+        try std.testing.expect(obj.get("fault").? == .object);
+    }
+
+    // Create backend.log inside ctx.home so subsequent faulted polls find a confined log file.
+    const backend_log = try u.join(&.{ home, "backend.log" });
+    defer a.free(backend_log);
+    try u.write(backend_log, "fault details\n");
+
+    // 2. Faulted, recovery-required, and non-null active_fault payloads probe once and report canOpenLog == true.
+    const faulted_payloads = [_][]const u8{
+        "{\"sessionState\":\"faulted\",\"error\":\"SessionFaulted\"}",
+        "{\"sessionState\":\"recovery-required\"}",
+        "{\"sessionState\":\"running\",\"fault\":{\"code\":\"AoipClockLost\",\"category\":\"aoip_output\",\"summary\":\"Clock lost\",\"detail\":\"Sync lost\",\"recoverable\":true,\"logPath\":\"\",\"occurredAt\":1}}",
+    };
+    for (faulted_payloads) |payload| {
+        FaultHook.status_body = payload;
+        test_hooks.resolve_log_path_calls.store(0, .release);
+
+        var parsed = try invokeStatusJson(ctx);
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        const recovery = obj.get("recovery").?.object;
+        try std.testing.expectEqual(@as(usize, 1), test_hooks.resolve_log_path_calls.load(.acquire));
+        try std.testing.expectEqual(true, recovery.get("available").?.bool);
+        try std.testing.expectEqual(true, recovery.get("requiresDesktopControl").?.bool);
+        try std.testing.expectEqual(true, recovery.get("canOpenLog").?.bool);
+        try std.testing.expect(obj.get("fault").? == .object);
+    }
+
+    // 3. Backend IPC unavailable (obs_val == null) with persisted fault in session.json still probes.
+    const session_json = try u.join(&.{ home, "session.json" });
+    defer a.free(session_json);
+    try u.write(
+        session_json,
+        "{\"state\":\"faulted\",\"fault\":{\"code\":\"HookStartTimeout\",\"category\":\"hook_activation\",\"summary\":\"Hook failed\",\"detail\":\"Timed out\",\"recoverable\":true,\"logPath\":\"\",\"occurredAt\":1}}",
+    );
+    FaultHook.status_body = null;
+    test_hooks.resolve_log_path_calls.store(0, .release);
+    {
+        var parsed = try invokeStatusJson(ctx);
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        const recovery = obj.get("recovery").?.object;
+        try std.testing.expectEqual(@as(usize, 1), test_hooks.resolve_log_path_calls.load(.acquire));
+        try std.testing.expectEqual(true, recovery.get("available").?.bool);
+        try std.testing.expectEqual(true, recovery.get("requiresDesktopControl").?.bool);
+        try std.testing.expectEqual(true, recovery.get("canOpenLog").?.bool);
+        try std.testing.expect(obj.get("fault").? == .object);
     }
 }
