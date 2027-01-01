@@ -2540,6 +2540,7 @@ pub const Controller = struct {
                 self.playback_owner = applied.owner;
                 self.session.?.playback = applied.owner.value;
                 self.session.?.activeConfigurationRevision = applied.revision;
+                self.clearBinauralPreview();
             } else if (self.binaural_preview) |*preview| {
                 preview.applied = true;
                 if (applied.is_restore) self.clearBinauralPreview();

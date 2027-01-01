@@ -8449,6 +8449,57 @@ console.log('PASS SOFA quick-pick sync, disabled-library filtering, BRIR panel m
   for(let i=0;i<6;i++)await new Promise(r=>setImmediate(r));
   assert.equal(popup3._host.querySelectorAll('button').some(b=>b.dataset?.earWizardSlot!==undefined),false,'Stale pending start must not render round controls after popup unload');
   assert.equal(previewRequests.filter(r=>r.body.action==='restore').length,1,'Pending-start teardown sends restorePreview exactly once');
+
+  // 4. Popup Apply in live-preview mode restores preview with keepalive before closing, stages winner, marks dirty, and shows notice.
+  previewRequests.length=0;
+  deferPreview=false;
+  releasePreview=null;
+  deferRestore=true;
+  releaseRestore=null;
+  startWizardBtn.listeners.click();
+  assert.equal(openedPopups.length,4,'Fourth Start wizard opens fresh popup');
+  const popup4=openedPopups[3];
+  const modeSel4=popup4._host.querySelectorAll('select').find(s=>s.dataset?.earWizardMode==='true');
+  modeSel4.value='live-preview';
+  const roundsSel4=popup4._host.querySelectorAll('select').find(s=>s.dataset?.earWizardRounds==='true');
+  roundsSel4.value='6';
+  popup4._host.querySelector('form').listeners.submit({preventDefault(){}});
+  for(let i=0;i<6;i++)await new Promise(r=>setImmediate(r));
+  const previewStart4=previewRequests.find(r=>r.body.action==='preview');
+  assert.ok(previewStart4,'Live preview session started in popup 4');
+  // Complete all 6 rounds by auditioning slot A and always selecting D:/hrtf/a.sofa when present.
+  for(let roundIdx=0;roundIdx<6;roundIdx++){
+   const playA=popup4._host.querySelectorAll('button').find(b=>String(b.dataset?.earWizardSlot)==='0');
+   assert.ok(playA,`Round ${roundIdx+1} renders Play A button`);
+   playA.listeners.click();
+   for(let i=0;i<4;i++)await new Promise(r=>setImmediate(r));
+   const lastPreview=previewRequests.filter(r=>r.body.action==='preview').at(-1);
+   const chooseSel=popup4._host.querySelectorAll('select').find(s=>s.dataset?.earWizardAnswer==='true');
+   chooseSel.value=lastPreview?.body?.sofaPath==='D:/hrtf/a.sofa'?'0':'1';
+   const submitBtn=popup4._host.querySelectorAll('button').find(b=>b.dataset?.earWizardAction==='submit');
+   submitBtn.listeners.click();
+   await new Promise(r=>setImmediate(r));
+  }
+  const applyBtn4=popup4._host.querySelectorAll('button').find(b=>b.dataset?.earWizardAction==='apply');
+  assert.ok(applyBtn4&&!applyBtn4.disabled,'Reveal screen enables Apply button when candidate wins');
+  applyBtn4.listeners.click();
+  // Duplicate click while restore is pending must be ignored.
+  applyBtn4.listeners.click();
+  await new Promise(r=>setImmediate(r));
+  assert.equal(applyBtn4.disabled,true,'Apply button disables while restorePreview is pending');
+  assert.equal(popup4.closed,false,'Popup stays open until restorePreview resolves');
+  const restores4=previewRequests.filter(r=>r.body.action==='restore');
+  assert.equal(restores4.length,1,'Apply dispatches restorePreview once');
+  assert.equal(restores4[0].options.keepalive,true,'Apply restorePreview uses keepalive: true');
+  assert.equal(restores4[0].body.previewId,previewStart4.body.previewId,'Apply restorePreview targets active previewId');
+  releaseRestore?.();
+  for(let i=0;i<6;i++)await new Promise(r=>setImmediate(r));
+  assert.equal(popup4.closed,true,'Popup closes after restorePreview resolves');
+  assert.equal(el('dirtyState').dataset.tone,'dirty','Configuration form is marked dirty after wizard Apply');
+  assert.ok(el('result').textContent.includes('Apply Live')&&el('result').textContent.includes('Save'),'Status notice instructs user to click Apply Live or Save');
+  assert.equal(el('result').dataset.error,'false','Status notice is non-error');
+  const sofaField4=el('fields').querySelectorAll('input').find(i=>i.dataset?.path==='binaural.sofaFile');
+  assert.equal(sofaField4?.value,'D:/hrtf/a.sofa','Draft binaural.sofaFile field is staged to winner path');
  }finally{
   setLanguage(previousLanguage);
   for(const [key,value]of Object.entries(savedGlobals)){
