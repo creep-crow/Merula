@@ -1,56 +1,58 @@
-# Merula 双耳渲染器
+# Merula Binaural Renderer
 
-在播放配置中选择双耳渲染和双声道 WASAPI 或 ASIO 输出。空间输入、设备输出和校准是三个独立环节。输入侧的 7.1.4 预设不限制 Windows 扩展床声道，输出侧只接受 L、R 两个校准通道。LSAC 保留为独立的笔记本扬声器路径。请避免在耳机端再次启用空间化处理。
+English · [简体中文](README.zh-CN.md)
 
-## 数据与时序
+Select binaural rendering and stereo WASAPI or ASIO output in your playback configuration. Spatial input, device output, and calibration are three separate stages. The 7.1.4 input preset does not restrict Windows extended bed channels, while the output side accepts only L and R calibration channels. LSAC remains a separate laptop-speaker path. Avoid enabling a second spatializer on the headphone endpoint.
 
-- `SceneFrame` 接收平面 PCM。内部时基为 48 kHz，每个引擎固定块长 1–4,096 帧，Croksor 通常使用 480 帧。每个对象的 `slot_id` 与 `generation` 共同标识连续音源。已加权的数据使用单位增益。
-- 物体的原始位置按 Windows 右、上、后排列。`HeadPose` 按右、前、上使用单位四元数和米制平移。床位置只旋转。正方位角朝左。ITD 取右耳延迟减左耳延迟，正值表示左耳先到。
-- 单独的 `.1` 通道可经 `SceneFrame.lfe` 或 `BedChannel::LowFrequency` 提供一次。它不参与空间化、房间、交叉馈送或响度匹配。渲染后以相同增益加入左右声道，随后通过用户的输出处理。
-- 三种模式的非 LFE 信号以头中心 48 帧为时间参考。房间文件自带的更长前置延迟予以保留。首次切到长延迟矩阵时，旧路径在预热期间继续发声，随后用 960 帧正弦与余弦权重切换。同相节目叠加的中点可能比单路高约 3 dB。输出限幅器的前瞻另外计时。模式切换的 20 ms 和对象在两路间迁移的 60 ms 分别测量。
-- 双耳配置只接受本地常规文件，SOFA 和 BRIR 单文件读入上限为 128 MiB。切换路径时，宿主后台准备文件、FFT 计划、房间能量和延迟，准备失败继续使用旧配置。`update` 处理标量参数。非法场景不会推进滤波器和淡化状态。
+## Data and timing
 
-## 耳模和声场
+- `SceneFrame` accepts planar PCM. The internal timebase is 48 kHz with a fixed engine block size of 1–4,096 frames (Croksor typically uses 480 frames). Each object's `slot_id` and `generation` jointly identify a continuous source. Pre-weighted data uses unity gain.
+- Raw object positions follow Windows right, up, back coordinates. `HeadPose` uses right, forward, up with a unit quaternion and metric translation. Bed positions rotate only. Positive azimuth points left. ITD is right-ear delay minus left-ear delay, so positive values mean the left ear leads.
+- The discrete `.1` channel may be supplied once via `SceneFrame.lfe` or `BedChannel::LowFrequency`. It bypasses spatialization, room simulation, crossfeed, and loudness matching. After rendering, it is summed equally into left and right before user output processing.
+- Non-LFE signals across all three modes share a 48-frame head-center time reference. Longer pre-delays embedded in measured room files are preserved. On the first switch to a long-delay matrix, the previous path keeps playing during warmup and then transitions with a 960-frame sine/cosine crossfade. In-phase program material can sum roughly 3 dB higher at the midpoint than a single path. Output limiter lookahead is timed separately. The 20 ms mode-switch crossfade and 60 ms object handoff between paths are measured separately.
+- Binaural configuration accepts only regular local files, with a 128 MiB per-file read limit for SOFA and BRIR assets. When switching paths, the host prepares files, FFT plans, room energy, and delays in the background; if preparation fails, the previous configuration stays active. `update` applies scalar parameters. Invalid scenes do not advance filter or crossfade state.
 
-混合模式默认使用[约克大学 SADIE II v2-2 的 H7](data/NOTICE-SADIE.md)。原文件有 2,818 个实测方向，每耳 256 个采样。控制线程计算球面面积、扩散场均衡和耳间时差，生成 128 抽头的最小相位方向滤波器。H7 是通用起点。应用内的头半径调节会改变传播时差，无法重建用户的耳廓。
+## Ear profiles and soundfield
 
-| 设置 | 作用与边界 |
+Hybrid mode defaults to [University of York SADIE II v2-2 H7](data/NOTICE-SADIE.md). The source file contains 2,818 measured directions with 256 samples per ear. The control thread computes spherical area weights, diffuse-field equalization, and interaural time differences to build 128-tap minimum-phase directional filters. H7 is a general-purpose starting point. The in-app head-radius control adjusts propagation ITD but cannot reconstruct an individual listener's pinna.
+
+| Setting | Behavior and limits |
 |---|---|
-| `binaural.decoder` | 默认 `bimagls`，对左、右耳分别做传播对齐。另一档 `magls-pc` 用单套声场通道配合中、侧低频补偿。切换解码器需重启会话。两档的动态交接结果分别见[验证记录](../../docs/binaural/VALIDATION.md)。 |
-| 直达对象与阶数 | 默认 16 个，可设 0–64。前景对象独立卷积。其余对象和方向床声道使用三阶 16 路或四阶 25 路球谐总线。自动排名考虑能量、距离、瞬态、前方权重和驻留时间。常规换路和最短驻留各为 60 ms。多个对象同时竞争时优先交换得分最高者，每 16 个位置每 40 ms 最多换一对，每组同时交接不超过两对。等待中的对象继续从声场输出。退场时保留旧信号的尾部。 |
-| 头半径和近场 | 缺省 87.5 mm，范围 70–110 mm。`binaural.nearFieldDvf` 默认开启，作用于 1 m 以内的直达对象。阶数、半径、直达上限与近场开关支持实时调整。 |
-| 自定义配置 | 从本地读取 `SimpleFreeFieldHRIR`，支持 8–192 kHz 文件导入。文件须能确定左右耳、轴名称、坐标和延迟单位。导入失败会报告错误。解析参考头只供离线对照。 |
-| 设备采样率 | 内部固定 48 kHz。ASIO 和 WASAPI 独占支持 44.1、48、88.2、96、176.4 或 192 kHz 六档并按所选档位协商。WASAPI 共享模式下，自动模式（保存为 48000）跟随系统混音采样率，指定任意非自动采样率时要求系统混音精确匹配。请在会话启动后核对实测值。 |
+| `binaural.decoder` | Defaults to `bimagls`, applying separate propagation alignment to left and right ears. The alternative `magls-pc` uses a single soundfield bus with mid/side low-frequency compensation. Switching decoders requires a session restart. Dynamic handoff results for both decoders are recorded in the [validation record](../../docs/binaural/VALIDATION.md). |
+| Direct objects and order | Defaults to 16, configurable from 0–64. Foreground objects are convolved individually. Remaining objects and directional bed channels use a 3rd-order (16-channel) or 4th-order (25-channel) Ambisonic bus. Automatic ranking considers energy, distance, transients, frontal weight, and dwell time. Normal handoff and minimum dwell are each 60 ms. When multiple objects compete, the highest-scoring swap runs first, exchanging at most one pair per 16 slots every 40 ms with at most two simultaneous handoff pairs per group. Waiting objects continue playing from the soundfield bus. Exiting objects preserve their old signal tail. |
+| Head radius and near field | Defaults to 87.5 mm (range 70–110 mm). `binaural.nearFieldDvf` is enabled by default and applies to direct objects within 1 m. Order, radius, direct limit, and near-field compensation adjust live. |
+| Custom profile | Loads local `SimpleFreeFieldHRIR` files at 8–192 kHz. The file must identify left/right ears, axis names, coordinates, and delay units. Import failures report errors. Analytic reference heads are for offline comparison only. |
+| Device sample rate | Fixed at 48 kHz internally. ASIO and WASAPI exclusive support six rates — 44.1, 48, 88.2, 96, 176.4, or 192 kHz — and negotiate the selected rate. In WASAPI shared mode, Automatic (saved as 48000) follows the Windows mix rate, while specifying any explicit non-automatic rate requires an exact match with the system mixer. Check the measured rate after starting a session. |
 
-启用外部头追后，Croksor 在一个 480 帧输入包内按 4 × 120 帧读取姿态。每次读取实际 QPC 时刻，用预计输出延迟和段内偏移做有上限的预测。没有传感器时间戳的协议使用本机接收时刻。按 400 Hz 消费姿态不能证明物理运动到声音的时延。追踪模式下大幅调整直达上限时，每 10 ms 最多迁移两个已有对象名额。目标值保存在配置中，观测台显示当前实际直达数。没有开启跟踪的会话保持原有调整行为。
+When external head tracking is enabled, Croksor reads pose at 4 × 120 frames within each 480-frame input packet. Each read captures the actual QPC timestamp and applies bounded prediction using estimated output latency and intra-block offset. Protocols without sensor timestamps use the local receive timestamp. Consuming poses at 400 Hz does not by itself establish physical motion-to-sound latency. When changing the direct-object limit significantly while tracking is active, at most two existing object slots migrate every 10 ms. The target value is stored in configuration, and Observatory displays the active direct count. Sessions without tracking keep the standard update behavior.
 
-接收已解码声场时，宿主先在控制线程调用 `prepare_hoa_input`。在稳定的 `hybrid` 模式中将 `HoaSceneSlice` 数组与原有 `SceneFrame` 一起传给 `process_block_with_hoa`。每个声场使用 `(阶数 + 1)²` 个 ACN/SN3D 平面，阶数为 0 至当前解码阶数。双边解码器为原生声场准备额外的单总线。普通的 `process_block` 调用仍会排空已交付的尾音。此接口接收 PCM，IAMF 比特流和宿主 DLL 的元素传输尚未接通。
+When receiving a decoded soundfield, the host first calls `prepare_hoa_input` on the control thread. In steady `hybrid` mode, pass the `HoaSceneSlice` array alongside the existing `SceneFrame` to `process_block_with_hoa`. Each soundfield uses `(order + 1)²` ACN/SN3D planes from order 0 up to the active decode order. The bilateral decoder prepares an additional single bus for native soundfields. Plain `process_block` calls continue draining delivered tails. This interface accepts PCM; IAMF bitstreams and host-DLL element transport are not yet wired.
 
-## 模式与验收
+## Modes and verification
 
-| 模式 | 使用范围 |
+| Mode | Scope |
 |---|---|
-| `crossfeed` | 左右和信号保持不变，通过差声道调整低频串音。 |
-| `hybrid` | 在 A/B 定位之上加入六墙早反射、八线四级散射 FDN 与双耳 DVN。世界坐标下的前方保护独立于头部旋转。将 `externalization` 设为 0 可回到干声。 |
-| `brir` | 多通道房间直接接收方向床和重投影对象，独立低频通道在末端汇入。四通道兼容矩阵仍使用原有立体声输入。 |
+| `crossfeed` | Preserves the L+R sum signal and adjusts low-frequency crossfeed via the difference channel. |
+| `hybrid` | Adds six-wall early reflections, an 8-line 4-stage scattering FDN, and binaural DVN on top of Path A/B localization. World-space front protection stays independent of head rotation. Setting `externalization` to 0 returns to dry sound. |
+| `brir` | Multichannel rooms ingest directional beds and reprojected objects directly, summing the discrete LFE channel at the end. Legacy four-channel matrices continue using stereo input. |
 
-### 两类房间输入
+### Room input types
 
-- **多通道实测。** [PreparedBrir](src/brir_profile.rs) 接受四维 `SingleRoomMIMOSRIR` SOFA、16 通道 Impulcifer 和 14 通道 HeSuVi 的 32 位浮点或有符号 PCM WAV。导入范围 8–192 kHz，内部 48 kHz。文件上限和解码后的尺寸上限分别检查。以最早可信首达对齐各列，用各有效输入列首达的最大值确定冷启动预热。可选 `decayTrimS` 仅在 Lundeby 拟合可靠时缩短尾音。
-- **实时映射。** [BrirRoom](src/brir.rs) 保留普通房间的各个输入列。稠密测量先覆盖声床，再按方位和朝向选取最多 32 路，其他方向插值。每耳响应上限 480,000 帧。[NUPOLS](src/nupols.rs) 用直接 FIR 处理前 64 帧，按 64、512、4096 帧三档计算后续响应。普通输出 EQ 卷积器的安全限制保持不变。
-- **立体声矩阵。** 48 kHz 四通道 WAV 依次为 LL、LR、RL、RR，前一个字母表示输入。每路最长 65,536 帧。请将 `decayTrimS` 留空。切换时保留未改变的活动路径，若需要换入新房间则先预热，再做 20 ms 等功率淡化。旧资源在控制端回收。
+- **Multichannel measured.** [PreparedBrir](src/brir_profile.rs) accepts 4D `SingleRoomMIMOSRIR` SOFA, 16-channel Impulcifer, and 14-channel HeSuVi 32-bit float or signed PCM WAV files. Supported import rates are 8–192 kHz, resampled internally to 48 kHz. Both raw file size and decoded size limits are checked separately. Columns are aligned to the earliest reliable first arrival, and cold-start warmup uses the maximum first arrival across valid input columns. Optional `decayTrimS` shortens tails only when the Lundeby fit is reliable.
+- **Real-time mapping.** [BrirRoom](src/brir.rs) preserves individual input columns for standard rooms. Dense measurements cover bed directions first and then select up to 32 columns by azimuth and orientation, interpolating remaining directions. Response length is capped at 480,000 frames per ear. [NUPOLS](src/nupols.rs) handles the first 64 frames via direct FIR and partitions the remainder into 64-, 512-, and 4096-frame stages. Safety limits for the standard output EQ convolver remain unchanged.
+- **Stereo matrix.** 48 kHz four-channel WAV in LL, LR, RL, RR order, where the first letter is the input channel. Up to 65,536 frames per channel. Leave `decayTrimS` blank. Mode switches preserve unchanged active paths; swapping in a new room warms up first and then applies a 20 ms equal-power crossfade. Old resources are reclaimed on the control thread.
 
-### 用实测数据校准合成房间
+### Calibrating the synthetic room with measured data
 
-Rust 调用方可在控制线程用 [RoomAlignment](src/room/alignment.rs) 校准房间发散效应。通过 `RoomReference` 指定尺寸、听者和声源位置，六面墙的高低频吸收系数可选。启用 `fit_mixing_time` 后，仅在测量结果一致、符合传播时间下界且能改善早反射包络时采用实测混合时间。其余情况保留几何模型。
+Rust callers can calibrate room divergence on the control thread using [RoomAlignment](src/room/alignment.rs). Specify room dimensions, listener position, and source position via `RoomReference`, with optional high/low-frequency absorption coefficients for the six walls. When `fit_mixing_time` is enabled, the measured mixing time is adopted only if measurements are consistent, respect the propagation lower bound, and improve the early-reflection envelope; otherwise the geometric model is retained.
 
-调用 `RoomAlignment::from_room` 或 `from_brir`，查阅 `report()` 中的拟合列数、RT60、早反射四窗残差、混合时间选择和修正限幅。用 `configure(&mut cfg.hybrid)` 设置匹配的尺寸与衰减，再在块间调用 `engine.set_room_alignment(Some(&fit))`。传 `None` 解除校准后可编辑尺寸及 RT60。桌面版使用默认墙面模型，选择实测房间文件不会自动改变混合模式。
+Call `RoomAlignment::from_room` or `from_brir` and inspect `report()` for fitted column count, RT60, four-window early-reflection residuals, mixing-time selection, and correction clamping. Use `configure(&mut cfg.hybrid)` to apply matching dimensions and decay, then call `engine.set_room_alignment(Some(&fit))` between blocks. Passing `None` clears the alignment so dimensions and RT60 can be edited freely. Desktop builds use the default wall model; selecting a measured room file does not automatically alter Hybrid mode.
 
-在仓库根目录按 [AGENTS.md](../../AGENTS.md) 准备工具链并执行静默测试。
+From the repository root, prepare the toolchain per [AGENTS.md](../../AGENTS.md) and run the silent tests:
 
 ```powershell
 ./tools/ci/Test-Candidate.ps1 -Python (python -c "import sys; print(sys.executable)") -Suite Binaural
 ./tools/ci/Test-Phase2.ps1 -Stage P2.1,P2.2,P2.3
 ```
 
-跨层集成还需构建产品并运行 `-Suite All`。参阅[头追连接与回中](../../docs/user-guide.zh-CN.md#头部追踪与重复空间化)、[分段实施计划](../../docs/binaural/FOUNDATION-HANDOFF.md#6-phase-2-分段实施计划)、[C ABI 说明](../croksor/README.md#binaural-controls)和[验证记录](../../docs/binaural/VALIDATION.md)。离线结果不能代替硬件时延测量或受控盲听。
+Cross-layer integration also requires building the product and running `-Suite All`. See [head tracking setup and recentering](../../docs/user-guide.md#head-tracking-and-windows-spatial-sound), the [phased implementation plan](../../docs/binaural/FOUNDATION-HANDOFF.md#6-phase-2-分段实施计划), [C ABI notes](../croksor/README.md#binaural-controls), and the [validation record](../../docs/binaural/VALIDATION.md). Offline checks do not replace hardware latency measurements or controlled blind listening tests.
