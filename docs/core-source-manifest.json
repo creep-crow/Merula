@@ -4032,7 +4032,7 @@
     },
     {
       "path": "modules/visualization-frontend/configuration.js",
-      "sha256": "73103661fdbb7c3a28551319e5347d7530b9c7d97ab7fd26ae7dbe6ce7406869"
+      "sha256": "1ece685c3d2a748ce83ef2aa80df821a26d26b542193350affaab9298a4e7600"
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -4044,7 +4044,7 @@
     },
     {
       "path": "modules/visualization-frontend/ear-selection-wizard.js",
-      "sha256": "c04fc888acf7cbacfa94201d58d896195e6bcdd99e52e6764c2a9f06d75a9f18",
+      "sha256": "7311b537879ccfebe2aedb021f4cc4130002c079a6b0b474d8c669dfb44bc411",
       "bytes": 27094
     },
     {
@@ -4078,7 +4078,7 @@
     },
     {
       "path": "modules/visualization-frontend/i18n-messages.js",
-      "sha256": "543fdfd6e4ce4b7b865293a4bc242d8ecb5033ea78effc5f7b5c38da387bfe92"
+      "sha256": "f97e3e19a2b21897379870331e09d52de553f951e20b2d1420c39a9eb24343f9"
     },
     {
       "path": "modules/visualization-frontend/i18n.js",
@@ -4238,7 +4238,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-configuration-page.js",
-      "sha256": "f92ccdf744bf88be7538b2c3e31be9989a40060904a12e2884cfc313c4d1a4d9"
+      "sha256": "988fb9189f7f96335fa6442d8cde2d4ae904db3108833188416db93e7c329c1d"
     },
     {
       "path": "modules/visualization-frontend/test-configuration.js",
@@ -4254,7 +4254,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-ear-selection.js",
-      "sha256": "ed8fdef81f94b0921e40a2a0f5355427b421ed50d9a80d96038bfea95b3cb4f0",
+      "sha256": "c5dc8cfaaf247a66c732d2190badf694a413afecfa71533417c9169e4f84d8fd",
       "bytes": 68070
     },
     {
@@ -4447,7 +4447,7 @@
     },
     {
       "path": "modules/zig-scheduler/backend.zig",
-      "sha256": "ae9eb074d059562b455decc95c0b404c48a632b032cd980c018fa13e340a0075"
+      "sha256": "5eba19623429e0a8095094ee3d3ba2407b5fa4db3e98f1ed85fb54f30d6bc25b"
     },
     {
       "path": "modules/zig-scheduler/binaural.zig",

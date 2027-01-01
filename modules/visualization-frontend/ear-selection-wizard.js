@@ -3,7 +3,7 @@ import SofaLibraryClient from './sofa-library.js';
 import {t} from './i18n.js';
 import {formatEarDirection} from './i18n-mappers.js';
 
-const append = (parent, ...children) => parent?.append?.(...children);
+const append = (parent, ...children) => parent?.append?.(...children.filter(child => child !== null && child !== undefined));
 const make = (tag, text = '', attrs = {}) => {
   const node = globalThis.document?.createElement?.(tag);
   if (!node) return null;
@@ -76,6 +76,7 @@ export class EarSelectionWizard {
     this.previewNoticeTone = 'info';
     this.playError = '';
     this.playBusy = null;
+    this.applyPromise = null;
     this.serverCandidatesAttempted = Boolean(candidatesFromServer);
     this.mounted = false;
     this.view = 'setup';
@@ -362,14 +363,31 @@ export class EarSelectionWizard {
     }
     return baseline;
   }
-  apply() {
-    const winner = this.selection?.winner;
-    if (this.selection?.decision === 'select-candidate' && winner) this.onApply(winner);
-    this.livePreview = false;
-    this.previewId = null;
-    this.view = 'setup';
-    this.unmount();
-    return winner;
+  async apply() {
+    if (this.applyPromise) return this.applyPromise;
+    const run = async () => {
+      this.previewGeneration += 1;
+      this.playBusy = null;
+      this.audioSource?.stop?.();
+      this.audioSource = null;
+      const previewId = (this.livePreview || this.previewPending) ? this.previewId : null;
+      this.livePreview = false;
+      this.previewPending = false;
+      this.previewId = null;
+      const winner = this.selection?.winner;
+      const canApply = this.selection?.decision === 'select-candidate' && Boolean(winner);
+      this.view = 'setup';
+      if (previewId) await this.#restorePreview(previewId, {keepalive: true});
+      if (canApply) this.onApply(winner);
+      this.unmount();
+      return winner;
+    };
+    this.applyPromise = run();
+    try {
+      return await this.applyPromise;
+    } finally {
+      this.applyPromise = null;
+    }
   }
   renderNotice() {
     if (!this.previewNotice) return;
@@ -521,7 +539,12 @@ export class EarSelectionWizard {
         apply.disabled = !canApply;
         if (!canApply) apply.setAttribute?.('aria-disabled', 'true');
       }
-      apply?.addEventListener?.('click', () => { if (canApply) this.apply(); });
+      apply?.addEventListener?.('click', () => {
+        if (!canApply || apply.disabled) return;
+        apply.disabled = true;
+        apply.setAttribute?.('aria-busy', 'true');
+        void this.apply();
+      });
       const keep = make('button', t('config.earWizard.keep'), {
         type: 'button',
         className: canApply ? 'ear-wizard-action-secondary' : 'ear-wizard-action-primary',

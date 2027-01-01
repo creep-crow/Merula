@@ -1529,3 +1529,191 @@ console.log('PASS popup beforeunload/pagehide keepalive teardown, pending-start 
   delete globalThis.window;
 }
 console.log('PASS grouped reveal score columns and disabled Apply on keep-current');
+
+// 8. apply() live-preview teardown, pending-preview race, WAV no-restore, failure resilience, and duplicate-click guard
+{
+  const {doc, win} = createMockDom();
+  globalThis.document = doc;
+  globalThis.window = win;
+  const finishWithWinner = (wiz, targetClusterId = 'c0') => {
+    while (wiz.view === 'round' && wiz.round) {
+      const idx = wiz.round.options.findIndex(option => option.clusterId === targetClusterId);
+      const target = wiz.selection.rounds.at(-1)._target;
+      wiz.answer(idx >= 0 ? idx : 0, 1, wiz.round.phase === 'localization' ? target.region : null);
+    }
+    assert.equal(wiz.view, 'reveal');
+    assert.equal(wiz.selection.decision, 'select-candidate');
+    assert.equal(wiz.selection.winner?.clusterId, targetClusterId);
+  };
+
+  try {
+    // 8a. Active live-preview mode: apply() restores preview with keepalive before onApply/unmount and guards duplicate clicks
+    const container = doc.createElement('div');
+    doc.body.append(container);
+    const restoreGate = deferred();
+    const events = [];
+    const appliedWinners = [];
+    const liveClient = {
+      previewProfile: async payload => ({ok: true, previewId: payload.previewId}),
+      restorePreview: (previewId, options) => {
+        events.push({type: 'restore-start', previewId, options});
+        return restoreGate.promise.then(() => {
+          events.push({type: 'restore-done', previewId});
+          return {ok: true};
+        });
+      },
+      selectionSummary: async () => {},
+    };
+    const liveWiz = new EarSelectionWizard({
+      container,
+      client: liveClient,
+      candidates: [{clusterId: 'c0', sofaPath: '/a.sofa'}, {clusterId: 'c1', sofaPath: '/b.sofa'}],
+      current: {clusterId: 'control', sofaPath: '/current.sofa'},
+      candidatesFromServer: true,
+      seed: 17,
+      onApply: winner => {
+        events.push({type: 'onApply', sofaPath: winner?.sofaPath});
+        appliedWinners.push(winner);
+      },
+    }).mount();
+    await liveWiz.start(6, 'live-preview');
+    assert.equal(liveWiz.livePreview, true);
+    const activePreviewId = liveWiz.previewId;
+    finishWithWinner(liveWiz, 'c0');
+
+    let audioStopped = 0;
+    liveWiz.audioSource = {stop() { audioStopped += 1; }};
+    liveWiz.playBusy = {slot: 0, generation: liveWiz.previewGeneration};
+    const genBeforeApply = liveWiz.previewGeneration;
+
+    const applyBtn = container.querySelector('[data-ear-wizard-action="apply"]');
+    assert.ok(applyBtn && !applyBtn.disabled);
+    applyBtn.click();
+    // Rapid duplicate click (both via .click() and raw listener dispatch) must be ignored
+    applyBtn.click();
+    applyBtn.dispatch('click', {target: applyBtn, preventDefault() {}});
+
+    assert.equal(applyBtn.disabled, true, 'Apply button is disabled immediately while restore is pending');
+    assert.equal(applyBtn.getAttribute('aria-busy'), 'true', 'Apply button sets aria-busy while pending');
+    assert.ok(liveWiz.previewGeneration > genBeforeApply, 'apply() increments previewGeneration');
+    assert.equal(liveWiz.playBusy, null, 'apply() clears playBusy');
+    assert.equal(audioStopped, 1, 'apply() stops active audioSource');
+    assert.equal(liveWiz.livePreview, false, 'apply() clears livePreview synchronously');
+    assert.equal(liveWiz.previewPending, false, 'apply() clears previewPending synchronously');
+    assert.equal(liveWiz.previewId, null, 'apply() clears previewId synchronously');
+    assert.equal(liveWiz.mounted, true, 'apply() waits for restorePreview before unmounting');
+    assert.equal(appliedWinners.length, 0, 'apply() waits for restorePreview before invoking onApply');
+    assert.equal(events.length, 1);
+    assert.deepEqual(events[0], {type: 'restore-start', previewId: activePreviewId, options: {keepalive: true}});
+
+    restoreGate.resolve();
+    for (let i = 0; i < 4; i += 1) await Promise.resolve();
+    assert.equal(liveWiz.mounted, false, 'apply() unmounts after restorePreview resolves');
+    assert.equal(appliedWinners.length, 1, 'onApply runs exactly once despite duplicate clicks');
+    assert.equal(appliedWinners[0].sofaPath, '/a.sofa');
+    assert.deepEqual(events, [
+      {type: 'restore-start', previewId: activePreviewId, options: {keepalive: true}},
+      {type: 'restore-done', previewId: activePreviewId},
+      {type: 'onApply', sofaPath: '/a.sofa'},
+    ]);
+
+    // 8b. Pending live-preview (previewPending === true): apply() restores in-flight previewId and invalidates stale play/start promises
+    const pendingStartGate = deferred();
+    const pendingRestores = [];
+    const pendingApplied = [];
+    const pendingClient = {
+      previewProfile: payload => {
+        if (payload.action === 'restore') {
+          pendingRestores.push(payload);
+          return Promise.resolve({ok: true});
+        }
+        return pendingStartGate.promise.then(() => ({ok: true, previewId: payload.previewId}));
+      },
+      selectionSummary: async () => {},
+    };
+    const pendingWiz = new EarSelectionWizard({
+      container: doc.createElement('div'),
+      client: pendingClient,
+      candidates: [{clusterId: 'c0', sofaPath: '/a.sofa'}, {clusterId: 'c1', sofaPath: '/b.sofa'}],
+      current: {clusterId: 'control', sofaPath: '/current.sofa'},
+      candidatesFromServer: true,
+      seed: 17,
+      onApply: winner => { pendingApplied.push(winner); },
+    }).mount();
+    const pendingStartPromise = pendingWiz.start(6, 'live-preview');
+    assert.equal(pendingWiz.previewPending, true);
+    assert.equal(pendingWiz.livePreview, false);
+    const pendingPreviewId = pendingWiz.previewId;
+    assert.ok(pendingPreviewId);
+    // Simulate selection already reaching select-candidate state while previewPending is true
+    pendingWiz.selection.decision = 'select-candidate';
+    pendingWiz.selection.winner = {clusterId: 'c0', sofaPath: '/a.sofa'};
+    const genBeforePendingApply = pendingWiz.previewGeneration;
+
+    const pendingWinner = await pendingWiz.apply();
+    assert.equal(pendingWinner?.sofaPath, '/a.sofa');
+    assert.ok(pendingWiz.previewGeneration > genBeforePendingApply, 'apply() increments previewGeneration to invalidate stale promises');
+    assert.deepEqual(pendingRestores, [{action: 'restore', previewId: pendingPreviewId}], 'apply() restores in-flight previewId via previewProfile fallback');
+    assert.equal(pendingApplied.length, 1);
+    assert.equal(pendingWiz.mounted, false);
+
+    // Late resolution of start() must not re-enable livePreview
+    pendingStartGate.resolve();
+    assert.equal(await pendingStartPromise, null);
+    assert.equal(pendingWiz.livePreview, false);
+    assert.equal(pendingWiz.previewPending, false);
+    assert.equal(pendingWiz.previewId, null);
+
+    // 8c. WAV mode: apply() invokes onApply(winner) with no restore call
+    const wavRestores = [];
+    const wavApplied = [];
+    const wavWiz = new EarSelectionWizard({
+      container: doc.createElement('div'),
+      client: {
+        auditionAudio: async () => null,
+        restorePreview: async (...args) => { wavRestores.push(args); },
+        previewProfile: async (...args) => { wavRestores.push(args); },
+        selectionSummary: async () => {},
+      },
+      candidates: [{clusterId: 'c0', sofaPath: '/a.sofa'}, {clusterId: 'c1', sofaPath: '/b.sofa'}],
+      current: {clusterId: 'control', sofaPath: '/current.sofa'},
+      candidatesFromServer: true,
+      seed: 17,
+      onApply: winner => { wavApplied.push(winner); },
+    }).mount();
+    await wavWiz.start(6, 'wav');
+    finishWithWinner(wavWiz, 'c0');
+    const wavWinner = await wavWiz.apply();
+    assert.equal(wavWinner?.sofaPath, '/a.sofa');
+    assert.equal(wavRestores.length, 0, 'WAV mode apply() must not call restorePreview or previewProfile');
+    assert.equal(wavApplied.length, 1);
+    assert.equal(wavApplied[0].sofaPath, '/a.sofa');
+    assert.equal(wavWiz.mounted, false);
+
+    // 8d. Best-effort restore failure: failed restore must not block onApply(winner) or unmount
+    const failApplied = [];
+    const failWiz = new EarSelectionWizard({
+      container: doc.createElement('div'),
+      client: {
+        previewProfile: async payload => ({ok: true, previewId: payload.previewId}),
+        restorePreview: async () => { throw new Error('NetworkDisconnected'); },
+        selectionSummary: async () => {},
+      },
+      candidates: [{clusterId: 'c0', sofaPath: '/a.sofa'}, {clusterId: 'c1', sofaPath: '/b.sofa'}],
+      current: {clusterId: 'control', sofaPath: '/current.sofa'},
+      candidatesFromServer: true,
+      seed: 17,
+      onApply: winner => { failApplied.push(winner); },
+    }).mount();
+    await failWiz.start(6, 'live-preview');
+    finishWithWinner(failWiz, 'c0');
+    const failWinner = await failWiz.apply();
+    assert.equal(failWinner?.sofaPath, '/a.sofa');
+    assert.equal(failApplied.length, 1, 'Failed restore does not block onApply');
+    assert.equal(failWiz.mounted, false, 'Failed restore does not leave wizard mounted');
+  } finally {
+    delete globalThis.document;
+    delete globalThis.window;
+  }
+}
+console.log('PASS apply() live-preview restore, pending-preview race, WAV no-restore, failure resilience, and duplicate-click guard');
