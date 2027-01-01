@@ -290,6 +290,70 @@ console.log('SOFA catalog download and progress contract tests passed');
     timeoutClient.rescan('lib-1', {timeoutMs: 25}),
     error => error?.name === 'TimeoutError' && error?.code === 'RequestTimeout',
   );
+
+  // auditionAudio() signal forwarding, pre-aborted rejection, mid-flight abort, timeout, and error code preservation
+  const auditionCaptured = [];
+  const auditionBytes = new Uint8Array([82, 73, 70, 70, 1, 2, 3, 4]).buffer;
+  const auditionSuccessClient = new SofaLibraryClient({
+    fetchImpl: async (url, options) => {
+      auditionCaptured.push({url, options});
+      return {ok: true, status: 200, arrayBuffer: async () => auditionBytes};
+    },
+  });
+  const okController = new AbortController();
+  const okBuf = await auditionSuccessClient.auditionAudio({sofaPath: 'head.sofa', mode: 'localization'}, {signal: okController.signal, timeoutMs: 5000});
+  assert.deepEqual(new Uint8Array(okBuf), new Uint8Array(auditionBytes));
+  assert.equal(auditionCaptured.length, 1);
+  assert.equal(auditionCaptured[0].options.headers.Accept, 'audio/wav, application/json');
+  assert.equal(typeof auditionCaptured[0].options.signal?.aborted, 'boolean');
+  assert.equal(auditionCaptured[0].options.signal.aborted, false);
+  assert.equal('timeoutMs' in auditionCaptured[0].options, false);
+
+  const preAbortedController = new AbortController();
+  preAbortedController.abort();
+  let preAbortedFetchCalls = 0;
+  const preAbortedClient = new SofaLibraryClient({
+    fetchImpl: async () => { preAbortedFetchCalls += 1; return {ok: true, status: 200, arrayBuffer: async () => auditionBytes}; },
+  });
+  await assert.rejects(
+    preAbortedClient.auditionAudio({sofaPath: 'head.sofa', mode: 'timbre'}, {signal: preAbortedController.signal}),
+    error => error?.name === 'AbortError',
+  );
+  assert.equal(preAbortedFetchCalls, 0);
+
+  let forwardedAuditionSignal = null;
+  const abortableAuditionClient = new SofaLibraryClient({
+    fetchImpl: async (_url, options) => {
+      forwardedAuditionSignal = options.signal;
+      return new Promise((_resolve, reject) => {
+        options.signal?.addEventListener?.('abort', () => {
+          reject(Object.assign(new Error('aborted'), {name: 'AbortError'}));
+        }, {once: true});
+      });
+    },
+  });
+  const auditionController = new AbortController();
+  const pendingAudition = abortableAuditionClient.auditionAudio({sofaPath: 'head.sofa', mode: 'localization'}, {signal: auditionController.signal});
+  await Promise.resolve();
+  auditionController.abort();
+  await assert.rejects(pendingAudition, error => error?.name === 'AbortError');
+  assert.equal(forwardedAuditionSignal?.aborted, true);
+
+  const timeoutAuditionClient = new SofaLibraryClient({
+    fetchImpl: async () => new Promise(() => {}),
+  });
+  await assert.rejects(
+    timeoutAuditionClient.auditionAudio({sofaPath: 'head.sofa', mode: 'localization'}, {timeoutMs: 25}),
+    error => error?.name === 'TimeoutError' && error?.code === 'RequestTimeout' && error?.timedOut === true,
+  );
+
+  const busyAuditionClient = new SofaLibraryClient({
+    fetchImpl: async () => ({ok: false, status: 503, json: async () => ({error: 'AuditionBusy'})}),
+  });
+  await assert.rejects(
+    busyAuditionClient.auditionAudio({sofaPath: 'head.sofa', mode: 'localization'}, {signal: new AbortController().signal}),
+    error => error?.status === 503 && error?.code === 'AuditionBusy',
+  );
   console.log('SOFA client AbortSignal and timeout tests passed');
 }
 

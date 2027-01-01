@@ -182,6 +182,7 @@ def main():
             "prime",
             "service",
             "service_wait",
+            "signal_wake",
             "finish_input",
             "hold",
             "get_stats",

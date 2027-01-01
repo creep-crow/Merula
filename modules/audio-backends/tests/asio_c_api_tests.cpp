@@ -9,9 +9,11 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <exception>
 #include <iomanip>
 #include <limits>
+#include <new>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -19,6 +21,30 @@ extern "C" uint32_t nsp_asio_c_config_size(void);
 extern "C" uint32_t nsp_asio_c_stats_size(void);
 extern "C" int32_t nsp_asio_c_open(const nsp_asio_config*,nsp_asio_handle*);
 extern "C" uint32_t nsp_asio_test_has_scheduling(nsp_asio_handle);
+extern "C" uint64_t nsp_asio_test_fill_count(nsp_asio_handle);
+namespace {
+std::atomic<bool> gCountHeapAllocs{false};
+std::atomic<std::uint64_t> gHeapAllocCount{0};
+struct ScopedAllocCounter {
+    ScopedAllocCounter() noexcept {
+        gHeapAllocCount.store(0, std::memory_order_relaxed);
+        gCountHeapAllocs.store(true, std::memory_order_release);
+    }
+    ~ScopedAllocCounter() noexcept {
+        gCountHeapAllocs.store(false, std::memory_order_release);
+    }
+    std::uint64_t Count() const noexcept { return gHeapAllocCount.load(std::memory_order_acquire); }
+};
+}
+void* operator new(std::size_t size) {
+    if (gCountHeapAllocs.load(std::memory_order_acquire)) {
+        gHeapAllocCount.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (void* ptr = std::malloc(size ? size : 1)) return ptr;
+    throw std::bad_alloc();
+}
+void operator delete(void* ptr) noexcept { std::free(ptr); }
+void operator delete(void* ptr, std::size_t) noexcept { std::free(ptr); }
 namespace {
 nsp_asio_stats ReadStats(nsp_asio_handle h) {
     nsp_asio_stats stats{};
@@ -146,6 +172,88 @@ void TestServiceWait(nsp_asio_config config) {
     current->Tick();
     Expect(nsp_asio_stop(h) == 0 && nsp_asio_service_wait(h, 0) == NSP_ASIO_STATE &&
            nsp_asio_close(&h) == 0, "service_wait accepted stopped device or leaked handle");
+}
+
+void TestSignalWakeAndZeroAllocStats(nsp_asio_config config) {
+    Expect(nsp_asio_signal_wake(nullptr) == NSP_ASIO_INVALID, "Null signal_wake handle accepted");
+    nsp_asio_handle h{};
+    Expect(nsp_asio_open(&config, &h) == NSP_ASIO_OK && nsp_asio_start(h) == NSP_ASIO_OK,
+           "signal_wake fixture open/start failed");
+
+    // 1. Another thread calling nsp_asio_signal_wake must promptly interrupt
+    //    nsp_asio_service_wait(h, 1000) without waiting for the 1 s timeout.
+    {
+        std::atomic<bool> stopped{false};
+        std::atomic<bool> wakeSignaled{false};
+        std::atomic<int32_t> wakeResult{NSP_ASIO_DEVICE_ERROR};
+        std::thread waker([&] {
+            Sleep(15);
+            if (!stopped.load(std::memory_order_acquire)) {
+                wakeResult.store(nsp_asio_signal_wake(h), std::memory_order_release);
+                wakeSignaled.store(true, std::memory_order_release);
+            }
+        });
+        ThreadStopGuard join{stopped, waker};
+        const auto start = std::chrono::steady_clock::now();
+        for (int i = 0; i < 8; ++i) {
+            Expect(nsp_asio_service_wait(h, 1000) == NSP_ASIO_OK, "signal_wake service_wait failed");
+            if (wakeSignaled.load(std::memory_order_acquire)) break;
+        }
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        waker.join();
+        Expect(wakeResult.load(std::memory_order_acquire) == NSP_ASIO_OK,
+               "nsp_asio_signal_wake from foreign thread failed");
+        Expect(elapsed < std::chrono::milliseconds(500),
+               "nsp_asio_signal_wake did not interrupt nsp_asio_service_wait promptly");
+    }
+
+    // 2. Prime and verify WAIT_TIMEOUT skips the redundant post-wait Fill() pass,
+    //    while a real callback wake still runs both pre-wait and post-wait Fill().
+    std::vector<float> pcm(2 * 1024, .125f);
+    Expect(nsp_asio_submit(h, 0, pcm.data(), 1024) == NSP_ASIO_OK && nsp_asio_prime(h) == NSP_ASIO_OK,
+           "signal_wake prime failed");
+    // Drain any residual wake event or STA message before measuring WAIT_TIMEOUT.
+    Expect(nsp_asio_service_wait(h, 0) == NSP_ASIO_OK, "Drain service_wait failed");
+    const auto fillsBeforeTimeout = nsp_asio_test_fill_count(h);
+    Expect(nsp_asio_service_wait(h, 5) == NSP_ASIO_OK, "Timeout service_wait failed");
+    const auto fillsAfterTimeout = nsp_asio_test_fill_count(h);
+    Expect(fillsAfterTimeout == fillsBeforeTimeout + 1,
+           "WAIT_TIMEOUT ran a redundant post-wait Fill() pass");
+
+    // 3. Verify nsp_asio_get_stats performs zero heap allocations and preserves all fields.
+    current->Tick();
+    nsp_asio_stats stats{};
+    stats.struct_size = sizeof(stats);
+    std::uint64_t allocs = 0;
+    {
+        ScopedAllocCounter counter;
+        Expect(nsp_asio_get_stats(h, &stats) == NSP_ASIO_OK, "Zero-alloc get_stats failed");
+        allocs = counter.Count();
+    }
+    Expect(allocs == 0, "nsp_asio_get_stats performed heap allocations");
+    Expect(stats.started == 1 && stats.primed == 1 && stats.callbacks == 1 &&
+           stats.starvation_frames == 0 && stats.device_buffer_frames == static_cast<uint32_t>(preferred) &&
+           stats.device_sample_rate == driverRate && stats.source_frame > 0 &&
+           stats.submitted_frames == 1024 && stats.minimum_prime_frames > 0,
+           "Zero-alloc nsp_asio_get_stats field mismatch");
+
+    // 4. Verify concurrent nsp_asio_signal_wake during nsp_asio_close never crashes
+    //    and stale handles are rejected cleanly after close.
+    const nsp_asio_handle rawHandle = h;
+    std::atomic<bool> stopSpam{false};
+    std::thread spammer([&] {
+        while (!stopSpam.load(std::memory_order_acquire)) {
+            const int32_t rc = nsp_asio_signal_wake(rawHandle);
+            if (rc != NSP_ASIO_OK && rc != NSP_ASIO_STATE) break;
+        }
+    });
+    Sleep(5);
+    Expect(nsp_asio_stop(h) == NSP_ASIO_OK && nsp_asio_close(&h) == NSP_ASIO_OK && !h,
+           "Close under concurrent signal_wake failed");
+    stopSpam.store(true, std::memory_order_release);
+    spammer.join();
+    Expect(nsp_asio_signal_wake(rawHandle) == NSP_ASIO_STATE,
+           "Stale handle after close was not rejected by signal_wake");
 }
 
 void TestBinauralRates(nsp_asio_config config) {
@@ -557,6 +665,7 @@ int main(){
         Expect(nsp_asio_c_open(&config,&h)==0&&nsp_asio_close(&h)==0,"Failed open poisoned later open");
         LogStage("asio-c-api", "stereo: exact rates, empty/short EOF, fractional reopen, and +/-1000 ppm clocks");
         TestServiceWait(config);
+        TestSignalWakeAndZeroAllocStats(config);
         TestFrozenQueueStop(config);
         TestBinauralRates(config);
         TestStereoEof(config);
