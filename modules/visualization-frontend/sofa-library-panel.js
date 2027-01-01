@@ -6,7 +6,7 @@ import SofaLibraryClient, {
   normalizeLibraryEntryRole,
 } from './sofa-library.js';
 import {t} from './i18n.js';
-import {formatSofaCatalogError, formatSofaCatalogPack} from './i18n-mappers.js';
+import {formatBinauralError, formatSofaCatalogError, formatSofaCatalogPack} from './i18n-mappers.js';
 import {append, createElement as el} from './dom-helpers.js';
 
 const accepted = isLibraryEntryAccepted;
@@ -633,7 +633,7 @@ export class SofaLibraryPanel {
       }
       append(this.container, statusBar);
     }
-    if (this.error) append(this.container, el('p', t('config.sofaLibrary.loadFailed', {error: formatSofaCatalogError(this.error)}), {className: 'sofa-library-error'}));
+    if (this.error) append(this.container, el('p', t('config.sofaLibrary.loadFailed', {error: formatBinauralError(this.error, {fallbackKey: 'config.err.LibraryOperationFailed'})}), {className: 'sofa-library-error', role: 'alert'}));
     if (this.profileNotice) append(this.container, el('p', this.profileNotice, {className: 'sofa-library-notice', role: 'status', dataset: {'sofaLibraryNotice': 'true'}}));
     if (typeof this.client?.catalog === 'function' || this.catalogPacks.length > 0) {
       const disclosure = el('details', '', {className: 'sofa-catalog-disclosure', dataset: {'sofaCatalog': 'true'}});
@@ -643,7 +643,7 @@ export class SofaLibraryPanel {
       const hintEl = el('p', t('config.sofaLibrary.catalogHint'), {className: 'sofa-catalog-hint'});
       append(disclosure, summaryEl, hintEl);
       if (this.catalogError) {
-        append(disclosure, el('p', t('config.sofaLibrary.catalogUnavailable', {error: formatSofaCatalogError(this.catalogError)}), {className: 'sofa-library-error'}));
+        append(disclosure, el('p', t('config.sofaLibrary.catalogUnavailable', {error: formatSofaCatalogError(this.catalogError)}), {className: 'sofa-library-error', role: 'alert'}));
       } else {
         const packList = el('div', '', {className: 'sofa-catalog-list'});
         for (const pack of this.catalogPacks) {

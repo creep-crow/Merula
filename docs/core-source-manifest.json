@@ -29,7 +29,7 @@
     },
     {
       "path": "AGENTS.md",
-      "sha256": "4c4fc7881e7f2ab9f5e7f2c67d0260aacb875d41d5125b8c51cbd275f6524106"
+      "sha256": "4f620acecd0c62e680ce7e1a7bcff27d5e771fa430ade86e036ad8b617e543b5"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -1223,7 +1223,7 @@
     },
     {
       "path": "modules/browser-identity/Build-Backend.ps1",
-      "sha256": "1f180e221c63c6672c5bff144e1b1561e81a153cef14a28bc6452e39049d2fe1"
+      "sha256": "97a377bdbacbbea4eb6db320b2a7fad6b2480419733538e1dc9462cc89f91723"
     },
     {
       "path": "modules/browser-identity/Deploy.ps1",
@@ -3522,16 +3522,20 @@
       "sha256": "77c3c3cb80ac2b05ed83fb8e49d3c662b593b7b534979ba56d71233d7a8a783c"
     },
     {
+      "path": "modules/native-capture/Build-CaptureFixtures.ps1",
+      "sha256": "b703a0adf7fe4013af012960ab7339d8176fe54d589ef9f3130d878e0d27d02b"
+    },
+    {
       "path": "modules/native-capture/Build-CaptureScheduler.ps1",
       "sha256": "db3bc02b1a58be00cbb085cbd147e87b82825be69a241af09e81094c51e29f62"
     },
     {
       "path": "modules/native-capture/Build-NativeCapture.ps1",
-      "sha256": "e5cadbb1e2fce29a9e1fe1092e6ca5e275736670638d7db0e7f27449ddfbbe06"
+      "sha256": "ebaa45dc70b153f30cfb7051f52c7ab60a01da9f4a3764b7deded6447940201b"
     },
     {
       "path": "modules/native-capture/Build-NativeHook.ps1",
-      "sha256": "62ae5a3161d00158b1fb75e257891e37340b8e8feec44879d4249b9442b441ac"
+      "sha256": "e70184c793bbc537382b0683e62b83a4441e48beb1e2e1fc483159008c4cf5e0"
     },
     {
       "path": "modules/native-capture/Build-NativeSend.ps1",
@@ -3566,6 +3570,10 @@
       "sha256": "d35e7ddacbaf29c3cfa52dd43503e8afe86a775a19cfbf6ef124c71411471c53"
     },
     {
+      "path": "modules/native-capture/Test-BuildCaptureFixtures.ps1",
+      "sha256": "2058f519072cbe61dc41dc840bc02814f11abc8c7557c6ae01cbbb7b8f466583"
+    },
+    {
       "path": "modules/native-capture/profiles/capture-profiles.json",
       "sha256": "b701de9572b67b19858a7fe350de76065842b7902f2709a2ebe90a0316498fcc"
     },
@@ -3591,7 +3599,7 @@
     },
     {
       "path": "modules/pcm-capture/Build.ps1",
-      "sha256": "8303104a83e97ef5e2fceb3d806558508c263c273b40238d5c880d38fdcd6786"
+      "sha256": "89452dbb47970cc2da89f7a7249eeb81500cd91684864775f1d879b70e6a7bb0"
     },
     {
       "path": "modules/pcm-capture/browser_identity_reader.h",
@@ -3779,15 +3787,23 @@
     },
     {
       "path": "modules/semantic-separator/Build-DeadlineProbe.ps1",
-      "sha256": "dea4fdcf1a2fc9e61d4259273e058a7593f1af86242b27867ef166e5e3e95ec4"
+      "sha256": "faf24ed24d70a082d896a63f3817187c67e899541094fb7a3bf1e94b873fb4b9"
     },
     {
       "path": "modules/semantic-separator/Build-JointLive.ps1",
-      "sha256": "d84c17366a0167b7876ec208cf7e1a37a958dbb59f623449c23dbdda5b5c9b3e"
+      "sha256": "687e0c9f661a976705a5f4b4ee5e6e94a49068eaafdd6c3dbd47a388914d7e24"
     },
     {
       "path": "modules/semantic-separator/README.md",
       "sha256": "4bac23362c999e32eaf806684184f72e1b015ec40dd9506ef0455dd2f4ab4234"
+    },
+    {
+      "path": "modules/semantic-separator/Stage-OpenVinoRuntime.ps1",
+      "sha256": "6228e4a32d8062b583a563869a1bf9e92198ebaf1d2eb94b2dfd2a0cb493fd10"
+    },
+    {
+      "path": "modules/semantic-separator/Test-StageOpenVinoRuntime.ps1",
+      "sha256": "40ec79bc722b6ffc546ae0c9a68697e6f1966076d60c3b638d2039dc1887464b"
     },
     {
       "path": "modules/semantic-separator/joint_deadline_probe.cpp",
@@ -4051,7 +4067,7 @@
     },
     {
       "path": "modules/visualization-frontend/configuration.js",
-      "sha256": "438bbd389845eaac0dbe5b1a59054d19013d9f83936d895efa527a3025d198cd"
+      "sha256": "64be8a0105d9ff2cbe5fc409473928706fd5aec7d9c860adc59c1a32cdb87cbd"
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -4067,7 +4083,7 @@
     },
     {
       "path": "modules/visualization-frontend/ear-selection-wizard.js",
-      "sha256": "cd031b490bde0c861bdee4383f16450c186e003a7c847a8ef930c2be0e90f4bc"
+      "sha256": "4d79be9e2d7c9fbfcf134b86afadfd0b269ae89454807d17be9beb0136e6f656"
     },
     {
       "path": "modules/visualization-frontend/ear-selection.js",
@@ -4095,11 +4111,11 @@
     },
     {
       "path": "modules/visualization-frontend/i18n-mappers.js",
-      "sha256": "d32880d2a9e8bc1d9a6fe081d6a3cec8e07cfcaf733e5119adc88ba533ac8575"
+      "sha256": "5b8b4c4f20da173bc2bd57b3d714029911560c670e7658fe3803d5c764da79f2"
     },
     {
       "path": "modules/visualization-frontend/i18n-messages.js",
-      "sha256": "915867e030dba670f45e033080281955b1432648577409c9b872f0bcf3a46943"
+      "sha256": "d04b90c1daba007e1630b3a2b970ff2c2bbfc48a0dcdc8c017c9e4b6713df863"
     },
     {
       "path": "modules/visualization-frontend/i18n.js",
@@ -4203,7 +4219,7 @@
     },
     {
       "path": "modules/visualization-frontend/sofa-library-panel.js",
-      "sha256": "913a7f86b4b8849598f7784a43e794acd0819c9838eaaf8143b43e948a4d21ff"
+      "sha256": "1b68d537ba84a88eabb39a86798892c2833687ba597d675478ba8d5a41aac463"
     },
     {
       "path": "modules/visualization-frontend/sofa-library.js",
@@ -4259,7 +4275,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-configuration-page.js",
-      "sha256": "6606141ab1412a57a2ba5f812986e77ffaf332f9b5a9f56eadaeade67208d14e"
+      "sha256": "97b95090e9ed6ef2eeec721708016d3115d447a35951aa4b6436a71e38269ba7"
     },
     {
       "path": "modules/visualization-frontend/test-configuration.js",
@@ -4275,7 +4291,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-ear-selection.js",
-      "sha256": "21d883e6d9fd89d554e3b893fdfe088ddd59ec1061fb5bc97274b317ce57ceff"
+      "sha256": "cb37d959c0eebf58480c448f2eecf2558a486866c80f3c033ee61fd951af7a31"
     },
     {
       "path": "modules/visualization-frontend/test-eq-probe.js",
@@ -4283,7 +4299,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-i18n.js",
-      "sha256": "ed5470f9db3374bf625b537a40b1fec01f2d11b472d1bafae9f15f9cbe74c258"
+      "sha256": "f83b73986a4f5210e90312183e721cb6ad025e067d91a33ddf67167ceb87c3b9"
     },
     {
       "path": "modules/visualization-frontend/test-live-default-ui.js",
@@ -4335,7 +4351,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-sofa-library.js",
-      "sha256": "0c93f6289bbe9551d3b4d63d592f6bcdaddf086147cfb7edf7af6c3dbc093600"
+      "sha256": "7ba593424a5488a80350adbea87db9235e361fcf40aa6c1018fcea678bcdce40"
     },
     {
       "path": "modules/visualization-frontend/test-spatial-pattern.js",
@@ -4766,6 +4782,10 @@
       "sha256": "6c6bc2b1314b456d7bd0b069d61eb5b818e387fd16614870e6a22a4f126e288a"
     },
     {
+      "path": "tools/Invoke-PcmProfileCodegen.ps1",
+      "sha256": "28044867e56cb9a208f39c86ea67e38c744ea9a94c9c6409747cf92d8d095ba5"
+    },
+    {
       "path": "tools/Merula-PathGuard.ps1",
       "sha256": "fdf43ef22e3c6a8f9dbbe76e2d3ef84f786f76a8e7451643443c9e00553dd8e7"
     },
@@ -4780,6 +4800,10 @@
     {
       "path": "tools/Test-DownloadSofaCatalog.ps1",
       "sha256": "841af21fb6fc67c79b0ca565d10dfaa82b16f1ec84505d89fbdc5586a90c9b0a"
+    },
+    {
+      "path": "tools/Test-InvokePcmProfileCodegen.ps1",
+      "sha256": "c0f910de3a6c0de839f4b374040498d6b4f314ae6bc7a48df3ecf9983923ce2d"
     },
     {
       "path": "tools/Test-ResolveLlvmBin.ps1",
@@ -4915,7 +4939,7 @@
     },
     {
       "path": "tools/ci/Test-Candidate.ps1",
-      "sha256": "d31e1811540fe35028ecab74161b1370a5416b885531be48dfb213c8e7c10e43"
+      "sha256": "7270063c5f030223067fc20310f7b7fd0ec86e750bc693b28814faeebb393c06"
     },
     {
       "path": "tools/ci/Test-InstallLayoutStage.ps1",
