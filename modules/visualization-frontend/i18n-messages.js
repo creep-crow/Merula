@@ -1635,6 +1635,7 @@ const en = Object.freeze({
   'config.err.DownloadThreadFailed': 'Could not start the background SOFA catalog download task. Try again shortly.',
   'config.err.InvalidDownloadId': 'The SOFA catalog download identifier is invalid. Refresh and start the download again.',
   'config.err.InvalidSummary': 'The ear selection summary payload is invalid and could not be saved.',
+  'config.err.ServerBusy': 'The local Merula service is busy processing other requests. Wait a moment and retry.',
   'config.err.LibraryOperationFailed': 'The SOFA library operation could not be completed. Check the path and try again.',
 
 });
@@ -3273,6 +3274,7 @@ const zh = Object.freeze({
   'config.err.DownloadThreadFailed': '无法启动后台 SOFA 扩展库下载任务。请稍后重试。',
   'config.err.InvalidDownloadId': 'SOFA 扩展库下载任务标识无效。请刷新后重新开始下载。',
   'config.err.InvalidSummary': '耳廓/HRTF 盲测摘要数据无效，无法保存。',
+  'config.err.ServerBusy': '本地 Merula 服务正忙于处理其他请求，请稍候重试。',
   'config.err.LibraryOperationFailed': '无法完成 SOFA 库操作。请检查路径后重试。',
 
 });

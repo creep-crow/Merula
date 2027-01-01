@@ -575,8 +575,10 @@ for (const match of sofaLibraryWebProdSource.matchAll(/writeStatus\("failed"[^)]
 for (const match of sofaLibraryWebProdSource.matchAll(/error_code\s*=\s*"([A-Z][A-Za-z0-9]+)"/g)) {
   zigSofaErrorCodes.add(match[1]);
 }
-for (const match of sofaLibraryWebProdSource.matchAll(/err\s*==\s*error\.([A-Z][A-Za-z0-9]+)/g)) {
-  zigSofaErrorCodes.add(match[1]);
+for (const catchBlock of sofaLibraryWebProdSource.matchAll(/catch\s*\|err\|\s*\{[^}]*@errorName\(err\)/g)) {
+  for (const match of catchBlock[0].matchAll(/err\s*==\s*error\.([A-Z][A-Za-z0-9]+)/g)) {
+    zigSofaErrorCodes.add(match[1]);
+  }
 }
 assert.ok(zigSofaErrorCodes.size >= 25, `Expected comprehensive Zig error code extraction, got ${zigSofaErrorCodes.size}`);
 const camelCodeRe = /^[A-Z][A-Za-z0-9]+$/;
