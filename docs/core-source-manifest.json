@@ -4747,7 +4747,7 @@
     },
     {
       "path": "modules/zig-scheduler/validate_binaural.zig",
-      "sha256": "6843cb18717f7e1defc9a089b1a2ba67c3c97604c6fa1785a707beef0703678b"
+      "sha256": "9f622ef07609201e5809e7c9aafa79fa35fbcf1f401507d72a78c3f9fb3e440f"
     },
     {
       "path": "modules/zig-scheduler/wasapi_control.zig",
@@ -4755,7 +4755,7 @@
     },
     {
       "path": "modules/zig-scheduler/web_host.zig",
-      "sha256": "4e155fdb715f45e255cbec43832de41c86fd47fdcbb089d7b1e1a9483af34953"
+      "sha256": "13d84d70299bff485d44fa6f327596f03a404127fb9db9e82296c08b82d97832"
     },
     {
       "path": "ruff.toml",
