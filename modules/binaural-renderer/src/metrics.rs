@@ -176,40 +176,64 @@ fn update_best_iacc(
     }
 }
 
-fn true_lag_iacc_scalar(frames: &[[f32; 2]], effective_max_lag: usize) -> Iacc {
-    let length = frames.len();
-    let mut best = Iacc::default();
-    let mut best_abs = -1.0_f64;
-    for lag in -(effective_max_lag as isize)..=(effective_max_lag as isize) {
-        let (start, end) = if lag >= 0 {
-            (0usize, length - lag as usize)
-        } else {
-            ((-lag) as usize, length)
-        };
-        let mut cross = 0.0_f64;
-        let mut power_left = 0.0_f64;
-        let mut power_right = 0.0_f64;
-        for index in start..end {
-            let l = clean(f64::from(frames[index][0]));
-            let r = clean(f64::from(frames[(index as isize + lag) as usize][1]));
-            power_left += l * l;
-            power_right += r * r;
-            cross += l * r;
-        }
-        update_best_iacc(
-            &mut best,
-            &mut best_abs,
-            lag,
-            cross,
-            power_left,
-            power_right,
-        );
-    }
-    best
+trait StereoSamples {
+    fn len(&self) -> usize;
+    fn left(&self, index: usize) -> f32;
+    fn right(&self, index: usize) -> f32;
 }
 
-fn true_lag_iacc_channels_scalar(left: &[f32], right: &[f32], effective_max_lag: usize) -> Iacc {
-    let length = left.len().min(right.len());
+impl StereoSamples for &[[f32; 2]] {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        (*self).len()
+    }
+
+    #[inline(always)]
+    fn left(&self, index: usize) -> f32 {
+        self[index][0]
+    }
+
+    #[inline(always)]
+    fn right(&self, index: usize) -> f32 {
+        self[index][1]
+    }
+}
+
+struct PlanarChannels<'a> {
+    left: &'a [f32],
+    right: &'a [f32],
+}
+
+impl<'a> PlanarChannels<'a> {
+    #[inline(always)]
+    fn new(left: &'a [f32], right: &'a [f32]) -> Self {
+        let length = left.len().min(right.len());
+        Self {
+            left: &left[..length],
+            right: &right[..length],
+        }
+    }
+}
+
+impl StereoSamples for PlanarChannels<'_> {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.left.len()
+    }
+
+    #[inline(always)]
+    fn left(&self, index: usize) -> f32 {
+        self.left[index]
+    }
+
+    #[inline(always)]
+    fn right(&self, index: usize) -> f32 {
+        self.right[index]
+    }
+}
+
+fn true_lag_iacc_scalar<S: StereoSamples>(samples: S, effective_max_lag: usize) -> Iacc {
+    let length = samples.len();
     let mut best = Iacc::default();
     let mut best_abs = -1.0_f64;
     for lag in -(effective_max_lag as isize)..=(effective_max_lag as isize) {
@@ -222,8 +246,8 @@ fn true_lag_iacc_channels_scalar(left: &[f32], right: &[f32], effective_max_lag:
         let mut power_left = 0.0_f64;
         let mut power_right = 0.0_f64;
         for index in start..end {
-            let l = clean(f64::from(left[index]));
-            let r = clean(f64::from(right[(index as isize + lag) as usize]));
+            let l = clean(f64::from(samples.left(index)));
+            let r = clean(f64::from(samples.right((index as isize + lag) as usize)));
             power_left += l * l;
             power_right += r * r;
             cross += l * r;
@@ -380,18 +404,13 @@ impl IaccWorkspace {
         best
     }
 
-    /// Compute signed true-lag IACC from separate left and right channel slices.
-    pub fn compute_channels(&mut self, left: &[f32], right: &[f32], max_lag_frames: usize) -> Iacc {
-        let length = left.len().min(right.len());
+    fn compute_samples<S: StereoSamples>(&mut self, samples: S, max_lag_frames: usize) -> Iacc {
+        let length = samples.len();
         let Some((_, effective_max_lag)) = effective_lag_bounds(length, max_lag_frames) else {
             return Iacc::default();
         };
         if effective_max_lag <= SCALAR_MAX_LAG {
-            return true_lag_iacc_channels_scalar(
-                &left[..length],
-                &right[..length],
-                effective_max_lag,
-            );
+            return true_lag_iacc_scalar(samples, effective_max_lag);
         }
         self.prepare(length, effective_max_lag);
         self.prefix_left[0] = 0.0;
@@ -399,8 +418,8 @@ impl IaccWorkspace {
         let mut acc_l = 0.0_f64;
         let mut acc_r = 0.0_f64;
         for i in 0..length {
-            let l = clean(f64::from(left[i]));
-            let r = clean(f64::from(right[i]));
+            let l = clean(f64::from(samples.left(i)));
+            let r = clean(f64::from(samples.right(i)));
             acc_l += l * l;
             acc_r += r * r;
             self.prefix_left[i + 1] = acc_l;
@@ -411,32 +430,25 @@ impl IaccWorkspace {
         self.finish_fft(length, effective_max_lag)
     }
 
+    /// Compute signed true-lag IACC from separate left and right channel slices.
+    pub fn compute_channels(&mut self, left: &[f32], right: &[f32], max_lag_frames: usize) -> Iacc {
+        self.compute_samples(PlanarChannels::new(left, right), max_lag_frames)
+    }
+
     /// Compute signed true-lag IACC from interleaved stereo frames.
     pub fn compute(&mut self, frames: &[[f32; 2]], max_lag_frames: usize) -> Iacc {
-        let length = frames.len();
-        let Some((_, effective_max_lag)) = effective_lag_bounds(length, max_lag_frames) else {
-            return Iacc::default();
-        };
-        if effective_max_lag <= SCALAR_MAX_LAG {
-            return true_lag_iacc_scalar(frames, effective_max_lag);
-        }
-        self.prepare(length, effective_max_lag);
-        self.prefix_left[0] = 0.0;
-        self.prefix_right[0] = 0.0;
-        let mut acc_l = 0.0_f64;
-        let mut acc_r = 0.0_f64;
-        for (i, &[lf, rf]) in frames.iter().enumerate() {
-            let l = clean(f64::from(lf));
-            let r = clean(f64::from(rf));
-            acc_l += l * l;
-            acc_r += r * r;
-            self.prefix_left[i + 1] = acc_l;
-            self.prefix_right[i + 1] = acc_r;
-            self.buf_left[i] = Complex64::new(l, 0.0);
-            self.buf_right[i] = Complex64::new(r, 0.0);
-        }
-        self.finish_fft(length, effective_max_lag)
+        self.compute_samples(frames, max_lag_frames)
     }
+}
+
+fn true_lag_iacc_samples<S: StereoSamples>(samples: S, max_lag_frames: usize) -> Iacc {
+    let Some((_, effective_max_lag)) = effective_lag_bounds(samples.len(), max_lag_frames) else {
+        return Iacc::default();
+    };
+    if effective_max_lag <= SCALAR_MAX_LAG {
+        return true_lag_iacc_scalar(samples, effective_max_lag);
+    }
+    IaccWorkspace::new().compute_samples(samples, max_lag_frames)
 }
 
 /// Compute signed interaural cross-correlation at the best lag.
@@ -448,13 +460,7 @@ impl IaccWorkspace {
 /// producing a spurious unit correlation when a caller requests a very large
 /// search range.
 pub fn true_lag_iacc(frames: &[[f32; 2]], max_lag_frames: usize) -> Iacc {
-    let Some((_, effective_max_lag)) = effective_lag_bounds(frames.len(), max_lag_frames) else {
-        return Iacc::default();
-    };
-    if effective_max_lag <= SCALAR_MAX_LAG {
-        return true_lag_iacc_scalar(frames, effective_max_lag);
-    }
-    IaccWorkspace::new().compute(frames, max_lag_frames)
+    true_lag_iacc_samples(frames, max_lag_frames)
 }
 
 /// Channel-slice form of [`true_lag_iacc`].
@@ -462,14 +468,7 @@ pub fn true_lag_iacc(frames: &[[f32; 2]], max_lag_frames: usize) -> Iacc {
 /// Callers invoking this repeatedly on a hot analysis loop should prefer
 /// [`IaccWorkspace::compute_channels`] to reuse FFT plans and scratch buffers.
 pub fn true_lag_iacc_channels(left: &[f32], right: &[f32], max_lag_frames: usize) -> Iacc {
-    let length = left.len().min(right.len());
-    let Some((_, effective_max_lag)) = effective_lag_bounds(length, max_lag_frames) else {
-        return Iacc::default();
-    };
-    if effective_max_lag <= SCALAR_MAX_LAG {
-        return true_lag_iacc_channels_scalar(&left[..length], &right[..length], effective_max_lag);
-    }
-    IaccWorkspace::new().compute_channels(left, right, max_lag_frames)
+    true_lag_iacc_samples(PlanarChannels::new(left, right), max_lag_frames)
 }
 
 #[cfg(test)]
@@ -557,11 +556,11 @@ fn true_lag_iacc_rejects_silent_or_too_short_input() {
 
 #[cfg(test)]
 fn scalar_reference_channels(left: &[f32], right: &[f32], max_lag_frames: usize) -> Iacc {
-    let length = left.len().min(right.len());
-    let Some((_, effective_max_lag)) = effective_lag_bounds(length, max_lag_frames) else {
+    let channels = PlanarChannels::new(left, right);
+    let Some((_, effective_max_lag)) = effective_lag_bounds(channels.len(), max_lag_frames) else {
         return Iacc::default();
     };
-    true_lag_iacc_channels_scalar(&left[..length], &right[..length], effective_max_lag)
+    true_lag_iacc_scalar(channels, effective_max_lag)
 }
 
 #[cfg(test)]
@@ -712,4 +711,38 @@ fn fft_iacc_matches_scalar_reference_at_binaspect_analysis_size() {
     assert_eq!(expected.lag_frames, delay as i32);
     assert_iacc_close(actual_ws, expected, "binaspect 4096/1024 workspace");
     assert_iacc_close(actual_fn, expected, "binaspect 4096/1024 fn");
+}
+
+#[test]
+fn true_lag_iacc_channels_truncates_unequal_lengths() {
+    let mut left = vec![0.0_f32; 256];
+    let mut right = vec![0.0_f32; 256];
+    for (i, sample) in left.iter_mut().enumerate() {
+        *sample = ((i as f64 * 0.29).sin() + 0.5 * (i as f64 * 0.71).cos()) as f32;
+    }
+    for (i, sample) in right.iter_mut().enumerate() {
+        if i >= 5 {
+            *sample = left[i - 5];
+        }
+    }
+    let mut long_left = left.clone();
+    long_left.extend_from_slice(&[9.0_f32; 64]);
+    let mut long_right = right.clone();
+    long_right.extend_from_slice(&[-9.0_f32; 48]);
+
+    let frames: Vec<[f32; 2]> = left.iter().zip(&right).map(|(&l, &r)| [l, r]).collect();
+    let mut ws = IaccWorkspace::new();
+    for max_lag in [SCALAR_MAX_LAG, 64] {
+        let expected = true_lag_iacc(&frames, max_lag);
+        assert_eq!(
+            true_lag_iacc_channels(&long_left, &right, max_lag),
+            expected
+        );
+        assert_eq!(
+            true_lag_iacc_channels(&left, &long_right, max_lag),
+            expected
+        );
+        assert_eq!(ws.compute_channels(&long_left, &right, max_lag), expected);
+        assert_eq!(ws.compute_channels(&left, &long_right, max_lag), expected);
+    }
 }
