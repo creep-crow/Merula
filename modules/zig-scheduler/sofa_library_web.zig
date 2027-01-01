@@ -1104,6 +1104,94 @@ fn compileFr(ctx: RequestContext, stream: std.net.Stream, method: []const u8, bo
     }
 }
 
+fn compilePersonalL1(ctx: RequestContext, stream: std.net.Stream, method: []const u8, body: []const u8) !void {
+    if (!std.mem.eql(u8, method, "POST")) {
+        try send(stream, 405, .{ .@"error" = "MethodNotAllowed" });
+        return;
+    }
+    var request = parseJsonObject(body) catch {
+        try send(stream, 400, .{ .ok = false, .@"error" = "InvalidRequest", .detail = "Expected a JSON object" });
+        return;
+    };
+    defer request.deinit();
+    for ([_][]const u8{ "leftFiles", "rightFiles" }) |key| if (request.value.object.getPtr(key)) |files_ptr| if (files_ptr.* == .array) {
+        for (files_ptr.array.items, 0..) |item, index| {
+            const safe = pathUnderHome(ctx, u.string(item) catch "", false) catch {
+                try send(stream, 400, .{ .ok = false, .@"error" = "InvalidPath", .detail = "Measurement path must stay inside the allowed root" });
+                return;
+            };
+            defer u.a.free(safe);
+            files_ptr.array.items[index] = .{ .string = try request.arena.allocator().dupe(u8, safe) };
+        }
+    };
+    const output_dir = try jsonPath(ctx, "calibrations");
+    defer u.a.free(output_dir);
+    try std.fs.cwd().makePath(output_dir);
+    var nonce_bytes: [16]u8 = undefined;
+    std.crypto.random.bytes(&nonce_bytes);
+    const output_path = try u.fmt("{s}\\personal-l1-{s}.wav", .{ output_dir, std.fmt.fmtSliceHexLower(&nonce_bytes) });
+    defer u.a.free(output_path);
+    const request_path = try u.fmt("{s}.json", .{output_path});
+    defer u.a.free(request_path);
+    const sanitized = try u.json(request.value);
+    defer u.a.free(sanitized);
+    try u.write(request_path, sanitized);
+    defer u.remove(request_path);
+    var keep_output = false;
+    defer if (!keep_output) u.remove(output_path);
+
+    const executable = inspectExecutable(ctx) catch {
+        try send(stream, 502, .{ .ok = false, .@"error" = "CalibrationCompilerUnavailable", .detail = "Failed to execute calibration compiler" });
+        return;
+    };
+    defer u.a.free(executable);
+    var argv = std.ArrayList([]const u8).init(u.a);
+    defer argv.deinit();
+    const is_batch = isBatchWrapper(executable);
+    if (is_batch) {
+        if (hasShellMetacharacters(executable) or hasShellMetacharacters(request_path) or hasShellMetacharacters(output_path)) {
+            try send(stream, 502, .{ .ok = false, .@"error" = "CalibrationCompilerUnavailable", .detail = "Unsafe batch wrapper argument" });
+            return;
+        }
+        try argv.append("cmd.exe");
+        try argv.append("/c");
+    }
+    try argv.append(executable);
+    try argv.append("compile-personal-l1");
+    try argv.append("--request");
+    try argv.append(request_path);
+    try argv.append("--output");
+    try argv.append(output_path);
+
+    const result = runChildBounded(u.a, argv.items, 4 * 1024 * 1024, child_timeout_ms) catch |err| switch (err) {
+        error.ChildTimedOut => {
+            try send(stream, 504, .{ .ok = false, .@"error" = "CalibrationCompilerTimeout", .detail = "Calibration compiler timed out" });
+            return;
+        },
+        else => {
+            try send(stream, 502, .{ .ok = false, .@"error" = "CalibrationCompilerUnavailable", .detail = "Failed to execute calibration compiler" });
+            return;
+        },
+    };
+    defer if (result.stdout.len != 0) u.a.free(result.stdout);
+    defer if (result.stderr.len != 0) u.a.free(result.stderr);
+    const trimmed = std.mem.trim(u8, result.stdout, " \r\n\t");
+    const response_class = switch (result.term) {
+        .Exited => |code| classifyCompileResponse(code, trimmed),
+        else => classifyCompileResponse(null, trimmed),
+    };
+    switch (response_class) {
+        .success => {
+            keep_output = true;
+            try backend.sendResponse(stream, 200, "application/json; charset=utf-8", trimmed);
+        },
+        .rejected_json => try backend.sendResponse(stream, 400, "application/json; charset=utf-8", trimmed),
+        .rejected_fallback => try send(stream, 400, .{ .ok = false, .@"error" = "CalibrationCompileFailed", .detail = "Personal L1 compilation rejected" }),
+        .protocol_error => try send(stream, 502, .{ .ok = false, .@"error" = "CalibrationCompilerProtocolError", .detail = "Compiler returned unexpected payload" }),
+        .unavailable => try send(stream, 502, .{ .ok = false, .@"error" = "CalibrationCompilerUnavailable", .detail = "Failed to execute calibration compiler" }),
+    }
+}
+
 fn inspect(ctx: RequestContext, command: []const u8, body: []const u8) !?[]u8 {
     const executable = inspectExecutable(ctx) catch return null;
     defer u.a.free(executable);
@@ -1691,44 +1779,8 @@ fn dispatchScan(ctx: RequestContext, stream: std.net.Stream, method: []const u8,
         try backend.sendResponse(stream, 200, "audio/wav", audio);
         return true;
     }
-    if (std.mem.eql(u8, tail, "calibration/compile-personal-l1") and std.mem.eql(u8, method, "POST")) {
-        var request = (try parseRequestObject(stream, body)) orelse return true;
-        defer request.deinit();
-        for ([_][]const u8{ "leftFiles", "rightFiles" }) |key| if (request.value.object.getPtr(key)) |files_ptr| if (files_ptr.* == .array) {
-            for (files_ptr.array.items, 0..) |item, index| {
-                const safe = pathUnderHome(ctx, u.string(item) catch "", false) catch {
-                    try send(stream, 400, .{ .@"error" = "InvalidPath" });
-                    return true;
-                };
-                defer u.a.free(safe);
-                files_ptr.array.items[index] = .{ .string = try request.arena.allocator().dupe(u8, safe) };
-            }
-        };
-        const output_dir = try jsonPath(ctx, "calibrations");
-        defer u.a.free(output_dir);
-        try std.fs.cwd().makePath(output_dir);
-        var nonce_bytes: [16]u8 = undefined;
-        std.crypto.random.bytes(&nonce_bytes);
-        const output_path = try u.fmt("{s}\\personal-l1-{s}.wav", .{ output_dir, std.fmt.fmtSliceHexLower(&nonce_bytes) });
-        defer u.a.free(output_path);
-        const request_path = try u.fmt("{s}.json", .{output_path});
-        defer u.a.free(request_path);
-        const sanitized = try u.json(request.value);
-        defer u.a.free(sanitized);
-        try u.write(request_path, sanitized);
-        defer u.remove(request_path);
-        var keep_output = false;
-        defer if (!keep_output) u.remove(output_path);
-        try request.value.object.put("request", .{ .string = try request.arena.allocator().dupe(u8, request_path) });
-        try request.value.object.put("output", .{ .string = try request.arena.allocator().dupe(u8, output_path) });
-        const request_json = try u.json(request.value);
-        defer u.a.free(request_json);
-        const reply = (try dispatchInspect(ctx, stream, "compile-personal-l1", request_json, .{
-            .failure_error_code = "CalibrationCompilerUnavailable",
-        })) orelse return true;
-        keep_output = true;
-        defer u.a.free(reply);
-        try backend.sendResponse(stream, 200, "application/json; charset=utf-8", reply);
+    if (std.mem.eql(u8, tail, "calibration/compile-personal-l1")) {
+        try compilePersonalL1(ctx, stream, method, body);
         return true;
     }
     if (std.mem.startsWith(u8, tail, "libraries/scan/")) {
@@ -1968,6 +2020,8 @@ test "compile FR response classification maps compiler contracts" {
     try std.testing.expectEqual(.protocol_error, classifyCompileResponse(0, "{\"ok\":false}"));
     try std.testing.expectEqual(.protocol_error, classifyCompileResponse(0, "not-json"));
     try std.testing.expectEqual(.rejected_json, classifyCompileResponse(20, "{\"ok\":false,\"error\":\"InvalidFR\"}"));
+    try std.testing.expectEqual(.rejected_json, classifyCompileResponse(2, "{\"ok\":false,\"error\":\"InsufficientMeasurements\",\"detail\":\"exactly five reseatings are required per ear\"}"));
+    try std.testing.expectEqual(.rejected_json, classifyCompileResponse(20, "{\"ok\":false,\"error\":\"CalibrationCompileFailed\",\"detail\":\"singular curve\"}"));
     try std.testing.expectEqual(.rejected_fallback, classifyCompileResponse(2, "{\"ok\":false}"));
     try std.testing.expectEqual(.rejected_fallback, classifyCompileResponse(20, "{\"ok\":true,\"error\":\"Bad\"}"));
     try std.testing.expectEqual(.rejected_fallback, classifyCompileResponse(20, "not-json"));

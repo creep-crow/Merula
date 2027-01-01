@@ -745,7 +745,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/bin/merula_binaural_inspect.rs",
-      "sha256": "f66c9e505060481138a553d826e3fc99c9037cb94205819d1e825053947acf16"
+      "sha256": "830dd9a815fdfd2a74f14ffc346eb8ff79cb06e0d4bc1dfafd67b1abbab3e299"
     },
     {
       "path": "modules/binaural-renderer/src/brir.rs",
@@ -4024,7 +4024,7 @@
     },
     {
       "path": "modules/visualization-frontend/configuration.css",
-      "sha256": "23876fc757103b1d3ffdc33a570a3f869c0f6db5f221cc1d529e6ad4345d519e"
+      "sha256": "4f41b12b409b4217c24482faf75d269fd35033f664cb7e540e4e518a805ba839"
     },
     {
       "path": "modules/visualization-frontend/configuration.html",
@@ -4032,7 +4032,7 @@
     },
     {
       "path": "modules/visualization-frontend/configuration.js",
-      "sha256": "73103661fdbb7c3a28551319e5347d7530b9c7d97ab7fd26ae7dbe6ce7406869"
+      "sha256": "68be92becb2a983ecf70f0e5a566029629a65198bfaaa39fcfd89f58a37aedf0"
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -4078,7 +4078,7 @@
     },
     {
       "path": "modules/visualization-frontend/i18n-messages.js",
-      "sha256": "543fdfd6e4ce4b7b865293a4bc242d8ecb5033ea78effc5f7b5c38da387bfe92"
+      "sha256": "75bc75a485f9e285c8c04b499ac09bab15f5ef3eb72ee9e4ac5587e1ed18e8a5"
     },
     {
       "path": "modules/visualization-frontend/i18n.js",
@@ -4238,7 +4238,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-configuration-page.js",
-      "sha256": "f92ccdf744bf88be7538b2c3e31be9989a40060904a12e2884cfc313c4d1a4d9"
+      "sha256": "cfcaf5510610db1f7837f993ea9557ad18e57271c547c2418a3e438827df98b9"
     },
     {
       "path": "modules/visualization-frontend/test-configuration.js",
@@ -4263,7 +4263,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-i18n.js",
-      "sha256": "ed5470f9db3374bf625b537a40b1fec01f2d11b472d1bafae9f15f9cbe74c258"
+      "sha256": "9aadd5957511a6cdaa573dbf52f7f668f4fc42abc8c27531220be1e48d10aa0f"
     },
     {
       "path": "modules/visualization-frontend/test-live-default-ui.js",
@@ -4315,7 +4315,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-sofa-library.js",
-      "sha256": "d246016a643698b47bce5ae0797b3214fd35f1fc749540f76a0d1ddf6aeff7dc"
+      "sha256": "657b36bbb60913d4e7c81d0bf0b8f02539ced91d919454bd76e2715bd9e59889"
     },
     {
       "path": "modules/visualization-frontend/test-spatial-pattern.js",
@@ -4679,7 +4679,7 @@
     },
     {
       "path": "modules/zig-scheduler/sofa_library_web.zig",
-      "sha256": "014f924ecb7a3f96d06a2e01ec72cba17c6991dc3fc47cb42c56052e7ce010d1"
+      "sha256": "629eff31095ee224dc5a78b731bb04c6abfe5faa5319f66df8229f8aa176de9c"
     },
     {
       "path": "modules/zig-scheduler/stop_proof.zig",

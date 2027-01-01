@@ -600,6 +600,7 @@ try {
     for (const code of frErrorCodes) {
       const msg = formatFrCompilerError({code}, null, locale);
       assert.ok(msg.length > 0 && !msg.includes(code), `FR error (${locale}) leaked raw code "${code}"`);
+      assert.ok(!/Personal L1|个人\s*L1/i.test(msg), `Shared compiler error ${code} (${locale}) must not mention Personal L1: ${msg}`);
     }
 
     // SOFA library panel rendered lint
