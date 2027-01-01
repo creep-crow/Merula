@@ -13,6 +13,7 @@ const here=path.dirname(fileURLToPath(import.meta.url));
 
 export const PEER_TTL_MS=3000;
 export const MAX_SNAPSHOT_TABS=512;
+export const NATIVE_LEASE_MS=500;
 
 export function frame(socket,opcode,payload=Buffer.alloc(0)){const h=payload.length<126?Buffer.from([0x80|opcode,payload.length]):Buffer.from([0x80|opcode,126,payload.length>>8,payload.length&255]);socket.write(Buffer.concat([h,payload]));}
 
@@ -311,6 +312,53 @@ export function createBindingPublisher({isBackendReady,sendCommand,onError=e=>co
  return {publish,clear,reset};
 }
 
+export function createBackendConsumer({onPublish,onInvalidate,onInvalidatedEvent,onResponse,now=()=>Date.now(),leaseMs=NATIVE_LEASE_MS}){
+ let wire='';
+ let lastNative=null;
+ let lastNativeAt=0;
+ function getNative(){return lastNative;}
+ function getLastNativeAt(){return lastNativeAt;}
+ function isLeaseFresh(currentNow=now()){return Boolean(lastNative&&currentNow-lastNativeAt<=leaseMs);}
+ function setBound(r,currentNow=now()){lastNative=r;lastNativeAt=currentNow;}
+ function clearNative(){lastNative=null;lastNativeAt=0;}
+ function checkLease(currentNow=now()){
+  if(lastNative&&currentNow-lastNativeAt>leaseMs){
+   clearNative();
+   onInvalidate({fromBackend:false});
+   return false;
+  }
+  return Boolean(lastNative);
+ }
+ function resetWire(){wire='';}
+ function consume(data){
+  wire+=typeof data==='string'?data:data.toString();
+  let at;
+  while((at=wire.indexOf('\n'))>=0){
+   const r=JSON.parse(wire.slice(0,at));
+   wire=wire.slice(at+1);
+   if(r.event){
+    if(r.event==='invalidated'){
+     if(onInvalidatedEvent)onInvalidatedEvent(r);
+     clearNative();
+     onInvalidate({fromBackend:true});
+    }else if(r.event==='heartbeat'){
+     if(lastNative&&(typeof r.validatedQpcNs==='string'||typeof r.validatedQpcNs==='number')&&String(r.validatedQpcNs).length>0){
+      lastNative.validatedQpcNs=r.validatedQpcNs;
+      lastNativeAt=now();
+     }
+    }else{
+     lastNative=r;
+     lastNativeAt=now();
+     onPublish();
+    }
+   }else if(onResponse){
+    onResponse(r);
+   }
+  }
+ }
+ return {consume,resetWire,getNative,getLastNativeAt,isLeaseFresh,setBound,clearNative,checkLease};
+}
+
 async function runAgent(){
 const args=process.argv.slice(2),arg=n=>args[args.indexOf(n)+1];
 const config=JSON.parse(fs.readFileSync(arg('--config'),'utf8').replace(/^\uFEFF/,''));
@@ -320,17 +368,23 @@ const endpoint=config.inputEndpointId??config.pcmCapture.inputEndpointId;let bas
 const endpointUrl=new URL(base);if(endpointUrl.protocol!=='http:'||!['127.0.0.1','localhost'].includes(endpointUrl.hostname))throw Error('DevTools must be local');
 fs.mkdirSync(out,{recursive:true});fs.mkdirSync(path.dirname(cfg.identityFile),{recursive:true});
 const statusFile=path.join(out,'browser-identity.json'),targetFile=cfg.identityFile+'.target.json';
-let running=true,browser=null,diag=null,diagId=null,lastCacheVersion=-1,sourceInfo=null,backend=null,backendPeer=null,backendReady=false,lastNative=null,lastNativeAt=0,lastSignature='',dirty=true,nextBackendTry=0,nextBindTry=0,inFlight=false,sequence=0,generation=0;
+let running=true,browser=null,diag=null,diagId=null,lastCacheVersion=-1,sourceInfo=null,backend=null,backendPeer=null,backendReady=false,lastSignature='',dirty=true,nextBackendTry=0,nextBindTry=0,inFlight=false,sequence=0,generation=0;
 const peers=new Set(),pending=new Map(),identities=new Map(),retiredControllers=new Map();let lastStatus='starting',lastError=null,bindCount=0,invalidations=0;const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 const bindingPublisher=createBindingPublisher({isBackendReady:()=>Boolean(backendReady&&backendPeer),sendCommand:cmd=>request(cmd)});
+const nativeState=createBackendConsumer({
+ onPublish:()=>publish(),
+ onInvalidate:opts=>invalidate(opts),
+ onInvalidatedEvent:()=>{invalidations++;},
+ onResponse:r=>{if(pending.has(r.seq)){const p=pending.get(r.seq);pending.delete(r.seq);p.resolve(r);}},
+});
 function status(state,error=null,extra={diagnostics:diagnosticSummary()}){lastStatus=state;lastError=error;return atomicAsync(statusFile,JSON.stringify({version:1,state,error,at:new Date().toISOString(),hostPid,ownerPid,browserPid:sourceInfo?.browserPid,sourcePid:sourceInfo?.clientPid,bindings:currentRecords().map(r=>({...r,sourceStarted:r.sourceStarted.toString(),browserStarted:r.browserStarted.toString(),validatedQpcNs:r.validatedQpcNs.toString(),queue:r.queue.toString(),mapping:r.mapping.toString(),control:r.control.toString(),keyHi:r.keyHi.toString(),keyLo:r.keyLo.toString()})),bindCount,invalidations,devtoolsUrl:base,metadataPort:cfg.metadataPort||8884,...extra},null,2)).catch(e=>{console.error('Merula identity status error',String(e));return false;});}
 function diagnosticSummary(){return {extensionPeers:peers.size,reportedTabs:[...peers].reduce((n,p)=>n+(p.latest?.tabs?.length||0),0),targets:browser?.targetIds?.size||0,components:browser?.components?.length||0,ownerRenderers:[...owners().keys()],audioRenderers:selectAudioRenderers(browser?.components)};}
 function owners(){return collectOwners(peers,browser?.targetIds);}
 function logicalOwners(){return selectLogicalOwners(browser?.components,owners(),retiredControllers);}
-function currentRecords(){if(!lastNative||!sourceInfo||Date.now()-lastNativeAt>500)return [];const owned=logicalOwners(),records=[];for(const link of lastNative.links||[]){const owner=owned.get(link.controller);if(!owner)continue;const key=[owner.instance,sourceInfo.browserPid,sourceInfo.browserStarted,owner.tabId,owner.documentId,link.controller,link.queue,link.mapping,link.control].join(':');let identity=identities.get(key);if(!identity){const h=crypto.createHash('sha256').update([owner.instance,sourceInfo.browserPid,sourceInfo.browserStarted,owner.tabId,owner.documentId].join(':')).digest();identity={keyHi:h.readBigUInt64LE(0),keyLo:h.readBigUInt64LE(8),generation:++generation};identities.set(key,identity);if(identities.size>4096)identities.delete(identities.keys().next().value);}
+function currentRecords(){const lastNative=nativeState.getNative();if(!lastNative||!sourceInfo||!nativeState.isLeaseFresh())return [];const owned=logicalOwners(),records=[];for(const link of lastNative.links||[]){const owner=owned.get(link.controller);if(!owner)continue;const key=[owner.instance,sourceInfo.browserPid,sourceInfo.browserStarted,owner.tabId,owner.documentId,link.controller,link.queue,link.mapping,link.control].join(':');let identity=identities.get(key);if(!identity){const h=crypto.createHash('sha256').update([owner.instance,sourceInfo.browserPid,sourceInfo.browserStarted,owner.tabId,owner.documentId].join(':')).digest();identity={keyHi:h.readBigUInt64LE(0),keyLo:h.readBigUInt64LE(8),generation:++generation};identities.set(key,identity);if(identities.size>4096)identities.delete(identities.keys().next().value);}
  records.push({...identity,hostPid:link.hostPid,sourcePid:link.sourcePid,sourceStarted:BigInt(link.sourceStarted),queue:BigInt(link.queue),mapping:BigInt(link.mapping),control:BigInt(link.control),validatedQpcNs:BigInt(lastNative.validatedQpcNs),browserPid:sourceInfo.browserPid,browserStarted:BigInt(sourceInfo.browserStarted),tabId:owner.tabId,windowId:owner.windowId,documentId:owner.documentId,controller:link.controller,bounds:owner.bounds});}return records.slice(0,128);}
 function publish(){bindingPublisher.publish(currentRecords());}
-function invalidate({fromBackend=false}={}){lastNative=null;lastNativeAt=0;dirty=true;lastSignature='';bindingPublisher.clear({fromBackend});}
+function invalidate({fromBackend=false}={}){nativeState.clearNative();dirty=true;lastSignature='';bindingPublisher.clear({fromBackend});}
 const server=http.createServer((req,res)=>{res.writeHead(404);res.end();});
 server.on('upgrade',(req,socket,head)=>{if(req.url!=='/identity'||req.headers.origin!=='chrome-extension://'+cfg.extensionId||!req.headers['sec-websocket-key']){socket.destroy();return;}const accept=crypto.createHash('sha1').update(req.headers['sec-websocket-key']+'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: '+accept+'\r\n\r\n');const peer={socket,latest:null,seen:0,seq:0,instance:null,routeKey:undefined,snapshotValid:false,snapshotSeq:0,overCap:false,overCapSeq:0};peers.add(peer);
  const consume=createPeerConsumer({
@@ -357,7 +411,7 @@ async function stopBackend(){if(backendPeer){try{backendPeer.end('quit 0\n');}ca
 async function ensureBackend(){if(backendReady)return true;if(Date.now()<nextBackendTry)return false;nextBackendTry=Date.now()+3000;
  const raw=await exec('powershell.exe',['-NoProfile','-ExecutionPolicy','Bypass','-File',path.join(here,'Inspect-Browser.ps1'),'-BrowserPid',String(browser.pid),'-HostPid',String(hostPid)]);sourceInfo=JSON.parse(raw.trim().replace(/^\uFEFF/,''));const readyFile=path.join(out,'backend-ready.json');try{fs.unlinkSync(readyFile);}catch{}
  const log=fs.openSync(path.join(out,'browser-backend.log'),'a');backend=spawn(cfg.backendExe,[String(hostPid),String(sourceInfo.clientPid),sourceInfo.edgeBase,readyFile,endpoint,String(process.pid),cfg.identityFile],{windowsHide:true,stdio:['ignore',log,log]});fs.closeSync(log);const ownedBackend=backend;backend.on('exit',code=>{if(backend===ownedBackend&&backendReady)stopBackend();status(code===6?'unsupported-browser':'backend-exited',String(code));});backend.on('error',e=>status('backend-error',String(e)));
- let ready;for(let i=0;i<60;i++){if(backend.exitCode!==null)throw Error('Backend exited '+backend.exitCode);if(fs.existsSync(readyFile)){ready=JSON.parse(fs.readFileSync(readyFile,'utf8'));break;}await sleep(50);}if(!ready)throw Error('Backend startup timeout');backendPeer=net.connect(ready.port,'127.0.0.1');await new Promise((ok,no)=>{backendPeer.once('connect',ok);backendPeer.once('error',no);});let wire='';backendPeer.on('data',data=>{wire+=data.toString();let at;while((at=wire.indexOf('\n'))>=0){const r=JSON.parse(wire.slice(0,at));wire=wire.slice(at+1);if(r.event){if(r.event==='invalidated'){invalidations++;invalidate({fromBackend:true});}else{lastNative=r;lastNativeAt=Date.now();publish();}}else if(pending.has(r.seq)){const p=pending.get(r.seq);pending.delete(r.seq);p.resolve(r);}}});backendPeer.on('error',()=>stopBackend());backendPeer.on('close',()=>{backendReady=false;bindingPublisher.reset();invalidate({fromBackend:true});});backendReady=true;bindingPublisher.reset();return true;
+ let ready;for(let i=0;i<60;i++){if(backend.exitCode!==null)throw Error('Backend exited '+backend.exitCode);if(fs.existsSync(readyFile)){ready=JSON.parse(fs.readFileSync(readyFile,'utf8'));break;}await sleep(50);}if(!ready)throw Error('Backend startup timeout');backendPeer=net.connect(ready.port,'127.0.0.1');await new Promise((ok,no)=>{backendPeer.once('connect',ok);backendPeer.once('error',no);});nativeState.resetWire();backendPeer.on('data',data=>nativeState.consume(data));backendPeer.on('error',()=>stopBackend());backendPeer.on('close',()=>{backendReady=false;bindingPublisher.reset();invalidate({fromBackend:true});});backendReady=true;bindingPublisher.reset();return true;
 }
 function request(command){return new Promise((resolve,reject)=>{const id=++sequence;pending.set(id,{resolve,reject});backendPeer.write(command.replace('$SEQ',id)+'\n');setTimeout(()=>{if(pending.delete(id))reject(Error('Native request timeout'));},5000).unref();});}
 async function cycle(){if(inFlight||!running)return;inFlight=true;try{
@@ -369,11 +423,11 @@ async function cycle(){if(inFlight||!running)return;inFlight=true;try{
  if(!snapshot.unchanged){lastCacheVersion=snapshot.version;browser.components=snapshot.components;}
  const owned=logicalOwners();if(!owned.size){const hadSig=Boolean(lastSignature);if(hadSig&&backendReady)await request('clear $SEQ');invalidate({fromBackend:hadSig});status(peers.size?'awaiting-unambiguous-stream':'awaiting-extension');return;}
  const physical=selectPhysicalStreams(browser.components);const logical=[...owned.keys()].sort();if(!physical.length){status('awaiting-physical-stream');return;}
- if(!await ensureBackend())return;const signature=physical.join(',')+'|'+logical.join(',');if((signature!==lastSignature||dirty||!lastNative)&&Date.now()>=nextBindTry){nextBindTry=Date.now()+250;const r=await request('bind $SEQ '+physical.length+' '+logical.length+' '+[...physical,...logical].join(' '));bindCount++;dirty=false;if(r.ok){lastSignature=signature;lastNative=r;lastNativeAt=Date.now();publish();status('bound',null,{lastBindMs:r.wallMs});}else{invalidate();status('unbound',r.reason);}}
- else {publish();if(lastStatus!=='bound'&&lastNative)status('bound');}
+ if(!await ensureBackend())return;const signature=physical.join(',')+'|'+logical.join(',');if((signature!==lastSignature||dirty||!nativeState.getNative())&&Date.now()>=nextBindTry){nextBindTry=Date.now()+250;const r=await request('bind $SEQ '+physical.length+' '+logical.length+' '+[...physical,...logical].join(' '));bindCount++;dirty=false;if(r.ok){lastSignature=signature;nativeState.setBound(r);publish();status('bound',null,{lastBindMs:r.wallMs});}else{invalidate();status('unbound',r.reason);}}
+ else {publish();if(lastStatus!=='bound'&&nativeState.getNative())status('bound');}
  }catch(e){invalidate();status(browser?'identity-error':'awaiting-devtools',String(e));if(browser?.client.ws.readyState!==WebSocket.OPEN){browser=null;diag=null;}else if(String(e).includes('Runtime.')||String(e).includes('Session'))diag=null;nextBindTry=Date.now()+1000;}finally{inFlight=false;}}
 await new Promise((ok,no)=>{server.once('error',no);server.listen(cfg.metadataPort||8884,'127.0.0.1',ok);});publish();status('starting');
-const interval=setInterval(cycle,150),lease=setInterval(()=>{if(lastNative&&Date.now()-lastNativeAt>500)invalidate();},100);
+const interval=setInterval(cycle,150),lease=setInterval(()=>{nativeState.checkLease();},100);
 // Refresh telemetry even when no binding generation changes. After a crash the
 // previous file's timestamp makes it distinguishable from a live bound state.
 const heartbeat=setInterval(()=>status(lastStatus,lastError,{diagnostics:diagnosticSummary()}),1000);

@@ -1239,7 +1239,7 @@
     },
     {
       "path": "modules/browser-identity/agent.mjs",
-      "sha256": "be595f25dee9b3fa4537914b05401b1bc865b6d9dd2dda4facfff829cbc9908c"
+      "sha256": "4f1925e6656bb87d9945de491568befd8df8602f3b33f463d42e07734095398c"
     },
     {
       "path": "modules/browser-identity/atomic-file.mjs",
@@ -1251,11 +1251,11 @@
     },
     {
       "path": "modules/browser-identity/backend.cpp",
-      "sha256": "69ca0bfca41d4bf0032f2d30a5ccfd34476d30c8f82b184b9f9bc2249e46a9b5"
+      "sha256": "48aff9733da8cfc9c194022b4bbf5ca76b1faa41affdb1f1acc0cfab6d0a5436"
     },
     {
       "path": "modules/browser-identity/binding_core.h",
-      "sha256": "167b5dd7e50ddeb3d99b7b390db1653c605a4fd45826b6d44ba5b959019e1eee"
+      "sha256": "9aca86c9fa84a497fcf2340261b141610d75f31e39673f634c50bc5d7ef8239e"
     },
     {
       "path": "modules/browser-identity/extension-id.txt",
@@ -1287,7 +1287,7 @@
     },
     {
       "path": "modules/browser-identity/worker-agent.test.mjs",
-      "sha256": "6a696fb0efe226f2c3defdee11fa4748cae2411b03114f764d597da92c59aba9"
+      "sha256": "aa15fac3003cdd2d732b056a1f175e90f32c10f8bba16064ce09a9e886b54f5e"
     },
     {
       "path": "modules/croksor/Build.ps1",
