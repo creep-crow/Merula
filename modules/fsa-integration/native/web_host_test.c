@@ -58,7 +58,7 @@ typedef struct {
     TestFnCloseSocket pCloseSocket;
     const char *reply;
     unsigned hold_ms;
-    int saw_status_request;
+    int saw_ready_request;
 } FakeHttpServer;
 
 static DWORD WINAPI fake_http_server_thread(LPVOID param) {
@@ -69,9 +69,9 @@ static DWORD WINAPI fake_http_server_thread(LPVOID param) {
         int n = srv->pRecv(client, req, (int)sizeof(req) - 1, 0);
         if(n > 0) {
             req[n] = '\0';
-            if(strncmp(req, "GET /api/web/status HTTP/1.1\r\n", 30) == 0 &&
+            if(strncmp(req, "GET /api/web/bootstrap HTTP/1.1\r\n", 33) == 0 &&
                strstr(req, "Host: 127.0.0.1:") != NULL) {
-                srv->saw_status_request = 1;
+                srv->saw_ready_request = 1;
             }
         }
         if(srv->hold_ms > 0) {
@@ -85,7 +85,7 @@ static DWORD WINAPI fake_http_server_thread(LPVOID param) {
     return 0;
 }
 
-static void run_probe_socket_case(const char *reply, unsigned hold_ms, unsigned probe_timeout_ms, int expected_ready, int expect_status_req) {
+static void run_probe_socket_case(const char *reply, unsigned hold_ms, unsigned probe_timeout_ms, int expected_ready, int expect_ready_req) {
     HMODULE ws2 = LoadLibraryW(L"ws2_32.dll");
     assert(ws2 != NULL);
     TestFnWSAStartup pWSAStartup = NULL;
@@ -139,7 +139,7 @@ static void run_probe_socket_case(const char *reply, unsigned hold_ms, unsigned 
         .pCloseSocket = pCloseSocket,
         .reply = reply,
         .hold_ms = hold_ms,
-        .saw_status_request = 0
+        .saw_ready_request = 0
     };
     HANDLE thread = CreateThread(NULL, 0, fake_http_server_thread, &srv, 0, NULL);
     assert(thread != NULL);
@@ -149,8 +149,8 @@ static void run_probe_socket_case(const char *reply, unsigned hold_ms, unsigned 
 
     WaitForSingleObject(thread, 2000);
     CloseHandle(thread);
-    if(expect_status_req) {
-        assert(srv.saw_status_request == 1);
+    if(expect_ready_req) {
+        assert(srv.saw_ready_request == 1);
     }
 
     pCloseSocket(listen_sock);
@@ -192,15 +192,15 @@ int main(void) {
     assert(fsa_web_http_status_is_200("", 0u) == 0);
 
     char req_buf[128];
-    size_t req_len = fsa_web_format_status_request(8867u, req_buf, sizeof(req_buf));
-    assert(req_len == strlen("GET /api/web/status HTTP/1.1\r\nHost: 127.0.0.1:8867\r\nConnection: close\r\n\r\n"));
-    assert(strcmp(req_buf, "GET /api/web/status HTTP/1.1\r\nHost: 127.0.0.1:8867\r\nConnection: close\r\n\r\n") == 0);
+    size_t req_len = fsa_web_format_ready_request(8867u, req_buf, sizeof(req_buf));
+    assert(req_len == strlen("GET /api/web/bootstrap HTTP/1.1\r\nHost: 127.0.0.1:8867\r\nConnection: close\r\n\r\n"));
+    assert(strcmp(req_buf, "GET /api/web/bootstrap HTTP/1.1\r\nHost: 127.0.0.1:8867\r\nConnection: close\r\n\r\n") == 0);
 
     /* Open TCP socket that sends nothing within timeout must return 0. */
     run_probe_socket_case(NULL, 250u, 80u, 0, 1);
     /* Open TCP socket returning non-200 HTTP status must return 0. */
     run_probe_socket_case("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n", 0u, 500u, 0, 1);
-    /* Open TCP socket replying HTTP/1.1 200 to /api/web/status must return 1. */
+    /* Open TCP socket replying HTTP/1.1 200 to /api/web/bootstrap must return 1. */
     run_probe_socket_case("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}", 0u, 500u, 1, 1);
     /* Open TCP socket replying HTTP/1.0 200 must also return 1. */
     run_probe_socket_case("HTTP/1.0 200 OK\r\n\r\n{}", 0u, 500u, 1, 1);

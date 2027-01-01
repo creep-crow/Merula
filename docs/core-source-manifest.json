@@ -1935,11 +1935,11 @@
     },
     {
       "path": "modules/fsa-integration/native/web_host.h",
-      "sha256": "98e02293a5d08f3bc5ff810222bb8621890e21ad14cebffa90060dc26ffaca7a"
+      "sha256": "6f36e0b3bffa6118b2001b129275009133cb46ca8caaf1eb9d08b83943960bc0"
     },
     {
       "path": "modules/fsa-integration/native/web_host_test.c",
-      "sha256": "2aad91d265a899179384e8f396353cfcb5da2bce029b9f8946d62b9509689c05"
+      "sha256": "dcb3c0b358226b23dd57348e20c78d2d3c76aa4613a2994b2b0bd900cc2bb835"
     },
     {
       "path": "modules/fsa-integration/native/ws2_loopback.h",

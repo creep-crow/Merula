@@ -64,8 +64,11 @@ static inline int fsa_web_http_status_is_200(const char *buf, size_t len) {
     return 1;
 }
 
-static inline size_t fsa_web_format_status_request(unsigned short port, char *buf, size_t cap) {
-    static const char prefix[] = "GET /api/web/status HTTP/1.1\r\nHost: 127.0.0.1:";
+static inline size_t fsa_web_format_ready_request(unsigned short port, char *buf, size_t cap) {
+    /* Readiness must not depend on backend IPC.  /api/web/status can block on
+       the elevated audio backend for seconds while the HTTP host is healthy.
+       Bootstrap is intentionally local and bounded for this handshake. */
+    static const char prefix[] = "GET /api/web/bootstrap HTTP/1.1\r\nHost: 127.0.0.1:";
     static const char suffix[] = "\r\nConnection: close\r\n\r\n";
     char digits[6];
     size_t digit_count = 0;
@@ -96,7 +99,7 @@ static inline int fsa_web_probe_port(unsigned short port, unsigned timeout_ms) {
     UINT_PTR sock = fsa_ws2_loopback_connect(&ws2, port, &timeout);
     if(sock != FSA_WS2_INVALID_SOCKET) {
         char req[128];
-        size_t req_len = fsa_web_format_status_request(port, req, sizeof(req));
+        size_t req_len = fsa_web_format_ready_request(port, req, sizeof(req));
         if(req_len > 0u && fsa_ws2_send_all(&ws2, sock, req, req_len, &timeout)) {
             char resp[64];
             size_t resp_len = fsa_ws2_recv_until(&ws2, sock, &timeout, resp, sizeof(resp), 13u, '\n');
