@@ -286,19 +286,6 @@ pub struct RigConversionTable {
     pub frequencies_hz: Vec<f32>,
     pub offset_db: Vec<f32>,
 }
-#[derive(Clone, Debug, PartialEq)]
-pub struct CalibrationPreview {
-    pub model: Option<String>,
-    pub pad: Option<String>,
-    pub anc_mode: Option<String>,
-    pub units: String,
-    pub source: String,
-    pub side: String,
-    pub rig: Rig,
-    pub compensation: CompensationState,
-    pub common_band: Option<(f32, f32)>,
-    pub has_1khz_anchor: bool,
-}
 
 fn map_fr_compile_error(error: FrCompileError) -> CalibrationError {
     match error.code.as_str() {
@@ -329,59 +316,6 @@ pub fn parse_autoeq_csv(text: &str) -> Result<Hptf5128Import, CalibrationError> 
 /// [`CompensationState::DiffuseField`].
 pub fn parse_rew_txt(text: &str) -> Result<Hptf5128Import, CalibrationError> {
     parse_fr_text(text, "txt", None).map_err(map_fr_compile_error)
-}
-
-pub fn preview_5128_calibration(
-    input: &Hptf5128Import,
-) -> Result<CalibrationPreview, CalibrationError> {
-    preview_5128_calibration_with_conversion(input, None)
-}
-
-pub fn preview_5128_calibration_with_conversion(
-    input: &Hptf5128Import,
-    conversion: Option<&RigConversionTable>,
-) -> Result<CalibrationPreview, CalibrationError> {
-    if input.rig == Rig::Gras711 && conversion.is_none_or(|table| table.source != Rig::Gras711) {
-        return Err(CalibrationError::IncompatibleRig);
-    }
-    if input.compensation == CompensationState::AlreadyEqualized {
-        return Err(CalibrationError::DoubleCompensation);
-    }
-    if matches!(
-        input.compensation,
-        CompensationState::Unknown | CompensationState::FreeField
-    ) {
-        return Err(CalibrationError::AmbiguousCompensation);
-    }
-    if input.response.frequencies_hz.len() < 2 {
-        return Err(CalibrationError::NoCommonBand);
-    }
-    let min = input.response.frequencies_hz[0].max(MIN_FREQUENCY_HZ);
-    let max = input
-        .response
-        .frequencies_hz
-        .last()
-        .copied()
-        .unwrap_or(0.)
-        .min(MAX_FREQUENCY_HZ);
-    if min >= max {
-        return Err(CalibrationError::NoCommonBand);
-    }
-    if !(min..=max).contains(&1000.0) {
-        return Err(CalibrationError::MissingAnchor);
-    }
-    Ok(CalibrationPreview {
-        model: input.model.clone(),
-        pad: input.pad.clone(),
-        anc_mode: input.anc_mode.clone(),
-        units: input.units.clone(),
-        source: input.source.clone(),
-        side: input.side.clone(),
-        rig: input.rig,
-        compensation: input.compensation,
-        common_band: Some((min, max)),
-        has_1khz_anchor: min <= 1000. && max >= 1000.,
-    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -458,46 +392,12 @@ pub fn verify_t7_fir(fir: &[f32], target_1khz_db: f32) -> T7Report {
             && min_phase,
     }
 }
-pub fn verify_5128_reconstruction(fir: &[f32], target: &FrequencyResponse) -> Option<f32> {
-    if fir.is_empty() || target.db.is_empty() {
-        return None;
-    }
-    let fft_len = (fir.len().saturating_mul(8))
-        .next_power_of_two()
-        .max(131_072);
-    let mut spectrum = vec![C::new(0.0, 0.0); fft_len];
-    for (sample, slot) in fir.iter().zip(&mut spectrum) {
-        slot.re = *sample;
-    }
-    FftPlanner::new()
-        .plan_fft_forward(fft_len)
-        .process(&mut spectrum);
-    let mut squared_error = 0.0f64;
-    let mut count = 0usize;
-    for (&frequency, &target_db) in target.frequencies_hz.iter().zip(&target.db) {
-        if !(0.0..=24_000.0).contains(&frequency) {
-            continue;
-        }
-        let bin = (f64::from(frequency) * fft_len as f64 / 48_000.0).round() as usize;
-        let realized_db = 20.0 * spectrum[bin.min(fft_len / 2)].norm().max(1e-12).log10();
-        squared_error += (f64::from(realized_db) - f64::from(target_db)).powi(2);
-        count += 1;
-    }
-    (count > 0).then(|| (squared_error / count as f64).sqrt() as f32)
-}
 pub fn evaluate_5128_holdout(holdout: Option<&FrequencyResponse>) -> Option<f32> {
     holdout.map(|response| {
         let mean = response.db.iter().copied().sum::<f32>() / response.db.len() as f32;
         (response.db.iter().map(|x| (*x - mean).powi(2)).sum::<f32>() / response.db.len() as f32)
             .sqrt()
     })
-}
-
-pub fn evaluate_5128_holdout_with_fir(
-    holdout: Option<&FrequencyResponse>,
-    fir: &[f32],
-) -> Option<f32> {
-    holdout.and_then(|response| verify_5128_reconstruction(fir, response))
 }
 
 impl CalibrationCurve {
@@ -605,59 +505,6 @@ pub fn derive_sofa_common_response(
     FrequencyResponse::new(frequencies_hz, db)
 }
 
-/// Convert the renderer's verified SOFA common transfer function directly to
-/// dB. The joint binaural scale is checked, and no headphone-EQ scale is
-/// applied here.
-pub fn derive_sofa_common_response_from_profile(
-    profile: &crate::sofa::Profile,
-) -> Result<FrequencyResponse, CalibrationError> {
-    let ctf = profile.common_transfer_function();
-    // Reject an empty or all-zero CTF before taking logarithms.  The DTF
-    // preparation floor is deterministic, and exposing its conditioning keeps
-    // this check on the control plane rather than in the audio callback.
-    if !ctf.conditioning().is_valid() {
-        return Err(CalibrationError::NoCommonBand);
-    }
-    if ctf.sample_rate_hz != 48_000
-        || (ctf.joint_power_scale - std::f32::consts::FRAC_1_SQRT_2).abs() > 1e-3
-        || ctf.fft_len < 2
-        || ctf.magnitude.len() != ctf.fft_len / 2 + 1
-        || ctf
-            .magnitude
-            .iter()
-            .any(|value| !value.is_finite() || *value < 0.0)
-    {
-        return Err(CalibrationError::NoCommonBand);
-    }
-    let n = ctf.magnitude.len();
-    if n < 3 {
-        return Err(CalibrationError::NoCommonBand);
-    }
-    let frequencies = (1..n)
-        .map(|i| i as f32 * 48_000. / ctf.fft_len as f32)
-        .collect::<Vec<_>>();
-    let db = ctf
-        .magnitude
-        .iter()
-        .skip(1)
-        .map(|x| 20. * x.max(1e-12).log10())
-        .collect::<Vec<_>>();
-    FrequencyResponse::new(frequencies, db)
-}
-
-/// Validate source metadata before attaching the renderer's DFEQ.  Unknown
-/// metadata is intentionally rejected by this explicit opt-in guard, while
-/// legacy profile loading remains compatible until a caller asks to apply EQ.
-pub fn validate_profile_dfeq(profile: &crate::sofa::Profile) -> Result<(), CalibrationError> {
-    match profile.hrir_compensation() {
-        crate::sofa::HrirCompensation::Uncompensated => Ok(()),
-        crate::sofa::HrirCompensation::DiffuseField
-        | crate::sofa::HrirCompensation::FreeField
-        | crate::sofa::HrirCompensation::HeadphoneEq => Err(CalibrationError::DoubleCompensation),
-        crate::sofa::HrirCompensation::Unknown => Err(CalibrationError::AmbiguousCompensation),
-    }
-}
-
 /// Convert 5128 measurements into a normalized headphone correction. With a
 /// SOFA input this evaluates `N(C-P) + N(F-C)` and keeps `N(F-C)` for
 /// diagnostics. Algebraically this is `N(F-P)`, while the explicit C path
@@ -673,46 +520,6 @@ pub fn calibrate_5128(
         .map(derive_sofa_common_response)
         .transpose()?;
     calibrate_5128_inner(input, options, sofa_common)
-}
-
-pub fn calibrate_5128_with_profile(
-    input: &Hptf5128Input,
-    profile: &crate::sofa::Profile,
-    options: &CalibrationOptions,
-) -> Result<CalibrationCurve, CalibrationError> {
-    // A profile with explicit pre-applied equalization cannot safely be used
-    // as a second reference for the DFEQ/HpTF control path.  Unknown metadata
-    // remains accepted here for backwards compatibility, while callers that
-    // apply the renderer DFEQ directly can use `validate_profile_dfeq`.
-    if profile.hrir_compensation().already_equalized() {
-        return Err(CalibrationError::DoubleCompensation);
-    }
-    let sofa_common = Some(derive_sofa_common_response_from_profile(profile)?);
-    calibrate_5128_inner(input, options, sofa_common)
-}
-
-pub fn calibrate_relative_error(
-    headphone: &FrequencyResponse,
-    reference: &FrequencyResponse,
-    options: &CalibrationOptions,
-) -> Result<CalibrationCurve, CalibrationError> {
-    headphone.validate_band()?;
-    reference.validate_band()?;
-    let headphone_anchor = headphone.anchor()?;
-    let reference_anchor = reference.anchor()?;
-    let raw_gain = headphone
-        .frequencies_hz
-        .iter()
-        .map(|frequency| {
-            (headphone.sample(*frequency) - headphone_anchor)
-                - (reference.sample(*frequency) - reference_anchor)
-        })
-        .collect::<Vec<_>>();
-    Ok(CalibrationCurve {
-        frequencies_hz: headphone.frequencies_hz.clone(),
-        gain_db: smooth_and_limit(&headphone.frequencies_hz, &raw_gain, options),
-        reference_residual_db: None,
-    })
 }
 
 fn calibrate_5128_inner(
