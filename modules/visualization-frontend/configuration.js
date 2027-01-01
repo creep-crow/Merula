@@ -3,7 +3,7 @@
 import {orders,getPath,setPath,prepare,numeric,parseConfigJson,finish,outputLayouts,layoutFor,deviceChannels,migrateLayout,switchRenderer,switchDeviceRate,switchTrackerSource,binauralErrors,updateSourceSelection,hasStructuralChanges,DSP_SAMPLE_RATE,BINAURAL_DEVICE_RATES,HEAD_TRACKING_DEFAULTS,EQ_FILTER_TYPES,EQ_MAX_BANDS,EQ_BOUNDS,parseEqFieldPath,validateEqNumber,validateEqConfig,getInvalidEqScopes,defaultEqConfig,compileEqBiquads,createEqEvaluator,evaluateCompiledEqSamples,parseEqFilterText,isAbsoluteFilePath,linearToDb,formatDbInput,formatMsInput,formatDelayInput,parseGainInput,parseDelayInput,DELAY_UNITS,PCM_STEREO_GAIN,validateStereoGainDb,preserveStereoGainEdit} from './configuration-model.js';
 import {bindNumber,delayNumber,eqNumbers,fieldNumber,gainNumber,pendingNumber,setNumberText,settleNumber} from './numeric.js';
 import {getLanguage,t,uiReady} from './i18n.js';
-import {formatFrCompilerError,formatSofaEntryRole,resolveBackendErrorCode} from './i18n-mappers.js';
+import {formatBinauralError,formatFrCompilerError,formatSofaEntryRole} from './i18n-mappers.js';
 import {deviceRateRows,formatRecenterError,formatRuntimeTrackingState,formatTrackerFault,isRecenterShortcut,requestHeadRecenter,spatialAudioState,trackerSourceLabel} from './diagnostics.js';
 import {visuallyHideLabel,syncToggleGroup,announceStatus,addDescribedBy,removeDescribedBy} from './a11y.js';
 import {attachResponseProbe} from './eq-probe.js';
@@ -4220,9 +4220,8 @@ function renderPersonalL1Compiler(container){
    markDirty();
   }catch(error){
    if(loaded!==startLoaded||id!==startId||rendererDrafts!==startDrafts||rendererDrafts.profile!==startProfile)return;
-   const code=error?.body?.error??error?.code;
+   const guidance=formatBinauralError(error,{fallbackKey:'config.l1.failed'});
    const detail=typeof error?.body?.detail==='string'?error.body.detail.trim():'';
-   const guidance=(code&&errorGuidance[code]?.key?t(errorGuidance[code].key):resolveBackendErrorCode(code))||t('config.l1.failed');
    const message=detail&&detail!==guidance?t('config.l1.errorWithDetail',{message:guidance,detail}):guidance;
    setStatusText(message,'error');
   }

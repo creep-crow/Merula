@@ -2272,6 +2272,19 @@ try{
    setLanguage(savedLang);
    l1CompileResponse=savedL1Response;
   }
+  // Personal L1 error localization: known backend codes resolve via formatBinauralError(), unknown CamelCase falls back to config.l1.failed.
+  l1CompileNextError={status:504,body:{error:'CalibrationCompilerTimeout'}};
+  await l1Compile.listeners.click();
+  assert.equal(l1Result.dataset.tone,'error');
+  assert.equal(l1Result.textContent,t('config.err.CalibrationCompilerTimeout'));
+  l1CompileNextError={status:400,body:{error:'InvalidPath'}};
+  await l1Compile.listeners.click();
+  assert.equal(l1Result.dataset.tone,'error');
+  assert.equal(l1Result.textContent,t('config.err.InvalidPath'));
+  l1CompileNextError={status:500,body:{error:'UnknownCompilerCode'}};
+  await l1Compile.listeners.click();
+  assert.equal(l1Result.dataset.tone,'error');
+  assert.equal(l1Result.textContent,t('config.l1.failed'));
   // Restore profile to default sadie-h7 for subsequent assertions.
   chooseProfile('sadie-h7');
   assert.equal(input('binaural.sofaLibrary').value,'');

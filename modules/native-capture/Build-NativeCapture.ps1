@@ -9,12 +9,5 @@ New-Item -ItemType Directory -Force -Path $out|Out-Null
 & $clang -O2 -fms-extensions -shared @warningFlags "$PSScriptRoot/Native-Capture.c" -o "$out/nsp_native_capture.dll"
 if($LASTEXITCODE){throw 'Native capture build failed'}
 if($TestFixtures){
- foreach($delayed in @($false,$true)){
-  $name=if($delayed){'capture-fixture-delay'}else{'capture-fixture'}
-  $fixture=Join-Path $root ('build/'+$name)
-  New-Item -ItemType Directory -Force -Path $fixture|Out-Null
-  $flags=@('-O2','-shared') + $warningFlags;if($delayed){$flags+='-DNSP_TEST_BOUNDARY_DELAY'}
-  & $clang @flags "$root/tools/endpoint-probe/Capture-Fixture.c" -o "$fixture/nsp_fixture.dll"
-  if($LASTEXITCODE){throw 'Capture test fixture build failed'}
- }
+ & "$PSScriptRoot/Build-CaptureFixtures.ps1" -Root $root -Clang $clang -WarningFlags $warningFlags -Variants @('capture-fixture','capture-fixture-delay') -FailureMessage 'Capture test fixture build failed'
 }

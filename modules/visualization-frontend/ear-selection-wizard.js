@@ -1,10 +1,10 @@
 import {EAR_DIRECTION_OPTIONS, EarSelection, candidateKey, normalizeCandidate} from './ear-selection.js';
 import SofaLibraryClient from './sofa-library.js';
 import {t} from './i18n.js';
-import {formatEarDirection} from './i18n-mappers.js';
+import {formatBinauralError, formatEarDirection} from './i18n-mappers.js';
 import {append, createElement as make} from './dom-helpers.js';
 
-const errorText = error => error?.message || t('config.earWizard.playFailed');
+const errorText = error => formatBinauralError(error, {fallbackKey: 'config.earWizard.playFailed'});
 const isEditableTarget = target => {
   if (!target) return false;
   const element = target.nodeType === 3 ? target.parentElement : target;
