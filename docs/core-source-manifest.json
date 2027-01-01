@@ -4435,7 +4435,7 @@
     },
     {
       "path": "modules/zig-scheduler/Download-SofaCatalog.ps1",
-      "sha256": "0c79c8df475a9c92c8ed8e4a864d41a648ca2033a79244e22762c957c8db8981"
+      "sha256": "090033e8b45e4aa5d5f9d1fce786da79a51fe13e60005c6d9589d01af57058a0"
     },
     {
       "path": "modules/zig-scheduler/README.md",
@@ -4763,7 +4763,7 @@
     },
     {
       "path": "tools/Build-Product.ps1",
-      "sha256": "ea84831ad03b492a1a43444b0def342a007f4c948c37446d12510fc2ffa01986"
+      "sha256": "c3154684181b0168ebcbbb72067f1679502acb50b1b631d9ecb29c24bc311c0d"
     },
     {
       "path": "tools/Build-UiFonts.py",
@@ -4787,7 +4787,7 @@
     },
     {
       "path": "tools/Merula-PathGuard.ps1",
-      "sha256": "fdf43ef22e3c6a8f9dbbe76e2d3ef84f786f76a8e7451643443c9e00553dd8e7"
+      "sha256": "1d0dd6f8c6f8dc0d19cc35613c6e15ab7132639d3297c51ddc8b6abb8b172b70"
     },
     {
       "path": "tools/MinHookSource.ps1",
@@ -4803,7 +4803,7 @@
     },
     {
       "path": "tools/Test-DownloadSofaCatalog.ps1",
-      "sha256": "682fdbbe1c538b81a9f1f757336e48e6768b291121080f921e4d6d878d4e4b99"
+      "sha256": "977b39baee9f309e718e67d503dfdaaaae4e945d707159b479321a4941ad909f"
     },
     {
       "path": "tools/Test-InvokePcmProfileCodegen.ps1",
