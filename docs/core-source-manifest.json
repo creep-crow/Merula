@@ -69,7 +69,7 @@
     },
     {
       "path": "README.zh-CN.md",
-      "sha256": "1f24ad7fc82d5e55a2ffaf152804af0a51c84190cbeb3b42a406824a2d84c82e"
+      "sha256": "9a8f3673f1373e5f508ccda9b402af7f5d6f51ebdae9a866d43fb45ea34ba556"
     },
     {
       "path": "THIRD_PARTY_NOTICES.md",
@@ -309,7 +309,7 @@
     },
     {
       "path": "docs/capture-compatibility.md",
-      "sha256": "7f88afc4f7fb209939f433308355c5d9cc214a06b00b050b9efd0f0e5026fb28"
+      "sha256": "c192f76ae500da4f661c785d215744537e2415fb38122a2fc803d6bd234c82f6"
     },
     {
       "path": "docs/ci.md",
@@ -333,7 +333,7 @@
     },
     {
       "path": "docs/runtime-details.md",
-      "sha256": "3792e3b063e60d93f7e9d7dfa31516fc626033517fb515fd7614792ebdc76ba6"
+      "sha256": "7269d4c431299eee32d58e991778e1d48974d4ea99e302d8dca9e28aeeb7a445"
     },
     {
       "path": "docs/scheduler.md",
@@ -345,11 +345,11 @@
     },
     {
       "path": "docs/user-guide.md",
-      "sha256": "65accbf3f18bd0fa4ef84d67da92aa401fd2c7fff31b358d85299e62cd1bad9d"
+      "sha256": "b2cbeee690a4f80a3af1c3ccdfd191d7111cb7b64a7c3549e0aa88688c8e11ef"
     },
     {
       "path": "docs/user-guide.zh-CN.md",
-      "sha256": "b709f57b3918545b7ae8d69e4754c14aa3fbb97508a8d244ed9825dfb943dfcc"
+      "sha256": "820917d72eaaa320490afe5c3f0f7a09694f23b959f71fde0559b2dced477354"
     },
     {
       "path": "docs/wasapi-diagnostics.md",
@@ -669,7 +669,13 @@
     },
     {
       "path": "modules/binaural-renderer/README.md",
-      "sha256": "dee1f1acf254abbd908297201592c233f5d2db7a153bb432aba6c5e7f2009ae3"
+      "sha256": "cbff1b397ee43ee03cbbbce5c8d794a8150a5759bc94af7de47df0165880f498"
+    },
+    {
+      "path": "modules/binaural-renderer/README.zh-CN.md",
+      "sha256": "eb6bbfa8255ab833a43192950cf755a5d08f80999ff71609d3931227534bf9b2",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "modules/binaural-renderer/data/LICENSE-SAF-DVF.txt",
@@ -4637,7 +4643,7 @@
     },
     {
       "path": "modules/zig-scheduler/playback.wasapi.example.json",
-      "sha256": "f071d6bb75ebf7e33710204a14c8e7f5626df7e4fa729fbc708af2ba44f594bd"
+      "sha256": "87a4506bf127bf36979210b0f939c0441f3f4644755e8a53daf1f74e274b7031"
     },
     {
       "path": "modules/zig-scheduler/playback_probe.zig",
@@ -4997,7 +5003,7 @@
     },
     {
       "path": "tools/ci/test_docs_consistency.py",
-      "sha256": "74b076d8421d5ab43241dd9e09f76520bef108f359715e8abba2f2b62871df99"
+      "sha256": "b904003ea135610f644310069185c66f4db4e634ec8559183ba91514cb0c0231"
     },
     {
       "path": "tools/ci/test_merula_identity.py",

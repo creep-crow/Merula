@@ -18,7 +18,7 @@ recorded against this public tree as well.
 
 The online controller can verify and retire an orphan during status handling.
 The normal locked tray toggle sends stop; after successful cleanup, another
-click starts NSP. Recovery does not require the replacement manager to exit.
+click starts Merula. Recovery does not require the replacement manager to exit.
 This preserves the existing user decision path rather than adding a separate
 automatic restart mechanism. FSA polls immediately, then schedules the next
 check about two seconds after the current control operation completes. The
