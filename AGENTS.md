@@ -87,6 +87,7 @@ Windows `WinDLL` mutex ownership test on non-Windows):
 python -m unittest discover -s modules/croksor -p 'test_*.py' -v
 python -m unittest discover -s tools/edid-probe -p 'test_*.py' -v
 python -m unittest discover -s modules/visualization-contract -p 'test_*.py' -v
+python -m unittest discover -s tools/capture-profile -p 'test_pe_helpers.py' -v
 (cd modules/visualization-frontend && NPM_CONFIG_UPDATE_NOTIFIER=false npm run test:offline)
 node --test modules/browser-identity/atomic-file.test.mjs modules/browser-identity/media-internals-cache.test.mjs modules/browser-identity/worker-agent.test.mjs
 python -m pip install --require-hashes --only-binary=:all: --no-deps -r tools/ci/requirements-lsac-tests.txt
@@ -233,13 +234,13 @@ Standalone invocations of `./tools/Build-Product.ps1` (without `-SkipCroksorTest
 still run Croksor release-profile tests (`cargo test --release --features aoip-output`)
 during the build, and standalone `./tools/ci/Test-Candidate.ps1` (without
 `-ReuseBuiltScheduler` or `-SkipCrossPlatform`) builds `merula-scheduler.exe`
-fresh and executes every suite—including the five cross-platform suites
+fresh and executes every suite—including the six cross-platform suites
 (`modules/croksor`, `tools/edid-probe`, `modules/visualization-contract`,
-`modules/visualization-frontend`, and `modules/browser-identity` via
-`atomic-file.test.mjs`, `media-internals-cache.test.mjs`, and
-`worker-agent.test.mjs`)—so local runs and
-`.github/workflows/windows-release.yml` retain full default coverage. Passing
-`-SkipCrossPlatform` skips the five Linux-gated suites while keeping
+`tools/capture-profile/test_pe_helpers.py`, `modules/visualization-frontend`,
+and `modules/browser-identity` via `atomic-file.test.mjs`,
+`media-internals-cache.test.mjs`, and `worker-agent.test.mjs`)—so local runs
+and `.github/workflows/windows-release.yml` retain full default coverage.
+Passing `-SkipCrossPlatform` skips the six Linux-gated suites while keeping
 `modules/pipeline-init`, `modules/telemetry`,
 `tools/endpoint-probe/Test-NativeSend.py`,
 `tools/endpoint-probe/Test-NativeReceiver.py`,
@@ -368,6 +369,7 @@ Other individual contract suites:
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/Test-ResolveLlvmBin.ps1
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/Test-MinHookSource.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/Test-DownloadSofaCatalog.ps1
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/ci/Test-PrepareWindows.ps1
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/ci/Test-InstallLayoutStage.ps1 -Python (python -c "import sys; print(sys.executable)")
 cargo +1.97.1-x86_64-pc-windows-gnullvm test --config tools/aoip/cargo-official-index.toml --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/croksor/Cargo.toml --features aoip-output --target-dir build/ci-test/croksor
@@ -386,6 +388,7 @@ python -m unittest discover -s modules/telemetry -p 'test_*.py' -v
 python -m unittest discover -s modules/croksor -p 'test_*.py' -v
 python -m unittest discover -s tools/edid-probe -p 'test_*.py' -v
 python -m unittest discover -s modules/visualization-contract -p 'test_*.py' -v
+python -m unittest discover -s tools/capture-profile -p 'test_pe_helpers.py' -v
 python tools/endpoint-probe/Test-NativeSend.py
 python tools/endpoint-probe/Test-NativeReceiver.py --receiver-dll build/nsp-product/receiver/release/nsp_native_receiver.dll
 python tools/endpoint-probe/Test-Telemetry.py --dll build/nsp-product/runtime/release/nsp_croksor.dll
