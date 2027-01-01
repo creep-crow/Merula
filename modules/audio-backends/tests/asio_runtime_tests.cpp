@@ -103,7 +103,7 @@ void TestSincHistoryOnReopen() {
             Expect(past >= required && past < required + 6,
                    "Queue erase retained the wrong sinc history");
         }
-        const unsigned lookahead = !sync && initial == 48000. ? 0 : HighQualitySinc::Radius(48000. / initial);
+        const unsigned lookahead = initial == 48000. ? 0 : HighQualitySinc::Radius(48000. / initial);
         Expect(driver.ResamplerLookaheadSourceFrames() == lookahead, "Retained history changed playback delay");
         Expect(driver.BufferedFrames(pcm) == original.size() / 2 - static_cast<unsigned>(boundary),
                "Consumed history counted as buffered PCM");
@@ -290,6 +290,187 @@ void TestLowLatencyJitUnityBypassAndHighRateReserve() {
                driver.DeviceFrames(seconds) == 6U * 128U,
                "96 kHz lowLatencyJit 6-period clustered callbacks starved");
         driver.Pause();
+    }
+    preferred = 128;
+    driverRate = 48000;
+    testClockNs = 0;
+}
+
+void TestMultichannelUnityBypassAndPartialRouting() {
+    using namespace spatial;
+    // 1. Default 48 kHz 7.1.4 (12ch) and 9.1.6 (16ch) ASIO sessions with
+    //    clockSync=true and lowLatencyJit=false must stay on zero-lookahead
+    //    bit-exact unity bypass under sub-0.5 ppm servo noise while keeping
+    //    3 software periods (384f), then engage HighQualitySincSession with
+    //    zero starvation frames once drift reaches >= 0.5 ppm.
+    for (std::size_t chCount : {std::size_t{12}, std::size_t{16}}) {
+        AsioDeviceConfig cfg;
+        cfg.endpointFilter = L"asio:test";
+        cfg.sourceChannels = chCount;
+        cfg.sourceChannelIndices.resize(chCount);
+        for (std::size_t c = 0; c < chCount; ++c) cfg.sourceChannelIndices[c] = c;
+        cfg.asioSampleRate = 48000.;
+        cfg.asioBufferFrames = 128;
+        cfg.lowLatencyJit = false;
+        preferred = 128;
+        driverRate = 48000;
+        testClockNs = 0;
+
+        AsioRenderer driver(cfg);
+        driver.EnableClockSync(true);
+        InterleavedPcmQueue pcm(chCount);
+        constexpr std::size_t kFrames = 32768;
+        std::vector<float> audio(chCount * kFrames);
+        for (std::size_t f = 0; f < kFrames; ++f) {
+            for (std::size_t c = 0; c < chCount; ++c) {
+                audio[f * chCount + c] = static_cast<float>((static_cast<int>(c) + 1) * 0.03125f);
+            }
+        }
+        pcm.AppendFloat(std::move(audio));
+        driver.Prime(pcm);
+        driver.Start();
+        driver.Service(pcm, true, 0);
+
+        Expect(driver.ResamplerLookaheadSourceFrames() == 0,
+               "48 kHz multichannel non-JIT initial lookahead was nonzero");
+        Expect(driver.MaximumBufferFrames() == 384,
+               "48 kHz multichannel non-JIT initial reserve was not 3 periods (384f)");
+        Expect(driver.Stats()[0].asioRingFrames == 384,
+               "48 kHz multichannel non-JIT initial ring fill was not 384f");
+
+        // Feed +10 ppm clock offset until servo Ppm() is in (0.01, 0.5).
+        double elapsedNs = 1'000'000'000.0;
+        bool observedSmallServo = false;
+        for (unsigned tick = 0; tick < 120; ++tick) {
+            elapsedNs += (128.0 / 48000.0) * (1.0 + 10e-6) * 1e9;
+            testClockNs = static_cast<std::uint64_t>(std::llround(elapsedNs));
+            current->Tick(tick & 1);
+            driver.Service(pcm, true, 0);
+            driver.DiscardConsumed(pcm);
+            const auto stats = driver.Stats()[0];
+            Expect(stats.starvationFrames == 0,
+                   "48 kHz multichannel non-JIT starved under sub-0.5 ppm noise");
+            if (std::abs(stats.resampleAdjustmentPpm) > 0.01) {
+                Expect(std::abs(stats.resampleAdjustmentPpm) < 0.5,
+                       "Multichannel small servo test overshot 0.5 ppm deadband");
+                Expect(driver.ResamplerLookaheadSourceFrames() == 0,
+                       "48 kHz multichannel non-JIT dropped unity bypass under sub-0.5 ppm drift");
+                Expect(driver.MaximumBufferFrames() == 384,
+                       "48 kHz multichannel non-JIT changed 3-period reserve under sub-0.5 ppm drift");
+                Expect(stats.asioRingFrames == 384,
+                       "48 kHz multichannel non-JIT ring depth changed under sub-0.5 ppm drift");
+                const std::size_t half = tick & 1;
+                for (std::size_t c = 0; c < chCount; ++c) {
+                    const float expected = static_cast<float>((static_cast<int>(c) + 1) * 0.03125f);
+                    Expect(current->memory[c * 2 + half][0] == expected,
+                           "48 kHz multichannel non-JIT unity bypass output was not bit-exact");
+                }
+                observedSmallServo = true;
+                break;
+            }
+        }
+        Expect(observedSmallServo, "Multichannel ClockRateServo never exceeded 0.01 ppm during small-drift test");
+
+        // Inject +500 ppm drift so servo exceeds the 0.5 ppm deadband and engages
+        // HighQualitySincSession using retained history with zero starvation frames.
+        bool engagedSinc = false;
+        for (unsigned tick = 0; tick < 200; ++tick) {
+            elapsedNs += (128.0 / 48000.0) * (1.0 + 500e-6) * 1e9;
+            testClockNs = static_cast<std::uint64_t>(std::llround(elapsedNs));
+            current->Tick(tick & 1);
+            driver.Service(pcm, true, 0);
+            driver.DiscardConsumed(pcm);
+            const auto stats = driver.Stats()[0];
+            Expect(stats.starvationFrames == 0,
+                   "48 kHz multichannel non-JIT starved during unity->Sinc transition");
+            const std::size_t half = tick & 1;
+            for (std::size_t c = 0; c < chCount; ++c) {
+                Expect(std::isfinite(current->memory[c * 2 + half][0]),
+                       "48 kHz multichannel non-JIT emitted non-finite sample during unity->Sinc transition");
+            }
+            if (std::abs(stats.resampleAdjustmentPpm) >= 0.5 &&
+                driver.ResamplerLookaheadSourceFrames() > 0) {
+                engagedSinc = true;
+                break;
+            }
+        }
+        Expect(engagedSinc, "48 kHz multichannel non-JIT did not engage Sinc above 0.5 ppm drift");
+        driver.Pause();
+        testClockNs = 0;
+    }
+
+    // 2. Partial channel routing (12 source channels routed to 2 output channels
+    //    {3, 10} at 96 kHz) must match full 12->12 resampling on the routed
+    //    channels within 1e-6f while skipping FIR work on unrouted channels.
+    {
+        constexpr std::size_t kSrcCh = 12;
+        constexpr std::size_t kFrames = 4096;
+        constexpr double kTwoPi = 6.283185307179586476925286766559;
+        std::vector<float> signal(kSrcCh * kFrames);
+        for (std::size_t f = 0; f < kFrames; ++f) {
+            for (std::size_t c = 0; c < kSrcCh; ++c) {
+                const double freq = 700.0 + 290.0 * static_cast<double>(c);
+                signal[f * kSrcCh + c] = static_cast<float>(
+                    0.4 * std::sin(kTwoPi * freq * static_cast<double>(f) / 48000.0));
+            }
+        }
+
+        auto run96k = [&](const std::vector<std::size_t>& route) {
+            preferred = 128;
+            driverRate = 96000;
+            testClockNs = 0;
+            AsioDeviceConfig cfg;
+            cfg.endpointFilter = L"asio:test";
+            cfg.sourceChannels = kSrcCh;
+            cfg.sourceChannelIndices = route;
+            cfg.asioSampleRate = 96000.;
+            cfg.asioBufferFrames = 128;
+            cfg.lowLatencyJit = false;
+            AsioRenderer driver(cfg);
+            driver.EnableClockSync(true);
+            InterleavedPcmQueue pcm(kSrcCh);
+            pcm.AppendFloat(std::vector<float>(signal));
+            driver.Prime(pcm);
+            driver.Start();
+            driver.Service(pcm, true, 0);
+            Expect(driver.ResamplerLookaheadSourceFrames() > 0,
+                   "96 kHz partial-routing ASIO disabled Sinc lookahead");
+            std::vector<std::vector<float>> captured(route.size());
+            double elapsedNs = 1'000'000'000.0;
+            for (unsigned tick = 0; tick < 20; ++tick) {
+                elapsedNs += (128.0 / 96000.0) * 1e9;
+                testClockNs = static_cast<std::uint64_t>(std::llround(elapsedNs));
+                current->Tick(tick & 1);
+                const std::size_t half = tick & 1;
+                for (std::size_t c = 0; c < route.size(); ++c) {
+                    captured[c].insert(
+                        captured[c].end(),
+                        current->memory[c * 2 + half].begin(),
+                        current->memory[c * 2 + half].end());
+                }
+                driver.Service(pcm, true, 0);
+                driver.DiscardConsumed(pcm);
+                Expect(driver.Stats()[0].starvationFrames == 0,
+                       "96 kHz partial-routing ASIO starved");
+            }
+            driver.Pause();
+            testClockNs = 0;
+            return captured;
+        };
+
+        std::vector<std::size_t> fullRoute(kSrcCh);
+        for (std::size_t c = 0; c < kSrcCh; ++c) fullRoute[c] = c;
+        const std::vector<std::size_t> partialRoute{3, 10};
+
+        const auto fullOut = run96k(fullRoute);
+        const auto partialOut = run96k(partialRoute);
+        Expect(partialOut[0].size() == fullOut[3].size() && partialOut[1].size() == fullOut[10].size(),
+               "96 kHz partial-routing frame count mismatch");
+        for (std::size_t i = 0; i < partialOut[0].size(); ++i) {
+            Expect(std::abs(partialOut[0][i] - fullOut[3][i]) <= 1e-6f &&
+                   std::abs(partialOut[1][i] - fullOut[10][i]) <= 1e-6f,
+                   "96 kHz partial-routing output diverged from full-channel reference");
+        }
     }
     preferred = 128;
     driverRate = 48000;
@@ -542,6 +723,7 @@ int main() {
         TestCallbackLifetime(clockConfig);
         TestStereoReserve();
         TestLowLatencyJitUnityBypassAndHighRateReserve();
+        TestMultichannelUnityBypassAndPartialRouting();
         TestSincHistoryOnReopen();
         // DVS can block start() for 500 ms. Start before capture with silence,
         // keep source frame zero across a long idle, then arm the same running
@@ -842,7 +1024,7 @@ int main() {
                     : signalKind(kind), bufFrames(frames), driver(MakeConfig(rate, frames)) {
                     driver.EnableClockSync(true);
                 }
-                std::uint64_t sincRadius() const { return 143; }
+                std::uint64_t sincRadius() const { return driver.ResamplerLookaheadSourceFrames(); }
                 void submitTo(std::uint64_t targetEnd) {
                     const auto first = pcm.EndFrame();
                     if (targetEnd <= first) return;
@@ -877,7 +1059,8 @@ int main() {
                     const long half = bufFrames / 2;
                     if (ringBefore < static_cast<std::uint32_t>(half)) {
                         const auto partialEnd = static_cast<std::uint64_t>(
-                            std::ceil(sourceBeforeFault + static_cast<double>(half - static_cast<long>(ringBefore)) * nominalStep + 143.0));
+                            std::ceil(sourceBeforeFault + static_cast<double>(half - static_cast<long>(ringBefore)) * nominalStep +
+                                      static_cast<double>(driver.ResamplerLookaheadSourceFrames())));
                         submitTo(partialEnd);
                         driver.Service(pcm, true, 0);
                     }

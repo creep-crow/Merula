@@ -633,6 +633,114 @@ void TestSessionDiscontinuityReset() {
               << std::setprecision(2) << maxStreamDiff << std::defaultfloat << " PASS\n";
 }
 
+void TestSessionRoutedChannelGating() {
+    constexpr std::size_t kRingCap = 2048;
+    constexpr std::size_t kRingMask = kRingCap - 1;
+    constexpr std::size_t kTotalFrames = 1600;
+    constexpr std::int64_t kBaseFrame = 1500; // Crosses ring wrap boundary 2048.
+
+    // Validation checks for routed SampleRing overload.
+    {
+        spatial::HighQualitySincSession session;
+        std::array<float, 16> dummy{};
+        const std::array<std::size_t, 2> badIdx{0, 12};
+        const std::array<std::size_t, 2> goodIdx{3, 10};
+        auto expectThrows = [](auto&& fn, const std::string& label) {
+            bool threw = false;
+            try {
+                fn();
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            Expect(threw, "Expected std::runtime_error for " + label);
+        };
+        expectThrows([&] {
+            session.SampleRing(0.0, 0.5, 12, dummy.data(), 16, 0, 1, badIdx, dummy);
+        }, "routed index >= sourceChannels");
+        expectThrows([&] {
+            session.SampleRing(0.0, 0.5, 12, dummy.data(), 16, 0, 1, goodIdx, std::span<float>(dummy.data(), 1));
+        }, "routed output span too small");
+        expectThrows([&] {
+            session.SampleRing(0.0, 0.5, 33, dummy.data(), 16, 0, 1, goodIdx, dummy);
+        }, "routed sourceChannels > 32");
+        // Empty routed indices is a safe no-op.
+        session.SampleRing(0.0, 0.5, 12, dummy.data(), 16, 0, 1, std::span<const std::size_t>{}, std::span<float>{});
+    }
+
+    struct RouteCase {
+        const char* name;
+        std::size_t srcCh;
+        std::vector<std::size_t> route;
+        double step;
+    };
+    const RouteCase cases[] = {
+        {"12->2 96kHz (step=0.5)", 12, {3, 10}, 0.5},
+        {"12->2 48kHz servo (step=1.0005)", 12, {3, 10}, 1.0005},
+        {"12->2 44.1kHz (step=48/44.1)", 12, {11, 0}, 48000.0 / 44100.0},
+        {"16->1 96kHz mono (step=0.5)", 16, {15}, 0.5},
+        {"16->6 44.1kHz (step=48/44.1)", 16, {0, 5, 2, 11, 15, 7}, 48000.0 / 44100.0},
+        {"12->2 two-stage (step=4.0)", 12, {3, 10}, 4.0},
+        {"12->2 general 8kHz (step=6.0)", 12, {3, 10}, 6.0},
+        {"12->12 identity (step=0.5)", 12, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}, 0.5},
+    };
+
+    double overallMaxErr = 0.0;
+    for (const auto& tc : cases) {
+        std::vector<float> cleanRing(kRingCap * tc.srcCh, 0.0f);
+        std::vector<float> poisonedRing(kRingCap * tc.srcCh, std::numeric_limits<float>::quiet_NaN());
+
+        std::vector<bool> isRouted(tc.srcCh, false);
+        for (std::size_t idx : tc.route) isRouted[idx] = true;
+
+        for (std::size_t f = 0; f < kTotalFrames; ++f) {
+            const std::size_t slot = static_cast<std::size_t>(kBaseFrame + static_cast<std::int64_t>(f)) & kRingMask;
+            for (std::size_t c = 0; c < tc.srcCh; ++c) {
+                const double freq = 500.0 + 310.0 * static_cast<double>(c);
+                const float v = static_cast<float>(
+                    0.45 * std::sin(kTwoPi * freq * static_cast<double>(f) / 48000.0) +
+                    0.15 * std::cos(kTwoPi * 6100.0 * static_cast<double>(f) / 48000.0 + 0.2 * static_cast<double>(c)));
+                cleanRing[slot * tc.srcCh + c] = v;
+                if (isRouted[c]) {
+                    poisonedRing[slot * tc.srcCh + c] = v;
+                }
+            }
+        }
+
+        spatial::HighQualitySincSession fullSess;
+        spatial::HighQualitySincSession routedSess;
+        std::array<float, 32> fullOut{};
+        std::array<float, 32> routedOut{};
+
+        const std::int64_t validEnd = kBaseFrame + static_cast<std::int64_t>(kTotalFrames);
+        const double startPos = static_cast<double>(kBaseFrame) + 520.37; // Straddles ring wrap at 2048.
+        double caseMaxErr = 0.0;
+        for (std::size_t i = 0; i < 64; ++i) {
+            const double pos = startPos + static_cast<double>(i) * tc.step;
+            fullSess.SampleRing(
+                pos, tc.step, tc.srcCh, cleanRing.data(), kRingCap, kBaseFrame, validEnd,
+                std::span<float>(fullOut.data(), tc.srcCh));
+            routedSess.SampleRing(
+                pos, tc.step, tc.srcCh, poisonedRing.data(), kRingCap, kBaseFrame, validEnd,
+                tc.route, std::span<float>(routedOut.data(), tc.route.size()));
+
+            for (std::size_t c = 0; c < tc.route.size(); ++c) {
+                Expect(std::isfinite(routedOut[c]),
+                       std::string("Routed SampleRing evaluated poisoned unrouted channel in ") + tc.name);
+                const double err = std::abs(static_cast<double>(routedOut[c]) -
+                                            static_cast<double>(fullOut[tc.route[c]]));
+                caseMaxErr = std::max(caseMaxErr, err);
+            }
+        }
+        overallMaxErr = std::max(overallMaxErr, caseMaxErr);
+        Expect(caseMaxErr <= 1e-6,
+               std::string("Routed SampleRing parity mismatch in ") + tc.name +
+               " maxErr=" + std::to_string(caseMaxErr));
+    }
+
+    std::cout << "[Session Routed Channel Gating] maxErr=" << std::scientific << std::setprecision(2)
+              << overallMaxErr << std::defaultfloat << " PASS\n";
+}
+
 void TestPerformanceRegression() {
     auto benchSession = [](double outRate, double step, std::size_t channels, std::size_t ringFrames, bool useContig,
                            double audioSeconds = 0.25) {
@@ -798,6 +906,7 @@ int main(int argc, char** argv) {
         TestSessionPositiveServoAccuracy();
         TestSessionTwoStageSpectralFidelity();
         TestSessionDiscontinuityReset();
+        TestSessionRoutedChannelGating();
     }
     if (runBenchmark) {
         TestPerformanceRegression();

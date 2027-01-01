@@ -2,8 +2,10 @@
 use rustfft::{FftPlanner, num_complex::Complex32 as C};
 use std::f64::consts::PI;
 use std::fmt;
+pub mod fir_finalize;
 pub mod fr_compile;
 pub mod l1_personal;
+pub use fir_finalize::*;
 pub use fr_compile::*;
 pub use l1_personal::*;
 
@@ -809,35 +811,20 @@ fn smooth_and_limit(
             narrow[i] * (1. - blend) + wide[i] * blend
         })
         .collect::<Vec<_>>();
-    for value in &mut output {
-        *value = value.min(options.max_boost_db);
+    let anchor_index = nearest_anchor_index(frequencies_hz);
+    let boost_cap = slope_limited_boost_cap(frequencies_hz, options);
+    reanchor_at_index(&mut output, anchor_index);
+    for (value, &cap) in output.iter_mut().zip(&boost_cap) {
+        *value = value.min(cap);
     }
-    if let Some(anchor_index) = frequencies_hz
-        .iter()
-        .enumerate()
-        .min_by(|left, right| {
-            (left.1 - ANCHOR_HZ)
-                .abs()
-                .total_cmp(&(right.1 - ANCHOR_HZ).abs())
-        })
-        .map(|(index, _)| index)
-    {
-        let anchor_value = output[anchor_index];
-        for value in &mut output {
-            *value -= anchor_value;
-        }
-    }
-    for _ in 0..2 {
-        for i in 1..output.len() {
-            let max_delta = options.max_slope_db_per_octave
-                * (frequencies_hz[i] / frequencies_hz[i - 1]).log2();
-            output[i] = output[i].clamp(output[i - 1] - max_delta, output[i - 1] + max_delta);
-        }
-        for i in (0..output.len() - 1).rev() {
-            let max_delta = options.max_slope_db_per_octave
-                * (frequencies_hz[i + 1] / frequencies_hz[i]).log2();
-            output[i] = output[i].clamp(output[i + 1] - max_delta, output[i + 1] + max_delta);
-        }
+    apply_slope_limits(frequencies_hz, &mut output, options.max_slope_db_per_octave);
+    // Re-anchor after slope limiting (constant shift preserves slope limits)
+    // and clamp against the slope-limited boost cap (pointwise minimum of two
+    // slope-limited curves preserves slope limits across 10 kHz and keeps the
+    // 0 dB anchor intact when max_boost_db >= 0).
+    reanchor_at_index(&mut output, anchor_index);
+    for (value, &cap) in output.iter_mut().zip(&boost_cap) {
+        *value = value.min(cap);
     }
     let band_min = frequencies_hz[0].max(MIN_FREQUENCY_HZ);
     let band_max = frequencies_hz
@@ -848,9 +835,6 @@ fn smooth_and_limit(
     for (index, frequency) in frequencies_hz.iter().copied().enumerate() {
         if (8_000.0..=11_500.0).contains(&frequency) {
             output[index] = output[index].min(wide[index]);
-        }
-        if frequency > 10_000.0 {
-            output[index] = output[index].min(options.max_boost_db * 0.5);
         }
         let taper = if frequency < band_min {
             let ratio = (frequency / band_min).clamp(0.0, 1.0);
@@ -866,6 +850,96 @@ fn smooth_and_limit(
         output[index] *= taper;
     }
     output
+}
+
+fn nearest_anchor_index(frequencies_hz: &[f32]) -> Option<usize> {
+    frequencies_hz
+        .iter()
+        .enumerate()
+        .min_by(|left, right| {
+            (left.1 - ANCHOR_HZ)
+                .abs()
+                .total_cmp(&(right.1 - ANCHOR_HZ).abs())
+        })
+        .map(|(index, _)| index)
+}
+
+fn reanchor_at_index(values: &mut [f32], anchor_index: Option<usize>) {
+    if let Some(index) = anchor_index {
+        let anchor_value = values[index];
+        for value in &mut *values {
+            *value -= anchor_value;
+        }
+        values[index] = 0.0;
+    }
+}
+
+fn apply_slope_limits(frequencies_hz: &[f32], output: &mut [f32], max_slope_db_per_octave: f32) {
+    if output.len() < 2 {
+        return;
+    }
+    for _ in 0..2 {
+        for i in 1..output.len() {
+            let max_delta =
+                max_slope_db_per_octave * (frequencies_hz[i] / frequencies_hz[i - 1]).log2();
+            output[i] = output[i].clamp(output[i - 1] - max_delta, output[i - 1] + max_delta);
+        }
+        for i in (0..output.len() - 1).rev() {
+            let max_delta =
+                max_slope_db_per_octave * (frequencies_hz[i + 1] / frequencies_hz[i]).log2();
+            output[i] = output[i].clamp(output[i + 1] - max_delta, output[i + 1] + max_delta);
+        }
+    }
+}
+
+fn slope_limited_boost_cap(frequencies_hz: &[f32], options: &CalibrationOptions) -> Vec<f32> {
+    let mut cap: Vec<f32> = frequencies_hz
+        .iter()
+        .map(|&frequency| {
+            if frequency > 10_000.0 {
+                options.max_boost_db * 0.5
+            } else {
+                options.max_boost_db
+            }
+        })
+        .collect();
+    if cap.len() < 2 {
+        return cap;
+    }
+    for i in 1..cap.len() {
+        let max_delta =
+            options.max_slope_db_per_octave * (frequencies_hz[i] / frequencies_hz[i - 1]).log2();
+        cap[i] = cap[i].min(cap[i - 1] + max_delta);
+    }
+    for i in (0..cap.len() - 1).rev() {
+        let max_delta =
+            options.max_slope_db_per_octave * (frequencies_hz[i + 1] / frequencies_hz[i]).log2();
+        cap[i] = cap[i].min(cap[i + 1] + max_delta);
+    }
+    cap
+}
+
+pub(crate) fn enforce_post_anchor_guardrails(
+    frequencies_hz: &[f32],
+    values: &mut [f32],
+    options: &CalibrationOptions,
+) {
+    let anchor_index = nearest_anchor_index(frequencies_hz);
+    let boost_cap = slope_limited_boost_cap(frequencies_hz, options);
+    reanchor_at_index(values, anchor_index);
+    for (value, &cap) in values.iter_mut().zip(&boost_cap) {
+        *value = value.min(cap);
+    }
+    apply_slope_limits(frequencies_hz, values, options.max_slope_db_per_octave);
+    // Re-anchor after slope limiting (constant shift preserves slope limits),
+    // then take the pointwise minimum with the slope-limited boost cap.
+    // Because both curves satisfy the slope limit and boost_cap >= 0.0, their
+    // pointwise minimum preserves the 0 dB anchor, all slope limits (including
+    // across 10 kHz), and both the <= max_boost_db and >10 kHz half-boost caps.
+    reanchor_at_index(values, anchor_index);
+    for (value, &cap) in values.iter_mut().zip(&boost_cap) {
+        *value = value.min(cap);
+    }
 }
 
 pub(crate) fn apply_l0_guardrails(
@@ -1127,6 +1201,102 @@ mod tests {
             let max_delta = 18. * (freq[1] / freq[0]).log2() + 1e-3;
             assert!((pair[1] - pair[0]).abs() <= max_delta);
         }
+    }
+
+    #[test]
+    fn steep_midband_drop_respects_max_boost_and_1khz_anchor() {
+        let grid: Vec<f32> = (-240..=240)
+            .map(|i| 1_000.0 * 2f32.powf(i as f32 / 48.0))
+            .filter(|hz| (20.0..=20_000.0).contains(hz))
+            .collect();
+        let anchor_index = grid
+            .iter()
+            .position(|&hz| (hz - 1_000.0).abs() < 1e-3)
+            .unwrap();
+        // Steep midband step around 1 kHz: -25 dB at/below 1 kHz, +5 dB above 1 kHz.
+        let values: Vec<f32> = grid
+            .iter()
+            .map(|&hz| if hz <= 1_000.0 { -25.0 } else { 5.0 })
+            .collect();
+        let options = CalibrationOptions::default();
+        let output = smooth_and_limit(&grid, &values, &options);
+        assert!(
+            output[anchor_index].abs() < 1e-5,
+            "anchor={}",
+            output[anchor_index]
+        );
+        let peak = output.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            peak <= options.max_boost_db + 1e-4,
+            "expected peak <= {}, got {peak}",
+            options.max_boost_db
+        );
+        for (freq, pair) in grid.windows(2).zip(output.windows(2)) {
+            if freq[1] < 8_000.0 {
+                let max_delta = options.max_slope_db_per_octave * (freq[1] / freq[0]).log2() + 1e-3;
+                assert!(
+                    (pair[1] - pair[0]).abs() <= max_delta,
+                    "slope exceeded between {} Hz and {} Hz: delta={} > max_delta={}",
+                    freq[0],
+                    freq[1],
+                    (pair[1] - pair[0]).abs(),
+                    max_delta
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn enforce_post_anchor_guardrails_preserves_slope_across_10khz_cap() {
+        let grid: Vec<f32> = (-240..=240)
+            .map(|i| 1_000.0 * 2f32.powf(i as f32 / 48.0))
+            .filter(|hz| (20.0..=20_000.0).contains(hz))
+            .collect();
+        let anchor_index = grid
+            .iter()
+            .position(|&hz| (hz - 1_000.0).abs() < 1e-3)
+            .unwrap();
+        // Sustain >6 dB boost across 2 kHz..20 kHz so the curve hits both the
+        // 6 dB cap below 10 kHz and the 3 dB cap above 10 kHz.
+        let mut values: Vec<f32> = grid
+            .iter()
+            .map(|&hz| if hz <= 1_000.0 { 0.0 } else { 10.0 })
+            .collect();
+        let options = CalibrationOptions::default();
+        enforce_post_anchor_guardrails(&grid, &mut values, &options);
+
+        assert!(
+            values[anchor_index].abs() < 1e-5,
+            "anchor={}",
+            values[anchor_index]
+        );
+        let mut crossed_10khz = false;
+        for (&hz, &value) in grid.iter().zip(&values) {
+            let expected_cap = if hz > 10_000.0 {
+                options.max_boost_db * 0.5
+            } else {
+                options.max_boost_db
+            };
+            assert!(
+                value <= expected_cap + 1e-5,
+                "at {hz} Hz: value={value} exceeded cap={expected_cap}"
+            );
+        }
+        for (freq, pair) in grid.windows(2).zip(values.windows(2)) {
+            if freq[0] <= 10_000.0 && freq[1] > 10_000.0 {
+                crossed_10khz = true;
+            }
+            let max_delta = options.max_slope_db_per_octave * (freq[1] / freq[0]).log2() + 1e-3;
+            assert!(
+                (pair[1] - pair[0]).abs() <= max_delta,
+                "slope exceeded between {} Hz and {} Hz: delta={} > max_delta={}",
+                freq[0],
+                freq[1],
+                (pair[1] - pair[0]).abs(),
+                max_delta
+            );
+        }
+        assert!(crossed_10khz, "test grid must straddle 10 kHz");
     }
 
     #[test]
