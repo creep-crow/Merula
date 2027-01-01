@@ -873,7 +873,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/mesh.rs",
-      "sha256": "16562024782dcf8098de4dd58a79f137b19cd159abe7be702f8ce607f8e91368"
+      "sha256": "fe0c59c7f51dba768bdbee2f946614586b76e10b5a5dcccbaf5385c3acef571c"
     },
     {
       "path": "modules/binaural-renderer/src/metrics.rs",
@@ -949,7 +949,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/sofa.rs",
-      "sha256": "6cadc7e78be5b350541cac13e11921d189d4fbc3fbb20e54cf1ed9e95c811a65"
+      "sha256": "3ab07d413947691de5d60d822610e9f45894507e2a9604595be4b9dba902dee0"
     },
     {
       "path": "modules/binaural-renderer/src/sofa/container.rs",
