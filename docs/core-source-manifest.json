@@ -413,7 +413,7 @@
     },
     {
       "path": "modules/audio-backends/src/asio_backend.cpp",
-      "sha256": "3fbbbe22f4cf905061a1ebd03533fb3416314cd63c28b2da06c95e11a3a3518f"
+      "sha256": "fe7ac5cddf5cec5e6f7bdf26c6abe38c8681357f0456e464c990667b98ebde9c"
     },
     {
       "path": "modules/audio-backends/src/asio_backend.h",
@@ -425,7 +425,7 @@
     },
     {
       "path": "modules/audio-backends/src/asio_format.cpp",
-      "sha256": "c5595de9da2a8da218b46ebebdd860a5df0d181d929847136093c920b67bd8e3"
+      "sha256": "cb0b26db07a4ea9da760decdf39dc06380ae88f4acc54c2376010c72c38dd7c1"
     },
     {
       "path": "modules/audio-backends/src/asio_format.h",

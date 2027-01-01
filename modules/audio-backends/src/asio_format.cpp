@@ -96,67 +96,68 @@ void WriteFloat64LsbChannel(void* destination, const float* source,
     }
 }
 
-template <int ValidBits, int Bytes>
-void WriteIntLsbChannel(void* destination, const float* source,
-                        std::size_t sourceStride, std::size_t frames,
-                        std::uint64_t* ditherState) noexcept {
+template <int ValidBits, int Bytes, bool Dither>
+void WriteIntLsbChannelImpl(void* destination, const float* source,
+                            std::size_t sourceStride, std::size_t frames,
+                            std::uint64_t* ditherState) noexcept {
     constexpr double kScale = static_cast<double>(1ULL << (ValidBits - 1));
     constexpr std::int64_t kMin = -static_cast<std::int64_t>(1ULL << (ValidBits - 1));
     constexpr std::int64_t kMax = static_cast<std::int64_t>((1ULL << (ValidBits - 1)) - 1ULL);
     auto* dst = static_cast<unsigned char*>(destination);
 
-    auto storeSample = [](unsigned char* outPtr, std::int64_t q) noexcept {
-        if constexpr (Bytes == 2) {
-            const auto v = static_cast<std::int16_t>(q);
-            std::memcpy(outPtr, &v, sizeof(v));
-        } else if constexpr (Bytes == 3) {
-            const auto bits = static_cast<std::uint32_t>(static_cast<std::int32_t>(q));
-            outPtr[0] = static_cast<unsigned char>(bits);
-            outPtr[1] = static_cast<unsigned char>(bits >> 8);
-            outPtr[2] = static_cast<unsigned char>(bits >> 16);
-        } else {
-            const auto v = static_cast<std::int32_t>(q);
-            std::memcpy(outPtr, &v, sizeof(v));
-        }
-    };
+    if constexpr (Dither) {
+        if (frames == 0) return;
+    }
 
-    if constexpr (ValidBits == 16) {
-        if (ditherState != nullptr) {
-            if (frames == 0) return;
-            constexpr std::uint64_t kMul = 0x2545F4914F6CDD1DULL;
-            constexpr double kInv2Pow32 = 1.0 / 4294967296.0;
-            std::uint64_t state = *ditherState ? *ditherState : kMul;
-            for (std::size_t f = 0; f < frames; ++f) {
-                state ^= state >> 12;
-                state ^= state << 25;
-                state ^= state >> 27;
-                const std::uint64_t r1 = (state * kMul) >> 32;
-                state ^= state >> 12;
-                state ^= state << 25;
-                state ^= state >> 27;
-                const std::uint64_t r2 = (state * kMul) >> 32;
-                const double dither = static_cast<double>(
-                    static_cast<std::int64_t>(r1) - static_cast<std::int64_t>(r2)) * kInv2Pow32;
-                double v = static_cast<double>(source[f * sourceStride]);
-                if (!std::isfinite(v)) v = 0.0;
-                v = std::clamp(v, -2.0, 2.0);
-                const double scaled = v * kScale + dither;
-                const std::int64_t q = std::clamp(RoundAwayFromZero(scaled), kMin, kMax);
-                storeSample(dst + f * static_cast<std::size_t>(Bytes), q);
-            }
-            *ditherState = state;
-            return;
-        }
+    std::uint64_t state = 0;
+    if constexpr (Dither) {
+        state = *ditherState;
+    } else {
+        (void)ditherState;
     }
 
     for (std::size_t f = 0; f < frames; ++f) {
         double v = static_cast<double>(source[f * sourceStride]);
         if (!std::isfinite(v)) v = 0.0;
         v = std::clamp(v, -2.0, 2.0);
-        const double scaled = v * kScale;
+        double scaled = v * kScale;
+        if constexpr (Dither) {
+            scaled += NextTpdfLsb(state);
+        }
         const std::int64_t q = std::clamp(RoundAwayFromZero(scaled), kMin, kMax);
-        storeSample(dst + f * static_cast<std::size_t>(Bytes), q);
+        unsigned char* outPtr = dst + f * static_cast<std::size_t>(Bytes);
+        if constexpr (Bytes == 2) {
+            const auto s = static_cast<std::int16_t>(q);
+            std::memcpy(outPtr, &s, sizeof(s));
+        } else if constexpr (Bytes == 3) {
+            const auto bits = static_cast<std::uint32_t>(static_cast<std::int32_t>(q));
+            outPtr[0] = static_cast<unsigned char>(bits);
+            outPtr[1] = static_cast<unsigned char>(bits >> 8);
+            outPtr[2] = static_cast<unsigned char>(bits >> 16);
+        } else {
+            const auto s = static_cast<std::int32_t>(q);
+            std::memcpy(outPtr, &s, sizeof(s));
+        }
     }
+
+    if constexpr (Dither) {
+        *ditherState = state;
+    }
+}
+
+template <int ValidBits, int Bytes>
+void WriteIntLsbChannel(void* destination, const float* source,
+                        std::size_t sourceStride, std::size_t frames,
+                        std::uint64_t* ditherState) noexcept {
+    if constexpr (ValidBits == 16) {
+        if (ditherState != nullptr) {
+            WriteIntLsbChannelImpl<ValidBits, Bytes, true>(
+                destination, source, sourceStride, frames, ditherState);
+            return;
+        }
+    }
+    WriteIntLsbChannelImpl<ValidBits, Bytes, false>(
+        destination, source, sourceStride, frames, nullptr);
 }
 }  // namespace
 
