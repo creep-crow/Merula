@@ -194,6 +194,9 @@ struct AsioRenderer::Impl {
     std::size_t recentResetCount = 0;
     std::chrono::steady_clock::time_point lastCallback = std::chrono::steady_clock::now();
     std::uint64_t previousRendered = 0;
+#ifdef SPATIAL_AUDIO_ASIO_TESTING
+    std::uint64_t fillCount = 0;
+#endif
     // ASIO callbacks have no context argument. Exactly one driver per process.
     static inline std::atomic<Impl*> instance{nullptr};
 
@@ -527,6 +530,9 @@ struct AsioRenderer::Impl {
         return 48000.0 / deviceRate * (clockSync ? 1.002 : 1.0);
     }
     void Fill(const InterleavedPcmQueue& queue) {
+#ifdef SPATIAL_AUDIO_ASIO_TESTING
+        ++fillCount;
+#endif
         if (queue.Channels() != config.sourceChannels)
             throw std::invalid_argument("ASIO PCM queue channel count mismatch");
         const auto& route = config;
@@ -789,7 +795,7 @@ void AsioRenderer::Service(const InterleavedPcmQueue& queue, bool count, DWORD t
         ? MsgWaitForMultipleObjectsEx(captureWake ? 2 : 1, events, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
         : WaitForMultipleObjects(captureWake ? 2 : 1, events, FALSE, 0);
     if (result == WAIT_FAILED) throw std::runtime_error("ASIO callback wait failed");
-    if(p.feeding)p.Fill(queue);
+    if (p.feeding && result != WAIT_TIMEOUT) p.Fill(queue);
     const auto rendered = p.rendered.load();
     if (rendered != p.previousRendered) { p.previousRendered = rendered; p.lastCallback = std::chrono::steady_clock::now(); }
     if (std::chrono::steady_clock::now() - p.lastCallback > std::chrono::seconds(3))
@@ -891,6 +897,19 @@ void AsioRenderer::Stop() {
     p.active.store(false, std::memory_order_release);
     if (p.driver) Check(p.driver->api->stop(), "stop");
 }
+AsioScalarStats AsioRenderer::ScalarStats() const noexcept {
+    const auto& p = *impl_;
+    AsioScalarStats stats{};
+    stats.callbacks = p.callbackCount.load();
+    stats.starvationFrames = p.starved.load();
+    stats.bufferFrames = static_cast<std::uint32_t>(p.bufferFrames);
+    stats.sampleRate = p.rate;
+    stats.sourceFrame = p.SourceFrame();
+    return stats;
+}
+#ifdef SPATIAL_AUDIO_ASIO_TESTING
+std::uint64_t AsioRenderer::TestFillCount() const noexcept { return impl_->fillCount; }
+#endif
 std::vector<EndpointRenderStats> AsioRenderer::Stats() const {
     const auto& p = *impl_;
     EndpointRenderStats stats;
